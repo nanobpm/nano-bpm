@@ -88,6 +88,10 @@ datasource **by name** (`data.app`), *never* by driver. Because the driver and U
 purely from the environment, the **same App bundle** runs on SQLite in the IDE and Postgres in
 production with no source change. This is ADR 0005's "choose by config" applied to data.
 
+SQLite datasource files may be confined to the project directory with the opt-in
+contained mode (`data.sqliteContained: true` or `NANOBPM_SQLITE_CONTAINED=1`); see
+[`docs/sqlite-datasource-containment.md`](../sqlite-datasource-containment.md).
+
 ### 2. The datasource interface (the `TDataSet` equivalent)
 
 One thin, uniform interface behind every driver — the surface all consumers share, so the driver

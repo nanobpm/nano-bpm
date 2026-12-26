@@ -17,8 +17,8 @@ pub(super) struct NodeAcc {
     pub(super) job_type: Option<String>,
     /// For call activities: the `calledElement` / `zeebe:calledElement processId`
     /// of the invoked process. Executed natively as a child process instance;
-    /// inline expansion at assembly time is a legacy opt-in (used by the
-    /// processos harness).
+    /// inline expansion at assembly time is a legacy opt-in (for external
+    /// tooling).
     pub(super) called_process_id: Option<String>,
     /// For call activities: the `zeebe:calledElement propagateAllParentVariables`
     /// flag. `None` when the attribute is absent (defaults to `true` at build,
@@ -90,6 +90,11 @@ pub(super) struct NodeAcc {
     /// Number of `*EventDefinition` child elements read on a start event
     /// (occurrences, so two same-type definitions count as two).
     pub(super) start_def_count: u32,
+    /// Number of `*EventDefinition` child elements read on an
+    /// `intermediateCatchEvent` (occurrences). The build dispatch picks ONE
+    /// trigger (link → conditional → message → signal → timer), so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) catch_def_count: u32,
     /// Whether a `conditionalEventDefinition` element was read on this start
     /// event — tracked separately from [`Self::esp_condition`] (which is only
     /// set for a non-blank `<condition>`), so a conditional start with a
@@ -198,6 +203,9 @@ pub(super) struct NodeAcc {
     /// `compensateEventDefinition`, making it a
     /// [`CompensationThrowEvent`](crate::model::ElementKind::CompensationThrowEvent).
     pub(super) is_compensation_throw: bool,
+    /// The `activityRef` of this node's compensation throw (#2709), when
+    /// set: the throw compensates only that activity.
+    pub(super) compensation_activity_ref: Option<String>,
     /// True when this `intermediateThrowEvent`/`endEvent` carries an
     /// `escalationEventDefinition`, making it an
     /// [`EscalationThrowEvent`](crate::model::ElementKind::EscalationThrowEvent).
@@ -278,6 +286,9 @@ pub(super) enum NodeKind {
     IntermediateThrow,
     /// An abstract `task`/`manualTask` — a pass-through (see [`ElementKind::Task`]).
     Task,
+    /// A `receiveTask` with a `messageRef` (message in `NodeAcc::message_ref`):
+    /// a message wait (see [`ElementKind::ReceiveTask`], #2751).
+    Receive,
     SubProcess,
     /// A call activity (callee in `NodeAcc::called_process_id`); expanded inline.
     Call,
@@ -295,6 +306,7 @@ impl NodeKind {
             NodeKind::Service
                 | NodeKind::User
                 | NodeKind::Task
+                | NodeKind::Receive
                 | NodeKind::SubProcess
                 | NodeKind::Call
         )
@@ -352,6 +364,10 @@ pub(super) struct PendingBoundary {
     /// diagnostic. Rejected at build as an unsupported multi-definition boundary
     /// (#1173).
     pub(super) escalation_dup: bool,
+    /// Number of `*EventDefinition` child elements read on this boundary
+    /// (occurrences). The flavour cascade builds ONE trigger, so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) def_count: u32,
     /// Execution listeners (`zeebe:executionListener`) declared on this boundary
     /// event, split into `start` (fire on activation) and `end` (fire on
     /// completion) lists (ADR 0037). A boundary event is buffered here rather
@@ -420,6 +436,9 @@ pub(super) struct ProcessAcc {
     /// flow node, so the unsupported-elements error stays actionable. Consumed
     /// by the unsupported-elements validator (#853).
     pub(super) unmodelled: Vec<(String, String)>,
+    /// Unprefixed attributes of elements inside the process (outside
+    /// `<extensionElements>`), consumed by the attribute validator (#2710).
+    pub(super) attributes: Vec<crate::validate::AttributeSite>,
     /// `<association>` `(sourceRef, targetRef)` pairs, used to wire a
     /// compensation boundary event to its `isForCompensation` handler activity.
     pub(super) associations: Vec<(String, String)>,
@@ -441,6 +460,7 @@ impl ProcessAcc {
             link_throws: Vec::new(),
             link_catches: Vec::new(),
             unmodelled: Vec::new(),
+            attributes: Vec::new(),
             associations: Vec::new(),
             scope_stack: Vec::new(),
         }
@@ -471,6 +491,7 @@ impl ProcessAcc {
             esp_condition: None,
             esp_interrupting: None,
             start_def_count: 0,
+            catch_def_count: 0,
             has_conditional_def: false,
             timer_literal: None,
             timer_def_kind: None,
@@ -498,6 +519,7 @@ impl ProcessAcc {
             properties: std::collections::BTreeMap::new(),
             is_message_throw: false,
             is_compensation_throw: false,
+            compensation_activity_ref: None,
             is_escalation_throw: false,
             escalation_throw_dup: false,
             escalation_ref: None,
@@ -507,7 +529,7 @@ impl ProcessAcc {
             error_def_dup: false,
             error_ref: None,
             is_terminate: false,
-            is_for_compensation: attr(attrs, "isForCompensation") == Some("true"),
+            is_for_compensation: crate::xml::attr_is_true(attrs, "isForCompensation"),
             agent_type: None,
         });
         let idx = self.nodes.len() - 1;
@@ -531,7 +553,7 @@ impl ProcessAcc {
     /// *before* `build` so reference sites are seen against the raw parsed flows
     /// (before ad-hoc pruning), mirroring what Zeebe validates at deploy.
     pub(super) fn capture(
-        &self,
+        &mut self,
         errors: &BTreeMap<String, String>,
         messages: &BTreeMap<String, MessageDecl>,
         signals: &BTreeMap<String, String>,
@@ -659,6 +681,9 @@ impl ProcessAcc {
             signal_names: signals.clone(),
             declared_escalations: escalations.keys().cloned().collect(),
             task_definitions,
+            // Moved, not cloned: `build` never reads the attribute sites, so
+            // the capture takes sole ownership instead of doubling them.
+            attributes: std::mem::take(&mut self.attributes),
         }
     }
 
@@ -792,6 +817,80 @@ impl ProcessAcc {
         // into `adhoc_catalog` as non-executable metadata so the Camunda agentic
         // activate-element contract can be honoured later (ADR 0023) without
         // re-parsing.
+        for node in &self.nodes {
+            // Runs before ad-hoc pruning so a tool (direct child of an ad-hoc
+            // container) is covered too (#2710).
+            // A message `intermediateThrowEvent` / `endEvent` publishes nothing
+            // natively: like Zeebe, Nano executes it only as a job worker (its
+            // `zeebe:taskDefinition`), whose `messageRef` is informational.
+            // Without a task definition it would build as a plain pass-through
+            // / end event and silently drop the message, so reject it as Zeebe
+            // does ("Must have exactly one 'zeebe:taskDefinition' extension
+            // element").
+            if node.is_message_throw && !node.is_job_worker_message_event() {
+                return Err(ParseError::InvalidMessageEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "message throw/end event '{}' must have exactly one \
+                     zeebe:taskDefinition (Nano publishes throw messages only \
+                     through a job worker)",
+                        node.id
+                    ),
+                });
+            }
+        }
+        // Multi-definition events (#2710), checked once for every placement
+        // BEFORE ad-hoc pruning, so a tool inside an ad-hoc sub-process or a
+        // boundary on a leaf tool cannot bypass it. Every builder below keeps
+        // ONE trigger and would silently drop the rest (e.g. a
+        // `parallelMultiple` message + timer start).
+        for node in &self.nodes {
+            let (count, what) = match node.kind {
+                NodeKind::Start => (node.start_def_count, "start event"),
+                NodeKind::IntermediateCatch => (node.catch_def_count, "intermediate catch event"),
+                _ => continue,
+            };
+            if count > 1 {
+                // Name the event sub-process when the start triggers one, so
+                // the rejection points at the construct, not a bare start.
+                let esp = node.parent.as_deref().filter(|p| {
+                    self.nodes
+                        .iter()
+                        .any(|n| n.is_event_subprocess && n.id == *p)
+                });
+                if let (NodeKind::Start, Some(esp)) = (&node.kind, esp) {
+                    return Err(ParseError::InvalidProcess {
+                        process_id: self.id.clone(),
+                        reason: format!(
+                            "event sub-process {esp} start event {} declares more than one \
+                             event definition; exactly one trigger (message, timer, signal, \
+                             error, escalation or conditional) is supported",
+                            node.id
+                        ),
+                    });
+                }
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "{what} {} declares more than one event definition; a \
+                         multi-definition {what} is not supported (declare exactly one)",
+                        node.id
+                    ),
+                });
+            }
+        }
+        for boundary in &self.boundaries {
+            if boundary.def_count > 1 {
+                return Err(ParseError::InvalidBoundaryEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {} declares more than one event definition; \
+                         a multi-definition boundary event is not supported (declare exactly one)",
+                        boundary.id
+                    ),
+                });
+            }
+        }
         let mut adhoc_catalog: Vec<crate::model::AdHocSubProcessDef> = Vec::new();
         let adhoc_ids: std::collections::BTreeSet<String> = self
             .nodes
@@ -853,11 +952,26 @@ impl ProcessAcc {
             });
         }
         if !adhoc_ids.is_empty() {
-            let parent_of: BTreeMap<&str, &str> = self
+            let mut parent_of: BTreeMap<&str, &str> = self
                 .nodes
                 .iter()
                 .filter_map(|n| n.parent.as_deref().map(|p| (n.id.as_str(), p)))
                 .collect();
+            // A boundary event is a sibling of the activity it is attached to
+            // (it lives in the same flow scope), so it inherits that activity's
+            // parent. This is what lets a boundary attached to an ad-hoc tool
+            // have its outgoing flow captured as one of the container's inner
+            // flows below (#632).
+            for b in &self.boundaries {
+                if let Some(p) = b
+                    .attached_to
+                    .as_deref()
+                    .and_then(|a| self.nodes.iter().find(|n| n.id == a))
+                    .and_then(|n| n.parent.as_deref())
+                {
+                    parent_of.insert(b.id.as_str(), p);
+                }
+            }
             // Reject an execution listener on a *boundary event attached to a tool*
             // of an ad-hoc sub-process (#1197). This is the boundary analogue of the
             // tool-node listener rejection above: the check there only looks at
@@ -988,6 +1102,26 @@ impl ProcessAcc {
                         "ad-hoc sub-process must not contain a {construct} ({}); \
                          nano cannot execute a throw event as an ad-hoc tool, so its \
                          escalation/compensation would be silently dropped",
+                        bad.id
+                    ),
+                });
+            }
+
+            // The same "reject, don't silently drop" rule for a message
+            // RECEIVE TASK directly in an ad-hoc container (#2751 review): it
+            // would be catalogued as `AdHocToolKind::Other` and complete on
+            // activation without ever opening its message subscription.
+            if let Some(bad) = self
+                .nodes
+                .iter()
+                .find(|n| pruned.contains(&n.id) && matches!(n.kind, NodeKind::Receive))
+            {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "ad-hoc sub-process must not contain a message receive task ({}); \
+                         nano cannot execute a message wait as an ad-hoc tool, so its \
+                         subscription would be silently skipped",
                         bad.id
                     ),
                 });
@@ -1175,6 +1309,23 @@ impl ProcessAcc {
                     crate::model::AdHocToolKind::SubProcess { start_event }
                 } else {
                     match n.kind {
+                        // An inline `zeebe:script` is evaluated by the engine,
+                        // never a job (#2906) — the same precedence the
+                        // flat-graph `NodeKind::Service` dispatch applies (an
+                        // agent definition wins, then the inline script).
+                        NodeKind::Service
+                            if n.agent_type.is_none()
+                                && n.script_expression.is_some()
+                                && n.script_result_variable.is_some() =>
+                        {
+                            crate::model::AdHocToolKind::ScriptTask {
+                                expression: n.script_expression.clone().unwrap_or_default(),
+                                result_variable: n
+                                    .script_result_variable
+                                    .clone()
+                                    .unwrap_or_default(),
+                            }
+                        }
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
                         },
@@ -1216,6 +1367,23 @@ impl ProcessAcc {
             // captured; a flow inside an embedded-`subProcess` tool's body (parent
             // is the subProcess, not the container) is left to run by ordinary
             // token flow.
+            // A boundary event is never a valid flow TARGET (it is reached only
+            // when its trigger fires). The general check runs after pruning, by
+            // which time a `tool -> boundary` flow inside an ad-hoc container is
+            // already gone — captured as an inner flow that would run the handler
+            // without the trigger firing (#632). Reject it here, pre-pruning.
+            if let Some(target) = self.flows.iter().find_map(|f| {
+                f.target
+                    .as_deref()
+                    .filter(|t| self.boundaries.iter().any(|b| b.id == *t))
+            }) {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {target} must not be the target of a sequenceFlow (a boundary event is reached only when its trigger fires)"
+                    ),
+                });
+            }
             for f in &self.flows {
                 let (Some(src), Some(tgt)) = (f.source.as_deref(), f.target.as_deref()) else {
                     continue;
@@ -1234,6 +1402,7 @@ impl ProcessAcc {
                                         .condition
                                         .clone()
                                         .map(crate::model::Condition::new),
+                                    id: f.id.clone(),
                                 });
                         }
                     }
@@ -1262,10 +1431,30 @@ impl ProcessAcc {
                     };
                     keep(&f.source) && keep(&f.target)
                 });
+                // A boundary attached to a pruned leaf tool that the runtime
+                // activates as a real parked activity (service / user task, call
+                // activity) is KEPT (#632): `activate_adhoc_tool` arms it on the
+                // tool child, and its outgoing flows are the container's inner
+                // flows captured above. A boundary on any other pruned element
+                // (it could never be armed) is dropped as before.
+                let armable_tools: std::collections::BTreeSet<&str> = adhoc_catalog
+                    .iter()
+                    .flat_map(|d| d.tools.iter())
+                    .filter(|t| {
+                        matches!(
+                            t.kind,
+                            crate::model::AdHocToolKind::ServiceTask { .. }
+                                | crate::model::AdHocToolKind::UserTask(_)
+                                | crate::model::AdHocToolKind::ScriptTask { .. }
+                                | crate::model::AdHocToolKind::CallActivity { .. }
+                        ) && !adhoc_ids.contains(t.element_id.as_str())
+                    })
+                    .map(|t| t.element_id.as_str())
+                    .collect();
                 self.boundaries.retain(|b| {
                     b.attached_to
                         .as_ref()
-                        .map(|a| !pruned.contains(a))
+                        .map(|a| !pruned.contains(a) || armable_tools.contains(a.as_str()))
                         .unwrap_or(true)
                 });
             }
@@ -1414,6 +1603,10 @@ impl ProcessAcc {
         // intermediate throw (#1173).
         let flow_source_ids: std::collections::BTreeSet<String> =
             self.flows.iter().filter_map(|f| f.source.clone()).collect();
+        // #2709: a targeted compensation throw's `activityRef` is validated by
+        // the single model-level check `model::validate_compensation_references`,
+        // which `ProcessBuilder::build` runs below (its Zeebe message is surfaced
+        // verbatim as this process's `InvalidProcess` reason).
         // Ids of the event sub-processes (`subProcess triggeredByEvent="true"`),
         // used to recognise a start event nested directly inside one (its
         // trigger) and to reject a flow into/out of the event sub-process.
@@ -1522,7 +1715,7 @@ impl ProcessAcc {
                     esp.id, start.id
                 )));
             }
-            if trigger_count > 1 || start.start_def_count > 1 {
+            if trigger_count > 1 {
                 return Err(invalid(format!(
                     "event sub-process {} start event {} declares more than one event \
                      definition; exactly one trigger (message, timer, signal, error, \
@@ -1693,12 +1886,8 @@ impl ProcessAcc {
                             process_id: self.id.clone(),
                             reason: format!("conditional start event {} {reason}", node.id),
                         };
-                        if node.start_def_count > 1 {
-                            return Err(invalid(
-                                "declares more than one event definition; exactly one \
-                                 conditionalEventDefinition is supported",
-                            ));
-                        }
+                        // Multi-definition starts are rejected by the early
+                        // pre-pruning pass (#2710).
                         let Some(condition) = node.esp_condition else {
                             return Err(invalid(
                                 "has a conditionalEventDefinition without a non-blank \
@@ -1766,7 +1955,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.error_end_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if node.is_terminate {
                         builder.terminate_end_event(node.id)
                     } else {
@@ -1782,7 +1976,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.escalation_throw_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if let Some(link_name) = node.link_name.clone() {
                         builder.link_intermediate_throw_event(node.id, link_name)
                     } else {
@@ -1790,6 +1989,20 @@ impl ProcessAcc {
                     }
                 }
                 NodeKind::Task => builder.task(node.id),
+                // Only built with a `messageRef` (the walk demotes a bare
+                // receive task to a pass-through), resolved like a message
+                // catch event's (#2751).
+                NodeKind::Receive => {
+                    let message_ref = node.message_ref.clone().unwrap_or_default();
+                    let (name, correlation_key) = resolve_catch_message(
+                        &self.id,
+                        messages,
+                        "receive task",
+                        &node.id,
+                        &message_ref,
+                    )?;
+                    builder.receive_task(node.id, name, correlation_key)
+                }
                 NodeKind::Exclusive => builder.exclusive_gateway(node.id),
                 NodeKind::Parallel => builder.parallel_gateway(node.id),
                 NodeKind::Inclusive => builder.inclusive_gateway(node.id),
@@ -1853,6 +2066,8 @@ impl ProcessAcc {
                 }
                 NodeKind::User => builder.user_task_with(node.id, node.user_task),
                 NodeKind::IntermediateCatch => {
+                    // Multi-definition catches are rejected by the early
+                    // pre-pruning pass (#2710).
                     // Ordering: a link catch (linkEventDefinition) is a
                     // pass-through activated by its throw and carries no
                     // message/signal/timer/condition ref; a conditional catch
@@ -1865,28 +2080,14 @@ impl ProcessAcc {
                     } else if let Some(condition) = node.event_condition {
                         builder.conditional_intermediate_catch_event(node.id, condition)
                     } else if let Some(message_ref) = node.message_ref {
-                        let decl = messages.get(&message_ref).ok_or_else(|| {
-                            ParseError::InvalidMessageEvent {
-                                process_id: self.id.clone(),
-                                reason: format!(
-                                    "intermediate catch event {} references unknown message '{message_ref}'",
-                                    node.id
-                                ),
-                            }
-                        })?;
-                        let correlation_key = decl.correlation_key.clone().ok_or_else(|| {
-                            ParseError::InvalidMessageEvent {
-                                process_id: self.id.clone(),
-                                reason: format!(
-                                    "message '{message_ref}' has no zeebe:subscription correlationKey"
-                                ),
-                            }
-                        })?;
-                        builder.message_intermediate_catch_event(
-                            node.id,
-                            decl.name.clone(),
-                            correlation_key,
-                        )
+                        let (name, correlation_key) = resolve_catch_message(
+                            &self.id,
+                            messages,
+                            "intermediate catch event",
+                            &node.id,
+                            &message_ref,
+                        )?;
+                        builder.message_intermediate_catch_event(node.id, name, correlation_key)
                     } else if let Some(signal_ref) = node.signal_ref {
                         let name = signals.get(&signal_ref).cloned().ok_or_else(|| {
                             ParseError::InvalidProcess {
@@ -2038,6 +2239,8 @@ impl ProcessAcc {
             .map(|b| (b.id.clone(), b.properties.clone()))
             .collect();
         for boundary in self.boundaries {
+            // Multi-definition boundaries are rejected by the early
+            // pre-pruning pass (#2710).
             let attached_to =
                 boundary
                     .attached_to
@@ -2361,10 +2564,17 @@ impl ProcessAcc {
                 (false, Some(expression)) => builder.connect_when(source, target, expression),
                 (false, None) => builder.connect(source, target),
             };
+            if let Some(id) = flow.id {
+                builder = builder.flow_id(id);
+            }
         }
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,
-            reason: e.to_string(),
+            reason: match e {
+                // Zeebe-compatible message, surfaced verbatim (#2709).
+                crate::model::BuildError::InvalidCompensationReference { reason, .. } => reason,
+                other => other.to_string(),
+            },
         })?;
         def.adhoc = adhoc_catalog;
         def.start_form_id = start_form_id;
@@ -2487,4 +2697,30 @@ fn resolve_esp_trigger(
             start.id
         ),
     })
+}
+
+/// Resolves a waiting element's `messageRef` to its message name and
+/// `zeebe:subscription` correlation key — the single resolution shared by the
+/// message intermediate catch event and the receive task (#2751).
+fn resolve_catch_message(
+    process_id: &str,
+    messages: &BTreeMap<String, MessageDecl>,
+    what: &str,
+    node_id: &str,
+    message_ref: &str,
+) -> Result<(String, String), ParseError> {
+    let decl = messages
+        .get(message_ref)
+        .ok_or_else(|| ParseError::InvalidMessageEvent {
+            process_id: process_id.to_string(),
+            reason: format!("{what} {node_id} references unknown message '{message_ref}'"),
+        })?;
+    let correlation_key =
+        decl.correlation_key
+            .clone()
+            .ok_or_else(|| ParseError::InvalidMessageEvent {
+                process_id: process_id.to_string(),
+                reason: format!("message '{message_ref}' has no zeebe:subscription correlationKey"),
+            })?;
+    Ok((decl.name.clone(), correlation_key))
 }

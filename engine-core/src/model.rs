@@ -32,6 +32,59 @@ pub type ElementId = String;
 /// log/state types that embed a `Value` keep compiling despite the `f64` payload.
 /// This is sound because the evaluator never produces `NaN` (FEEL maps invalid
 /// arithmetic to `Null`), so reflexivity holds for every value we actually store.
+/// The deepest [`Value`] the engine stores (#2390). Every stored value is
+/// journaled and snapshotted as JSON, and the decoder refuses input nested
+/// past serde_json's recursion limit (128). A value level costs two JSON
+/// levels in the externally tagged encoding (`{"List":[`), plus the record
+/// and state framing around it, so a deeper value would be written and then
+/// fail replay. Every way a value enters the engine is held to this bound:
+/// command payloads (checked before planning) and FEEL results (checked at
+/// the FEEL API boundary).
+pub const MAX_STORED_VALUE_DEPTH: usize = 48;
+
+/// Which input bounds a command is applied under (#2390): the replicated
+/// upgrade boundary of the stored-value depth check and the FEEL limits the
+/// budget audit added. Replicated, never a host setting: the Raft leader marks
+/// an entry [`InputBounds::Bounded`] only once every cluster member advertises
+/// the `stored-value-bounds-v1` capability, and every replica applies the
+/// entry under that mark. An entry without it (everything a previous release
+/// wrote) is applied under [`InputBounds::Legacy`] on every replica, so a
+/// mixed-version cluster reaches identical results for the same entry.
+///
+/// The variants are ordered: each stamp applies every bound of the stamps
+/// below it, so `bounds >= InputBounds::Bounded` asks "does the #2390 audit
+/// apply".
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum InputBounds {
+    /// The pre-#2390 behaviour: no stored-depth check at command ingress, at
+    /// the FEEL result boundary or on dotted IO targets; no source-length or
+    /// clock-length bound; `sort`/`median` use `slice::sort_by` and charge
+    /// no comparisons.
+    Legacy,
+    /// #2390: every bound of the budget audit applies.
+    Bounded,
+    /// #2608: [`InputBounds::Bounded`] plus the DMN evaluation limits — one
+    /// step and source budget shared by every FEEL expression of a decision
+    /// evaluation, and the hit-policy priority work charged to it. Marked by
+    /// the Raft leader only once every member advertises
+    /// `stored-value-bounds-v2`; a replica of the previous release (which
+    /// knows only `Bounded`) never applies an entry carrying it.
+    #[default]
+    SharedEvalBudget,
+}
+
+impl InputBounds {
+    /// Whether the #2390 budget-audit bounds apply.
+    pub fn audit_bounds(self) -> bool {
+        self >= InputBounds::Bounded
+    }
+
+    /// Whether the #2608 shared DMN evaluation budget applies.
+    pub fn shared_eval_budget(self) -> bool {
+        self >= InputBounds::SharedEvalBudget
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
@@ -61,6 +114,55 @@ impl Value {
             Value::Double(d) => Some(*d),
             _ => None,
         }
+    }
+
+    /// Whether this value nests deeper than `max` levels (a scalar is depth
+    /// 1, each enclosing list or context adds one). Iterative, with an
+    /// explicit stack of one child iterator per open nesting level, so the
+    /// check can neither overflow the call stack nor allocate scratch
+    /// proportional to a collection's width: its scratch is bounded by
+    /// `max + 1` frames whatever the value's size (#2390).
+    pub fn depth_exceeds(&self, max: usize) -> bool {
+        enum Children<'a> {
+            List(std::slice::Iter<'a, Value>),
+            Map(std::collections::btree_map::Values<'a, String, Value>),
+        }
+        fn children(v: &Value) -> Option<Children<'_>> {
+            match v {
+                Value::List(items) => Some(Children::List(items.iter())),
+                Value::Map(entries) => Some(Children::Map(entries.values())),
+                _ => None,
+            }
+        }
+        if max == 0 {
+            return true;
+        }
+        // `stack.len()` is the depth of the children its top frame yields.
+        let mut stack: Vec<Children<'_>> = Vec::new();
+        if let Some(c) = children(self) {
+            stack.push(c);
+        }
+        while let Some(top) = stack.last_mut() {
+            let next = match top {
+                Children::List(it) => it.next(),
+                Children::Map(it) => it.next(),
+            };
+            match next {
+                None => {
+                    stack.pop();
+                }
+                Some(child) => {
+                    // The child sits at depth `stack.len() + 1`.
+                    if stack.len() >= max {
+                        return true;
+                    }
+                    if let Some(c) = children(child) {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// A cheap O(n) estimate of this value's heap payload in bytes. Counts string
@@ -176,6 +278,16 @@ pub struct SequenceFlow {
     /// false — regardless of its document order among the outgoing flows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_default: bool,
+    /// The BPMN `sequenceFlow` id (#3241), carried onto
+    /// [`crate::Event::SequenceFlowTaken`] so a taken flow is identified
+    /// exactly, even when two flows share endpoints. `None` for a
+    /// programmatically built flow without an id, or a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single `zeebe:input` / `zeebe:output` variable mapping: a FEEL `source`
@@ -772,6 +884,22 @@ pub enum ElementKind {
         /// correlate to (the subscription's correlation key).
         correlation_key: String,
     },
+    /// A `receiveTask` with a `messageRef` (#2751). An *activity* that waits for
+    /// a message, Zeebe parity: on activation it opens a message subscription
+    /// keyed by `message_name` and the correlation value resolved from
+    /// `correlation_key` (exactly like [`Self::MessageIntermediateCatchEvent`]),
+    /// and the token rests on it until a matching
+    /// [`crate::Command::CorrelateMessage`] arrives. Unlike the catch event it is
+    /// an activity, so boundary events may attach to it and it may be
+    /// multi-instance. A `receiveTask` without a `messageRef` is still parsed as
+    /// an inert pass-through.
+    ReceiveTask {
+        /// The BPMN message name this task subscribes to.
+        message_name: String,
+        /// The correlation-key expression (see
+        /// [`Self::MessageIntermediateCatchEvent`]).
+        correlation_key: String,
+    },
     /// A message boundary event attached to an activity (here, a service task).
     /// It has no incoming sequence flow; instead a message subscription is opened
     /// when the activity activates. An `interrupting` boundary, when a matching
@@ -1120,6 +1248,21 @@ pub enum ElementKind {
     /// compensating a whole sub-process, `cancelRemainingInstances`, strictly
     /// ordered nested multi-activity compensation — are follow-ups.)
     CompensationThrowEvent,
+    /// A **targeted** compensation throw event (#2709): a
+    /// `compensateEventDefinition` carrying `activityRef` on an
+    /// `intermediateThrowEvent` or an `endEvent`. Like
+    /// [`CompensationThrowEvent`](ElementKind::CompensationThrowEvent), but it
+    /// compensates only the completed instances of `activity_ref` in its scope
+    /// (Zeebe `ExecutableCompensation.referenceCompensationActivity`): every
+    /// completed instance of a referenced multi-instance activity, and — for a
+    /// referenced sub-process without its own compensation boundary — the
+    /// handlers nested inside it. A separate variant (rather than a field on
+    /// `CompensationThrowEvent`) keeps the persisted unit-variant shape of
+    /// existing definitions replay-compatible.
+    CompensationActivityThrowEvent {
+        /// Id of the activity whose completed instances this throw compensates.
+        activity_ref: ElementId,
+    },
     /// Legacy persisted model shape, retained so old deployment events and
     /// snapshots remain readable. New models use `ServiceTask.agent_type`.
     /// [`ProcessDefinition::normalize_legacy_agent_tasks`] lowers this shape to
@@ -1185,12 +1328,14 @@ impl ElementKind {
             | ElementKind::LinkIntermediateThrowEvent { .. }
             | ElementKind::LinkIntermediateCatchEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalBoundaryEvent { .. }
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::AgentTask { .. } => false,
         }
     }
@@ -1205,6 +1350,24 @@ impl ElementKind {
             self,
             ElementKind::SubProcess { .. } | ElementKind::EventSubProcess { .. }
         )
+    }
+
+    /// True for a compensation throw event, whole-scope or targeted (#2709).
+    pub fn is_compensation_throw(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }
+        )
+    }
+
+    /// The `activityRef` of a targeted compensation throw (#2709); `None` for a
+    /// whole-scope compensation throw and every other kind.
+    pub fn compensation_activity_ref(&self) -> Option<&str> {
+        match self {
+            ElementKind::CompensationActivityThrowEvent { activity_ref } => Some(activity_ref),
+            _ => None,
+        }
     }
 
     /// Whether this is a start-event kind (none, message, timer or conditional start). A
@@ -1255,7 +1418,9 @@ impl ElementKind {
             | ElementKind::IntermediateThrowEvent
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1263,6 +1428,22 @@ impl ElementKind {
             | ElementKind::LinkIntermediateCatchEvent { .. }
             | ElementKind::ConditionalIntermediateCatchEvent { .. }
             | ElementKind::AgentTask { .. } => None,
+        }
+    }
+
+    /// Whether a boundary event interrupts the activity it is attached to, or
+    /// `None` if this kind is not a boundary event. Error and compensation
+    /// boundaries carry no `cancelActivity` flag (an error boundary always
+    /// interrupts; a compensation boundary is never "fired" as an interrupt and
+    /// is classified interrupting only for parity with `attached_to`).
+    pub fn boundary_interrupting(&self) -> Option<bool> {
+        match self {
+            ElementKind::TimerBoundaryEvent { interrupting, .. }
+            | ElementKind::MessageBoundaryEvent { interrupting, .. }
+            | ElementKind::SignalBoundaryEvent { interrupting, .. }
+            | ElementKind::ConditionalBoundaryEvent { interrupting, .. }
+            | ElementKind::EscalationBoundaryEvent { interrupting, .. } => Some(*interrupting),
+            _ => self.attached_to().map(|_| true),
         }
     }
 
@@ -1278,6 +1459,7 @@ impl ElementKind {
             | ElementKind::UserTask(_)
             | ElementKind::ScriptTask { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::AgentTask { .. }
             | ElementKind::SubProcess { .. }
             | ElementKind::EventSubProcess { .. }
@@ -1304,6 +1486,7 @@ impl ElementKind {
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::ExclusiveGateway
             | ElementKind::ParallelGateway
@@ -1330,8 +1513,10 @@ impl ElementKind {
             ElementKind::IntermediateThrowEvent => "INTERMEDIATE_THROW_EVENT",
             ElementKind::LinkIntermediateThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::CompensationThrowEvent => "INTERMEDIATE_THROW_EVENT",
+            ElementKind::CompensationActivityThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::EscalationThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::Task => "TASK",
+            ElementKind::ReceiveTask { .. } => "RECEIVE_TASK",
             ElementKind::TimerIntermediateCatchEvent { .. }
             | ElementKind::MessageIntermediateCatchEvent { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1496,6 +1681,17 @@ pub enum AdHocToolKind {
     /// tool element is pruned from the executable graph (ADR 0023 seam 4, mirror
     /// of the retained `io` mapping).
     UserTask(UserTaskProps),
+    /// An inline-FEEL script task tool (`zeebe:script expression=… resultVariable=…`,
+    /// issue #2906). Activating it evaluates `expression` against the tool's
+    /// activating view and stores the result under `result_variable`, then
+    /// completes immediately — no job is created (Zeebe evaluates the script
+    /// inline, exactly like an ordinary [`ElementKind::ScriptTask`]). A
+    /// `scriptTask` that instead declares a `zeebe:taskDefinition` is job-based
+    /// and is a [`AdHocToolKind::ServiceTask`].
+    ScriptTask {
+        expression: String,
+        result_variable: String,
+    },
     /// A call activity tool (issue #1159): activating it spawns a distinct child
     /// process instance of `process_id` — exactly like a call activity on an
     /// ordinary sequence flow — rather than passing straight through to
@@ -1548,6 +1744,13 @@ pub struct AdHocInnerFlow {
     /// tool's completed scope. `None` is an unconditional flow.
     #[cfg_attr(feature = "serde", serde(default))]
     pub condition: Option<Condition>,
+    /// The BPMN `sequenceFlow` id (#3241); `None` for a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single activatable inner element ("tool") of an ad-hoc sub-process.
@@ -1570,7 +1773,7 @@ pub struct AdHocTool {
     pub io: IoMapping,
     /// The tool's own `zeebe:properties` (empty if none). Retained on the
     /// catalog for the same reason as `io`: the pruned tool element is gone
-    /// from the executable graph, so a re-emitter (processos edit/layout)
+    /// from the executable graph, so a re-emitter (a BPMN editor or layout tool)
     /// restores them from here instead of silently dropping them.
     #[cfg_attr(feature = "serde", serde(default))]
     pub properties: std::collections::BTreeMap<String, String>,
@@ -1835,6 +2038,56 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Clears every sequence-flow id (#3241) this definition carries: the
+    /// element outgoing flows and the ad-hoc inner flows. A release before
+    /// v0.24.0 does not know the `flow_id` member and drops it on decode, so
+    /// a definition replicated to such a member must not carry it, or the
+    /// two sides journal different events (#4128). Execution never depends
+    /// on the id: it only labels [`crate::Event::SequenceFlowTaken`].
+    /// Returns whether any id was present.
+    pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        let mut had = false;
+        for element in self.elements.values_mut() {
+            for flow in &mut element.outgoing {
+                had |= flow.id.take().is_some();
+            }
+        }
+        for adhoc in &mut self.adhoc {
+            for flow in &mut adhoc.inner_flows {
+                had |= flow.id.take().is_some();
+            }
+        }
+        had
+    }
+
+    /// Whether this definition carries an inline-FEEL script-task ad-hoc tool
+    /// ([`AdHocToolKind::ScriptTask`], #2906) in any ad-hoc catalog (nested
+    /// catalogs are listed in [`Self::adhoc`] too). A binary predating the
+    /// variant cannot decode such a definition, so this is the single
+    /// derivation behind the `adhoc-script-tools-v1` capability: the deploy
+    /// gate, the Raft entry/peer requirement and the snapshot format latch.
+    pub fn has_adhoc_script_tools(&self) -> bool {
+        self.adhoc.iter().any(|def| {
+            def.tools
+                .iter()
+                .any(|tool| matches!(tool.kind, AdHocToolKind::ScriptTask { .. }))
+        })
+    }
+
+    /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
+    /// A binary predating it cannot deserialize the variant, so the single
+    /// derivation behind [`crate::Command::carries_receive_task`], the
+    /// `receive_task_latched` state latch and the host's
+    /// `receive-task-v1` rolling-upgrade gate.
+    ///
+    /// Derived from the model-capability registry
+    /// ([`crate::model_capability::element_kind_capability`], #3014), so the
+    /// cluster-version stamp, the latch and admission cannot drift from it.
+    pub fn carries_receive_task(&self) -> bool {
+        self.required_model_capabilities()
+            .contains(&crate::model_capability::RECEIVE_TASK_CAPABILITY)
+    }
+
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
     /// sequence flow in or out, `start_event` is a start event directly
     /// contained in it, error trigger interrupting). [`ProcessBuilder::build`]
@@ -1842,6 +2095,13 @@ impl ProcessDefinition {
     /// an IR parser) must run it too, so every path shares one check.
     pub fn validate_event_subprocesses(&self) -> Result<(), BuildError> {
         validate_event_subprocesses(&self.elements)
+    }
+
+    /// Validates every targeted compensation throw's `activityRef` (#2709).
+    /// [`ProcessBuilder::build`] runs this; deployment re-runs it for
+    /// definitions handed straight to `DeployProcess`.
+    pub fn validate_compensation_references(&self) -> Result<(), BuildError> {
+        validate_compensation_references(&self.elements)
     }
 
     /// Enumerates the event sub-processes ([`ElementKind::EventSubProcess`])
@@ -2034,6 +2294,7 @@ fn splice_call_activities(
                 to: pfx(&f.to),
                 condition: f.condition.clone(),
                 is_default: f.is_default,
+                id: f.id.as_deref().map(pfx),
             })
             .collect();
         if let ElementKind::CallActivity {
@@ -2178,6 +2439,11 @@ fn remap_kind_ids(kind: &ElementKind, pfx: &impl Fn(&str) -> String) -> ElementK
             attached_to: pfx(attached_to),
             handler: pfx(handler),
         },
+        ElementKind::CompensationActivityThrowEvent { activity_ref } => {
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: pfx(activity_ref),
+            }
+        }
         ElementKind::EscalationBoundaryEvent {
             attached_to,
             escalation_code,
@@ -2427,6 +2693,21 @@ impl ProcessBuilder {
     /// [`ElementKind::CompensationThrowEvent`]).
     pub fn compensation_throw_event(self, id: impl Into<String>) -> Self {
         self.add(id, ElementKind::CompensationThrowEvent)
+    }
+
+    /// Adds a targeted compensation throw event (`compensateEventDefinition`
+    /// with `activityRef`; see [`ElementKind::CompensationActivityThrowEvent`]).
+    pub fn compensation_throw_event_for(
+        self,
+        id: impl Into<String>,
+        activity_ref: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: activity_ref.into(),
+            },
+        )
     }
 
     /// Adds an abstract `task` (a pass-through; see [`ElementKind::Task`]).
@@ -2950,6 +3231,24 @@ impl ProcessBuilder {
         )
     }
 
+    /// Adds a message receive task (#2751) subscribing to `message_name`,
+    /// correlating on `correlation_key`. Like a message catch event, but an
+    /// activity: boundary events may attach and it may be multi-instance.
+    pub fn receive_task(
+        self,
+        id: impl Into<String>,
+        message_name: impl Into<String>,
+        correlation_key: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::ReceiveTask {
+                message_name: message_name.into(),
+                correlation_key: correlation_key.into(),
+            },
+        )
+    }
+
     /// Adds a message intermediate catch event named `message_name`, correlating
     /// on the instance variable named `correlation_key`. The token rests on it
     /// until a [`crate::Command::CorrelateMessage`] with a matching name and
@@ -3140,6 +3439,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: false,
+                id: None,
             },
         ));
         self
@@ -3156,6 +3456,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: true,
+                id: None,
             },
         ));
         self
@@ -3176,8 +3477,18 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: Some(Condition::new(expression)),
                 is_default: false,
+                id: None,
             },
         ));
+        self
+    }
+
+    /// Names the most recently added sequence flow with its BPMN `id`
+    /// (#3241), so a taken flow reports it. A no-op before any flow is added.
+    pub fn flow_id(mut self, id: impl Into<String>) -> Self {
+        if let Some((_, flow)) = self.edges.last_mut() {
+            flow.id = Some(id.into());
+        }
         self
     }
 
@@ -3298,6 +3609,7 @@ impl ProcessBuilder {
             }
         }
         validate_event_subprocesses(&elements)?;
+        validate_compensation_references(&elements)?;
 
         // The process-level start event is a start event that is not contained in
         // any sub-process (sub-process inner start events have a parent and start
@@ -3346,9 +3658,62 @@ impl ProcessBuilder {
     }
 }
 
+/// Validation of every [`ElementKind::CompensationActivityThrowEvent`]'s
+/// `activity_ref` (Zeebe `CompensationEventDefinitionValidator`, same
+/// messages) — the single model-level check shared by the BPMN parser, the
+/// programmatic builder and direct deployment (#2709). The referenced activity
+/// must exist, carry a compensation boundary event or be an embedded or
+/// event sub-process, and be in the throw's scope — or, for a throw inside an event
+/// sub-process, in the event sub-process's scope.
+pub(crate) fn validate_compensation_references(
+    elements: &BTreeMap<ElementId, Element>,
+) -> Result<(), BuildError> {
+    for throw in elements.values() {
+        let ElementKind::CompensationActivityThrowEvent { activity_ref } = &throw.kind else {
+            continue;
+        };
+        let invalid = |reason: String| BuildError::InvalidCompensationReference {
+            id: throw.id.clone(),
+            reason,
+        };
+        let Some(referenced) = elements.get(activity_ref).filter(|e| e.kind.is_activity()) else {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' doesn't exist"
+            )));
+        };
+        let has_compensation_boundary = elements.values().any(|b| {
+            matches!(&b.kind, ElementKind::CompensationBoundaryEvent { attached_to, .. }
+                if attached_to == activity_ref)
+        });
+        // Embedded AND event sub-processes record a scope subscription
+        // (`owns_token_scope`, the same classification the runtime uses).
+        let is_subprocess = referenced.kind.owns_token_scope();
+        if !has_compensation_boundary && !is_subprocess {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must have either a \
+                 compensation boundary event or be a subprocess"
+            )));
+        }
+        let throw_scope = throw.parent.as_ref();
+        let esp_scope = throw_scope
+            .and_then(|p| elements.get(p))
+            .filter(|p| matches!(p.kind, ElementKind::EventSubProcess { .. }))
+            .map(|esp| esp.parent.as_ref());
+        let same_scope = referenced.parent.as_ref() == throw_scope
+            || esp_scope.is_some_and(|s| referenced.parent.as_ref() == s);
+        if !same_scope {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must be in the same \
+                 scope as the compensation throw event"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
-/// canonical check shared by the BPMN parser, the programmatic builder and the
-/// processos IR (all of which assemble through [`ProcessBuilder::build`]).
+/// canonical check shared by the BPMN parser, the programmatic builder and any
+/// external IR (all of which assemble through [`ProcessBuilder::build`]).
 ///
 /// An event sub-process is entered only by its trigger, so it must have no
 /// incoming or outgoing sequence flow; its `start_event` must name a start
@@ -3507,6 +3872,16 @@ pub enum BuildError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A targeted compensation throw ([`ElementKind::CompensationActivityThrowEvent`])
+    /// names an `activityRef` that does not exist, is not compensable (neither
+    /// a compensation boundary nor an embedded sub-process), or is outside
+    /// the throw's scope (#2709).
+    InvalidCompensationReference {
+        /// The offending compensation throw event.
+        id: ElementId,
+        /// Human-readable reason (Zeebe's validator message).
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for BuildError {
@@ -3558,6 +3933,9 @@ impl std::fmt::Display for BuildError {
             }
             BuildError::InvalidEventSubProcess { id, reason } => {
                 write!(f, "event sub-process {id}: {reason}")
+            }
+            BuildError::InvalidCompensationReference { id, reason } => {
+                write!(f, "compensation throw event {id}: {reason}")
             }
             BuildError::UnknownNameElement(id) => {
                 write!(f, "name declared on unknown element {id}")

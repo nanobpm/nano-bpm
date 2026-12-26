@@ -132,7 +132,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         file: "resolve.rs",
-        contains: "crate::feel::eval(source.trim(), vars)",
+        contains: "crate::feel::eval(source, vars)",
         rule: Rule::DirectFeel,
         count: 1,
         why: Why::Zeebe(

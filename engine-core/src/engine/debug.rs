@@ -76,6 +76,11 @@ pub struct DebugSession {
     log: Vec<Event>,
     paused: Option<Paused>,
     breakpoints: Vec<BreakCondition>,
+    /// The `operationReference` the run executes under (#2578 review): the
+    /// caller's, or — for a `ContinueFanout` chunk — the one recorded on the
+    /// continuation. Re-armed on every resume/step so a paused chunk never
+    /// re-records its continuation without it.
+    operation_reference: Option<i64>,
 }
 
 impl DebugSession {
@@ -91,7 +96,19 @@ impl DebugSession {
         &self.log
     }
 
-    /// Consumes the session, returning the accumulated event log.
+    /// The `operationReference` the run executes under (#2578 review).
+    pub fn operation_reference(&self) -> Option<i64> {
+        self.operation_reference
+    }
+
+    /// The run's events so far as [`crate::Record`]s, each stamped with the
+    /// run's [`operation_reference`](Self::operation_reference) — the same
+    /// stamping `apply_command_records_at` applies.
+    pub fn records(&self) -> Vec<crate::Record> {
+        crate::Record::stamp_all(self.log.clone(), self.operation_reference)
+    }
+
+    /// Consumes the session, returning its event log.
     pub fn into_log(self) -> Vec<Event> {
         self.log
     }
@@ -142,16 +159,35 @@ impl Engine {
         now: u64,
         breakpoints: Vec<BreakCondition>,
     ) -> Result<DebugSession, EngineError> {
+        self.debug_command_records_at(command, now, None, breakpoints)
+    }
+
+    /// [`debug_command_at`](Self::debug_command_at) carrying a caller
+    /// `operationReference` (#1556). As on the production path, a
+    /// `ContinueFanout` chunk without one inherits the continuation's, so a
+    /// chunk driven (and paused/resumed) through the debugger re-records its
+    /// continuation with the original reference (#2578 review).
+    pub fn debug_command_records_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        breakpoints: Vec<BreakCondition>,
+    ) -> Result<DebugSession, EngineError> {
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
+        self.operation_reference = operation_reference;
         // No envelope stamps on the debug path; `plan_command_at` clears any
         // left over by an earlier command. A rejected plan must not leave the
         // command's own `JobAttribution` stamp behind either (#1856 review).
-        let (log, queue) = self
-            .plan_command_at(command, now, None)
-            .inspect_err(|_| self.clear_command_scratch())?;
+        let (log, queue) = self.plan_command_at(command, now, None).inspect_err(|_| {
+            self.discard_rejected_command_state();
+            self.clear_command_scratch();
+        })?;
         let mut session = DebugSession {
             log,
             paused: Some(Paused { queue, cursor: 0 }),
             breakpoints,
+            operation_reference,
         };
         self.debug_resume(&mut session);
         Ok(session)
@@ -163,9 +199,12 @@ impl Engine {
         let Some(paused) = session.paused.take() else {
             return;
         };
+        self.operation_reference = session.operation_reference;
         let mut driver = Breakpointing {
             breakpoints: &session.breakpoints,
         };
+        // The byte memo measured another command's log in between.
+        self.deferred_drain_memo = (0, 0);
         let result = self.run_with(&mut session.log, paused.queue, paused.cursor, &mut driver);
         self.settle(session, result);
     }
@@ -177,7 +216,10 @@ impl Engine {
         let Some(paused) = session.paused.take() else {
             return;
         };
+        self.operation_reference = session.operation_reference;
         let mut driver = SingleStep;
+        // The byte memo measured another command's log in between.
+        self.deferred_drain_memo = (0, 0);
         let result = self.run_with(&mut session.log, paused.queue, paused.cursor, &mut driver);
         self.settle(session, result);
     }

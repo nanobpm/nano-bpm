@@ -22,6 +22,8 @@ import type {
   InstanceDetail,
   InstanceTrace,
   ProjectConfig,
+  ProcessDefinitionGroupPage,
+  ProcessDefinitionVersionPage,
   ProjectDetail,
   RunState,
   ServerConfig,
@@ -150,6 +152,26 @@ export async function stubConsoleApi(
     if (url.endsWith("/console/api/projects")) return json(projectsBody);
     if (url.endsWith("/console/api/instances")) {
       return json({ items: [], total: 0, page: 0, pageSize: 25 });
+    }
+    // The Explorer's process / version selectors (#2875) read `.items` of these
+    // pages; the `{}` catch-all would crash the Explorer view.
+    if (url.endsWith("/console/api/process-definitions")) {
+      const page: ProcessDefinitionGroupPage = {
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: 25,
+      };
+      return json(page);
+    }
+    if (url.endsWith("/console/api/process-definition-versions")) {
+      const page: ProcessDefinitionVersionPage = {
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: 25,
+      };
+      return json(page);
     }
     if (url.endsWith("/console/api/traces")) return json(traces);
     if (url.endsWith("/console/api/topology")) {
@@ -642,6 +664,18 @@ export async function stubApp(
     }
     return route.fallback();
   });
+
+  // The app view waits for `/console/auth/config` before mounting the frame
+  // (#2854). Answer it with the gateway's explicit "no console login"
+  // response, `200 { loginEnabled: false }` (so no separate app origin). A 404
+  // or the dev server's SPA fallback HTML is an outage to the config loader.
+  await page.route("**/console/auth/config", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ loginEnabled: false }),
+    }),
+  );
 
   await page.route(
     `**/console/app-view/${encodeURIComponent(name)}/**`,

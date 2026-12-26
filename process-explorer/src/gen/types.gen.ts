@@ -8,6 +8,19 @@ export type NodeInfo = {
     node_id: number;
     address: string;
     is_self: boolean;
+    /**
+     * A non-voting observer node (ADR 0072); it never owns, leads or votes.
+     */
+    is_observer: boolean;
+};
+
+export type ObserverReplica = {
+    node_id: number;
+    /**
+     * Raft log entries the observer is behind the partition leader. Only the leader knows it, so null when the answering gateway does not lead the partition.
+     *
+     */
+    replication_lag: number | null;
 };
 
 export type PartitionInfo = {
@@ -17,6 +30,10 @@ export type PartitionInfo = {
     leader: number | null;
     raft_term: number | null;
     recovering: boolean;
+    /**
+     * Observer nodes replicating this partition as learners (never in `replicas`).
+     */
+    observers: Array<ObserverReplica>;
 };
 
 export type Topology = {
@@ -70,6 +87,10 @@ export type Instance = {
      *
      */
     parent_element_instance_key: string | null;
+    /**
+     * Present only when the instance was read from the history archive (#1783) because it has been evicted from the hot read model.
+     */
+    archived?: ArchiveLocation;
 };
 
 export type Variable = {
@@ -131,6 +152,121 @@ export type InstancePage = {
     total: number;
     page: number;
     pageSize: number;
+    /**
+     * Present only for `include=archive`: what the archive part of the query covered.
+     */
+    archive?: ArchiveCompleteness;
+};
+
+/**
+ * One deployed BPMN process, summarised over all its versions.
+ */
+export type ProcessDefinitionGroup = {
+    /**
+     * The BPMN process id.
+     */
+    processDefinitionId: string;
+    /**
+     * The latest version's display name
+     */
+    name?: string;
+    latestVersion: number;
+    /**
+     * The latest version's process definition key.
+     */
+    latestKey: string;
+    versionCount: number;
+};
+
+export type ProcessDefinitionGroupPage = {
+    items: Array<ProcessDefinitionGroup>;
+    total: number;
+    page: number;
+    pageSize: number;
+};
+
+export type ProcessDefinitionVersion = {
+    key: string;
+    version: number;
+    name?: string;
+};
+
+export type ProcessDefinitionVersionPage = {
+    items: Array<ProcessDefinitionVersion>;
+    total: number;
+    page: number;
+    pageSize: number;
+};
+
+/**
+ * Where an archived (evicted) instance was read from (#1783).
+ */
+export type ArchiveLocation = {
+    /**
+     * Archive segment file name.
+     */
+    segment: string;
+    /**
+     * When the instance was archived.
+     */
+    archivedAt: string;
+};
+
+export type ArchivePartitionCoverage = {
+    partition: number;
+    /**
+     * Archive segments the query needed in this partition.
+     */
+    segmentsTotal: number;
+    /**
+     * Of those, the segments read in full.
+     */
+    segmentsScanned: number;
+    /**
+     * Earliest archive time covered by the scanned segments.
+     */
+    from: string | null;
+    /**
+     * Latest archive time covered by the scanned segments.
+     */
+    to: string | null;
+};
+
+export type ArchiveUnavailable = {
+    file: string;
+    reason: string;
+};
+
+/**
+ * Completeness notice for a query that included the history archive (#1783). `complete` is true only when the archive was readable, every needed segment was read in full and nothing was skipped.
+ */
+export type ArchiveCompleteness = {
+    complete: boolean;
+    /**
+     * False when no archive is configured or this node cannot read it.
+     */
+    available: boolean;
+    /**
+     * Why the archive is not available, when it is not.
+     */
+    reason: string | null;
+    /**
+     * A per-request budget stopped the archive read early.
+     */
+    truncated: boolean;
+    /**
+     * Which budget stopped it: `segments`, `bytes`, `records` (segment lines scanned, decoded or not), `timeout`, `manifest` (manifest entries indexed) or `busy` (too many archive reads already in flight on this node; nothing was read).
+     */
+    truncatedBy: string | null;
+    partitions: Array<ArchivePartitionCoverage>;
+    /**
+     * Segments, manifests or the directory that could not be read.
+     */
+    unavailable: Array<ArchiveUnavailable>;
+    /**
+     * Archived records skipped as corrupt or of an unknown format.
+     */
+    corruptRecords: number;
 };
 
 export type InstanceDetail = {
@@ -895,23 +1031,43 @@ export type UpdatePlan = {
      * Present only when the pre-update snapshot could not be taken (best-effort): the update still proceeded, but no restore point was created.
      */
     checkpointWarning?: string;
+    /**
+     * True when the pack ships an `npm-shrinkwrap.json`, which the overlay installs as the project's `package-lock.json`; the refresh then runs `npm ci` against it.
+     */
+    lockfileFromPack?: boolean;
+    /**
+     * True when the pack ships no lockfile but changed `package.json`, so the project's stale `package-lock.json` is discarded (removed on apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
+     */
+    lockfileDiscarded?: boolean;
     postUpdate?: PostUpdateOutcome;
 };
 
 /**
- * Outcome of the automatic refresh run after a clean template apply (`npm install` + `urban gen`), so the updated project is immediately runnable without those two manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain.
+ * Outcome of the automatic refresh run after a clean template apply (`npm ci` / `npm install` + `urban gen`), so the updated project is immediately runnable without those manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain. A failed dependency install is blocking: `ok` is false and `error` says what to run.
  */
 export type PostUpdateOutcome = {
     /**
-     * True when `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
+     * False when the refresh left the project unable to run (a failed dependency install). The overlay files are written regardless.
+     */
+    ok: boolean;
+    /**
+     * The blocking failure when `ok` is false, naming the command to run in the project.
+     */
+    error?: string;
+    /**
+     * True when `npm ci` / `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
      */
     installedDeps: boolean;
+    /**
+     * True when the install was an exact `npm ci` from the lockfile the pack shipped (`npm-shrinkwrap.json`).
+     */
+    cleanInstall?: boolean;
     /**
      * True when `urban gen` regenerated the project's `nano-generated/` artifacts from the updated manifest/models (Urban-shaped apps only).
      */
     generated: boolean;
     /**
-     * Non-fatal problems (npm/urban unavailable, an install or gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
+     * Non-fatal problems (urban unavailable, a gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
      */
     warnings?: Array<string>;
 };
@@ -1674,6 +1830,22 @@ export type ListInstancesData = {
          * Restrict the list by incident status. When `true`, only instances currently carrying an open incident; when `false`, only instances without one. Both values are real constraints. Omit the parameter entirely for no incident constraint (instances with and without incidents).
          */
         hasIncident?: boolean;
+        /**
+         * Restrict the list to instances of this BPMN process id (every version, unless `processDefinitionVersion` narrows it). Matched by the same definition matcher as `POST /v2/process-instances/search`.
+         */
+        processDefinitionId?: string;
+        /**
+         * Restrict the list to instances of this process definition version. Usually paired with `processDefinitionId`.
+         */
+        processDefinitionVersion?: number;
+        /**
+         * Restrict the list to instances of the process definition with this key (one deployed version).
+         */
+        processDefinitionKey?: string;
+        /**
+         * `archive` extends the list to archived (evicted) history (#1783): hot and cold rows are merged newest first, de-duplicated by key with the hot row winning, and the page carries an `archive` completeness notice. Cold reads are bounded (segments, bytes, records and time per request); a bounded or degraded read is reported, never presented as complete. Omit for hot-only (never touches the archive).
+         */
+        include?: 'archive';
     };
     url: '/instances';
 };
@@ -1686,6 +1858,49 @@ export type ListInstancesResponses = {
 };
 
 export type ListInstancesResponse = ListInstancesResponses[keyof ListInstancesResponses];
+
+export type ListProcessDefinitionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        page?: number;
+        pageSize?: number;
+        /**
+         * Case-insensitive substring matched against the process id and the latest version's name. Omit or leave blank for no constraint.
+         */
+        search?: string;
+    };
+    url: '/process-definitions';
+};
+
+export type ListProcessDefinitionsResponses = {
+    /**
+     * One page of processes
+     */
+    200: ProcessDefinitionGroupPage;
+};
+
+export type ListProcessDefinitionsResponse = ListProcessDefinitionsResponses[keyof ListProcessDefinitionsResponses];
+
+export type ListProcessDefinitionVersionsData = {
+    body?: never;
+    path?: never;
+    query: {
+        processDefinitionId: string;
+        page?: number;
+        pageSize?: number;
+    };
+    url: '/process-definition-versions';
+};
+
+export type ListProcessDefinitionVersionsResponses = {
+    /**
+     * One page of versions (empty for an unknown process id)
+     */
+    200: ProcessDefinitionVersionPage;
+};
+
+export type ListProcessDefinitionVersionsResponse = ListProcessDefinitionVersionsResponses[keyof ListProcessDefinitionVersionsResponses];
 
 export type GetInstanceData = {
     body?: never;
@@ -1701,6 +1916,10 @@ export type GetInstanceErrors = {
      * Not found
      */
     404: string;
+    /**
+     * The instance is not in the hot read model and the history archive could not be fully read (a segment or manifest unavailable, or a read budget exhausted), so whether it exists is unknown. Retryable; the body says what could not be read.
+     */
+    503: string;
 };
 
 export type GetInstanceError = GetInstanceErrors[keyof GetInstanceErrors];
@@ -1725,6 +1944,10 @@ export type ResolveIncidentData = {
 };
 
 export type ResolveIncidentErrors = {
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -1766,6 +1989,10 @@ export type CancelInstanceData = {
 
 export type CancelInstanceErrors = {
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -1805,6 +2032,10 @@ export type SuspendInstanceErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -1846,6 +2077,10 @@ export type ResumeInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -1885,6 +2120,10 @@ export type SetInstanceVariablesErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -2808,6 +3047,10 @@ export type SaveProjectConfigErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Already exists
+     */
+    409: string;
 };
 
 export type SaveProjectConfigError = SaveProjectConfigErrors[keyof SaveProjectConfigErrors];
@@ -2867,6 +3110,10 @@ export type DeleteProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type DeleteProjectPathError = DeleteProjectPathErrors[keyof DeleteProjectPathErrors];
@@ -2894,6 +3141,10 @@ export type CreateProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Already exists
      */
@@ -2928,6 +3179,10 @@ export type SaveProjectFileErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type SaveProjectFileError = SaveProjectFileErrors[keyof SaveProjectFileErrors];
@@ -2978,6 +3233,10 @@ export type StopProjectData = {
 };
 
 export type StopProjectErrors = {
+    /**
+     * Invalid request
+     */
+    400: string;
     /**
      * Not found
      */

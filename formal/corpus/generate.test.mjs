@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadGraphs, tlaFor, bpmnFor, scenarioFor, FAMILIES, takenFlows, reachableNodes, validateGraphs, SAFE_ID, TLA_RESERVED } from './generate.mjs'
+import { loadGraphs, tlaFor, bpmnFor, scenarioFor, FAMILIES, takenFlows, reachableNodes, validateGraphs, SAFE_ID, TLA_RESERVED, globToRe } from './generate.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const graphs = loadGraphs()
@@ -750,4 +750,17 @@ test('validateGraphs rejects a family comment that is not an array of strings', 
   assert.throws(() => validateGraphs([mk(42)]), /comment must be an array of strings/)
   assert.doesNotThrow(() => validateGraphs([mk(['a valid line'])]))
   assert.doesNotThrow(() => validateGraphs([mk([])]))
+})
+
+// CodeQL js/incomplete-sanitization (nanobpm/nano-bpm#2679): every RegExp
+// metacharacter in a glob is literal (backslash included); only `*` is a wildcard.
+test('globToRe matches metacharacters literally and keeps * as a wildcard', () => {
+  const re = globToRe('a.b\\c+(d)[e]{f}^$|?/*.tla')
+  assert.ok(re.test('a.b\\c+(d)[e]{f}^$|?/XYZ.tla'))
+  assert.ok(re.test('a.b\\c+(d)[e]{f}^$|?/.tla'))
+  assert.ok(!re.test('aXb\\c+(d)[e]{f}^$|?/Z.tla'))
+  assert.ok(!re.test('a.bc+(d)[e]{f}^$|?/Z.tla'))
+  assert.ok(!re.test('a.b\\cc(d)[e]{f}^$|?/Z.tlaX'))
+  assert.ok(globToRe('MC*.tla').test('MCfoo.tla'))
+  assert.ok(!globToRe('MC*.tla').test('MCfooXtla'))
 })

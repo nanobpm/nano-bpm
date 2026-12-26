@@ -3,6 +3,7 @@
 //! gateway's process-instance batch operations share with it.
 
 use nanobpmn_engine_core::ProcessInstanceState;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
@@ -12,10 +13,28 @@ use crate::{convert::epoch, models, query, source::ReadSource, types};
 pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
-) -> models::ProcessInstanceSearchQueryResult {
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+    search_process_instances_visible(store, body, &ReadScope::All)
+}
+
+/// [`search_process_instances`] restricted to the instances of the process
+/// ids `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`).
+/// The restriction is part of the match, before sorting and paging, so the
+/// total and the pages count only visible instances.
+pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
+    if visible.is_all()
+        && let Some(result) = unfiltered_store_page(store, body)
+    {
+        return Ok(result);
+    }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
+    matched.retain(|inst| visible.admits(&inst.process_id));
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
@@ -30,7 +49,7 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::ProcessInstanceRow)> =
         matched.into_iter().map(|inst| (inst.key, inst)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     // Build result models only for the returned page, never the whole
     // (potentially very large) matched set. One memoised root resolver spans
     // the page so instances sharing a parent chain walk it once.
@@ -40,7 +59,83 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
         .into_iter()
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
-    models::ProcessInstanceSearchQueryResult::new(page.response, items)
+    Ok(models::ProcessInstanceSearchQueryResult::new(
+        page.response,
+        items,
+    ))
+}
+
+/// The unfiltered key-ordered fast path (#3103): with no filter predicate,
+/// a key sort (the default) and a positional page, the page is pushed into the
+/// store (`ORDER BY key LIMIT/OFFSET` over the primary key) and the total is
+/// the O(1) instance count, so the default page never loads every row. `None`
+/// when the request needs the general filter/sort/cursor pipeline.
+fn unfiltered_store_page<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> Option<models::ProcessInstanceSearchQueryResult> {
+    let (descending, offset, limit) = unfiltered_store_window(body)?;
+    let rows = if limit == 0 {
+        // Count-only request: the total comes from `instance_count`.
+        Vec::new()
+    } else if descending {
+        store.newest_process_instances(offset, limit)
+    } else {
+        store.oldest_process_instances(offset, limit)
+    };
+    let response = query::page_response(
+        i64::try_from(store.instance_count()).unwrap_or(i64::MAX),
+        rows.first().map(|r| r.key),
+        rows.last().map(|r| r.key),
+    );
+    let roots = readstore::RootResolver::new(|k| store.process_instance(k));
+    let items = rows
+        .iter()
+        .map(|inst| process_instance_result(inst, &roots))
+        .collect();
+    Some(models::ProcessInstanceSearchQueryResult::new(
+        response, items,
+    ))
+}
+
+/// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
+/// and still skip scan admission. The fast path's `LIMIT/OFFSET` steps over
+/// every skipped row while holding an indexed reader, so a deep offset is a
+/// table walk in all but name and must queue like one (#4392 review).
+pub const MAX_UNADMITTED_PAGE_ROWS: usize = 10_000;
+
+/// Whether an unrestricted search is served by the unfiltered key-ordered
+/// fast path (an indexed page plus the O(1) count) **and** its walk is
+/// bounded by [`MAX_UNADMITTED_PAGE_ROWS`], so it may skip scan admission.
+/// A count-only window (`limit == 0`) fetches no rows and walks no offset,
+/// so it is bounded at any `from`. Derived from the fast path's own
+/// eligibility check (#4392), so the two cannot drift.
+pub fn is_bounded_unfiltered_store_page(body: Option<&models::ProcessInstanceSearchQuery>) -> bool {
+    unfiltered_store_window(body).is_some_and(|(_, offset, limit)| {
+        limit == 0 || offset.saturating_add(limit) <= MAX_UNADMITTED_PAGE_ROWS
+    })
+}
+
+/// The fast path's `(descending, offset, limit)`, or `None` when the request
+/// needs the general filter/sort/cursor pipeline.
+fn unfiltered_store_window(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> Option<(bool, usize, usize)> {
+    let filter = body.and_then(|q| q.filter.as_ref());
+    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
+        return None;
+    }
+    let sort = query::sort_keys(
+        body.and_then(|q| q.sort.as_ref()),
+        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let descending = match sort.as_slice() {
+        [] => false,
+        [only] if only.field == "processInstanceKey" => only.descending,
+        _ => return None,
+    };
+    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    Some((descending, offset, limit))
 }
 
 /// The indexed candidate rows for `filter` (#1890): every instance when
@@ -49,10 +144,10 @@ fn process_instance_candidates<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
 ) -> Vec<readstore::ProcessInstanceRow> {
-    match filter {
-        Some(f) => store.process_instances_matching(&crate::pushdown::process_instance_pushdown(f)),
-        None => store.process_instances(),
-    }
+    let pushdown = filter
+        .map(crate::pushdown::process_instance_pushdown)
+        .unwrap_or_default();
+    store.process_instances_matching(&pushdown)
 }
 
 /// The rows of `instances` matched by `filter` (all of them when `None`), in
@@ -131,6 +226,7 @@ pub fn process_instance_sort_val(
         "businessId" => query::opt_str_sort_val(inst.business_id.as_deref()),
         "startDate" => query::SortVal::Num(inst.start_date_ms as i128),
         "suspendedDate" => query::opt_num_sort_val(inst.suspended_date_ms.map(|ms| ms as i128)),
+        "endDate" => query::opt_num_sort_val(inst.end_date_ms.map(|ms| ms as i128)),
         "hasIncident" => query::SortVal::Num(i128::from(inst.has_incident)),
         "parentProcessInstanceKey" => {
             query::opt_num_sort_val(inst.parent_process_instance_key.map(|k| k as i128))
@@ -142,9 +238,7 @@ pub fn process_instance_sort_val(
         // Constant in Nano: the result always projects these as null
         // (`process_instance_result`), so every row ties and the
         // entity-key tiebreak orders them.
-        "endDate" | "processDefinitionName" | "processDefinitionVersionTag" => {
-            query::SortVal::Num(0)
-        }
+        "processDefinitionName" | "processDefinitionVersionTag" => query::SortVal::Num(0),
         "processInstanceKey" => query::SortVal::Num(inst.key as i128),
         "tenantId" => query::SortVal::Str("<default>".to_string()),
         _ => query::SortVal::Num(inst.key as i128),
@@ -341,10 +435,12 @@ impl InstanceCrossEntityIndex {
         filters: &[&models::ProcessInstanceFilter],
         store: &S,
     ) -> CrossEntitySources {
+        let all = readstore::RowPushdown::default();
         CrossEntitySources {
-            element_instances: Self::needs_elements_any(filters).then(|| store.element_instances()),
-            jobs: Self::needs_jobs_any(filters).then(|| store.jobs()),
-            incidents: Self::needs_incidents_any(filters).then(|| store.incidents()),
+            element_instances: Self::needs_elements_any(filters)
+                .then(|| store.element_instances_matching(&all)),
+            jobs: Self::needs_jobs_any(filters).then(|| store.jobs_matching(&all)),
+            incidents: Self::needs_incidents_any(filters).then(|| store.incidents_matching(&all)),
         }
     }
 }
@@ -498,11 +594,45 @@ pub enum ProcessInstanceStatePolicy {
     /// Process-instance cancellation batch: `state` is ignored and overridden to
     /// ACTIVE or SUSPENDED (`spec/process-instances.yaml:443-445`).
     LiveOnly,
+    /// Process-instance resumption batch (#3206): only SUSPENDED instances are
+    /// eligible, enforced on top of the caller's `state` predicate, which is
+    /// still honoured (top level and `$or` branches) so it can only narrow.
+    SuspendedOnly,
+    /// Process-instance suspension batch (#3206): only ACTIVE instances are
+    /// eligible, enforced on top of the caller's `state` predicate, which is
+    /// still honoured (top level and `$or` branches) so it can only narrow.
+    ActiveHonourFilter,
     /// Process-instance deletion batch (#1948): only ENDED (COMPLETED or
     /// TERMINATED) instances are deletable, so that is enforced on top of the
     /// caller's `state` predicate — which is still honoured, so a
     /// `state = COMPLETED` filter never broadens to TERMINATED instances.
     EndedOnly,
+    /// Process-definition element statistics (#3206): only instances still
+    /// running (not COMPLETED or TERMINATED) count, enforced on top of the
+    /// caller's `state` predicate, which is still honoured so it can only
+    /// narrow. A completed instance's historical elements never stay in the
+    /// totals.
+    RunningHonourFilter,
+}
+
+impl ProcessInstanceStatePolicy {
+    /// The process-instance states this policy can ever admit, as a
+    /// superset-safe candidate narrowing pushed into the read model's
+    /// `state` index (#4308). `None` = unconstrained (the caller's `state`
+    /// predicate alone decides). Derived from the same gate as
+    /// [`ProcessInstanceMatcher::matches`]; `candidate_states_cover_the_gate`
+    /// pins the two together.
+    pub fn candidate_states(self) -> Option<Vec<ProcessInstanceState>> {
+        use ProcessInstanceState as S;
+        match self {
+            Self::HonourFilter => None,
+            Self::ActiveOnly | Self::ActiveHonourFilter => Some(vec![S::Active]),
+            Self::LiveOnly => Some(vec![S::Active, S::Suspended]),
+            Self::SuspendedOnly => Some(vec![S::Suspended]),
+            Self::EndedOnly => Some(vec![S::Completed, S::Terminated]),
+            Self::RunningHonourFilter => Some(vec![S::Active, S::Terminating, S::Suspended]),
+        }
+    }
 }
 
 /// One AND-group of a process-instance filter (the top-level fields, or one
@@ -620,7 +750,17 @@ impl ProcessInstanceMatcher {
                 inst.state,
                 ProcessInstanceState::Active | ProcessInstanceState::Suspended
             ),
+            ProcessInstanceStatePolicy::SuspendedOnly => {
+                matches!(inst.state, ProcessInstanceState::Suspended)
+            }
+            ProcessInstanceStatePolicy::ActiveHonourFilter => {
+                matches!(inst.state, ProcessInstanceState::Active)
+            }
             ProcessInstanceStatePolicy::EndedOnly => matches!(
+                inst.state,
+                ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+            ),
+            ProcessInstanceStatePolicy::RunningHonourFilter => !matches!(
                 inst.state,
                 ProcessInstanceState::Completed | ProcessInstanceState::Terminated
             ),
@@ -746,12 +886,14 @@ pub fn match_process_instance_group(
 ) -> bool {
     let f = &g.filter;
     let state_ok = match state_policy {
-        ProcessInstanceStatePolicy::HonourFilter | ProcessInstanceStatePolicy::EndedOnly => {
-            query::match_process_instance_state(
-                &f.state,
-                &process_instance_state_enum(inst.state).to_string(),
-            )
-        }
+        ProcessInstanceStatePolicy::HonourFilter
+        | ProcessInstanceStatePolicy::EndedOnly
+        | ProcessInstanceStatePolicy::SuspendedOnly
+        | ProcessInstanceStatePolicy::RunningHonourFilter
+        | ProcessInstanceStatePolicy::ActiveHonourFilter => query::match_process_instance_state(
+            &f.state,
+            &process_instance_state_enum(inst.state).to_string(),
+        ),
         // Overridden to ACTIVE by the caller; the supplied `state` is ignored.
         ProcessInstanceStatePolicy::ActiveOnly | ProcessInstanceStatePolicy::LiveOnly => true,
     };
@@ -777,17 +919,11 @@ pub fn match_process_instance_group(
     state_ok
         && hierarchy_ok
         && query::match_process_instance_key(&f.process_instance_key, &inst.key.to_string())
-        && query::match_process_definition_key(
-            &f.process_definition_key,
-            &inst.process_definition_key,
-        )
-        && query::match_string(&f.process_definition_id, &inst.process_definition_id)
-        && query::match_integer(&f.process_definition_version, Some(i64::from(inst.version)))
+        && match_process_instance_definition(f, inst)
         && f.has_incident.is_none_or(|want| want == inst.has_incident)
         && query::match_date_time_ms(&f.start_date, Some(inst.start_date_ms as i64))
-        // No projected completion timestamp: `endDate` matches an absent value
-        // (value operators exclude, `$exists: false` matches).
-        && query::match_date_time_ms(&f.end_date, None)
+        // Set once the instance completes or is terminated (#3708).
+        && query::match_date_time_ms(&f.end_date, inst.end_date_ms.map(|ms| ms as i64))
         && query::match_string_opt(&f.business_id, inst.business_id.as_deref())
         // `suspended_date_ms` is the single source of truth for suspension.
         && query::match_date_time_ms(
@@ -804,6 +940,20 @@ pub fn match_process_instance_group(
         && match_instance_tags(&f.tags, &inst.tags)
         // Inherited element / job / incident / batch-operation filters.
         && match_instance_cross_entity_filters(f, inst.key, &idx.cross)
+}
+
+/// Matches the filter's process-definition fields (`processDefinitionKey`,
+/// `processDefinitionId`, `processDefinitionVersion`) against an instance row.
+/// The one definition matcher: [`match_process_instance_group`] uses it, and the
+/// console's archived-history list (`include=archive`) applies it to cold rows,
+/// so the hot and cold sides of a definition-filtered list cannot drift.
+pub fn match_process_instance_definition(
+    f: &models::ProcessInstanceFilter,
+    inst: &readstore::ProcessInstanceRow,
+) -> bool {
+    query::match_process_definition_key(&f.process_definition_key, &inst.process_definition_key)
+        && query::match_string(&f.process_definition_id, &inst.process_definition_id)
+        && query::match_integer(&f.process_definition_version, Some(i64::from(inst.version)))
 }
 
 /// Matches the `tags` filter against an instance's carried tags. Every
@@ -866,13 +1016,20 @@ pub fn process_instance_result(
         None => types::Nullable::Null,
     };
 
+    let end_date = match instance.end_date_ms {
+        Some(ms) => types::Nullable::Present(
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64).unwrap_or_else(epoch),
+        ),
+        None => types::Nullable::Null,
+    };
+
     models::ProcessInstanceResult {
         process_definition_id,
         process_definition_name: types::Nullable::Null,
         process_definition_version: version,
         process_definition_version_tag: types::Nullable::Null,
         start_date,
-        end_date: types::Nullable::Null,
+        end_date,
         state: state_enum,
         suspended_date,
         has_incident: instance.has_incident,
@@ -939,15 +1096,19 @@ mod rows_page_tests {
     use super::{models, process_instance_rows_page, readstore::ReadStore};
 
     fn created(instance_key: Key) -> Event {
+        created_of(instance_key, "p", 0, 0)
+    }
+
+    fn created_of(instance_key: Key, process_id: &str, definition_key: Key, version: i32) -> Event {
         Event::ProcessInstanceCreated {
             instance_key,
-            process_id: "p".to_string(),
+            process_id: process_id.to_string(),
             variables: std::collections::BTreeMap::new(),
             created_at: 0,
             tags: Vec::new(),
             business_id: None,
-            process_definition_key: 0,
-            version: 0,
+            process_definition_key: definition_key,
+            version,
             parent_process_instance_key: None,
             parent_element_instance_key: None,
         }
@@ -1064,5 +1225,555 @@ mod rows_page_tests {
             .unwrap();
         assert_eq!(at(S::Active), (vec![3, 2, 1], 3));
         assert_eq!(at(S::Suspended), (vec![], 0));
+    }
+
+    /// #3206: the suspension/resumption batch policies enforce eligibility
+    /// AND honour the caller's `state` predicate, so `$neq` (top level or in
+    /// an `$or` branch) narrows the batch instead of being discarded.
+    #[test]
+    fn batch_transition_policies_honour_the_state_predicate() {
+        use models::ProcessInstanceStateEnum as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
+        };
+        let store = store_with(1..=3);
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 2,
+                at: 1_700_000_000_000,
+            }])
+            .unwrap();
+        let neq = |s: S| models::ProcessInstanceFilter {
+            state: Some(
+                models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(
+                    models::AdvancedProcessInstanceStateFilter {
+                        dollar_neq: Some(s),
+                        ..models::AdvancedProcessInstanceStateFilter::new()
+                    },
+                ),
+            ),
+            ..models::ProcessInstanceFilter::new()
+        };
+        let hits = |f: &models::ProcessInstanceFilter, p| {
+            let m = ProcessInstanceMatcher::new(f, &store);
+            let mut keys: Vec<Key> = store
+                .process_instances()
+                .into_iter()
+                .filter(|i| m.matches(i, p, BatchHierarchyPolicy::HonourFilters))
+                .map(|i| i.key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let empty = models::ProcessInstanceFilter::new();
+        assert_eq!(
+            hits(&empty, ProcessInstanceStatePolicy::SuspendedOnly),
+            vec![2]
+        );
+        assert_eq!(
+            hits(
+                &neq(S::Suspended),
+                ProcessInstanceStatePolicy::SuspendedOnly
+            ),
+            Vec::<Key>::new()
+        );
+        assert_eq!(
+            hits(&empty, ProcessInstanceStatePolicy::ActiveHonourFilter),
+            vec![1, 3]
+        );
+        assert_eq!(
+            hits(
+                &neq(S::Active),
+                ProcessInstanceStatePolicy::ActiveHonourFilter
+            ),
+            Vec::<Key>::new()
+        );
+    }
+
+    /// #4308: every state a policy's gate admits is in its pushed-down
+    /// candidate set, so narrowing the candidates never drops a match.
+    #[test]
+    fn candidate_states_cover_the_gate() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy as P,
+        };
+        let store = store_with(1..=1);
+        let row = store.process_instances().remove(0);
+        let empty = models::ProcessInstanceFilter::new();
+        let m = ProcessInstanceMatcher::new(&empty, &store);
+        let policies = [
+            P::HonourFilter,
+            P::ActiveOnly,
+            P::LiveOnly,
+            P::SuspendedOnly,
+            P::ActiveHonourFilter,
+            P::EndedOnly,
+            P::RunningHonourFilter,
+        ];
+        let states = [
+            S::Active,
+            S::Completed,
+            S::Terminated,
+            S::Terminating,
+            S::Suspended,
+        ];
+        for p in policies {
+            for state in states {
+                let mut r = row.clone();
+                r.state = state;
+                let admitted = m.matches(&r, p, BatchHierarchyPolicy::HonourFilters);
+                let candidate = p.candidate_states().is_none_or(|c| c.contains(&state));
+                assert_eq!(admitted, candidate, "{p:?} / {state:?}");
+            }
+        }
+    }
+
+    /// #3206 review: definition statistics count only running instances —
+    /// a COMPLETED or TERMINATED instance never contributes, with or without
+    /// a `state` predicate — while the predicate still narrows.
+    #[test]
+    fn running_policy_excludes_ended_instances_and_honours_the_predicate() {
+        use models::ProcessInstanceStateEnum as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
+        };
+        let store = store_with(1..=4);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 2 },
+                &Event::ProcessInstanceTerminated { instance_key: 3 },
+                &Event::ProcessInstanceSuspended {
+                    instance_key: 4,
+                    at: 1_700_000_000_000,
+                },
+            ])
+            .unwrap();
+        let hits = |f: &models::ProcessInstanceFilter| {
+            let m = ProcessInstanceMatcher::new(f, &store);
+            let mut keys: Vec<Key> = store
+                .process_instances()
+                .into_iter()
+                .filter(|i| {
+                    m.matches(
+                        i,
+                        ProcessInstanceStatePolicy::RunningHonourFilter,
+                        BatchHierarchyPolicy::HonourFilters,
+                    )
+                })
+                .map(|i| i.key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(hits(&models::ProcessInstanceFilter::new()), vec![1, 4]);
+        assert_eq!(hits(&filter(Some(S::Completed), None)), Vec::<Key>::new());
+        assert_eq!(hits(&filter(Some(S::Suspended), None)), vec![4]);
+    }
+
+    /// The definition dimensions (#2874): key, id and version, alone and
+    /// combined with state / incident, with a pager total over the filtered set.
+    #[test]
+    fn applies_definition_filters_combined_with_state_and_incident() {
+        use models::ProcessInstanceStateEnum as S;
+        let store = ReadStore::open(None).unwrap();
+        // (key, process id, definition key, version)
+        for (k, pid, dk, v) in [
+            (1, "order", 10, 1),
+            (2, "order", 11, 2),
+            (3, "invoice", 20, 1),
+            (4, "order", 11, 2),
+            (5, "order", 10, 1),
+        ] {
+            store.export(&[&created_of(k, pid, dk, v)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 4 }])
+            .unwrap();
+        let def = |id: Option<&str>, version: Option<i32>, key: Option<&str>| {
+            models::ProcessInstanceFilter {
+                process_definition_id: id
+                    .map(|s| models::StringFilterProperty::String(s.to_string())),
+                process_definition_version: version.map(models::IntegerFilterProperty::I32),
+                process_definition_key: key.map(|k| {
+                    models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey(
+                        models::ProcessDefinitionKey(k.to_string()),
+                    )
+                }),
+                ..models::ProcessInstanceFilter::new()
+            }
+        };
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), None, None)), 0, 50),
+            (vec![5, 4, 2, 1], 4)
+        );
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), Some(2), None)), 0, 50),
+            (vec![4, 2], 2)
+        );
+        assert_eq!(
+            page(&store, Some(&def(None, None, Some("10"))), 0, 50),
+            (vec![5, 1], 2)
+        );
+        assert_eq!(
+            page(&store, Some(&def(Some("invoice"), Some(2), None)), 0, 50),
+            (vec![], 0)
+        );
+        // Combined with state: order v2 and Active leaves only 2.
+        let mut active = def(Some("order"), Some(2), None);
+        active.state =
+            Some(models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(S::Active));
+        assert_eq!(page(&store, Some(&active), 0, 50), (vec![2], 1));
+        // Combined with incident: no order instance carries one.
+        let mut incident = def(Some("order"), None, None);
+        incident.has_incident = Some(true);
+        assert_eq!(page(&store, Some(&incident), 0, 50), (vec![], 0));
+        // Paging stays offset-correct over the filtered set.
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), None, None)), 1, 2),
+            (vec![4, 2], 4)
+        );
+    }
+}
+
+/// #3103: `searchProcessInstances` must not scan (materialise) every instance
+/// for a key lookup, a `state` filter or the default page. A counting
+/// [`ReadSource`] records how many rows the pipeline pulled out of the store,
+/// so a full scan fails the test deterministically (no timing).
+#[cfg(test)]
+mod scan_guard_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use nanobpmn_engine_core::{Event, Key};
+
+    use super::{models, readstore::ReadStore, search_process_instances};
+    use crate::source::ReadSource;
+
+    const N: Key = 5_000;
+
+    struct Counting<'a> {
+        inner: &'a ReadStore,
+        rows: Cell<usize>,
+    }
+
+    impl Counting<'_> {
+        fn n<T>(&self, v: Vec<T>) -> Vec<T> {
+            self.rows.set(self.rows.get() + v.len());
+            v
+        }
+    }
+
+    impl ReadSource for Counting<'_> {
+        fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
+            self.inner.process_instance(key)
+        }
+        fn instance_count(&self) -> usize {
+            self.inner.instance_count()
+        }
+        fn newest_process_instances(
+            &self,
+            offset: usize,
+            limit: usize,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.newest_process_instances(offset, limit))
+        }
+        fn oldest_process_instances(
+            &self,
+            offset: usize,
+            limit: usize,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.oldest_process_instances(offset, limit))
+        }
+        fn suspended_among(&self, keys: &[Key]) -> Vec<Key> {
+            self.inner.suspended_among(keys)
+        }
+        fn variables_matching(
+            &self,
+            p: &nanobpmn_read_model::VariablePushdown,
+        ) -> Vec<nanobpmn_read_model::VariableRow> {
+            self.n(self.inner.variables_matching(p))
+        }
+        fn process_instances_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.process_instances_matching(p))
+        }
+        fn element_instances_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
+            self.n(self.inner.element_instances_matching(p))
+        }
+        fn jobs_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::JobRow> {
+            self.n(self.inner.jobs_matching(p))
+        }
+        fn incidents_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::IncidentRow> {
+            self.n(self.inner.incidents_matching(p))
+        }
+        fn user_tasks_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::UserTaskRow> {
+            self.n(self.inner.user_tasks_matching(p))
+        }
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            nanobpmn_read_model::query::ReadModelError,
+        > {
+            self.inner.select_keys(resource, spec, opts, residual)
+        }
+        fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<nanobpmn_read_model::AuditLogRow> {
+            self.inner.audit_logs_by_keys(keys)
+        }
+        fn resources_meta_by_keys(
+            &self,
+            keys: &[Key],
+        ) -> Vec<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resources_meta_by_keys(keys)
+        }
+        fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
+            self.inner.form_by_key(key)
+        }
+        fn resource_by_key_meta(&self, key: Key) -> Option<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resource_by_key_meta(key)
+        }
+    }
+
+    fn created(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    /// `N` instances; every one not divisible by 50 is completed, so 100 stay
+    /// active (the issue's ~87 active / ~5,000 total shape).
+    fn store() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let created: Vec<Event> = (1..=N).map(created).collect();
+        let completed: Vec<Event> = (1..=N)
+            .filter(|k| k % 50 != 0)
+            .map(|instance_key| Event::ProcessInstanceCompleted { instance_key })
+            .collect();
+        store.export(&created.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&completed.iter().collect::<Vec<_>>()).unwrap();
+        store
+    }
+
+    fn query(v: serde_json::Value) -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The rows pulled from the store and the result for `body`.
+    fn run(
+        store: &ReadStore,
+        body: serde_json::Value,
+    ) -> (usize, models::ProcessInstanceSearchQueryResult) {
+        let counting = Counting {
+            inner: store,
+            rows: Cell::new(0),
+        };
+        let q = query(body);
+        let result = search_process_instances(&counting, Some(&q)).unwrap();
+        (counting.rows.get(), result)
+    }
+
+    fn keys(r: &models::ProcessInstanceSearchQueryResult) -> Vec<String> {
+        r.items
+            .iter()
+            .map(|i| i.process_instance_key.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn key_lookup_reads_only_the_keyed_rows() {
+        let store = store();
+        for body in [
+            serde_json::json!({"filter": {"processInstanceKey": "1234"}}),
+            serde_json::json!({"filter": {"processInstanceKey": {"$in": ["1234"]}}, "page": {"limit": 1}}),
+            serde_json::json!({"filter": {"processInstanceKey": {"$eq": "1234"}, "state": "COMPLETED"}}),
+        ] {
+            let (rows, r) = run(&store, body.clone());
+            assert_eq!(keys(&r), vec!["1234".to_string()], "{body}");
+            assert_eq!(rows, 1, "{body} must not scan; read {rows} rows");
+        }
+    }
+
+    #[test]
+    fn state_filter_reads_only_rows_in_that_state() {
+        let store = store();
+        let (rows, r) = run(&store, serde_json::json!({"filter": {"state": "ACTIVE"}}));
+        assert_eq!(r.page.total_items, (N / 50) as i64);
+        assert_eq!(rows, (N / 50) as usize, "state:ACTIVE read {rows} rows");
+    }
+
+    #[test]
+    fn default_page_reads_only_the_page() {
+        let store = store();
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"filter": {}}),
+            serde_json::json!({"page": {"from": 4990, "limit": 20}}),
+            serde_json::json!({"sort": [{"field": "processInstanceKey", "order": "DESC"}]}),
+        ] {
+            let (rows, r) = run(&store, body.clone());
+            assert_eq!(r.page.total_items, N as i64, "{body}");
+            assert!(rows <= 100, "{body} read {rows} rows");
+        }
+    }
+
+    /// The store-paged fast path answers exactly like the general pipeline (a
+    /// match-everything filter forces the latter) for every page shape.
+    #[test]
+    fn store_page_matches_the_general_pipeline() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=9 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        let all = serde_json::json!({"tenantId": "<default>"});
+        let sorts = [
+            None,
+            Some(serde_json::json!([{"field": "processInstanceKey"}])),
+            Some(serde_json::json!([{"field": "processInstanceKey", "order": "DESC"}])),
+        ];
+        let pages = [
+            None,
+            Some(serde_json::json!({"limit": 0})),
+            Some(serde_json::json!({"limit": 4})),
+            Some(serde_json::json!({"from": 3, "limit": 4})),
+            Some(serde_json::json!({"from": 8, "limit": 4})),
+            Some(serde_json::json!({"from": 20})),
+        ];
+        for sort in &sorts {
+            for page in &pages {
+                let mut fast = serde_json::json!({});
+                if let Some(s) = sort {
+                    fast["sort"] = s.clone();
+                }
+                if let Some(p) = page {
+                    fast["page"] = p.clone();
+                }
+                let mut general = fast.clone();
+                general["filter"] = all.clone();
+                let (_, a) = run(&store, fast.clone());
+                let (_, b) = run(&store, general);
+                assert_eq!(a, b, "{fast}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod end_date_tests {
+    use super::*;
+
+    fn row(key: u64, end_date_ms: Option<u64>) -> readstore::ProcessInstanceRow {
+        readstore::ProcessInstanceRow {
+            key,
+            process_id: "p".into(),
+            process_definition_id: "p".into(),
+            process_definition_key: "1".into(),
+            version: 1,
+            state: if end_date_ms.is_some() {
+                ProcessInstanceState::Completed
+            } else {
+                ProcessInstanceState::Active
+            },
+            start_date_ms: 1_000,
+            has_incident: false,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            suspended_date_ms: None,
+            end_date_ms,
+        }
+    }
+
+    /// #3708: `endDate` is projected, sortable and filterable.
+    #[test]
+    fn end_date_is_projected_sorted_and_filtered() {
+        let roots = readstore::RootResolver::new(|_| None);
+        let done = row(1, Some(5_000));
+        let running = row(2, None);
+        let projected = process_instance_result(&done, &roots).end_date;
+        assert_eq!(
+            projected,
+            types::Nullable::Present(
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(5_000).unwrap()
+            )
+        );
+        assert_eq!(
+            process_instance_result(&running, &roots).end_date,
+            types::Nullable::Null
+        );
+        assert!(matches!(
+            process_instance_sort_val(&done, "endDate"),
+            query::SortVal::Num(5_000)
+        ));
+        let filter = Some(models::DateTimeFilterProperty::DateTimeUtc(
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(5_000).unwrap(),
+        ));
+        assert!(query::match_date_time_ms(
+            &filter,
+            done.end_date_ms.map(|v| v as i64)
+        ));
+        assert!(!query::match_date_time_ms(
+            &filter,
+            running.end_date_ms.map(|v| v as i64)
+        ));
+    }
+
+    /// #3708: the process-instance matcher itself honours `endDate`, so a
+    /// regression that stops wiring the field (e.g. matching against `None`)
+    /// is caught, not just the generic date helper.
+    #[test]
+    fn matcher_honours_end_date_filter() {
+        let store = readstore::ReadStore::open(None).unwrap();
+        let f = models::ProcessInstanceFilter {
+            end_date: Some(models::DateTimeFilterProperty::DateTimeUtc(
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(5_000).unwrap(),
+            )),
+            ..models::ProcessInstanceFilter::new()
+        };
+        let m = ProcessInstanceMatcher::new(&f, &store);
+        let hit = |r: &readstore::ProcessInstanceRow| {
+            m.matches(
+                r,
+                ProcessInstanceStatePolicy::HonourFilter,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+        };
+        assert!(hit(&row(1, Some(5_000))), "matching terminal instance");
+        assert!(!hit(&row(2, Some(6_000))), "non-matching terminal instance");
+        assert!(!hit(&row(3, None)), "running instance has no endDate");
     }
 }

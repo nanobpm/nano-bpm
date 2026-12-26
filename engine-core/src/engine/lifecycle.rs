@@ -282,8 +282,10 @@ impl Engine {
     ) -> bool {
         let from = log.len();
         let released = std::mem::take(&mut self.pending_lock_releases);
+        // r4980592865/r4982436137: the byte memo is per-command scratch, so
+        // every release of every quiescent pass measures only the suffix.
         for (process_id, correlation_key) in released {
-            self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+            self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
         }
         log.len() > from
     }
@@ -298,6 +300,21 @@ impl Engine {
         queue: &mut VecDeque<Step>,
         process_id: String,
         correlation_key: String,
+    ) {
+        self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
+    }
+
+    /// The body of [`Self::start_next_deferred_message_start`]. `fresh` is
+    /// true in a `DeferredStartDrain` continuation chunk (#3645): only a
+    /// fresh chunk may force its first drop past the byte budget, since the
+    /// releasing command's earlier output already counts against it.
+    pub(super) fn drain_deferred_message_starts(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        process_id: String,
+        correlation_key: String,
+        fresh: bool,
     ) {
         let lock_held = self
             .state
@@ -330,35 +347,116 @@ impl Engine {
         // dropped, never released onto the latest remaining version.
         let suspended = &self.state.suspended_process_definitions;
         let deleted = &self.state.deleted_resources;
+        // #3209: nor is a start released onto a definition whose deletion
+        // is draining.
+        let draining = &self.state.draining_resource_deletions;
+        // #3645 (r4979433881): with continuations on, a chunk drops at most
+        // `records` entries, so scan and collect only that slice plus one
+        // lookahead entry, never the whole dead prefix.
+        // r4982436183: the record cap is shared by every release of the
+        // command, so only what earlier releases left is available here.
+        let records = super::fanout_budget::truncate(usize::MAX, self.fanout_cap)
+            .saturating_sub(self.deferred_drain_drops);
+        let window = if self.fanout_teardown_continuations {
+            records.saturating_add(1)
+        } else {
+            usize::MAX
+        };
         let next = message_start_lock::next_startable_deferred(
-            deferred.iter().map(|d| {
+            deferred.iter().take(window).map(|d| {
                 let k = d.process_definition_key;
                 (
                     d.deadline,
-                    suspended.contains(&k) || deleted.contains_key(&k),
+                    suspended.contains(&k) || deleted.contains_key(&k) || draining.contains_key(&k),
                 )
             }),
             now,
         );
-        let drop_until = next.unwrap_or(deferred.len());
+        // Entries beyond the window are unscanned: `more` marks a dead
+        // prefix that may continue past it.
+        let more = next.is_none() && deferred.len() > window;
+        let drop_until = next.unwrap_or(deferred.len().min(window));
         let removed: Vec<Key> = deferred
             .iter()
             .take(drop_until)
             .map(|d| d.message_key)
             .collect();
-        let selected = next.and_then(|i| deferred.get(i)).cloned();
-        for message_key in removed {
-            self.emit(
-                log,
-                Event::MessageStartDeferredRemoved {
-                    partition: self.partition_id,
+        // r4982436284: only the successor's position is kept; its entry (and
+        // variables) is cloned once, by the chunk that actually starts it.
+        let selected = next.filter(|&i| i < deferred.len());
+        // #3645: the dropped prefix is unbounded, so once continuations are
+        // enabled it is dropped a byte-/record-budgeted slice per command and
+        // the rest resumes through a durable `DeferredStartDrain`
+        // continuation, never inside the releasing command.
+        let mut budget = self.fanout_teardown_continuations.then(|| {
+            // Room is reserved for the trailing continuation record, so a
+            // chunk that stops early still fits the budget.
+            let reserve = super::fanout::journal_bytes(&[Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key: Key::MAX,
+                continuation: crate::state::FanoutContinuation::DeferredStartDrain {
                     process_id: process_id.clone(),
                     correlation_key: correlation_key.clone(),
-                    message_key,
+                    operation_reference: self.operation_reference,
                 },
-            );
+            }]);
+            // r4982436228: the unbounded sentinel of a tickless driver is no
+            // byte bound, so it never forces a continuation it cannot drive.
+            let bytes = self
+                .deferred_drain_byte_bounded()
+                .then(|| self.fanout_byte_budget.saturating_sub(reserve));
+            let spent = if bytes.is_some() {
+                self.measure_command_log(log)
+            } else {
+                0
+            };
+            (records, bytes, spent)
+        });
+        let mut emitted = 0usize;
+        let total = removed.len();
+        for message_key in removed {
+            let event = Event::MessageStartDeferredRemoved {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key,
+            };
+            if let Some((records, bytes, spent)) = budget.as_mut() {
+                let cost = bytes.map_or(0, |_| self.emission_bytes(&event));
+                if !message_start_lock::admit_deferred_drop(
+                    *records, emitted, *spent, cost, *bytes, fresh,
+                ) {
+                    break;
+                }
+                *spent = spent.saturating_add(cost);
+            }
+            self.emit(log, event);
+            emitted = emitted.saturating_add(1);
         }
-        let Some(d) = selected else {
+        self.deferred_drain_drops = self.deferred_drain_drops.saturating_add(emitted);
+        // A live successor is started under a byte budget only by a fresh
+        // chunk that dropped nothing (#3737): its start's output (instance
+        // creation, activations, jobs) is model-dependent and cannot be
+        // estimated up front, so a releasing command that already spent
+        // part of its budget never starts it inline (r4979434019,
+        // r4985072302). The fresh chunk always starts it (forced progress).
+        let byte_bounded = matches!(budget, Some((_, Some(_), _)));
+        let start_fits = message_start_lock::admit_live_start(byte_bounded, emitted, fresh);
+        if emitted < total || more || (selected.is_some() && !start_fits) {
+            self.record_deferred_start_drain(log, process_id, correlation_key);
+            return;
+        }
+        // The dropped prefix is gone from the queue now: the successor moved
+        // up by exactly the entries removed ahead of it.
+        let Some(d) = selected.and_then(|i| {
+            let i = i.saturating_sub(total);
+            self.state
+                .message_start_deferred
+                .get(&process_id)
+                .and_then(|m| m.get(&correlation_key))
+                .and_then(|q| q.get(i))
+                .cloned()
+        }) else {
             return;
         };
         self.emit(
@@ -396,6 +494,26 @@ impl Engine {
             }),
             d.process_definition_key,
         );
+    }
+
+    /// Whether deferred-start drains run under a real byte budget: neither
+    /// the legacy nor the tickless unbounded sentinel (r4982436228).
+    fn deferred_drain_byte_bounded(&self) -> bool {
+        self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET
+            && self.fanout_byte_budget != super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET
+    }
+
+    /// The serialized size of the command log so far, measuring only the
+    /// suffix appended since the last call (the log is append-only within a
+    /// command; the memo is per-command scratch, r4982436137).
+    fn measure_command_log(&mut self, log: &[Event]) -> u64 {
+        let (len, measured) = self.deferred_drain_memo;
+        let bytes = match log.get(len..) {
+            Some(suffix) => measured.saturating_add(super::fanout::journal_bytes(suffix)),
+            None => super::fanout::journal_bytes(log),
+        };
+        self.deferred_drain_memo = (log.len(), bytes);
+        bytes
     }
 
     pub(super) fn activate(
@@ -540,11 +658,26 @@ impl Engine {
         // end chain see the same registered scope.
         let has_listeners =
             kind.is_some() && self.has_execution_listeners(instance_key, &element_id);
+        // The registered variable scope enclosing `scope`: a non-scope
+        // enclosing instance (an ad-hoc tool's `#innerInstance`, #632) is
+        // walked through, so a new scope's parent is never an unregistered key
+        // that would cut `visible_variables` off from the container's locals.
+        let parent_variable_scope = self
+            .state
+            .instances
+            .get(&instance_key)
+            .filter(|i| {
+                self.adhoc_tool_boundaries
+                    && scope != 0
+                    && scope != i.key
+                    && !i.scope_parents.contains_key(&scope)
+            })
+            .map_or(scope, |i| self.variable_scope_of(i, scope));
         if is_sub_process || is_adhoc_container || has_listeners {
             events.push(Event::VariableScopeCreated {
                 instance_key,
                 scope_key: element_instance_key,
-                parent_scope_key: scope,
+                parent_scope_key: parent_variable_scope,
             });
         }
 
@@ -610,7 +743,7 @@ impl Engine {
                 events.push(Event::VariableScopeCreated {
                     instance_key,
                     scope_key: element_instance_key,
-                    parent_scope_key: scope,
+                    parent_scope_key: parent_variable_scope,
                 });
             }
             events.push(Event::ScopedVariablesUpdated {
@@ -1288,6 +1421,33 @@ impl Engine {
                     )?);
                 }
             }
+            // A message receive task (#2751) opens its message subscription
+            // (shared with the message catch event via `arm_catch_event`) and
+            // arms its attached boundary events, then parks the token until a
+            // matching CorrelateMessage completes it. Zeebe subscribes the task
+            // and its boundaries together; an expression failure in either
+            // raises an incident and leaves nothing armed.
+            Some(ElementKind::ReceiveTask { .. }) => {
+                if let Some(element) = self
+                    .process_of_instance(instance_key)
+                    .and_then(|p| p.element(&element_id))
+                    .cloned()
+                {
+                    events.extend(self.arm_catch_event(
+                        instance_key,
+                        element_instance_key,
+                        &element_vars,
+                        &element,
+                    )?);
+                }
+                self.arm_host_boundaries(
+                    &mut events,
+                    instance_key,
+                    element_instance_key,
+                    scope,
+                    &element_id,
+                )?;
+            }
             // A conditional intermediate catch event evaluates its FEEL condition
             // on arrival: if already `true` the token passes straight through;
             // otherwise it parks on a conditional subscription, re-evaluated on
@@ -1426,14 +1586,38 @@ impl Engine {
             // #901 (Zeebe `BpmnCompensationSubscriptionBehaviour.
             // triggerCompensation`): a throw with no `activityRef` compensates
             // the WHOLE scope it runs in. The direct subscriptions of the throw
-            // scope are triggered newest-first; a *scope subscription* among
+            // scope are triggered in subscription-creation order (oldest first:
+            // Zeebe iterates its subscription column family by record key,
+            // #2711); a *scope subscription* among
             // them (a completed sub-process that holds nested compensable
             // activities) runs no handler of its own — it fans the trigger out
             // top-to-bottom into the subscriptions recorded inside ITS scope
             // (`triggerCompensationFromTopToBottom`), recursively. The throw
             // rests until every triggered handler instance AND every triggered
             // scope subscription has drained.
-            Some(ElementKind::CompensationThrowEvent) => {
+            //
+            // #2709 (Zeebe `ExecutableCompensation.referenceCompensationActivity`):
+            // a throw with `activityRef` compensates only the referenced
+            // activity's completed instances in that scope.
+            Some(
+                ref throw_kind @ (ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }),
+            ) => {
+                let activity_ref: Option<ElementId> =
+                    throw_kind.compensation_activity_ref().map(str::to_string);
+                // A targeted throw inside an event sub-process may reference an
+                // activity of the event sub-process's enclosing scope (Zeebe
+                // `CompensationEventDefinitionValidator.hasCompensationActivityInSameScope`):
+                // gather that activity's subscriptions there.
+                let fanout_scope = match activity_ref.as_deref().and_then(|r| {
+                    let process = self.process_of_instance(instance_key)?;
+                    let throw_parent = process.element(&element_id)?.parent.clone();
+                    let ref_parent = process.element(r)?.parent.clone();
+                    Some(ref_parent != throw_parent && scope != 0)
+                }) {
+                    Some(true) => self.scope_of(instance_key, scope),
+                    _ => scope,
+                };
                 // The whole fan-out, computed up front: `(handler element id,
                 // minted handler key)` for every handler to activate and
                 // `scope_subs` for the triggered scope subscriptions, in
@@ -1448,7 +1632,8 @@ impl Engine {
                 let mut consumed: Vec<Key> = Vec::new();
                 self.plan_compensation_fanout(
                     instance_key,
-                    scope,
+                    fanout_scope,
+                    activity_ref.as_deref(),
                     &mut handlers,
                     &mut handler_keys,
                     &mut handler_scopes,
@@ -1464,7 +1649,10 @@ impl Engine {
                         element_id,
                     });
                 } else {
-                    // Compensate newest-first (reverse completion order). Each
+                    // Compensate in subscription-creation order (oldest first,
+                    // depth-first into scope subscriptions — Zeebe parity,
+                    // #2711); every handler activates in this one batch and
+                    // they run concurrently. Each
                     // handler's element-instance key was minted NOW and is
                     // journaled with the trigger (#897): the wait binds the
                     // throw to the exact handler instances it activated, so a
@@ -1486,7 +1674,11 @@ impl Engine {
                     // #1424 (Zeebe parity): every triggered compensation
                     // boundary event runs its full element lifecycle — in the
                     // throw's scope, in trigger order — before any handler
-                    // activates. A boundary is a pass-through here: it opens
+                    // activates. Boundaries and handlers run in `fanout_scope`
+                    // (the referenced activity's scope, which differs from the
+                    // throw's for an event-sub-process throw targeting its
+                    // enclosing scope), so they see that scope's variables
+                    // (#2720 review). A boundary is a pass-through here: it opens
                     // no scope and carries no state beyond the live token the
                     // lifecycle registers and retires.
                     for (boundary, boundary_key) in boundaries {
@@ -1494,14 +1686,30 @@ impl Engine {
                             instance_key,
                             boundary_key,
                             boundary,
-                            scope,
+                            fanout_scope,
                         ));
                     }
+                    // Subscriptions consumed but no handler to run (a
+                    // targeted multi-instance body that completed zero
+                    // instances): nothing will route back to this throw, so
+                    // it completes now instead of waiting forever (#2720).
+                    let no_handlers = handlers.is_empty();
                     for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
-                        let (handler_events, handler_followups) =
-                            self.activate_with_key(instance_key, handler, scope, handler_key);
+                        let (handler_events, handler_followups) = self.activate_with_key(
+                            instance_key,
+                            handler,
+                            fanout_scope,
+                            handler_key,
+                        );
                         events.extend(handler_events);
                         followups.extend(handler_followups);
+                    }
+                    if no_handlers {
+                        followups.push(Step::Complete {
+                            instance_key,
+                            element_instance_key,
+                            element_id,
+                        });
                     }
                 }
             }
@@ -1635,6 +1843,7 @@ impl Engine {
         if let Some(instance) = self.state.instances.get(&instance_key) {
             #[cfg(test)]
             self.scope_scan_count.set(self.scope_scan_count.get() + 1);
+            self.count_entries_examined(instance.scopes.len());
             for (child, parent) in &instance.scopes {
                 children.entry(*parent).or_default().push(*child);
             }
@@ -1714,6 +1923,20 @@ impl Engine {
                     scope,
                     None,
                 );
+            }
+            // A boundary event attached to an ad-hoc tool (#632) runs in the
+            // tool's `#innerInstance`: its completion continues that inner
+            // execution path through the container's structured-sequence flows
+            // (it is not itself in the active set, and its outgoing flows are
+            // pruned from the executable graph like every inner flow).
+            if let Some(routed) = self.complete_adhoc_tool_boundary(
+                instance_key,
+                element_instance_key,
+                &element_id,
+                container,
+                scope,
+            ) {
+                return routed;
             }
         }
 
@@ -1930,7 +2153,13 @@ impl Engine {
         // the completion events built below are applied to state until this step
         // returns, so evaluating here sees the same variable view as merging below.
         let outputs = self.io_outputs(instance_key, &element_id);
+        // #3611: a signal recipient's staged output was already applied by
+        // its `SignalOutputCommitted` in this command.
         let output_updates = if outputs.is_empty() {
+            BTreeMap::new()
+        } else if self.take_preapplied_signal_output(instance_key, &element_id) {
+            // The commit already consumed the output's random draws against
+            // the pre-commit view (see `stage_signal_output`).
             BTreeMap::new()
         } else {
             let visible = self.variables_for_element(instance_key, element_instance_key);
@@ -2009,10 +2238,7 @@ impl Engine {
         }
         // If this element was an activity guarded by interrupting boundary timers,
         // completing it normally disarms them (and any boundary message subs).
-        events.extend(self.cancel_boundary_timers_on(element_instance_key));
-        events.extend(self.cancel_boundary_message_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_signal_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_conditional_subscriptions_on(element_instance_key));
+        events.extend(self.disarm_boundaries_on(element_instance_key));
         // LEGACY event-based gateway deferred choice (#1676, pre-latch #2004):
         // when this completing element is a catch that won a legacy race
         // downstream of an event-based gateway, withdraw the losing sibling
@@ -3072,18 +3298,23 @@ impl Engine {
         index: usize,
         scope: Key,
     ) -> (Vec<Event>, Step) {
+        let process = self.process_of_instance(instance_key);
         #[allow(
             clippy::expect_used,
             reason = "a taken flow is an outgoing flow of `from`"
         )]
-        let (to, flow) = self
-            .process_of_instance(instance_key)
+        let (to, flow) = process
             .and_then(|p| p.incoming_flow(from, index))
             .expect("a taken flow is an outgoing flow of `from` in the instance's definition");
+        let flow_id = process
+            .and_then(|p| p.element(from))
+            .and_then(|e| e.outgoing.get(index))
+            .and_then(|f| f.id.clone());
         let mut events = vec![Event::SequenceFlowTaken {
             instance_key,
             from: from.to_string(),
             to: to.clone(),
+            flow_id,
         }];
         // Only gateways can count arrivals: gather the (whole-process)
         // incoming count only for them.
@@ -3600,6 +3831,7 @@ impl Engine {
         // Captured before `ProcessInstanceCompleted` drops the child's
         // variables so the call activity's output mappings still see them.
         let step = self.call_activity_completion_step(instance_key);
+        self.injected_backlog_scan();
         // #2118: retain the child's output durably until the parent consumes
         // it, so a release lost after the completion is replayed with it.
         let retained = self.call_release_retained_event(instance_key);
@@ -3661,6 +3893,7 @@ impl Engine {
                     #[cfg(test)]
                     self.cascade_scan_count
                         .set(self.cascade_scan_count.get() + 1);
+                    self.count_entries_examined(1);
                     // The index is a superset of the live links; the instance
                     // itself is authoritative. A cascade cancel is not
                     // interruptible, so it must also sweep children already
@@ -3765,25 +3998,22 @@ impl Engine {
                 &scanned
             }
         };
+        use boundary::{
+            conditional_cancel_event, job_cancel_event, signal_cancel_event, timer_cancel_event,
+            user_task_cancel_event,
+        };
         let mut cancels: Vec<Event> = Vec::new();
 
         let mut jobs = res.jobs.clone();
         jobs.sort_unstable_by_key(|j| j.key);
-        cancels.extend(jobs.iter().map(|j| Event::JobCanceled {
-            job_key: j.key,
-            instance_key,
-            canceled_at: self.now,
-            deadline: None, // stamped centrally in `emit` (#1440)
-        }));
+        cancels.extend(
+            jobs.iter()
+                .map(|j| job_cancel_event(j, instance_key, self.now)),
+        );
 
         let mut timers = res.timers.clone();
         timers.sort_unstable_by_key(|t| t.key);
-        cancels.extend(timers.iter().map(|t| Event::TimerCanceled {
-            timer_key: t.key,
-            instance_key,
-            element_instance_key: t.element_instance_key,
-            element_id: t.element_id.clone(),
-        }));
+        cancels.extend(timers.iter().map(|t| timer_cancel_event(t, instance_key)));
 
         let mut subs = res.message_subscriptions.clone();
         subs.sort_unstable_by_key(|s| s.key);
@@ -3791,32 +4021,27 @@ impl Engine {
 
         let mut sig_subs = res.signal_subscriptions.clone();
         sig_subs.sort_unstable_by_key(|s| s.key);
-        cancels.extend(sig_subs.iter().map(|s| Event::SignalSubscriptionCanceled {
-            subscription_key: s.key,
-            instance_key,
-            element_instance_key: s.element_instance_key,
-            element_id: s.element_id.clone(),
-        }));
+        cancels.extend(
+            sig_subs
+                .iter()
+                .map(|s| signal_cancel_event(s, instance_key)),
+        );
 
         let mut cond_subs = res.conditional_subscriptions.clone();
         cond_subs.sort_unstable_by_key(|s| s.key);
         cancels.extend(
             cond_subs
                 .iter()
-                .map(|s| Event::ConditionalSubscriptionCanceled {
-                    subscription_key: s.key,
-                    instance_key,
-                    element_instance_key: s.element_instance_key,
-                    element_id: s.element_id.clone(),
-                }),
+                .map(|s| conditional_cancel_event(s, instance_key)),
         );
 
         let mut user_tasks = res.user_tasks.clone();
         user_tasks.sort_unstable_by_key(|t| t.key);
-        cancels.extend(user_tasks.iter().map(|t| Event::UserTaskCanceled {
-            user_task_key: t.key,
-            instance_key,
-        }));
+        cancels.extend(
+            user_tasks
+                .iter()
+                .map(|t| user_task_cancel_event(t, instance_key, self.now)),
+        );
 
         cancels
     }
@@ -3836,13 +4061,21 @@ impl Engine {
     }
 
     /// Whether the process instance owning `instance_key` is currently
-    /// suspended. A suspended instance makes no progress: its jobs are not
+    /// suspended, or terminating under a chunked cancel (#2578). Such an
+    /// instance makes no progress: its jobs are not
     /// activatable and its timers/other triggers do not fire (Camunda parity).
-    pub(super) fn instance_is_suspended(&self, instance_key: Key) -> bool {
+    pub(super) fn instance_is_halted(&self, instance_key: Key) -> bool {
         self.state
             .instances
             .get(&instance_key)
             .is_some_and(|i| i.state == ProcessInstanceState::Suspended)
+            // #2578: an instance mid-way through a chunked cancel is
+            // terminating; it makes no progress either (no timer fires, no job
+            // activates, no message or signal correlates) while the
+            // remaining chunks cancel what is left.
+            || self.cancel_is_pending(instance_key)
+            // #3611: halted while a signal recipient's output is staged.
+            || self.signal_output_staging_halts(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against

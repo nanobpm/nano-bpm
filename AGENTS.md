@@ -1,6 +1,40 @@
+## Fresh clone? Stub the console bundles first
+
+Before any `server/` build, `cargo clippy --all-features`, or a pr-review round
+in a fresh clone, create both console stubs (`console/dist` **and**
+`console/dist-observe`) exactly as CI does. Otherwise the build fails with
+``no associated function `get` found for struct `Assets` ``:
+
+```bash
+make stubs   # = scripts/stub-console-dist.sh; never clobbers a real bundle
+```
+
+`make bootstrap` and `scripts/new-worktree.sh` run it for you.
+
 ## No Such Thing as "Flaky Tests"
 
 Intermittently failing tests must always be root-caused and addressed as a product defect (code) or a production-line defect (test). We do not acknowledge the existence of such a thing as "flaky tests".
+
+**The intermittent-test age gate (#2531).** The watcher
+(`.github/workflows/intermittent-test-watcher.yml`) files every suspected
+intermittent failure as an `intermittent-test` issue. The check
+`intermittent-tests (age gate)` lists every open `intermittent-test` issue
+**older than 3 days**, with its URL and age. Fix the test or the code it
+exercises (red/green), in a PR that closes the issue (`Fixes #N`): that PR is
+exempt for the issues it closes, so the fix can always merge. Never retry or
+re-run to get past it. One implementation, shared by reference:
+`node scripts/intermittent-tests.mjs gate --repo OWNER/NAME --pr N
+[--max-age-days 3] [--enforce true]`.
+
+The gate ships **report-only**: overdue issues (and an unreadable issue list)
+become warning annotations and the job summary, and the check passes. It blocks
+only when the repo variable `INTERMITTENT_GATE_ENFORCE` is `true`; then an
+overdue issue fails the check and an unreadable issue list fails closed. To
+enable enforcement, in order: (1) land the watcher false-positive fixes
+(https://github.com/nanobpm/nano-bpm/pull/2692); (2) triage the open
+`intermittent-test` backlog so no issue is overdue; (3) set the repo variable
+`INTERMITTENT_GATE_ENFORCE=true`; (4) add `intermittent-tests (age gate)` as a
+required status check in branch protection.
 
 ## No Test Retries
 
@@ -87,6 +121,14 @@ Do not count the work as done if a proof needs the whole engine, or needs an
 unwind bound sized to the full command path. Factor the code until the proof is
 small.
 
+## No Internal Infrastructure in Public Artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit
+messages, code, tests or docs: host or machine names, network or VPN names and
+providers, IP addresses, ports, tunnels, URLs of private instances, or account
+names. Describe them by role ("the engine host", "a worker host", "a reverse
+proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ## Formatting: pinned nightly rustfmt (never bare `cargo fmt`)
 
 The canonical Rust style relies on **unstable** rustfmt options — `rustfmt.toml`
@@ -102,7 +144,7 @@ it. Always format through the pinned nightly:
 
 Both run `rustup run $(FMT_TOOLCHAIN) cargo fmt` with
 `FMT_TOOLCHAIN := nightly-2026-06-26` (Makefile) over `engine-core`, `server`,
-`processos`, `engine-wasm`, and `read-model` — the same invocation CI uses, so a
+`engine-wasm`, and `read-model` — the same invocation CI uses, so a
 local `make fmt-check` pass is exactly what the gate checks. If the toolchain is
 missing, install it once:
 `rustup toolchain install nightly-2026-06-26 --component rustfmt`.
@@ -180,26 +222,14 @@ crate that is failing it — these are the traps the fleet hit:
   we take the inner value rather than panic or bubble a `?`. After converting,
   run the pinned-nightly `make fmt` — it reflows the longer chains.
 
-- **processos: gate with the exact CI invocation.** The default `duckdb-bundled`
-  feature compiles DuckDB's C++ from source (~20 min cold). Clippy/test exactly
-  as CI does — `DUCKDB_DOWNLOAD_LIB=1` (link a prebuilt lib) **and**
-  `--no-default-features` (turns `duckdb/bundled` off):
-
-  ```bash
-  cd processos
-  DUCKDB_DOWNLOAD_LIB=1 cargo clippy --no-default-features --all-targets -- -D warnings
-  DUCKDB_DOWNLOAD_LIB=1 cargo nextest run --no-default-features
-  ```
-
 - **Windows-only code is clippy-gated too (#1372).** `cfg(windows)` /
-  `not(unix)` / `target_env = "msvc"` code in `server` and `processos` is linted
+  `not(unix)` / `target_env = "msvc"` code in `server` is linted
   by the `*-windows*` entries of `scripts/clippy-matrix.json`, which cross-check
   `x86_64-pc-windows-msvc` from the Linux runner via `cargo xwin clippy`
-  (check only, no link) inside the existing `server` / `processos` required
-  jobs — no extra required check. Locally: `rustup target add
+  (check only, no link) inside the existing `server` required
+  job — no extra required check. Locally: `rustup target add
   x86_64-pc-windows-msvc && cargo install --locked cargo-xwin`, then
-  `node scripts/clippy-matrix.mjs run --id processos-windows` (or
-  `--id server-windows-all-features`). cargo-xwin also needs `clang` and
+  `node scripts/clippy-matrix.mjs run --id server-windows-all-features`. cargo-xwin also needs `clang` and
   `llvm-lib` on PATH (cc-rs's MSVC archiver) — install the distro `llvm` /
   `clang` packages (CI does via the build-tools action's `apt: llvm`). The
   matrix guard fails if an MSVC entry
@@ -213,15 +243,11 @@ a run that goes silent — e.g. the c8ctl-nano worker idle-kills after 300 s of
 no output while nano-coder's provider-stream read timeout defaults to 600 s, so
 a stalled LLM request loses the whole run before a retry (#1514). A killed or
 idle-killed run loses everything not yet pushed. A cold `server` build, a full
-`cargo nextest run`, or a bundled-DuckDB `processos` build can each exceed the
-command limit. Therefore:
+or a full `cargo nextest run` can each exceed the command limit. Therefore:
 
 - **Scope first, widen last.** Run the crate/test you touched
   (`cargo nextest run -p <crate> <filter>`, `cargo check -p <crate>`) while
   iterating; run the full suite once, at the end.
-- **processos:** always build/run with `DUCKDB_DOWNLOAD_LIB=1 …
-  --no-default-features` (above) — never the default bundled feature, which
-  compiles DuckDB's C++ from source and alone outlasts the command limit.
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
@@ -230,10 +256,70 @@ command limit. Therefore:
 - **Never background a job and `sleep` on it.** Patterns like
   `cmd > /tmp/x.log 2>&1 & sleep 600; tail /tmp/x.log` are silent for the whole
   sleep, so the idle watchdog kills the run (#1664 lost a 156-minute run this
-  way, #1705). Run long commands in the **foreground** with the log-file pattern
-  above. If a step genuinely outlasts the command limit, split or scope it rather
-  than waiting on it in the background. Benchmarks are long commands too: run
-  them in the foreground, scoped, with a bounded iteration count.
+  way, #1705). Benchmarks are long commands too: run them scoped, with a
+  bounded iteration count.
+- **Scope tests to the changed crate and test:** `cargo test -p <crate> <filter>`
+  (or `cargo nextest run -p <crate> <filter>`), from the right workspace
+  directory (see the crate table below). Exact package names matter — a guessed
+  name fails with `package ID specification … did not match any packages`.
+- **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
+  through the harness `process` tool, not one blocking bash call.** That covers
+  any full-workspace build or test (`cargo test --workspace`, a cold `server`
+  build, a full `cargo nextest run`). Start it with `process` `start`
+  (`cd server && cargo test --workspace > /tmp/test.log 2>&1`), then poll with
+  `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
+  — each poll produces output, so the idle watchdog stays fed, unlike a bare
+  `sleep`. Read the log file at the end.
+
+### Workspace crates: exact package and bin names
+
+`nanobpm-gateway-rest-server` is **binary-only** (no `[lib]` target): files under
+`server/tests/` and `server/benches/` cannot import `main.rs`, its handlers or
+`server/src/search/*`. Reach the server from integration tests over HTTP by spawning
+the binary (as `server/tests/*_e2e.rs` do), and take the canonical REST route set
+from the generated crate / OpenAPI spec, not from the router. Plan tests and
+registries that need server internals as unit tests inside `server/src/` instead.
+Server source-scanning guards scan more than `server/src/main.rs`. The bare-spawn
+and direct-engine-apply guards also scan the files listed in
+`search::FAMILY_SOURCES` and `rest::AREA_SOURCES`: add a new `server/src/search/*.rs`
+or `server/src/rest/*.rs` handler file to its list (a test fails if you forget). The
+sort-dispatcher guard lists `server/src/search/` from disk.
+
+There is no root workspace; run cargo from the directory listed.
+
+| Directory (run cargo here) | Package (`-p`) | Bin targets |
+|---|---|---|
+| `engine-core/` | `nanobpmn-engine-core` | — |
+| `read-model/` | `nanobpmn-read-model` (tests need `--all-features`) | — |
+| `engine-wasm/` | `nanobpmn-engine-wasm` | — |
+| `server/` (the server binary) | `nanobpm-gateway-rest-server` | `nanobpm-gateway-rest-server`, `nano-exporter` |
+| `server/crates/nano-agent-command` | `nanobpmn-agent-command` | — |
+| `server/crates/nano-data-envelope` | `nano-data-envelope` | — |
+| `server/crates/nano-document-store` | `nanobpmn-document-store` | — |
+| `server/crates/nano-falcon-protocol` | `nano-falcon-protocol` | — |
+| `server/crates/nano-provisioning-advisor` | `nano-provisioning-advisor` | — |
+| `server/crates/nano-request-diagnostics` | `nanobpmn-request-diagnostics` | — |
+| `server/crates/nano-search` | `nanobpmn-search` | — |
+| `server/crates/nano-secret-eq` | `nanobpmn-secret-eq` | — |
+| `server/crates/nano-server-console` | `nano-server-console` | — |
+| `server/crates/nano-server-net` | `nano-server-net` | — |
+| `server/crates/nano-server-raft` | `nano-server-raft` | — |
+| `server/crates/nano-server-runtime` | `nano-server-runtime` | — |
+| `server/crates/nano-server-storage` | `nano-server-storage` | — |
+| `server/crates/nano-tls` | `nano-tls` | — |
+| `server/crates/nano-trace-store` | `nano-trace-store` | — |
+| `server/crates/nano-version-stamp` | `nano-version-stamp` | — |
+
+`server/crates/*` are members of the `server/` workspace: run them from `server/`
+with `-p`. There is no `nano-server`, `nano-bpm-server` or `nanobpmn-server`.
+
+Canonical server commands (after `make bootstrap`):
+
+- Build: `cd server && cargo build -p nanobpm-gateway-rest-server`
+- Test one crate: `cd server && cargo test -p <package> <filter>`
+- Test all (long — use `process`): `make server-test`
+- Run: `make run` (or `cd server && cargo run --bin nanobpm-gateway-rest-server`;
+  `PORT` overrides the default 8080)
 
 ## BPMN Models need DI
 
@@ -255,6 +341,10 @@ implementation: the `eventBasedGateway` support (`feat/event-based-gateway`).
     any payload fields, and a doc comment describing its runtime semantics.
   - Add a `ProcessBuilder` constructor method (mirror `exclusive_gateway` /
     `parallel_gateway`) so the element can be built programmatically.
+  - Classify it in `engine-core/src/model_capability.rs`
+    (`element_kind_capability`, exhaustive). An unreleased variant returns a
+    new capability string (also listed in `MODEL_CAPABILITIES`), so rolling
+    upgrades refuse to deploy or replicate it to an older peer (#2750).
   - Some model transforms match on `ElementKind` (`inline_call_activities`,
     `remap_kind_ids`, …) — only relevant if the element carries embedded ids to
     remap; the compiler flags any exhaustive match.
@@ -276,27 +366,11 @@ implementation: the `eventBasedGateway` support (`feat/event-based-gateway`).
 - Tests: parser test in `bpmn.rs` (inline `#[cfg(test)]`), execution test in
   `engine/tests.rs`. Update `engine-core/README.md`'s supported-subset list.
 
-**2. `processos` — the reversible IR / structural analysis (compiler-forced +
-one parity test):**
+- Add the element to the `element-kinds` table in
+  `docs/camunda-compatibility.md`; `engine-core/tests/compatibility_doc.rs`
+  fails if the table drifts from `ElementKind`.
 
-- `processos/src/ir_spec.rs`: add a `KindSpec` to `ELEMENT_KIND_SPECS` (the
-  canonical supported-element registry), a `sample_instances()` entry, and a
-  `variant_witness` arm. The `specs_match_pretty_printer` parity test fails if
-  these drift from `ElementKind`.
-- `processos/src/model_ir.rs`: `kind_keyword`, `render_kind_attrs`, `build_kind`
-  (exhaustive — will not compile until handled).
-- `processos/src/bpmn_model.rs`: `kind_label`, `is_gateway`/`is_task` helpers,
-  the XML emitter match, and `node_dims` (diagram footprint).
-- Regenerate the grammar artifact (commit the result — it is a checked-in
-  derived artifact). Use the CI flags so DuckDB is linked prebuilt, not
-  compiled from C++ source (~20 min cold — see the processos note above):
-
-  ```bash
-  cd processos
-  DUCKDB_DOWNLOAD_LIB=1 cargo run --no-default-features -- emit-gbnf --out assets/ir.gbnf
-  ```
-
-**3. `engine-wasm` — thin pass-through (silent):**
+**2. `engine-wasm` — thin pass-through (silent):**
 
 - `engine-core/src/ffi.rs` and `engine-wasm/src/lib.rs` enumerate no element
   types (JSON snapshots), so no code change. The compiled wasm package
@@ -313,7 +387,7 @@ one parity test):**
   `ReadQuery` variant, you must add its arm to `engine-wasm/src/surface_parity.rs`
   in the same PR (see *The wasm32 surface-parity gate* below).
 
-**4. `console` — only if the element needs modeller/palette support:**
+**3. `console` — only if the element needs modeller/palette support:**
 
 - `console/src/components/BpmnModeler.tsx` / `console/src/lib/urbanComponents.ts`
   (element templates). Standard BPMN elements that `bpmn-js` already knows need
@@ -439,7 +513,7 @@ scripts/new-worktree.sh <name> [<branch>] [<base, default origin/main>]
 
 It puts the worktree in `~/workspace/nanobpmn-worktrees/<name>`, runs the code
 generation the build needs (`generated/`, `generated-console/`, `stub_impls.rs`,
-the response contract), stubs `console/dist` as CI does, and seeds
+the response contract), stubs `console/dist` and `console/dist-observe` as CI does, and seeds
 `server/target/debug` with a copy-on-write clone of the main checkout's, so
 crates.io dependencies arrive already compiled and only our path crates build.
 
@@ -462,13 +536,22 @@ fresh mtimes, so Make would skip regenerating them on a branch whose spec differ
 clone fresh do not, and hit these traps:
 
 - **Fresh-clone quick reference.** `make fmt` / `make fmt-check` need no setup
-  (they stub codegen themselves). Anything that *compiles* `server/` (tests,
-  `cargo check`, clippy) or `engine-wasm` tests needs `make generate` first
-  (requires Java and uv; `make bootstrap` runs it plus the `console/dist`
-  stub). `read-model` tests need `--all-features`
+  (they stub codegen themselves). For anything that *compiles* `server/`
+  (tests, `cargo check`, clippy) or `engine-wasm` tests, the normal first step
+  is `make bootstrap`: `make generate` (Java and uv are installed on every
+  worker host and it runs in the agent sandbox) plus a placeholder
+  `console/dist` when the frontend is unbuilt. Do not improvise around it. The
+  fast path for a single non-generated server crate is
+  `scripts/with-codegen-stubs.sh` (see *Checking a server crate in a fresh
+  clone* below). `read-model` tests need `--all-features`
   (`cd read-model && cargo test --all-features`).
 
-- **There is no workspace root.** `engine-core`, `read-model`, `processos` and
+- **`scripts/*.test.mjs` needs `cd scripts && npm ci` first.** The scripts
+  tests (`node --test scripts/*.test.mjs`) and `scripts/intermittent-tests.mjs`
+  parse Playwright configs with `@typescript/typescript6` from
+  `scripts/node_modules`. Without the install they fail with
+  `scripts/ dependencies are missing: run \`cd scripts && npm ci\`` (#3248).
+- **There is no workspace root.** `engine-core`, `read-model` and
   `engine-wasm` are each their own workspace (own `Cargo.lock`), and `server/` is
   a separate workspace (ADR 0064). Run cargo from the crate directory
   (`cd engine-core && cargo test`), not the repo root, or use the `make`
@@ -480,11 +563,6 @@ clone fresh do not, and hit these traps:
   a broken dependency. `make generate` also writes `server/src/stub_impls.rs`;
   never hand-edit it. The delegation source of truth is the `OVERRIDES` table in
   `scripts/gen-stub-server.py`.
-- **Iterating on `nano-server-storage` (or another `server/crates/*` member)
-  without codegen:** its own deps (`engine-core`, `read-model`) don't need the
-  generated crates. Temporarily append an empty `[workspace]` table to its
-  `Cargo.toml`, build/test, then revert that edit and delete the stray
-  `Cargo.lock` before committing.
 - **`--features serde` is `engine-core`-only.** Without it, the golden drift
   guard and the serde-gated tests compile to nothing and silently pass.
   `nano-server-storage` has no `serde` feature (it enables serde on
@@ -495,11 +573,40 @@ clone fresh do not, and hit these traps:
   ``no associated function `get` found for struct `Assets` `` — a missing
   artifact, not a code error. Build the frontend
   (`cd console && npm install && npm run build`) or, when you only need
-  clippy/tests to compile, stub it:
-  `mkdir -p console/dist && echo stub > console/dist/index.html`.
+  check/clippy/test builds to compile, use the documented placeholder: `make
+  bootstrap` (or `make stubs`) writes both `console/dist` and
+  `console/dist-observe` placeholders when missing, and
+  `scripts/with-codegen-stubs.sh` creates one for the duration of its command
+  and removes it afterwards. A binary built against the placeholder serves a
+  placeholder page instead of the console.
+
+### Checking a server crate in a fresh clone
+
+To `cargo check` / `test` / `clippy` one `server/` member without running
+`make generate`, run it through the wrapper (from the repo root):
+
+```bash
+scripts/with-codegen-stubs.sh cargo check --manifest-path server/Cargo.toml -p nano-server-net
+```
+
+It creates the missing parse-only codegen stubs (never clobbering real files)
+and a placeholder `console/dist`, runs the command, then removes exactly what
+it created and restores `server/Cargo.lock` if cargo rewrote it. The command's
+exit code is kept, and `git status` stays clean. Never hand-run
+`fmt-stub-codegen.sh` for a build or add a temporary `[workspace]` table to a
+member crate: both leave a dirty lockfile behind.
+
+The stubs are empty, so crates that depend on generated code cannot
+type-check against them. The wrapper refuses such a `-p` target with an error
+naming `make generate`. The list is derived from `cargo metadata`; print it
+with `scripts/with-codegen-stubs.sh --list-generated-dependents`. Today it is
+the `nanobpm-gateway-rest-server` binary crate (`server/` itself),
+`nanobpmn-search` and `nanobpmn-agent-command`. For those, run
+`make bootstrap` first. CI guard: `scripts/with-codegen-stubs.test.mjs`.
 
 ### Host footguns
 
+- **The scripts need bash >= 4.4** (`scripts/lib-require-bash.sh` enforces it). macOS ships bash 3.2 in `/bin`: `brew install bash` and put its bin directory ahead of `/bin` in PATH.
 - **Quota-capped `/tmp`.** On hosts where `/tmp` is a small tmpfs, builds fail
   with `Disk quota exceeded (os error 122)` / `EDQUOT` /
   `Unknown system error -122`. Point `CARGO_TARGET_DIR` at a directory under
@@ -601,14 +708,26 @@ closes and reopens the PR so CI runs on the new head (a secret-free
 queue and the required gates. A red Dependabot PR stays open for triage: fix it
 on its branch, or close it and add an `ignore` to `.github/dependabot.yml` if the
 bump is not wanted. Mergify `pull_request_rules` are sunset and never fire, so
-`.mergify.yml` must not contain them; `console/scripts/merge-gates.test.mjs`
+`.mergify.yml` must not contain them; `scripts/merge-gates.test.mjs`
 guards this and the workflow's triggers and conditions.
+
+**Closed PRs release their runners (#3146).** CI and Publish c8ctl binaries give
+each `pull_request` run its own concurrency group (#2768), so closing a PR does
+not cancel its runs. `.github/workflows/cancel-closed-pr-runs.yml` does: on
+`pull_request: closed` (and on deletion of a `mergify/merge-queue/*` branch) it
+cancels every queued or in-progress CI / Publish c8ctl binaries run of that PR or
+branch, so an evicted Mergify batch draft no longer holds the macOS runners. The
+selection (`scripts/cancel-closed-pr-runs.mjs`, tested by its `.test.mjs`) never
+touches the default branch or a run linked to another PR; the job has
+`actions: write` only and runs the default branch's script, never PR code.
+Publish c8ctl binaries also skips Mergify batch drafts outright: the PR already
+ran that non-required dry run.
 
 This repository does **not** auto-merge pull requests. Opening a PR is *not* the
 same as committing to `main` — a PR sits open until a human or agent deliberately
 merges it:
 
-<!-- Machine-readable merge protocol (consumed by Merlin / any merge-driving agent —
+<!-- Machine-readable merge protocol (consumed by any merge-driving agent —
      jwulf/urban-pr-review#43). This block is the single, AUTHORITATIVE source of truth
      automation reads to land a PR here; the prose below is a human-readable gloss that
      may lag and never overrides this block. Update this block first, then the prose. -->
@@ -622,38 +741,99 @@ merges it:
     { "name": "rustfmt (pinned nightly)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "engine-core (clippy + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "engine-wasm-ffi (dist + verify)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "engine-wasm (read-model wasm32 type-check)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "engine-testkit (build + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "server (clippy + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "nano-bernd (build + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "io.github.jwulf:nano-bernd (JVM, Chicory)", "acceptedConclusions": ["success", "skipped"] },
-    { "name": "processos (clippy + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "console-ts (server TS typecheck + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "console (typecheck + test)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "console (journey e2e)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "formal (tlc)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "parity-coverage (nano llvm-cov)", "acceptedConclusions": ["success", "skipped"] },
-    { "name": "determinism (seed/profile/platform/previous-release)", "acceptedConclusions": ["success", "skipped"] }
+    { "name": "determinism (seed/profile/platform/previous-release)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "site (pages build)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "spec-app (Urban App manifest)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "merge-gates (CI job classification)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "intermittent-tests (age gate)", "acceptedConclusions": ["success", "skipped"] }
   ],
-  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. All fourteen checks are change-gated in ci.yml: the seven code checks share the `code` filter (`*code_gate`), 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'processos (clippy + test)' has its own `processos` filter, 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
+  "optionalChecks": [
+    { "name": "detect changes", "reason": "Path-filter plumbing; every required job needs it, so its failure already fails them." },
+    { "name": "determinism cell (${{ matrix.os }}, ${{ matrix.profile }})", "reason": "Matrix leg aggregated by the required 'determinism (seed/profile/platform/previous-release)' (always(), fails on a failed leg)." },
+    { "name": "server (clippy)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (console login TLS e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
+    { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
+    { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },
+    { "name": "dap-adapter (typecheck + test)", "reason": "Not yet promoted; change-gated to the DAP adapter, which nothing else in the repo depends on." },
+    { "name": "parity-runtime (two-backend)", "reason": "Deliberately optional: its live Camunda 8 differential depends on an external runtime, so a skip or missing runtime must never block a sibling PR." },
+    { "workflow": "ai-agent-connector-nightly.yml", "name": "ai-agent-connector (connector runtime + stub model, 3-node raft)", "reason": "Path-gated PR smoke of a nightly harness that pulls the pinned external connector runtime; not a merge gate (#3388)." },
+    { "workflow": "cancel-closed-pr-runs.yml", "name": "cancel the closed PR's runs", "reason": "Runs on pull_request: closed only, after the merge decision; housekeeping, not a gate." },
+    { "workflow": "dependabot-push.yml", "name": "record Dependabot push", "reason": "Dependabot bookkeeping on synchronize; records state for the auto-queue, validates nothing." },
+    { "workflow": "dependency-audit.yml", "name": "cargo deny (${{ matrix.workspace }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
+    { "workflow": "dependency-audit.yml", "name": "npm audit (${{ matrix.package }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
+    { "workflow": "dependency-audit.yml", "name": "vendored openraft == crates.io + patch", "reason": "Runs with the advisory audit lane; the vendored tree only changes in deliberate openraft bumps reviewed by hand." },
+    { "workflow": "kani-nightly.yml", "name": "kani (list harnesses)", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
+    { "workflow": "kani-nightly.yml", "name": "kani (${{ matrix.harness }})", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
+    { "workflow": "kani-nightly.yml", "name": "kani (report failures)", "reason": "Path-gated PR smoke of a nightly/daily lane; aggregate of the non-gating Kani legs." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-runtime (nano vs live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime, so it must never block a sibling PR." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-coverage (zeebe JaCoCo)", "reason": "Path-gated PR smoke of a nightly/daily lane; the Zeebe half of the coverage ratchet needs the live runtime; the nano half is the required 'parity-coverage (nano llvm-cov)'." },
+    { "workflow": "parity-exhaustive-nightly.yml", "name": "parity (bounded-exhaustive, TLC + nano + live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime." },
+    { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, PR smoke)", "reason": "Path-gated PR smoke of a nightly/daily lane; runs only when its own workflow or the fuzzer changes." },
+    { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, nano + live Camunda 8)", "reason": "Never runs on pull_request (if: event != pull_request); depends on a live Camunda 8 runtime." },
+    { "workflow": "parity-identity-daily.yml", "name": "parity-identity (harness unit tests)", "reason": "Path-gated PR smoke of a nightly/daily lane; runs only when the identity harness changes." },
+    { "workflow": "parity-identity-daily.yml", "name": "parity-identity (nano vs live Camunda)", "reason": "Never runs on pull_request (if: event != pull_request); depends on a live Camunda runtime." },
+    { "workflow": "parity-mutation-nightly.yml", "name": "spec guard mutants (TokenFlow + ZeebeTokenFlow)", "reason": "Path-gated PR smoke of a nightly/daily lane; mutation testing is too slow to gate every PR." },
+    { "workflow": "parity-mutation-nightly.yml", "name": "engine guard mutants (join / gateway / teardown vs parity corpus)", "reason": "Path-gated PR smoke of a nightly/daily lane; mutation testing is too slow to gate every PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Generate REST layer + build console", "reason": "Release-pipeline PR dry run (AGENTS.md: the non-required dry run); skipped on Mergify batch drafts." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Darwin dry run needed?", "reason": "Release-pipeline PR dry run plumbing; decides whether the darwin dry run is needed." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Build ${{ matrix.asset }}", "reason": "Release-pipeline PR dry run; skipped on Mergify batch drafts, so it could never satisfy a required check there." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Build darwin (PR dry run)", "reason": "Release-pipeline PR dry run on scarce macOS runners; conditional on the darwin gate." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Prune expired determinism allowlist entries", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Release build legs all succeeded", "reason": "Tag-only release job (if: always() && ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
+    { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }}${{ matrix.tag && format(' @ {0}', matrix.tag) || '' }})", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries and a 3-node cluster; the required determinism gate covers the previous-release replay." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "downgrade-refusal (previous release binary over HEAD's fenced storage)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binary; the in-process cross_release_recovery test covers the reader contract." },
+    { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },
+    { "workflow": "zeebe-conformance-nightly.yml", "name": "zeebe-conformance (pinned Zeebe traces vs ZeebeTokenFlow.tla)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs captured Zeebe traces; the required 'formal (tlc)' gates the TLA+ model." },
+    { "workflow": "zeebe-fuzz-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the fuzz leg." },
+    { "workflow": "zeebe-fuzz-nightly.yml", "name": "zeebe-fuzz (nano vs pinned Zeebe, rotating seeds)", "reason": "Path-gated PR smoke of a nightly/daily lane; rotating seeds by design, so it is a discovery lane, not a deterministic gate." }
+  ],
+  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. Sixteen of the eighteen checks are change-gated in ci.yml ('spec-app (Urban App manifest)', required since #3307 after Dependabot's #3291 merged it red, has its own `specapp` filter); 'merge-gates (CI job classification)' (#3307) runs on every event, never change-gated, because it is the guard that every pull-request workflow job is classified; 'intermittent-tests (age gate)' (#2531) is never change-gated (it runs on every PR and merge-queue run and is skipped only on push to main), and reports every open `intermittent-test` issue older than 3 days unless the PR closes it; it is report-only (passes) unless the repo variable INTERMITTENT_GATE_ENFORCE is `true`, when it fails on them: 'site (pages build)' runs the same `.github/actions/site-build` that pages.yml deploys, gated by the `site` filter (pages.yml's `push.paths` plus ci.yml; merge-gates.test.mjs guards that the lists agree, #2592), the eight code checks share the `code` filter (`*code_gate`) — 'engine-wasm (read-model wasm32 type-check)' among them, required since #3086 after a read-model search-parity regression (#2932, #3026) merged through it and turned main red —, 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
   "doc": "AGENTS.md#merging-prs"
 }
 ```
 
 Required check names must not start with `@`: Mergify interprets
 `@scope/name` as a GitHub App-qualified check, not an npm package name.
-`console/scripts/merge-gates.test.mjs` guards required job names and Mergify's
-success-or-skipped conditions against the canonical protocol above.
+`scripts/merge-gates.test.mjs` guards required job names and Mergify's
+success-or-skipped conditions against the canonical protocol above. It also
+fails when a job of **any** workflow triggered by `pull_request` /
+`pull_request_target` is in neither `requiredChecks` nor `optionalChecks` (each
+optional entry states why; `workflow` names its file and defaults to `ci.yml`),
+so a new or renamed job cannot silently stay non-required (#3086, #3307). It
+runs in the required `merge-gates (CI job classification)` job, which has no
+path filter, so it cannot skip on the PR that needs it.
 
 When required checks change, synchronize **live GitHub branch protection** too.
-From the repository root, with console dependencies installed and an admin-capable
+From the repository root, with `scripts/` dependencies installed (`cd scripts && npm ci`) and an admin-capable
 `gh` login, derive the update from this protocol rather than hand-copying names:
 
 ```bash
 gh api repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks > /tmp/nano-checks-before.json
-node console/scripts/merge-gates.mjs --protection-update /tmp/nano-checks-before.json > /tmp/nano-checks-update.json
+node scripts/merge-gates.mjs --protection-update /tmp/nano-checks-before.json > /tmp/nano-checks-update.json
 gh api --method PATCH repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks --input /tmp/nano-checks-update.json
 gh api repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks > /tmp/nano-checks-after.json
-node console/scripts/merge-gates.mjs --check-protection /tmp/nano-checks-after.json
+node scripts/merge-gates.mjs --check-protection /tmp/nano-checks-after.json
 ```
 
 The update preserves `strict` and pins every required check to GitHub Actions.
@@ -680,6 +860,16 @@ not a check run with the read-only CI token.
   reopen <n>` → `reopened` event). Symptom of getting this wrong: Mergify enters
   the queue, validates the batch, then dequeues with "N of N required status
   checks are expected". Nothing merges on its own.
+- **macOS determinism cells are not run on ordinary PR runs** (#3149): macOS
+  runners are the CI bottleneck. The `determinism-cell` matrix schedules its
+  `macos-15` legs only on Mergify batch drafts (`pull_request` runs on
+  `mergify/merge-queue/*` heads), push to `main`, `merge_group` and
+  `workflow_dispatch`; elsewhere the legs are absent from the matrix (not
+  skipped), and the required `determinism (seed/profile/platform/previous-release)`
+  aggregate compares the Linux digests only. Every batch still proves macOS
+  before merge. For a platform-sensitive change, opt a PR in with the
+  **`ci:macos`** label; CI does not re-run on label changes, so add it before
+  marking the PR ready (or close and reopen it).
 - Because a PR stays open until merged, it is **safe to push follow-up commits**
   to an open PR (address review feedback, fix CI, iterate) before you merge it.
 - Still keep each PR focused: land unrelated scope in its own PR rather than

@@ -59,7 +59,7 @@ const MAX_REWRITE_BYTES: usize = 64 * 1024;
 /// Upper bound on a request body buffered to tailor a `oneOf` detail.
 const MAX_INSPECT_REQUEST_BYTES: usize = 64 * 1024;
 
-pub(crate) const PROBLEM_JSON: &str = "application/problem+json";
+pub(crate) use nanobpmn_request_diagnostics::{PROBLEM_JSON, title_for_status};
 
 /// Wraps `router` with [`guard`]. The single wiring point used by `main` and
 /// by the tests, so the tests exercise the production composition.
@@ -86,27 +86,6 @@ fn http_layer_title(status: StatusCode) -> &'static str {
             .unwrap_or_else(|| title_for_status(status.as_u16()))
     } else {
         title_for_status(status.as_u16())
-    }
-}
-
-/// The Camunda `title` for an error status (the gRPC status name Zeebe maps
-/// to, or Spring's reason phrase for the HTTP-layer errors).
-pub(crate) fn title_for_status(status: u16) -> &'static str {
-    match status {
-        400 | 422 => "INVALID_ARGUMENT",
-        401 => "UNAUTHORIZED",
-        403 => "FORBIDDEN",
-        404 => "NOT_FOUND",
-        405 => nanobpmn_request_diagnostics::METHOD_NOT_ALLOWED_TITLE,
-        406 => "Not Acceptable",
-        409 => "INVALID_STATE",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        429 => "RESOURCE_EXHAUSTED",
-        500 => "INTERNAL",
-        502 | 503 => "UNAVAILABLE",
-        504 => "DEADLINE_EXCEEDED",
-        _ => "INTERNAL",
     }
 }
 
@@ -519,7 +498,7 @@ pub(crate) fn shape_enforcing(
 }
 
 /// Result of [`read_prefix`].
-enum Prefix {
+pub(crate) enum Prefix {
     /// The whole body fit within the cap.
     Complete(Bytes),
     /// The body is longer than the cap: the read prefix chained with the
@@ -529,7 +508,7 @@ enum Prefix {
 
 /// Reads `body` up to `cap` bytes without ever losing data: either the whole
 /// body, or a replacement body carrying the prefix plus the rest of the stream.
-async fn read_prefix(body: Body, cap: usize) -> Result<Prefix, axum::Error> {
+pub(crate) async fn read_prefix(body: Body, cap: usize) -> Result<Prefix, axum::Error> {
     use futures_util::StreamExt as _;
     let mut stream = body.into_data_stream();
     let mut chunks: Vec<Bytes> = Vec::new();

@@ -10,6 +10,12 @@
 
 use crate::peer::{PeerLink, PeerSet};
 
+/// The internal cluster listener's base URL for a node advertised at `base`
+/// (#2674): raw `/cluster` dials target it, as `PeerLink` does.
+fn internal(base: &str) -> String {
+    nano_server_net::cluster_addr::internal_base_url(base).expect("derivable internal port")
+}
+
 /// Serves a real intra-cluster falcon endpoint on an ephemeral port and
 /// returns its HTTP base URL. Models a peer node: a `PeerLink` connects to
 /// its `/cluster` channel exactly as a forwarding gateway would in a cluster.
@@ -29,7 +35,7 @@ async fn serve(server: crate::ServerImpl) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 /// The uplink drives a peer's engine over the Falcon protocol: a forwarded
@@ -86,6 +92,7 @@ async fn peer_set_dials_lazily_and_forwards() {
         // at the join handshake (#1661).
         num_partitions: 1,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let peers = PeerSet::new(topology);
     assert!(peers.has_peers());
@@ -112,6 +119,7 @@ async fn serve_multi_partition_peer(num_partitions: u64) -> String {
         peers: vec!["http://n0".to_string()],
         num_partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<crate::Journal> = topology
         .local_partitions()
@@ -129,7 +137,7 @@ async fn serve_multi_partition_peer(num_partitions: u64) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 /// #1307: a forwarded `PublishMessage` must apply on ONLY the partitions the
@@ -194,6 +202,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("scoped publish returns a result");
@@ -218,6 +227,7 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("unscoped publish returns a result");
@@ -251,6 +261,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -279,7 +290,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let link = PeerLink::connect(&format!("http://127.0.0.1:{port}"))
+    let link = PeerLink::connect(&crate::test_peer_url::peer_url(port))
         .await
         .expect("connect to peer");
 
@@ -323,6 +334,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("forwarded publish returns a result");
@@ -415,6 +427,7 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -567,7 +580,7 @@ async fn serve_cluster_node(
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    (format!("http://127.0.0.1:{port}"), server)
+    (crate::test_peer_url::peer_url(port), server)
 }
 
 /// An unreachable base URL (a bound-then-dropped ephemeral port).
@@ -577,7 +590,7 @@ async fn unreachable_peer() -> String {
         .expect("bind ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
     drop(listener);
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
@@ -587,6 +600,7 @@ fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
         peers,
         num_partitions: n,
         replication_factor: 1,
+        observers: Vec::new(),
     }
 }
 
@@ -598,6 +612,7 @@ fn create_var(name: &str) -> nanobpmn_engine_core::Command {
         kind: Default::default(),
         metadata: Default::default(),
         distributed: false,
+        revision: 0,
     }
 }
 
@@ -704,6 +719,7 @@ async fn serve_peer_lenient(lenient: bool) -> String {
             peers: vec!["http://self-unused".into(), "http://other-unused".into()],
             num_partitions: 1,
             replication_factor: 1,
+            observers: Vec::new(),
         },
     );
     for handle in server.engine.all() {
@@ -758,7 +774,10 @@ async fn join_with_mismatched_partition_count_is_rejected() {
 async fn join_from_incompatible_binary_is_rejected_once_feature_is_in_use() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let base = serve_peer_lenient(true).await;
-    let url = format!("{}/cluster", base.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&base).replacen("http://", "ws://", 1)
+    );
     let request = url.clone().into_client_request().expect("request");
     let err = match tokio_tungstenite::connect_async(request).await {
         Ok(_) => panic!("a featureless (pre-#1661) binary must be refused"),
@@ -772,7 +791,10 @@ async fn join_from_incompatible_binary_is_rejected_once_feature_is_in_use() {
     // negotiation only, and a versionless joiner fails closed at every
     // determinism boundary on a stamped release build (#1702).
     let plain = serve_peer_lenient(false).await;
-    let url = format!("{}/cluster", plain.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&plain).replacen("http://", "ws://", 1)
+    );
     let mut request = url.into_client_request().expect("request");
     request.headers_mut().insert(
         nano_falcon_protocol::cluster_join::CLUSTER_VERSION_HEADER,
@@ -811,7 +833,10 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
     // acceptors whose advertised versions are fixed per server.
     cj::set_advertised_version_override(Some("0.0.28"));
     let base = serve_peer().await;
-    let url = format!("{}/cluster", base.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&base).replacen("http://", "ws://", 1)
+    );
 
     async fn dial_with_version(
         url: &str,
@@ -946,7 +971,7 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
         .advertise_cluster_version
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let legacy_base = serve(legacy).await;
-    let legacy_url = format!("{legacy_base}/cluster").replacen("http://", "ws://", 1);
+    let legacy_url = format!("{}/cluster", internal(&legacy_base)).replacen("http://", "ws://", 1);
     let (_ws, legacy_resp) = dial_with_version(&legacy_url, Some("0.0.29"))
         .await
         .expect("a versionless acceptor still upgrades the socket");
@@ -1004,7 +1029,7 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
             });
         }
     });
-    format!("http://{addr}")
+    crate::test_peer_url::peer_url(addr.port())
 }
 
 /// #1661 (outbound direction): once this node's replicated state requires a
@@ -1048,6 +1073,7 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
         peers: vec!["http://self".into()],
         num_partitions: 3,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (n0_base, _n0) = serve_cluster_node(standalone.clone(), 0).await;
     let (n1_base, n1) = serve_cluster_node(standalone, 0).await;
@@ -1150,6 +1176,7 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -1178,7 +1205,7 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let link = PeerLink::connect(&format!("http://127.0.0.1:{port}"))
+    let link = PeerLink::connect(&crate::test_peer_url::peer_url(port))
         .await
         .expect("connect to peer");
 
@@ -1310,6 +1337,7 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
         peers: vec!["http://self".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (base, owner) = serve_cluster_node(standalone, 0).await;
     owner
@@ -1484,5 +1512,320 @@ async fn forwarded_definition_suspension_at_a_non_owner_is_not_reforwarded() {
         owner_revision(&owner, key).await,
         0,
         "nothing was forwarded"
+    );
+}
+
+/// #2702 review: an identity write reaching a node that does not own
+/// partition 0 is forwarded to the owner over the peer link, with its
+/// caller, instead of failing on the non-owner; the owner's rejection class
+/// survives the hop.
+#[tokio::test]
+async fn identity_write_on_a_non_owner_is_forwarded_to_partition_0() {
+    use nanobpm_gateway_rest::models;
+    use nanobpmn_engine_core::{CallerClaims, Event, identity::IdentityCommand};
+    let (owner_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    // The gateway (node 1) is not served: the owner knows it as capable.
+    owner
+        .peers
+        .seed_link_with_features(1, &[nano_falcon_protocol::cluster_join::FEATURE_IDENTITY])
+        .await;
+    let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let create = IdentityCommand::CreateGroup {
+        group_id: "auditors".to_string(),
+        name: "Auditors".to_string(),
+        description: String::new(),
+    };
+    let alice = CallerClaims::user("alice");
+    let events = nano_server_storage::caller_scope::scope(
+        Some(alice.clone()),
+        gateway.apply_identity_command(create.clone()),
+    )
+    .await
+    .expect("forwarded to the owner");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::CallerAttributed { caller, .. } if *caller == alice)),
+        "the owner journals the forwarded caller: {events:?}"
+    );
+    let owned = owner
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().state().identity.groups.contains_key("auditors")))
+        .await
+        .unwrap();
+    assert!(owned, "the owner's partition 0 holds the group");
+
+    // A REST write on the non-owner answers like the owner, class included.
+    let caller: crate::RestCaller = None;
+    let body: Option<models::GroupCreateRequest> = Some(
+        serde_json::from_value(serde_json::json!({"groupId": "auditors", "name": "Again"}))
+            .expect("create body"),
+    );
+    let err = gateway
+        .create_group_impl(&caller, &body)
+        .await
+        .expect_err("already exists on the owner");
+    assert_eq!(
+        serde_json::to_value(err).expect("problem")["title"],
+        serde_json::json!("ALREADY_EXISTS")
+    );
+}
+
+/// #2750: deployment admission refuses (retryable) a definition carrying a
+/// model shape a peer's release predates — modelled by a peer that does
+/// not advertise the shape's capability — and admits it once every peer
+/// does; a baseline definition is admitted regardless.
+#[tokio::test]
+async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
+    use nanobpmn_engine_core::{ElementKind, ProcessBuilder};
+    const CAP: &str = "model-test-v1";
+    fn fake(kind: &ElementKind) -> Option<&'static str> {
+        matches!(kind, ElementKind::Task).then_some(CAP)
+    }
+    let def = |new_shape: bool| {
+        let b = ProcessBuilder::new("p").start_event("s");
+        let b = if new_shape {
+            b.task("a")
+        } else {
+            b.exclusive_gateway("a")
+        };
+        b.end_event("e")
+            .connect("s", "a")
+            .connect("a", "e")
+            .build()
+            .expect("valid")
+    };
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    // A previous-release peer: every current feature but the new shape's.
+    let old: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES.to_vec();
+    owner.peers.seed_link_with_features(1, &old).await;
+    let err = owner
+        .model_capabilities_ready(&[def(false), def(true)], fake)
+        .await
+        .expect_err("refused while a peer lacks the shape");
+    assert!(err.contains(CAP), "{err}");
+    assert_eq!(
+        crate::deploy_error_status(crate::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
+        503
+    );
+    owner
+        .model_capabilities_ready(&[def(false)], fake)
+        .await
+        .expect("a baseline definition needs nothing");
+    // The production table admits every current shape.
+    owner
+        .model_capabilities_ready(
+            &[def(true)],
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .await
+        .expect("every current shape is released baseline");
+    // Once the peer is upgraded the shape is admitted.
+    let mut upgraded = old.clone();
+    upgraded.push(CAP);
+    owner.peers.seed_link_with_features(1, &upgraded).await;
+    owner
+        .model_capabilities_ready(&[def(true)], fake)
+        .await
+        .expect("admitted once every peer supports the shape");
+}
+
+/// #2803 review: the non-Raft startup seed restores the sticky
+/// identity-revision requirement before any peer link is used, so a cached
+/// link to an identity-v1-only peer is dropped (and its redial refused)
+/// instead of acknowledging a seed while discarding its revisions.
+#[tokio::test]
+async fn seed_requirements_drop_a_peer_lacking_identity_revisions() {
+    use nano_falcon_protocol::cluster_join::{FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION};
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    assert!(owner.peers.peer_advertises(1, FEATURE_IDENTITY).await);
+    owner.restore_seed_requirements(true).await;
+    assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    assert!(
+        !owner.peers.peer_advertises(1, FEATURE_IDENTITY).await,
+        "the identity-v1-only link is dropped"
+    );
+    assert!(
+        owner.peers.link(1).await.is_err(),
+        "no seed link is handed out"
+    );
+}
+
+/// #2803 review: deciding to stamp latches the identity-revision
+/// requirement first, so a peer that later redials on an identity-v1-only
+/// binary is refused instead of acknowledging a stamped broadcast while
+/// discarding its revision (the non-Raft live-write path runs no
+/// requirement sync before `broadcast_deployment`).
+#[tokio::test]
+async fn stamping_latches_the_identity_revision_requirement() {
+    use nano_falcon_protocol::cluster_join::{FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION};
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION])
+        .await;
+    assert!(!owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    assert_eq!(owner.identity_stamp_decision(false).await, Ok(true));
+    assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    // The peer restarts on an identity-v1-only binary: its link is refused.
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    assert!(
+        owner.peers.link(1).await.is_err(),
+        "a redial to a peer lacking revisions is refused"
+    );
+}
+
+/// #2815 review: a deployment refused on the deployment-partition owner after
+/// a non-owner gateway forwarded it is still audited, with the ORIGINAL
+/// caller: the peer link carries the caller on the `Deploy` frame (#2700)
+/// and the owner scopes it, so the owner records the `FAIL` entry.
+#[tokio::test]
+async fn forwarded_refused_deploy_is_audited_with_the_forwarded_caller() {
+    use nanobpm_gateway_rest::{apis, models, types};
+    use nanobpmn_engine_core::CallerClaims;
+    let (owner_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let refused = nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        gateway.forward_deploy(
+            0,
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        ),
+    )
+    .await;
+    assert!(matches!(refused, Err((400, _))), "{refused:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let items = loop {
+        let resp = owner.search_audit_logs_impl(&None).await.expect("search");
+        let apis::audit_log::SearchAuditLogsResponse::Status200_TheAuditLogsSearchResult(r) = resp
+        else {
+            panic!("search must succeed: {resp:?}");
+        };
+        if !r.items.is_empty() || std::time::Instant::now() > deadline {
+            break r.items;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].result, models::AuditLogResultEnum::Fail);
+    assert_eq!(
+        items[0].actor_id,
+        types::Nullable::Present("alice".to_string())
+    );
+}
+
+/// #2805 (fail closed): in a mixed-version cluster an unstamped identity
+/// delete is refused 503 naming the legacy peer, since its unguarded
+/// receiver could resurrect the deleted state from a delayed sync; a
+/// non-removal still proceeds unstamped.
+#[tokio::test]
+async fn mixed_version_identity_delete_is_refused_naming_legacy_peer() {
+    use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY;
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    let (status, message) = owner
+        .identity_stamp_decision(true)
+        .await
+        .expect_err("a delete to a legacy peer must be refused");
+    assert_eq!(status, 503);
+    assert!(message.contains("node 1"), "{message}");
+    assert_eq!(owner.identity_stamp_decision(false).await, Ok(false));
+}
+
+/// #3476 review: the owner's `deleteHistory` cleanup disposition rides the
+/// PeerLink → Falcon forward back to a gateway that does not replicate
+/// partition 0. While the owner defers the cleanup the gateway is told
+/// "deferred" (no batch); a re-trigger after the deferral completed is told
+/// "not deferred" (a batch), never a sticky drain-stamp prediction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_delete_history_carries_the_owner_disposition() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let (owner_base, owner, key) = serve_definition_owner(true).await;
+    let gateway = non_owner_gateway(owner_base);
+    assert!(
+        gateway.engine_handle_for(0).is_none(),
+        "the gateway does not replicate partition 0"
+    );
+    let deferred = gateway
+        .apply_resource_deletion(key, None, true)
+        .await
+        .expect("forwarded deletion succeeds");
+    let owner_pending = owner
+        .engine_handle_for(0)
+        .expect("owner hosts partition 0")
+        .try_with(move |j| j.engine().state().has_deferred_history_cleanup(key))
+        .await
+        .expect("engine alive");
+    assert_eq!(
+        deferred,
+        (DeletedResourceKind::Process, Some(owner_pending)),
+        "the gateway receives the owner's disposition, not a guess"
+    );
+    assert!(owner_pending, "a deleteHistory deletion defers its cleanup");
+    // Complete the deferral on the owner, then re-trigger via the gateway.
+    for _ in 0..500 {
+        owner.drain_resource_deletion_release_outbox().await;
+        owner.resource_deletion_reconcile_tick().await;
+        let pending = owner
+            .engine_handle_for(0)
+            .expect("owner hosts partition 0")
+            .try_with(move |j| j.engine().state().has_deferred_history_cleanup(key))
+            .await
+            .expect("engine alive");
+        if !pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let retrigger = gateway
+        .apply_resource_deletion(key, None, true)
+        .await
+        .expect("forwarded re-trigger succeeds");
+    assert_eq!(
+        retrigger,
+        (DeletedResourceKind::Process, Some(false)),
+        "after the deferral completed the owner reports no deferral, so a batch is minted"
     );
 }

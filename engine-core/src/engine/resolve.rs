@@ -129,26 +129,113 @@ impl Engine {
             .unwrap_or(false)
     }
 
-    /// The task listeners of `event_type` declared on the user-task `element_id`
-    /// in the given instance's process, in declaration order (ADR 0037 §6).
-    /// Empty for non-user-task elements and user tasks without listeners of that
-    /// event type, so the listener-free path is untouched.
+    /// The task-listener chain of `event_type` for the user-task `element_id`
+    /// in the given instance's process: the global task listeners (#3277)
+    /// merged with the listeners declared on the task, in Zeebe order (the
+    /// pure kernel [`super::listener_order::order_chain`]). Empty for
+    /// non-user-task elements and user tasks with no listener of that event
+    /// type, so the listener-free path is untouched.
     pub(crate) fn task_listeners_of(
         &self,
         instance_key: Key,
         element_id: &str,
         event_type: crate::model::TaskListenerEventType,
     ) -> Vec<crate::model::TaskListener> {
-        self.process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
-            .map(|e| {
-                e.task_listeners
-                    .iter()
-                    .filter(|l| l.event_type == event_type)
-                    .cloned()
-                    .collect()
+        // Global listeners fire on user tasks only (Zeebe parity), ad-hoc
+        // user-task tools included (#3383). The same lookup classifies a
+        // task's cancel slot (#3583).
+        let Some(model_listeners) = self
+            .state
+            .user_task_model_listeners(instance_key, element_id)
+        else {
+            return Vec::new();
+        };
+        let model: Vec<&crate::model::TaskListener> = model_listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .collect();
+        let globals: Vec<&crate::global_listeners::GlobalTaskListener> = self
+            .state
+            .global_task_listeners
+            .iter()
+            .filter(|g| g.fires_on(event_type))
+            .collect();
+        if globals.is_empty() {
+            return model.into_iter().cloned().collect();
+        }
+        let priorities: Vec<i32> = globals.iter().map(|g| g.priority).collect();
+        let after: Vec<bool> = globals.iter().map(|g| g.after_non_global).collect();
+        super::listener_order::order_chain(model.len(), &priorities, &after)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                super::listener_order::Slot::Global(i) => {
+                    globals.get(i).map(|g| g.to_task_listener(event_type))
+                }
+                super::listener_order::Slot::Model(i) => model.get(i).map(|l| (*l).clone()),
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    /// Whether any global task listener fires on `event_type` (#3277): the
+    /// chain then depends on mutable configuration and is pinned on the
+    /// pending transition when it starts.
+    pub(crate) fn has_global_task_listeners_for(
+        &self,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> bool {
+        self.state
+            .global_task_listeners
+            .iter()
+            .any(|g| g.fires_on(event_type))
+    }
+
+    /// The listener chain of the in-flight `event_type` transition of
+    /// `user_task_key` (#3277): the chain pinned on its pending record when
+    /// it started, or — when nothing was pinned (a model-only chain, or a
+    /// record written before #3277) — the live chain.
+    pub(crate) fn in_flight_task_listeners(
+        &self,
+        user_task_key: Key,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> Vec<crate::model::TaskListener> {
+        let Some(task) = self.state.user_tasks.get(&user_task_key) else {
+            return Vec::new();
+        };
+        if let Some(pending) = task.pending.as_ref() {
+            if pending.event_type == event_type && !pending.chain.is_empty() {
+                return pending.chain.clone();
+            }
+        }
+        // Unpinned means no global listener fired when the chain started (or
+        // the record predates #3277): the chain was the model's listeners
+        // alone. Never re-read live globals here — a global created mid-chain
+        // would shift every pending index (#3363 review).
+        self.model_task_listeners_of(task.instance_key, &task.element_id, event_type)
+    }
+
+    /// The deployed model's own `event_type` listeners on `element_id`
+    /// (user tasks only), without any global listener.
+    pub(crate) fn model_task_listeners_of(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> Vec<crate::model::TaskListener> {
+        let Some(element) = self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(element_id))
+        else {
+            return Vec::new();
+        };
+        if !matches!(element.kind, crate::model::ElementKind::UserTask(_)) {
+            return Vec::new();
+        }
+        element
+            .task_listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .cloned()
+            .collect()
     }
 
     /// The trusted secret-reference roots for an evaluation against `vars`
@@ -246,13 +333,9 @@ impl Engine {
             let path = io_target_segments(&m.target).join(".");
             provenance.retain(|p| !paths_overlap(&p.path, &path));
             if m.source.trim_start().starts_with('=') {
-                match crate::feel::eval_with_provenance(
-                    m.source.trim(),
-                    vars,
-                    trusted.iter().cloned(),
-                ) {
+                match crate::feel::eval_with_provenance(&m.source, vars, trusted.iter().cloned()) {
                     Ok(evaluated) => {
-                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value);
+                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value)?;
                         if !path.is_empty() && !evaluated.referenced_secrets.is_empty() {
                             provenance.push(crate::state::SecretProvenance {
                                 path,
@@ -279,7 +362,7 @@ impl Engine {
                     vars,
                     &m.target,
                     Value::Str(m.source.to_string()),
-                );
+                )?;
             }
         }
         Ok((result, provenance))
@@ -306,7 +389,7 @@ impl Engine {
         let mut result: BTreeMap<String, Value> = BTreeMap::new();
         for m in mappings {
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -339,7 +422,7 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
     ) -> Result<Value, crate::feel::FeelError> {
         if source.trim_start().starts_with('=') {
-            crate::feel::eval(source.trim(), vars)
+            crate::feel::eval(source, vars)
         } else {
             // A static literal is passed through verbatim — matching the other
             // `resolve_*` helpers (`resolve_event_name` / `resolve_job_type`),
@@ -385,7 +468,7 @@ impl Engine {
             //   drop the mapping (and, when its target supplies the input
             //   collection, fan out zero children).
             if m.source.trim_start().starts_with('=') {
-                let refs = crate::feel::free_variables(m.source.trim());
+                let refs = crate::feel::free_variables(&m.source);
                 if refs
                     .iter()
                     .any(|r| tolerated.contains(r) && !vars.contains_key(r))
@@ -394,7 +477,7 @@ impl Engine {
                 }
             }
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -491,10 +574,34 @@ impl Engine {
         }
         // `scopes` maps an active element instance to its enclosing sub-process
         // scope-owner; walk to a registered scope, else fall back to root.
-        match instance.scopes.get(&key) {
-            Some(&enclosing) if instance.scope_parents.contains_key(&enclosing) => enclosing,
-            _ => instance.key,
+        // An enclosing element that is itself not a scope-owner (e.g. an ad-hoc
+        // tool's `#innerInstance` wrapper, #632) is walked through to ITS
+        // enclosing scope, so its children still see the nearest registered
+        // scope's locals rather than silently falling back to root. Bounded by
+        // the number of active element instances (a cycle cannot loop).
+        if !self.adhoc_tool_boundaries {
+            // Pre-#632 semantics (below `CLUSTER_VERSION` 8), verbatim.
+            return match instance.scopes.get(&key) {
+                Some(&enclosing) if instance.scope_parents.contains_key(&enclosing) => enclosing,
+                _ => instance.key,
+            };
         }
+        let mut cur = key;
+        let mut steps = 0usize;
+        while let Some(&enclosing) = instance.scopes.get(&cur) {
+            if enclosing == 0 || enclosing == instance.key {
+                break;
+            }
+            if instance.scope_parents.contains_key(&enclosing) {
+                return enclosing;
+            }
+            steps = steps.saturating_add(1);
+            if enclosing == cur || steps > instance.scopes.len() {
+                break;
+            }
+            cur = enclosing;
+        }
+        instance.key
     }
 
     /// The scope that `name` resolves to when read from `element_instance_key`:
@@ -542,8 +649,49 @@ impl Engine {
         if is_root || instance.scope_variables.is_empty() {
             return self.overlay_cluster_variables(Arc::clone(&instance.variables));
         }
-        // Collect the scope chain leaf -> ... -> root, then merge root-first so
-        // nearer scopes overwrite (shadow) farther ones.
+        // Merge root-first so nearer scopes overwrite (shadow) farther ones.
+        let chain = Self::scope_chain(instance, scope_key);
+        let mut merged = (*instance.variables).clone();
+        for scope in chain.iter().rev() {
+            if let Some(local) = instance.scope_variables.get(scope) {
+                #[cfg(test)]
+                note_view_list_clones(local);
+                for (k, v) in local {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        self.overlay_cluster_variables(Arc::new(merged))
+    }
+
+    /// The scope whose binding of `name` the element instance `key` sees:
+    /// the nearest scope on its chain holding `name` locally, else the
+    /// instance (root) scope. Compares *where* a name resolves, not its
+    /// current value (an equal-valued local still shadows, #3611).
+    pub(crate) fn resolving_scope_of(&self, instance_key: Key, key: Key, name: &str) -> Key {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return instance_key;
+        };
+        let scope = self.variable_scope_of(instance, key);
+        if scope == 0 || scope == instance.key {
+            return instance.key;
+        }
+        for s in Self::scope_chain(instance, scope) {
+            if instance
+                .scope_variables
+                .get(&s)
+                .is_some_and(|local| local.contains_key(name))
+            {
+                return s;
+            }
+        }
+        instance.key
+    }
+
+    /// The scope chain of `scope_key`, leaf -> ... -> root: the shadowing
+    /// order shared by [`Self::visible_variables`] and
+    /// [`Self::visible_variables_named`].
+    fn scope_chain(instance: &crate::state::ProcessInstance, scope_key: Key) -> Vec<Key> {
         let mut chain: Vec<Key> = Vec::new();
         let mut cur = scope_key;
         loop {
@@ -553,15 +701,54 @@ impl Engine {
                 _ => break,
             }
         }
-        let mut merged = (*instance.variables).clone();
-        for scope in chain.iter().rev() {
-            if let Some(local) = instance.scope_variables.get(scope) {
-                for (k, v) in local {
-                    merged.insert(k.clone(), v.clone());
-                }
+        chain
+    }
+
+    /// [`Self::variables_for_element`] restricted to `names`: exactly the
+    /// entries of the full view whose key is in `names`, without merging (and
+    /// deep-cloning) every visible variable (#3562). An expression evaluated
+    /// against it reads the same values as against the full view as long as
+    /// `names` covers every variable it references
+    /// ([`crate::feel::referenced_variables`]), so a large scope variable the
+    /// expression never names (an ad-hoc container's growing
+    /// `outputCollection`) is never copied.
+    pub(crate) fn variables_for_element_named(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        names: &std::collections::BTreeSet<String>,
+    ) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return out;
+        };
+        let scope_key = self.variable_scope_of(instance, element_instance_key);
+        let is_root = scope_key == 0 || scope_key == instance.key;
+        let chain = if is_root || instance.scope_variables.is_empty() {
+            Vec::new()
+        } else {
+            Self::scope_chain(instance, scope_key)
+        };
+        let cluster = &self.state.cluster_variables;
+        for name in names {
+            let local = chain
+                .iter()
+                .find_map(|scope| instance.scope_variables.get(scope)?.get(name));
+            let value = match local.or_else(|| instance.variables.get(name)) {
+                Some(v) => Some(v.clone()),
+                None if cluster.is_empty() => None,
+                // Keyed lookups in `resolved_for`'s shadowing order: the
+                // tenant binding wins over a same-named global.
+                None => cluster
+                    .get(Some(crate::cluster_vars::DEFAULT_TENANT), name)
+                    .or_else(|| cluster.get(None, name))
+                    .map(|v| v.value.clone()),
+            };
+            if let Some(v) = value {
+                out.insert(name.clone(), v);
             }
         }
-        self.overlay_cluster_variables(Arc::new(merged))
+        out
     }
 
     /// Layers the replicated [cluster variables](crate::cluster_vars) *beneath*
@@ -705,7 +892,9 @@ impl Engine {
                         .get(&cur)
                         .is_some_and(|m| m.contains_key(&name))
                 };
-                if holds && !unchanged(cur, &name, &value) {
+                let equal = suppress
+                    && Self::value_in_scope(instance, pending, cur, &name) == Ok(Some(&value));
+                if super::equal_write::scope_captures(holds, equal, suppress) {
                     dest = Some(cur);
                     break;
                 }
@@ -771,18 +960,8 @@ impl Engine {
     /// trusted reference). While any job of the instance still holds
     /// provenance, every write is kept so that revocation stays a replayable
     /// effect — fail closed.
-    fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
-        self.state
-            .jobs_by_instance
-            .get(&instance_key)
-            .is_none_or(|keys| {
-                keys.iter().all(|k| {
-                    self.state
-                        .jobs
-                        .get(k)
-                        .is_none_or(|job| job.secret_provenance.is_empty())
-                })
-            })
+    pub(crate) fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
+        self.state.provenance_jobs_of(instance_key).next().is_none()
     }
 
     /// The value `name` holds directly in `scope` (the root scope reads the
@@ -1287,13 +1466,25 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
         target: &str,
         value: Value,
-    ) {
+    ) -> Result<(), IoMappingFailure> {
         let parts = io_target_segments(target);
-        match parts.as_slice() {
-            [] => {}
-            [single] => {
-                result.insert((*single).to_string(), value);
-            }
+        let too_deep = || IoMappingFailure {
+            reason: format!(
+                "io mapping target '{}' nests its value past the maximum stored depth of {}",
+                target,
+                crate::model::MAX_STORED_VALUE_DEPTH
+            ),
+        };
+        // Each segment past the first nests the value one level: refuse an
+        // over-long path before `set_io_path` recurses over it. Only under the
+        // replicated `Bounded` stamp: a legacy entry composes as before.
+        let bounded = crate::feel::bounded();
+        if bounded && parts.len() > crate::model::MAX_STORED_VALUE_DEPTH {
+            return Err(too_deep());
+        }
+        let (top, composed) = match parts.as_slice() {
+            [] => return Ok(()),
+            [single] => (*single, value),
             [top, rest @ ..] => {
                 let mut root = result
                     .get(*top)
@@ -1301,14 +1492,21 @@ impl Engine {
                     .cloned()
                     .unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new()));
                 Self::set_io_path(&mut root, rest, value);
-                result.insert((*top).to_string(), root);
+                (*top, root)
             }
+        };
+        // A dotted target nests the value one level per segment: refuse a
+        // composed value the journal could not decode (#2390).
+        if bounded && composed.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+            return Err(too_deep());
         }
+        result.insert(top.to_string(), composed);
+        Ok(())
     }
 
     /// Sets a nested path inside a [`Value`], coercing intermediate nodes to
     /// maps as needed.
-    fn set_io_path(node: &mut Value, parts: &[&str], value: Value) {
+    pub(crate) fn set_io_path(node: &mut Value, parts: &[&str], value: Value) {
         let Some((head, tail)) = parts.split_first() else {
             *node = value;
             return;
@@ -1349,14 +1547,28 @@ impl Engine {
     }
 }
 
-/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
-/// vice versa: equal paths, or one is a dotted ancestor of the other.
 /// The canonical segmentation of an io-mapping target path: the single
 /// interpretation shared by assignment and secret provenance (#1640).
 pub(crate) fn io_target_segments(target: &str) -> Vec<&str> {
     target.split('.').filter(|p| !p.is_empty()).collect()
 }
 
+/// The value a dotted io-mapping target path addresses inside `node` (the
+/// read counterpart of `Engine::set_io_path`); `None` when a segment is
+/// missing or crosses a non-map value.
+pub(crate) fn value_at_io_path<'v>(node: &'v Value, parts: &[&str]) -> Option<&'v Value> {
+    let mut current = node;
+    for part in parts {
+        match current {
+            Value::Map(map) => current = map.get(*part)?,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
+/// vice versa: equal paths, or one is a dotted ancestor of the other.
 fn paths_overlap(a: &str, b: &str) -> bool {
     a.is_empty()
         || b.is_empty()
@@ -1368,6 +1580,18 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_io_mapping_sources_are_charged_before_the_trim() {
+        // #2390: an `=1` source padded past the source bound must fail, not
+        // evaluate as a two-byte expression.
+        let pad = " ".repeat(crate::feel::MAX_EVAL_ELEMENTS as usize + 1);
+        let vars = BTreeMap::new();
+        for src in [format!("=1{pad}"), format!("{pad}=1")] {
+            let err = Engine::eval_io_mapping_source(&src, &vars).expect_err("must fail");
+            assert!(err.0.contains("allocated elements"), "{}", err.0);
+        }
+    }
 
     #[test]
     fn correlation_treats_whitespace_only_key_as_absent() {
@@ -1491,6 +1715,7 @@ mod tests {
                 kind: crate::cluster_vars::ClusterVariableKind::Json,
                 metadata: Default::default(),
                 distributed: false,
+                revision: 0,
             })
             .unwrap();
     }
@@ -1596,6 +1821,52 @@ pub(crate) fn note_conditional_write_check() {
     CONDITIONAL_WRITE_CHECKS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_CANDIDATE_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_CANDIDATE_VISITS`] probe before the measured command.
+#[cfg(test)]
+pub(crate) fn reset_conditional_candidate_visits() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_CANDIDATE_VISITS`] probe.
+#[cfg(test)]
+pub(crate) fn conditional_candidate_visits() -> u64 {
+    CONDITIONAL_CANDIDATE_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription considered by the conditional candidate filter.
+#[cfg(test)]
+pub(crate) fn note_conditional_candidate_visit() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_INDEX_BUILD_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn reset_conditional_index_build_visits() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn conditional_index_build_visits() -> u64 {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription scanned while (re)building the conditional index.
+#[cfg(test)]
+pub(crate) fn note_conditional_index_build_visit() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(c.get() + 1));
+}
+
 /// A timer resolved at creation time (see [`Engine::resolve_timer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedTimer {
@@ -1615,4 +1886,36 @@ pub(crate) fn rearm_repetitions(remaining: Option<u32>) -> Option<Option<u32>> {
         Some(n) if n > 1 => Some(Some(n - 1)),
         Some(_) => None,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe (#3562): list elements deep-copied into full scoped
+    /// variable views. A per-completion full view of an ad-hoc container's
+    /// growing `outputCollection` makes a turn's drain quadratic.
+    static VIEW_LIST_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_view_list_clones(local: &BTreeMap<String, Value>) {
+    let n: usize = local
+        .values()
+        .map(|v| match v {
+            Value::List(l) => l.len(),
+            _ => 0,
+        })
+        .sum();
+    VIEW_LIST_CLONES.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+/// Zeroes the [`VIEW_LIST_CLONES`] probe before the measured commands.
+#[cfg(all(test, feature = "serde"))]
+pub(crate) fn reset_view_list_clones() {
+    VIEW_LIST_CLONES.with(|c| c.set(0));
+}
+
+/// The [`VIEW_LIST_CLONES`] probe's count since the last reset.
+#[cfg(all(test, feature = "serde"))]
+pub(crate) fn view_list_clones() -> u64 {
+    VIEW_LIST_CLONES.with(std::cell::Cell::get)
 }

@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
-    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
-    State, TimerState, UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstallReceipt,
+    InstanceSnapshot, JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance,
+    ProcessInstanceState, State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -91,6 +91,32 @@ pub struct ExportBatch {
     /// projected, so the waiter knows the read model reflects every event this
     /// partition committed before the fence. `None` on every event batch.
     pub fence: Option<oneshot::Sender<()>>,
+    /// `true` only on the empty marker batch a runtime snapshot adoption
+    /// enqueues (#2291 review): the adopted engine state holds instances that
+    /// were never projected into this shard, so the shard can no longer prove
+    /// an instance absent. The exporter permanently disables the shard's
+    /// archived-correlation GC before projecting anything queued after it.
+    pub disable_correlation_gc: bool,
+    /// #2589: the adopted engine state, set only on the runtime snapshot
+    /// adoption marker. The exporter reseeds the shard's read model from it
+    /// (in channel order: after every batch queued ahead, before every batch
+    /// queued after), so snapshot-only state — deployments, instances, the
+    /// staged deployment-install buffer — reaches the read model without a
+    /// restart. The cursor is kept at its pre-reseed position.
+    pub adopted_state: Option<Arc<nanobpmn_engine_core::State>>,
+    /// #2589: the durable "reconcile pending" marker of this adoption
+    /// ([`crate::seglog::mark_reseed_pending`]), removed by the exporter once
+    /// its reconcile committed. `None` for an in-memory journal (nothing to
+    /// recover across a restart) and on every other batch.
+    pub reseed_pending: Option<std::path::PathBuf>,
+    /// #3624: the partition's cumulative journal event count at the END of
+    /// this batch (its events occupy `[position - events.len(), position)` of
+    /// the partition's demultiplexed log). Stamped only on a segmented
+    /// journal — by the shared multi-partition writer, and by `persist()` on
+    /// a single-partition one — whose log a hard-paused exporter can re-read
+    /// ([`crate::seglog::read_partition_chunk`]) instead of holding the batch
+    /// in memory. `None` on every other path and on markers.
+    pub position: Option<u64>,
 }
 
 impl ExportBatch {
@@ -100,6 +126,10 @@ impl ExportBatch {
             events,
             bytes,
             fence: None,
+            disable_correlation_gc: false,
+            adopted_state: None,
+            reseed_pending: None,
+            position: None,
         }
     }
 
@@ -109,6 +139,28 @@ impl ExportBatch {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: Some(fence),
+            disable_correlation_gc: false,
+            adopted_state: None,
+            reseed_pending: None,
+            position: None,
+        }
+    }
+
+    /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
+    /// the shard's read model from the adopted `state` (#2589) and disables the
+    /// shard's archived-correlation GC (#2291 review).
+    pub fn snapshot_adopted(
+        state: Arc<nanobpmn_engine_core::State>,
+        reseed_pending: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            events: Arc::new(Vec::new()),
+            bytes: 0,
+            fence: None,
+            disable_correlation_gc: true,
+            adopted_state: Some(state),
+            reseed_pending,
+            position: None,
         }
     }
 }
@@ -126,10 +178,12 @@ struct WriteRequest {
     /// `exported_position` stays a true global prefix. `None` everywhere else
     /// (those paths forward from `persist()` directly).
     events_arc: Option<Arc<Vec<Event>>>,
-    /// A projection fence (#2395) the shared writer forwards to this
+    /// An ordered exporter marker — a projection fence (#2395) or a snapshot
+    /// adoption reconcile (#2589) — the shared writer forwards to this
     /// partition's exporter AFTER every write ahead of it in the queue has been
-    /// forwarded (see [`Journal::projection_fence`]). `None` on every real write.
-    fence: Option<oneshot::Sender<()>>,
+    /// forwarded (see [`Journal::enqueue_export_marker`]). `None` on every
+    /// real write.
+    marker: Option<ExportBatch>,
     ack: oneshot::Sender<()>,
 }
 
@@ -254,6 +308,29 @@ impl Commit {
         }
     }
 
+    /// Keeps `keep` alive until this write settles (durable or writer gone), and
+    /// returns a handle that resolves with the same outcome. A `Ready`/`Failed`
+    /// commit drops `keep` immediately; a pending one relays through a detached
+    /// task (so this must be called within a Tokio runtime). Lets a host track
+    /// work as in flight through a durability wait it hands to someone else.
+    pub fn hold_until_settled<K: Send + 'static>(self, keep: K) -> Commit {
+        match self.into_inner() {
+            CommitInner::Ready => Commit::ready(),
+            CommitInner::Failed => Commit::failed(),
+            CommitInner::Pending(rx) => {
+                let (tx, out) = oneshot::channel();
+                tokio::spawn(async move {
+                    let durable = rx.await.is_ok();
+                    drop(keep);
+                    if durable {
+                        let _ = tx.send(());
+                    }
+                });
+                Commit(CommitInner::Pending(out))
+            }
+        }
+    }
+
     /// Blocks the current thread until the write backing this commit has been
     /// fsynced. For synchronous callers (tests, startup seeding) that cannot
     /// `.await`; must NOT be called from within an async runtime. Resolves
@@ -300,6 +377,160 @@ impl Commit {
     /// Moves the inner state out, disarming the drop bomb.
     fn into_inner(mut self) -> CommitInner {
         std::mem::replace(&mut self.0, CommitInner::Ready)
+    }
+}
+
+/// The outcome of a **bounded** durability wait
+/// ([`Commit::wait_durable_within`], #3270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWait {
+    /// The writer acknowledged the write's durability point (or it was
+    /// already durable).
+    Durable,
+    /// The writer went away without acknowledging it, or it never reached the
+    /// writer: never durable.
+    NotDurable,
+    /// No answer within the limit. The write may still become durable later;
+    /// the caller must answer with a retryable error, never a success, and
+    /// never wait unboundedly (a stranded ack waiter is the #3270 class).
+    TimedOut,
+}
+
+impl Commit {
+    /// [`wait_durable`](Self::wait_durable) bounded by `limit` (#3270): an ack
+    /// waiter is never stranded behind a writer that stopped answering. The
+    /// write itself is unaffected by a timeout — it stays queued and still
+    /// becomes durable if the writer resumes — so a retried command is
+    /// answered by the idempotent settlement replay (#1181).
+    pub async fn wait_durable_within(self, limit: Duration) -> DurableWait {
+        match tokio::time::timeout(limit, self.wait_durable()).await {
+            Ok(true) => DurableWait::Durable,
+            Ok(false) => DurableWait::NotDurable,
+            Err(_) => DurableWait::TimedOut,
+        }
+    }
+}
+
+/// What the durable journal writer is doing right now (#3270): the stage it is
+/// in and for how long. A bounded ack wait that times out logs it, so a writer
+/// wedged in a syscall (write, fsync, segment seal) is visible in the log and
+/// distinguishable from an idle writer that simply received nothing.
+///
+/// Tracked per writer thread: a multi-partition journal runs one writer per
+/// partition, and a healthy writer keeps transitioning, so a single global slot
+/// would report the healthy writer's stage instead of the wedged one. The
+/// report ([`writer_stage`]) names the writer stuck longest in a non-idle stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterStage {
+    /// Waiting for the next request (no write in progress).
+    Idle,
+    /// Appending a group-commit batch.
+    Write,
+    /// Forcing a durability barrier (`fsync`).
+    Fsync,
+    /// Acknowledging the batch's writers and forwarding to the exporter.
+    Ack,
+    /// Sealing (rotating) the active segment.
+    Seal,
+}
+
+impl WriterStage {
+    fn code(self) -> u8 {
+        match self {
+            WriterStage::Idle => 0,
+            WriterStage::Write => 1,
+            WriterStage::Fsync => 2,
+            WriterStage::Ack => 3,
+            WriterStage::Seal => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => WriterStage::Write,
+            2 => WriterStage::Fsync,
+            3 => WriterStage::Ack,
+            4 => WriterStage::Seal,
+            _ => WriterStage::Idle,
+        }
+    }
+}
+
+static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// One writer thread's stage slot: `(stage code, since-ms on WRITER_EPOCH)`.
+#[derive(Default)]
+struct StageSlot {
+    stage: std::sync::atomic::AtomicU8,
+    since_ms: AtomicU64,
+}
+
+/// Every live writer's slot (weak, so an exited writer drops out).
+static WRITER_SLOTS: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<StageSlot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static WRITER_SLOT: Arc<StageSlot> = {
+        let slot = Arc::new(StageSlot::default());
+        let mut slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+fn writer_now_ms() -> u64 {
+    u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = writer_now_ms();
+    WRITER_SLOT.with(|slot| {
+        slot.since_ms.store(now, Ordering::Relaxed);
+        slot.stage.store(stage.code(), Ordering::Relaxed);
+    });
+}
+
+/// Pure pick over `(stage, since_ms)` snapshots: the non-idle stage held the
+/// longest, else `Idle` (with the longest idle time; zero with no writers).
+fn most_stuck_stage(slots: &[(WriterStage, u64)], now_ms: u64) -> (WriterStage, Duration) {
+    let mut best: Option<(WriterStage, u64)> = None;
+    for &(stage, since) in slots {
+        let age = now_ms.saturating_sub(since);
+        let better = match best {
+            None => true,
+            Some((b, b_age)) => {
+                let busy = stage != WriterStage::Idle;
+                let b_busy = b != WriterStage::Idle;
+                (busy && !b_busy) || (busy == b_busy && age > b_age)
+            }
+        };
+        if better {
+            best = Some((stage, age));
+        }
+    }
+    let (stage, age) = best.unwrap_or((WriterStage::Idle, 0));
+    (stage, Duration::from_millis(age))
+}
+
+/// The stage of the writer stuck longest in a non-idle stage, and for how long
+/// (#3270); `Idle` when every writer is idle.
+pub fn writer_stage() -> (WriterStage, Duration) {
+    most_stuck_stage(&writer_stage_snapshots(), writer_now_ms())
+}
+
+fn writer_stage_snapshots() -> Vec<(WriterStage, u64)> {
+    {
+        let slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|s| {
+                (
+                    WriterStage::from_code(s.stage.load(Ordering::Relaxed)),
+                    s.since_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
     }
 }
 
@@ -445,6 +676,19 @@ struct SnapshotBlockers {
     suppressed: AtomicU64,
 }
 
+/// Off-actor off-heap validation state behind
+/// [`Journal::streaming_snapshot_and_rotate`] (#3579). The capture does not peek
+/// rows on the engine actor; the off-actor streaming writer reads every row and
+/// records any key it cannot resolve in `signal`, which the next capture
+/// re-peeks (see [`crate::offheap_validation`]).
+#[derive(Default)]
+struct OffheapValidated {
+    signal: crate::offheap_validation::RevalidateSignal,
+    /// Store reads made on the engine actor by capture validation
+    /// (cost-ratchet observability).
+    reads: u64,
+}
+
 /// The engine plus its durable event log.
 pub struct Journal {
     engine: Engine,
@@ -485,6 +729,13 @@ pub struct Journal {
     /// `persist()` does not double-project. `None` for every other path (which
     /// forward from `persist()`).
     shared_exporter: Option<ExporterCell>,
+    /// #3624: the journal end position of the last batch forwarded from
+    /// `persist()`, for a single-partition segmented journal: the stamp
+    /// ([`ExportBatch::position`]) a hard-paused exporter re-reads its held
+    /// suffix by. Seeded from the log's event count when the exporter is
+    /// wired; `None` on every other path, and dropped for good once a
+    /// snapshot adoption re-bases the log.
+    export_position: Option<u64>,
     /// `true` when the journal started with no prior log, so the host knows it
     /// should seed any initial deployments.
     fresh: bool,
@@ -503,6 +754,12 @@ pub struct Journal {
     /// low-throughput counterpart to variable spill: where variable spill bounds a
     /// large *active* backlog, cold spill bounds a large *parked* one.
     cold: Option<ColdSpill>,
+    /// #2578 review: while preparing residency for a `ContinueFanout` signal
+    /// chunk, the chunk's remaining recipient window `(cursor, watermark]` of
+    /// subscription keys. Subscribers outside it (delivered already, or created
+    /// after the broadcast) cannot receive this signal, so an unreadable row
+    /// among them must not reject the chunk and halt Raft apply.
+    fanout_signal_window: Option<(Key, Key)>,
     /// The authoritative durable variable store, when lean-snapshot mode is on.
     /// Under lean mode the periodic snapshot carries only control state; every
     /// live instance's current variables live here instead. Variable spill
@@ -517,9 +774,38 @@ pub struct Journal {
     /// resident set drops back within budget so the next overflow is caught
     /// immediately.
     spill_check_skip: u32,
+    /// How many precise O(N) spillable scans [`maybe_spill`] has run. Read only by
+    /// the scan-count ratchet (#2840): the per-create share of these scans is the
+    /// cost that grew with backlog depth.
+    spill_scans: u64,
+    /// Spill-candidate additions the current skip window may absorb before it
+    /// ends early: the candidate headroom left under the cap at the last scan
+    /// (floored at [`SPILL_CHECK_INTERVAL`]).
+    spill_allowance: usize,
+    /// Monotonic upper bound on spill candidates added since the last backstop
+    /// scan (#2866 review). Charged by instance growth (positive deltas only, so
+    /// evicting terminal shells never masks additions), by rehydrated payloads,
+    /// and by the distinct instances each command's events touch (released
+    /// async waiters become candidates without growing the instance count).
+    spill_charge: usize,
+    /// Resident-instance count at the last charge; growth is measured from it.
+    spill_last_resident: usize,
+    /// An unfinished chunked backstop shed (#2879): set when one scan's shed was
+    /// capped at [`SPILL_SHED_CHUNK`] short of the plan's target, so the next
+    /// command continues it without another O(N) count scan.
+    spill_shed_resume: Option<SpillShedResume>,
+    /// Candidates the last backstop check shed synchronously. Read only by the
+    /// chunk ratchet (#2879).
+    spill_last_shed: usize,
+    /// Backstop checks that ran a shed chunk, fresh scans and resumed chunks
+    /// alike. Read only by the latency harness (#2879 review).
+    spill_shed_checks: u64,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
+    /// Inline enforcement-policy downgrade fence host flag (#3597), re-applied
+    /// to every rebuilt engine (it is not in the snapshot body).
+    enforcement_policy_fence_inline: bool,
     /// Divergence-recovery mode (#1608 review, #1701): set by the Raft layer
     /// while this journal belongs to a recovery-only receiver — a member
     /// booted over a crash-durable divergence marker whose local journal is
@@ -536,7 +822,7 @@ pub struct Journal {
     /// row, is *definitively absent* from a readable store. Its payload is
     /// irrecoverably lost, so the snapshot fold proceeds without it instead of
     /// failing closed forever (which blocked every snapshot — and so all
-    /// compaction — for 23 days on merlin). Held only to log each orphan once
+    /// compaction — for 23 days on the engine host). Held only to log each orphan once
     /// rather than on every snapshot tick.
     quarantined: Mutex<BTreeSet<Key>>,
     /// Count of off-heap rehydration reads that failed as **unreadable**
@@ -561,8 +847,22 @@ pub struct Journal {
     /// wall-clock timestamp); it is reported to the Raft LEADER, which proposes a
     /// stamped, replica-independent quarantine (#1447).
     replicated_apply: bool,
+    /// The disk-pressure rail (#1781) a NON-replicated journal consults to
+    /// shed engine-internal starts (#2277): with no Raft log, this journal's
+    /// own apply is the proposal, so it stamps the decision itself. A
+    /// replicated journal never reads it — the leader's entry envelope
+    /// carries the decision ([`set_start_admission_shed`](Self::set_start_admission_shed)).
+    disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Off-heap rows a streaming capture already proved present (#3579), so the
+    /// next capture peeks only new rows instead of the whole backlog.
+    offheap_validated: OffheapValidated,
+    /// This partition's read-model shard, where a rejected caller-attributed
+    /// command records its `FAIL` audit entry (#2705): a rejection journals
+    /// no record, so the exported projection never sees it. `None` until
+    /// [`set_audit_store`](Self::set_audit_store) wires it.
+    audit_store: Option<Arc<nanobpmn_read_model::ReadStore>>,
     /// Per-job-type rotation cursor for cold activation candidates (#1388): the
     /// last key whose cold row was unreadable, so the next poll starts after it
     /// and an unreadable oldest row cannot starve healthy later instances.
@@ -587,6 +887,11 @@ pub struct Journal {
     /// persist that partial prefix under the previous applied index, and a
     /// restart would re-execute the entry on top of it.
     fenced: bool,
+    /// #2847: job-lock expiries this journal counted into
+    /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
+    /// assert exact increments per expiry path, independent of the
+    /// process-global counter other tests also feed.
+    job_lock_expirations: u64,
     /// Test-only instrumentation: how many times the cold-descendant traversal
     /// scanned the resident instance set per visited descendant (the O(N × D)
     /// shape Copilot flagged on #1418). The indexed traversal never scans, so a
@@ -702,6 +1007,109 @@ const MAX_GROUP_BATCH: usize = 8192;
 /// spillable variables.
 const SPILL_CHECK_INTERVAL: u32 = 256;
 
+/// Upper bound on spill candidates one command's events can add: the number of
+/// distinct instances they name, plus one per event naming no instance (#2866).
+fn spill_touched_instances(events: &[Event]) -> usize {
+    let mut keys: Vec<Key> = Vec::with_capacity(events.len());
+    let mut unkeyed = 0usize;
+    for event in events {
+        match event.instance_key() {
+            Some(key) => keys.push(key),
+            None => unkeyed = unkeyed.saturating_add(1),
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len().saturating_add(unkeyed)
+}
+
+/// Plans one per-command backstop scan (#2840): given the spill cap and the
+/// measured spill-candidate count, returns `(target, skip)` — the count to shed
+/// down to, and how many commands to skip before the next precise scan.
+///
+/// Over the cap it sheds to a low-water mark `cap - cap/8`, not to `cap`. Without
+/// that hysteresis a create flood above the cap re-ran the O(N) scan every
+/// [`SPILL_CHECK_INTERVAL`] commands to shed just that many instances, so each
+/// create paid O(N / 256) instance visits: create throughput collapsed once the
+/// backlog passed the default 262,144 hard cap. The skip is then the headroom
+/// left under the cap, clamped to `cap/8`, at least
+/// [`SPILL_CHECK_INTERVAL`], so a scan runs once per ~cap/8 commands and the
+/// per-create share stays bounded by `N / (cap/8)`.
+///
+/// The low-water shed also applies **between** low-water and the cap (#3188).
+/// Otherwise a scan finding the count just under the cap (a create flood that
+/// stopped mid-window) left only that sliver of headroom as the skip, and a FIFO
+/// drain — which rehydrates one candidate per activation and settles it, so the
+/// count stays flat — re-ran the O(N) scan every few hundred completions for
+/// the whole drain: drain throughput collapsed at backlogs whose flood happened
+/// to stop near the cap. Shedding to low-water leaves the full `cap/8` window
+/// after every scan, whatever the backlog size.
+fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
+    let low = cap.saturating_sub(cap / 8);
+    let target = if resident > low { low } else { cap };
+    let after = resident.min(target);
+    let headroom = cap.saturating_sub(after);
+    // Clamp to cap/8 as well (#2866 review): the skip is a window, so a far-under
+    // scan (many guarded instances, few candidates) must not open a ~cap-sized
+    // blind window that a mass async-token release could overshoot.
+    let skip = u32::try_from(headroom.min(cap / 8))
+        .unwrap_or(u32::MAX)
+        .max(SPILL_CHECK_INTERVAL);
+    (target, skip)
+}
+
+/// Most spill candidates one per-command backstop scan sheds synchronously
+/// (#2879). The low-water plan sheds `cap/8` (~32k at the default cap) at once;
+/// measured at a 750k backlog that one batch stalled the actor for 90-250 ms.
+/// Capping each scan at this chunk and re-checking on the very next command
+/// spreads the same shed over consecutive commands, so no single command stalls
+/// for the whole batch, while the memory bound holds: each continuation sheds
+/// far more candidates than one command can add.
+const SPILL_SHED_CHUNK: usize = 4096;
+
+/// Where an unfinished chunked backstop shed continues (#2879).
+#[derive(Debug, Clone, Copy)]
+struct SpillShedResume {
+    /// First key the next chunk may shed: keys below it were already walked.
+    from: Key,
+    /// Candidates left resident after the last chunk (an upper bound once the
+    /// window's `spill_charge` is added).
+    remaining: usize,
+    /// The plan's low-water target.
+    target: usize,
+    /// The plan's skip, armed once the target is reached.
+    skip: u32,
+}
+
+/// Bounds one scan's shed to [`SPILL_SHED_CHUNK`] (#2879): given the measured
+/// candidate count and the planned `target`, returns the chunk's target (never
+/// below `target`) and whether the plan's target is still unreached after it,
+/// so the caller re-checks on the next command instead of arming the skip.
+///
+/// `added` is the candidates charged since a resumed chunk's last check. A
+/// Raft entry checks once for its whole batch, so one check can follow more
+/// than [`SPILL_SHED_CHUNK`] additions; the chunk always sheds those additions
+/// on top of the fixed chunk, so every check makes net progress towards the
+/// target and the resident set cannot ratchet upwards (#2879 review).
+fn spill_backstop_chunk(resident: usize, target: usize, added: usize) -> (usize, bool) {
+    let chunk_target = resident
+        .saturating_sub(SPILL_SHED_CHUNK.saturating_add(added))
+        .max(target);
+    (chunk_target, chunk_target > target)
+}
+
+/// The skip to arm after a backstop scan: the planned `skip` only when the shed
+/// actually reached `target`. A shed that came up short (spill writes failed and
+/// the payloads were restored) keeps the short [`SPILL_CHECK_INTERVAL`] retry,
+/// so a recovering store is retried promptly (#2866 review).
+fn spill_backstop_skip_after(target: usize, resident: usize, skip: u32, shed: usize) -> u32 {
+    if shed < resident.saturating_sub(target) {
+        SPILL_CHECK_INTERVAL
+    } else {
+        skip
+    }
+}
+
 /// How many instances' variables the adaptive RAM-pressure sweep sheds per batch
 /// before re-measuring resident bytes. Keeps the shed responsive to the
 /// watermark (stop as soon as we drop under `low_water`) without re-reading RSS —
@@ -797,6 +1205,8 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::BeginResourceDeletion { .. }
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
+        | Command::FinalizeResourceDeletion { .. }
+        | Command::CompleteDeferredHistoryCleanup { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -833,6 +1243,7 @@ fn forward_shared_export(
     partition: u64,
     events_arc: Option<Arc<Vec<Event>>>,
     bytes: u32,
+    position: Option<u64>,
 ) {
     let Some(events) = events_arc else { return };
     if events.is_empty() {
@@ -851,22 +1262,47 @@ fn forward_shared_export(
         // never lags behind a queue the exporter has not yet drained; the
         // exporter subtracts the same amount once the batch is projected.
         queued.fetch_add(bytes as u64, Ordering::Relaxed);
-        let _ = tx.send(ExportBatch::events(events, bytes));
+        let mut batch = ExportBatch::events(events, bytes);
+        batch.position = position;
+        let _ = tx.send(batch);
     } else {
         debug_assert!(false, "shared write before exporter was set for partition");
     }
 }
 
-/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
-/// event batch the writer already forwarded for it. With no exporter wired for
-/// the partition the fence is dropped, which the waiter observes as a closed
-/// channel (fail closed, never a false "projected").
-fn forward_shared_fence(
+/// Each partition's cumulative journal event count at the START of a group
+/// commit whose per-partition event counts are `deltas`, read after the
+/// writer advanced the totals by them (#3624). Empty on the single-partition
+/// path, which tracks no per-partition counts.
+fn batch_start_positions(shared: &crate::seglog::SegShared, deltas: &[u64]) -> Vec<u64> {
+    shared
+        .per_partition_total
+        .iter()
+        .zip(deltas)
+        .map(|(total, delta)| total.load(Ordering::Acquire).saturating_sub(*delta))
+        .collect()
+}
+
+/// Advances `partition`'s running count by one write's `events` and returns
+/// the write's end position (#3624), `None` when the partition is untracked.
+fn next_position(positions: &mut [u64], partition: u64, events: usize) -> Option<u64> {
+    let slot = positions.get_mut(usize::try_from(partition).ok()?)?;
+    *slot = slot.saturating_add(events as u64);
+    Some(*slot)
+}
+
+/// Forwards an ordered exporter marker (a projection fence #2395, a snapshot
+/// adoption reconcile #2589) to `partition`'s exporter, behind every event
+/// batch the writer already forwarded for it. With no exporter wired for the
+/// partition the marker is dropped: a fence's waiter observes a closed channel
+/// (fail closed, never a false "projected"), and an adoption's durable
+/// reconcile marker stays on disk for the next boot.
+fn forward_shared_marker(
     exporter: &Option<ExporterCell>,
     partition: u64,
-    fence: Option<oneshot::Sender<()>>,
+    marker: Option<ExportBatch>,
 ) {
-    let (Some(fence), Some(cell)) = (fence, exporter) else {
+    let (Some(marker), Some(cell)) = (marker, exporter) else {
         return;
     };
     if let Some((tx, _)) = cell
@@ -874,7 +1310,7 @@ fn forward_shared_fence(
         .unwrap_or_else(|e| e.into_inner())
         .get(&partition)
     {
-        let _ = tx.send(ExportBatch::fence(fence));
+        let _ = tx.send(marker);
     }
 }
 
@@ -906,7 +1342,9 @@ fn writer_loop(
 ) {
     loop {
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -970,7 +1408,11 @@ fn writer_loop(
             }
 
             let fsync_start = Instant::now();
-            if let Err(e) = seg.write_all(&buf, events).and_then(|()| seg.fsync()) {
+            enter_writer_stage(WriterStage::Write);
+            if let Err(e) = seg.write_all(&buf, events).and_then(|()| {
+                enter_writer_stage(WriterStage::Fsync);
+                seg.fsync()
+            }) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
                 );
@@ -986,7 +1428,10 @@ fn writer_loop(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
 
+            enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
+                let position = next_position(&mut positions, req.partition, req.events);
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
                 let _ = req.ack.send(());
@@ -996,12 +1441,19 @@ fn writer_loop(
                 // in-memory / legacy). The serialized size (`req.bytes.len()`) is
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             // Size-based segment seal (no-op in the legacy single-file path,
             // whose threshold is infinite).
+            enter_writer_stage(WriterStage::Seal);
             if let Err(e) = seg.maybe_seal() {
                 tracing::error!("journal segment seal failed: {e}; aborting");
                 std::process::abort();
@@ -1011,6 +1463,7 @@ fn writer_loop(
         // A rotate seals the active segment at the exact boundary AFTER the
         // preceding writes are durable, then reports it to the snapshot caller.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     let _ = reply.send(info);
@@ -1022,6 +1475,42 @@ fn writer_loop(
             }
         }
         crate::metrics::record_writer_cycle(idle, busy_start.elapsed());
+    }
+}
+
+/// A snapshot capture that holds the engine actor at least this long is logged
+/// at WARN with its per-phase breakdown (#3270): no command is served while it
+/// runs, so a long capture looks like a stalled engine from the outside.
+const SLOW_CAPTURE_WARN: Duration = Duration::from_secs(5);
+
+/// Rows between progress lines while a capture validates off-heap rows.
+const VALIDATE_PROGRESS_EVERY: usize = 50_000;
+
+/// Logs the off-heap validation progress of a snapshot capture every
+/// [`VALIDATE_PROGRESS_EVERY`] rows (#3270), at WARN once the capture has held
+/// the engine actor past [`SLOW_CAPTURE_WARN`], so a capture that is still
+/// running names itself in the log instead of leaving it silent.
+fn log_validate_progress(tier: &str, done: usize, total: usize, started: Instant) {
+    if done == 0 || !done.is_multiple_of(VALIDATE_PROGRESS_EVERY) {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if started.elapsed() >= SLOW_CAPTURE_WARN {
+        tracing::warn!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture still validating off-heap rows on the engine actor"
+        );
+    } else {
+        tracing::debug!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture validating off-heap rows"
+        );
     }
 }
 
@@ -1059,6 +1548,7 @@ fn writer_loop_async(
             return;
         }
         let fsync_start = Instant::now();
+        enter_writer_stage(WriterStage::Fsync);
         if let Err(e) = seg.fsync() {
             tracing::error!(
                 "journal fsync failed: {e}; aborting to avoid serving non-durable state"
@@ -1076,6 +1566,7 @@ fn writer_loop_async(
         // bound the wait so a quiet producer can't leave it unflushed past the
         // configured interval.
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let first = if unsynced_bytes > 0 {
             let budget = flush
                 .interval
@@ -1154,6 +1645,7 @@ fn writer_loop_async(
                     deltas[req.partition as usize] += req.events as u64;
                 }
             }
+            enter_writer_stage(WriterStage::Write);
             if let Err(e) = seg.write_all(&buf, events) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
@@ -1172,11 +1664,20 @@ fn writer_loop_async(
             // power-loss-durable.
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
+            enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
                 let _ = req.ack.send(());
+                let position = next_position(&mut positions, req.partition, req.events);
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             if unsynced_bytes >= flush.max_bytes || last_fsync.elapsed() >= flush.interval {
@@ -1190,6 +1691,7 @@ fn writer_loop_async(
 
             // A size-based seal flushes the segment it closes (seal fsyncs), so
             // the unsynced tail is now durable; reset the window.
+            enter_writer_stage(WriterStage::Seal);
             match seg.maybe_seal() {
                 Ok(Some(_)) => {
                     unsynced_bytes = 0;
@@ -1208,6 +1710,7 @@ fn writer_loop_async(
         // fsyncs the closed segment, so the unsynced tail (now in that segment)
         // is durable; reset the window.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     unsynced_bytes = 0;
@@ -1297,6 +1800,15 @@ fn durability_mode_from_env() -> DurabilityMode {
     match std::env::var("NANOBPMN_DURABILITY") {
         Ok(v) if v.trim().eq_ignore_ascii_case("async") => DurabilityMode::Async,
         _ => DurabilityMode::Sync,
+    }
+}
+
+/// The durability tier from `NANOBPMN_DURABILITY`, as the label a standby
+/// attach compares (ADR 0074 section 3): `sync` or `async`.
+pub fn durability_label_from_env() -> &'static str {
+    match durability_mode_from_env() {
+        DurabilityMode::Sync => "sync",
+        DurabilityMode::Async => "async",
     }
 }
 
@@ -1451,12 +1963,40 @@ impl SharedWriter {
     }
 }
 
+/// A caller-issued, audited command captured before its apply, so a
+/// rejection records its `FAIL` audit entry (#2705, #2815).
+struct AuditedRejection<'c> {
+    command: Command,
+    caller: &'c nanobpmn_engine_core::CallerClaims,
+    store: Arc<nanobpmn_read_model::ReadStore>,
+    owner: Option<nanobpmn_read_model::audit_log::AuditOwner>,
+}
+
+impl AuditedRejection<'_> {
+    /// Writes the `FAIL` entry (best-effort, like every audit write).
+    fn record(self, now: u64) {
+        self.store
+            .record_audit_rejection_owned(&self.command, self.caller, self.owner, now);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
     /// after the rebase floor is published, before any authoritative state is
     /// touched (#1405).
     pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms the fan-out semantics a journal runs by default (#3558): the #3049
+/// teardown continuations, off in a bare [`Engine`]. A single-node or
+/// log-less journal applies every command locally, so it always runs them; a
+/// replicated journal overrides the flag per entry from the leader's mark.
+fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(true);
+    engine.set_signal_output_staging(true);
+    engine
 }
 
 impl Journal {
@@ -1470,7 +2010,7 @@ impl Journal {
     /// namespace (see [`nanobpmn_engine_core::partition_of`]).
     pub fn in_memory_partition(partition_id: u64) -> Self {
         Self {
-            engine: Engine::with_partition(partition_id),
+            engine: with_local_fanout_semantics(Engine::with_partition(partition_id)),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1478,9 +2018,11 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: true,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1488,14 +2030,26 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         }
     }
@@ -1511,7 +2065,7 @@ impl Journal {
             Engine::replay_partition(partition_id, events)
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1519,9 +2073,11 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: false,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1529,20 +2085,45 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the replayed
         // history proves pending.
         journal.rebuild_orphan_backlog();
         journal
+    }
+
+    /// Whether an installed snapshot must carry this replica's recorded
+    /// `subscription-process-id-v1` latch (#3927 review): the latch is sticky
+    /// over the committed log, so a pre-latch (v0.27.0) leader's snapshot must
+    /// not clear it — unless the local state is known-diverged, where the
+    /// leader's snapshot is the whole truth. The single decision both the
+    /// in-memory install ([`restore_engine_from_snapshot`]) and the Raft
+    /// layer's durable snapshot pointer use, so a restart keeps the latch too.
+    ///
+    /// [`restore_engine_from_snapshot`]: Self::restore_engine_from_snapshot
+    pub fn subscription_process_id_latch_to_carry(&self) -> bool {
+        !self.divergence_recovery && self.engine.state().subscription_process_id_latched
     }
 
     /// Adopt the engine state captured by a Raft snapshot **in place**, preserving
@@ -1577,12 +2158,44 @@ impl Journal {
     /// This does NOT lift the #1405 abort fence: only
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) may, and only
     /// once the adopted state is durably checkpointed (#1691).
-    pub fn restore_engine_from_snapshot(&mut self, snapshot: nanobpmn_engine_core::EngineSnapshot) {
+    ///
+    /// Fails when the durable read-model reconcile marker (#2589) cannot be
+    /// written; the engine is then already replaced, so the caller must fence.
+    pub fn restore_engine_from_snapshot(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<()> {
+        self.restore_engine_from_snapshot_marked(snapshot)
+            .map(|_| ())
+    }
+
+    /// [`restore_engine_from_snapshot`](Self::restore_engine_from_snapshot),
+    /// returning the durable reconcile marker (#2589) it wrote, if any, so
+    /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) can confirm it
+    /// once the adopted state is checkpointed.
+    fn restore_engine_from_snapshot_marked(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<Option<std::path::PathBuf>> {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
+        // #3927 review: the `subscription-process-id-v1` latch is sticky over
+        // the committed log, and an installed snapshot covers a later committed
+        // prefix than this replica's own. A pre-latch (v0.27.0) leader's
+        // snapshot can hold neither the latch nor an id-bearing subscription
+        // (the last one closed and was evicted), so carry the requirement this
+        // replica already recorded — unless its local state is known-diverged,
+        // where the leader's snapshot is the whole truth.
+        let mut snapshot = snapshot;
+        if self.subscription_process_id_latch_to_carry() {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
+        self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
         // journal they are Raft-entry decisions only (#2047 review).
         self.disarm_capability_envelopes();
@@ -1676,13 +2289,79 @@ impl Journal {
         // terminal ring would otherwise have its retained supersede recreated
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
+        //
+        // #2589: the adopted state never flowed through this shard's exporter,
+        // so the read model must be reseeded from it. Capture it BEFORE the
+        // terminal-shell eviction so the reseed keeps the snapshot's completed
+        // instances too, and queue the reseed on the exporter channel — the
+        // same ordered path as the events (and `projection_fence`) — so it runs
+        // after every batch journaled before the adoption and ahead of every
+        // event journaled after it.
+        //
+        // #2291 review: the same marker disables the shard's correlation GC
+        // (a newer projected creation could otherwise make it treat a
+        // snapshot-only, still live instance as provably absent).
+        //
+        // The marker rides `enqueue_export_marker`, the ordered path every
+        // exporter marker shares: on the shared writer a direct send could
+        // overtake pre-adoption events the writer acked but had not forwarded
+        // yet, and the exporter would then project them over the adopted state.
+        // A durable "reconcile pending" file (written first) covers a restart
+        // before the exporter reconciles: boot catch-up then reconciles from
+        // the recovered engine state (`seglog::finish_pending_reseeds`).
+        // The marker also carries the adopted state itself (#2589 review): the
+        // eviction below drops the snapshot's terminal shells from memory, so
+        // a checkpoint taken after it no longer holds them, and boot would
+        // have nothing to project them from. A marker that cannot be made
+        // durable FAILS the adoption (the caller fences the journal) rather
+        // than publishing a base without reconciliation coverage.
+        let adopted = self
+            .exporter_sender()
+            .map(|_| Arc::new(self.engine.state().clone()));
+        //
+        // The marker also records the journal position the adopted snapshot
+        // covers (#2589 review): this partition's cumulative event count at
+        // the adoption, read through the writer so every event journaled
+        // before the adoption is counted. Boot restores the marker state and
+        // skips every tail event below that fence, so a pre-adoption event can
+        // never be projected over the newer snapshot rows.
+        let mut adoption_fence = None;
+        let pending = match (&adopted, self.seg.clone()) {
+            (Some(state), Some(seg)) => {
+                let fence = self.rotate_sealing().ok_or_else(|| {
+                    io::Error::other(
+                        "could not read the journal position an adopted snapshot covers \
+                         (#2589): the journal writer is gone",
+                    )
+                })?;
+                adoption_fence = Some(fence);
+                Some(crate::seglog::mark_reseed_pending(
+                    &seg.dir,
+                    self.partition_id,
+                    fence,
+                    state,
+                )?)
+            }
+            _ => None,
+        };
         self.evict_completed_retaining_cold_parents();
+        let marker = pending.clone();
+        if let Some(state) = adopted {
+            // #3624 / #4012: the adoption does not truncate the log — events
+            // journaled after it continue at the fence (the log's event count
+            // at the adoption, read through the writer). Re-seed the stamp
+            // there so later hard pauses stay journal-backed; without a fence
+            // (no segmented log) stop stamping.
+            self.export_position = self.export_position.and(adoption_fence);
+            let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
+        }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
         // supersede whose retry never committed must be re-parked from the
         // surviving tail or the loss is never reported after a failover.
         self.rebuild_orphan_backlog();
         self.fresh = false;
+        Ok(marker)
     }
 
     /// Adopts an AUTHORITATIVE snapshot (a leader's Raft snapshot) and
@@ -1703,12 +2382,27 @@ impl Journal {
         snapshot: nanobpmn_engine_core::EngineSnapshot,
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
-        self.restore_engine_from_snapshot(snapshot);
+        let marker = match self.restore_engine_from_snapshot_marked(snapshot) {
+            Ok(marker) => marker,
+            Err(e) => {
+                // The live state is no longer what the durable journal recovers.
+                self.fenced = true;
+                return Err(e);
+            }
+        };
         self.raft_entry = None;
         self.fenced = false;
+        // #2589 review: only once the adopted state is the durable recovery
+        // base may boot reconcile the read model against the recovered engine
+        // state; until then that state predates the marker, and reconciling
+        // it would terminate the adoption's still-active elements.
         let published = self
             .checkpoint_base(permit)
-            .and_then(|()| self.fence_diverged_history());
+            .and_then(|()| self.fence_diverged_history())
+            .and_then(|()| match &marker {
+                Some(path) => crate::seglog::confirm_reseed_based(path),
+                None => Ok(()),
+            });
         if published.is_err() {
             self.fenced = true;
         }
@@ -1763,6 +2457,9 @@ impl Journal {
         self.engine = engine;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
+        self.reset_spill_window();
         // As in `restore_engine_from_snapshot` (#2047 review).
         self.disarm_capability_envelopes();
         if self.varstore.is_some() {
@@ -1839,7 +2536,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -1847,9 +2544,11 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1857,14 +2556,26 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -1889,7 +2600,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id: 0,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -1897,9 +2608,11 @@ impl Journal {
             seg: Some(shared),
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1907,14 +2620,26 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -1947,7 +2672,7 @@ impl Journal {
             Self::replay_verified(partition_id, events)?
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -1955,9 +2680,11 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1965,14 +2692,26 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -1999,7 +2738,7 @@ impl Journal {
         shared: &SharedWriter,
     ) -> Self {
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2007,9 +2746,11 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -2017,14 +2758,26 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
+            spill_shed_checks: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -2042,9 +2795,18 @@ impl Journal {
     ///
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.install_deployment_receipt(events).map(|_| ())
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning the
+    /// engine's [`InstallReceipt`] (#3053) so a peer can report an identity
+    /// sync that merged incompletely instead of acknowledging it.
+    pub fn install_deployment_receipt(
+        &mut self,
+        events: &[Event],
+    ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
-        Ok(())
+        Ok(self.engine.install_deployment_receipt(events))
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2099,14 +2861,28 @@ impl Journal {
         events: &[Event],
         operation_reference: Option<i64>,
     ) -> Result<Commit, EngineError> {
+        self.install_deployment_durable_receipt(events, operation_reference)
+            .map(|(commit, _)| commit)
+    }
+
+    /// [`install_deployment_durable_ref`](Self::install_deployment_durable_ref),
+    /// also returning the engine's [`InstallReceipt`] (#3053). The events are
+    /// journaled either way: replaying an incomplete merge is the same
+    /// idempotent merge, so recovery never fails on it.
+    pub fn install_deployment_durable_receipt(
+        &mut self,
+        events: &[Event],
+        operation_reference: Option<i64>,
+    ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
+        let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
             .cloned()
             .collect();
-        self.persist_with(&Arc::new(deployed), operation_reference)
+        let commit = self.persist_with(&Arc::new(deployed), operation_reference)?;
+        Ok((commit, receipt))
     }
 
     /// Wires the disk-backed variable spill. `budget` is the maximum number of
@@ -2147,6 +2923,12 @@ impl Journal {
     /// state-machine application (see [`set_replicated_apply`](Self::set_replicated_apply)).
     pub fn replicated_apply(&self) -> bool {
         self.replicated_apply
+    }
+
+    /// Wires the read-model shard that records the `FAIL` audit entries of
+    /// this partition's rejected commands (#2705).
+    pub fn set_audit_store(&mut self, store: Arc<nanobpmn_read_model::ReadStore>) {
+        self.audit_store = Some(store);
     }
 
     /// Wires the engine-actor → Raft-leader propose channel (#1447). Called by
@@ -2558,6 +3340,17 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// Every instance key this journal still holds, in ANY state (hot, incl.
+    /// resident terminal shells awaiting exporter eviction, plus cold). The
+    /// remote in-flight reconcile (#2634) keeps a retired key's terminal
+    /// report pending exactly while its instance is still in this set.
+    pub fn collect_resident_instance_keys(&self, out: &mut std::collections::BTreeSet<Key>) {
+        out.extend(self.state().instances.values().map(|inst| inst.key));
+        if let Some(cold) = self.cold.as_ref() {
+            out.extend(cold.index.keys());
+        }
+    }
+
     /// Collects every live (non-terminal) instance key the engine holds for this
     /// partition — hot resident instances plus cold-spilled ones — into `out`.
     /// This is the authoritative set reconciliation compares the read model's
@@ -2772,6 +3565,8 @@ impl Journal {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -2888,7 +3683,13 @@ impl Journal {
                 }
             }
             Command::BroadcastSignal { signal_name, .. } => {
-                for sub in state.signal_subscriptions.values() {
+                let window = self.fanout_signal_window;
+                for (sub_key, sub) in &state.signal_subscriptions {
+                    if window.is_some_and(|(cursor, watermark)| {
+                        *sub_key <= cursor || *sub_key > watermark
+                    }) {
+                        continue;
+                    }
                     if sub.state == MessageSubscriptionState::Open
                         && &sub.signal_name == signal_name
                     {
@@ -2898,7 +3699,11 @@ impl Journal {
             }
             _ => {}
         }
+        // #2578 review: the engine drives no recipient under a chunked cancel
+        // (no timer fires, no message or signal correlates), so its tree
+        // needs no preparation for any trigger kind.
         keys.into_iter()
+            .filter(|k| !self.engine.cancel_is_pending(*k))
             .filter(|k| {
                 state.instances.get(k).is_some_and(|i| match i.state {
                     ProcessInstanceState::Completed | ProcessInstanceState::Terminated => false,
@@ -3056,6 +3861,10 @@ impl Journal {
                     return ColdRehydration::Unreadable;
                 }
                 self.engine.rehydrate_instance(snapshot);
+                // A restored instance is a new resident spill candidate that may
+                // emit no event, and a same-command eviction can hide it from the
+                // net growth delta: charge it directly (#2866 review).
+                self.spill_charge = self.spill_charge.saturating_add(1);
                 if let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
                 }
@@ -3163,20 +3972,7 @@ impl Journal {
                     .chain(retained)
                     .collect();
                 for key in starts {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
             }
@@ -3191,22 +3987,28 @@ impl Journal {
             Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
                 let mut keys = Vec::new();
                 for key in self.resident_trigger_instances(command) {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
+            }
+            // #3397: completing work in a CHILD runs the completion cascade
+            // into its ancestors (call-activity output mappings, the parent's
+            // continuation — gateways, its next element's input mappings), so
+            // every spilled ancestor must be restored first. Restoring after
+            // the fact would let the cascade evaluate against (and write into)
+            // the empty spill placeholder.
+            //
+            // The owner is resolved through `resident_command_instance`, so a
+            // settled job, a terminal user task or a terminal owner (a retry
+            // that replays or rejects without cascading) restores nothing: an
+            // unreadable spill row must not turn its normal result into
+            // `InstanceUnavailable`.
+            Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. } => {
+                let owner = self.resident_command_instance(command);
+                self.instance_and_ancestors(owner)
             }
             _ => return Ok(()),
         };
@@ -3214,6 +4016,26 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// `start` followed by its call-activity ancestor chain (cycle-guarded).
+    fn instance_and_ancestors(&self, start: Option<Key>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut hops = BTreeSet::new();
+        let mut cur = start;
+        while let Some(k) = cur {
+            if !hops.insert(k) {
+                break;
+            }
+            keys.push(k);
+            cur = self
+                .engine
+                .state()
+                .instances
+                .get(&k)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        keys
     }
 
     /// Parents of named children that carry a retained call-release record
@@ -3276,6 +4098,40 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
+        // #2578: a continuation chunk needs what the command it continues
+        // needs (the same recipients, the same instance tree).
+        if let Command::ContinueFanout { key } = command
+            && let Some(proxy) = self.engine.fanout_residency_proxy(*key)
+        {
+            // #2578 review: a signal chunk reaches only the subscribers left
+            // in its saved `(cursor, watermark]` window; scope preparation to
+            // them so an unreadable subscriber outside it (one created after
+            // the broadcast) cannot reject the chunk and halt Raft apply.
+            let previous = self.fanout_signal_window;
+            self.fanout_signal_window = self.engine.fanout_signal_window(*key);
+            // The proxy is prepared WITHOUT the pending-cancel shortcut: a
+            // cancel continuation's proxy is the very `CancelInstance` whose
+            // chunk is pending, and its cascade must see every descendant
+            // (one spilled cold between chunks included).
+            let result = self.ensure_resident_for_prepared(&proxy);
+            self.fanout_signal_window = previous;
+            return result;
+        }
+        // #2578 review: a command the pending cancel rejects (or a repeated
+        // cancel, a no-op) reads no instance tree; preparing one could turn
+        // that deterministic outcome into `InstanceUnavailable` on a replica
+        // with an unreadable cold descendant and halt Raft apply. Only an
+        // original command takes this shortcut, never a continuation proxy.
+        if self.engine.decided_by_pending_cancel(command) {
+            self.engine.clear_timer_holds();
+            return Ok(());
+        }
+        self.ensure_resident_for_prepared(command)
+    }
+
+    /// The residency preparation proper, shared by original commands and
+    /// continuation proxies (see [`Self::ensure_resident_for_command`]).
+    fn ensure_resident_for_prepared(&mut self, command: &Command) -> Result<(), EngineError> {
         // Timer holds are per-tick: never let one leak into a later command.
         self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
@@ -3284,7 +4140,34 @@ impl Journal {
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
-        let mut targets = cold.index.command_targets(command);
+        let mut targets = match command {
+            // #2578 review: only the capped prefix of a planned batch is
+            // applied; a discarded key's unreadable row must not reject it.
+            Command::ActivateJobsByKey { job_keys, .. } => {
+                let take = self.engine.activation_keys_within_cap(job_keys).len();
+                let mut capped = command.clone();
+                if let Command::ActivateJobsByKey { job_keys, .. } = &mut capped {
+                    job_keys.truncate(take);
+                }
+                cold.index.command_targets(&capped)
+            }
+            _ => cold.index.command_targets(command),
+        };
+        // #2578 review: a signal chunk delivers only to subscriptions keyed in
+        // its `(cursor, watermark]` window. Page in exactly the cold instances
+        // holding one: an already-delivered persistent subscriber (at or below
+        // the cursor) or one created after the broadcast (above the
+        // watermark) never receives the chunk, so its unreadable row must not
+        // reject it.
+        if let (Command::BroadcastSignal { signal_name, .. }, Some((cursor, watermark))) =
+            (command, self.fanout_signal_window)
+        {
+            targets = cold
+                .index
+                .instances_for_signal_window(signal_name, cursor, watermark);
+            // Recipients under a chunked cancel are skipped by the chunk too.
+            targets.retain(|k| !self.engine.cancel_is_pending(*k));
+        }
         // #2447 review: the index routes every gated command to a witness,
         // but only the engine knows whether the decision will read the live
         // count at all. A stale or tombstoned fence (or begin) reads none and
@@ -3370,9 +4253,10 @@ impl Journal {
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
         // until the replicated resolution applies.
-        // A distributed copy (`distributed: Some(_)`) applies an
-        // already-decided deletion and bypasses live-instance validation, so
-        // it must never be gated here (matches `ColdIndex::command_targets`).
+        // #3209: a process copy decides drain-or-delete on the live count,
+        // and a finalize removes the definition only once none is live, so
+        // both are gated here exactly like the deciding deletion (matches
+        // `ColdIndex::command_targets`); a non-process copy never is.
         if let Some(resource_key) = gate {
             let process_id = self
                 .engine
@@ -3676,6 +4560,21 @@ impl Journal {
 
     /// Test-only: shrinks the engine's per-drain activation budget so a
     /// replicated test can exhaust it with a small model (#2370).
+    /// Test-only: caps every fan-out this journal's engine applies, whatever
+    /// the entry's mark, so a replicated test chunks at small scale (#2578).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
+        self.engine.set_fanout_cap_ceiling_for_test(ceiling);
+    }
+
+    /// Test-only: lowers every bounded fan-out byte budget this journal's
+    /// engine applies, whatever the entry's mark, so a replicated test can
+    /// split a teardown at small scale (#3558).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.engine.set_fanout_byte_budget_ceiling_for_test(ceiling);
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_activation_budget_for_test(&mut self, budget: u32) {
         self.engine.set_activation_budget_for_test(budget);
@@ -3803,6 +4702,29 @@ impl Journal {
     /// create-admission backpressure. It is unused on the non-shared path (which
     /// does not participate in exporter-queue accounting; `bytes` is always 0
     /// there).
+    /// Whether this journal's exporter traffic is counted in the partition's
+    /// exporter-queue byte gauge (#2634): true only for a journal backed by the
+    /// segmented shared writer, which bumps the gauge on every forward. On the
+    /// non-shared path (in-memory, legacy single-file, Raft apply without a
+    /// shared cell) batches carry 0 bytes, so a zero gauge proves nothing about
+    /// whether terminals are still queued and must not be read as "drained".
+    pub fn exporter_queue_accounted(&self) -> bool {
+        self.shared_exporter.is_some()
+    }
+
+    /// Whether an exporter is wired to this journal's partition (#3732
+    /// review): a replica actor rebuilt for a newer lineage starts without
+    /// one, so a promoted projection bound to its predecessor must rebind.
+    pub fn has_exporter(&self) -> bool {
+        match self.shared_exporter.as_ref() {
+            Some(cell) => cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.partition_id),
+            None => self.exporter.is_some(),
+        }
+    }
+
     pub fn set_exporter(&mut self, exporter: Sender<ExportBatch>, queued: Arc<AtomicU64>) {
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
@@ -3810,7 +4732,26 @@ impl Journal {
                 .insert(self.partition_id, (exporter, queued));
         } else {
             self.exporter = Some(exporter);
+            // #3624: a single-partition segmented log is re-readable by
+            // absolute position; every event it journals is forwarded here.
+            self.export_position = match (&self.seg, &self.writer) {
+                (Some(seg), Some(_)) if seg.partitions() == 0 => {
+                    Some(seg.total_events.load(Ordering::Acquire))
+                }
+                _ => None,
+            };
         }
+    }
+
+    /// The batch `persist()` forwards for `events` (#3624: stamped with its
+    /// end position on a single-partition segmented journal).
+    fn local_export_batch(&mut self, events: &Arc<Vec<Event>>) -> ExportBatch {
+        let mut batch = ExportBatch::events(Arc::clone(events), 0);
+        if let Some(position) = self.export_position.as_mut() {
+            *position = position.saturating_add(events.len() as u64);
+            batch.position = Some(*position);
+        }
+        batch
     }
 
     /// Evicts a batch of completed instances in a single pass over hot state.
@@ -3952,6 +4893,20 @@ impl Journal {
     /// must treat that as "not projected", never as settled.
     pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
         let (fence, rx) = oneshot::channel();
+        self.enqueue_export_marker(ExportBatch::fence(fence))
+            .then_some(rx)
+    }
+
+    /// Enqueues an ordered, eventless exporter `marker` (a projection fence
+    /// #2395, a snapshot adoption reconcile #2589) on this partition's
+    /// exporter channel, behind every event this journal already handed to
+    /// the writer. The single ordered path for every marker: on the shared
+    /// multi-partition writer the marker rides the writer queue (the writer
+    /// acks a write BEFORE forwarding its events, so a direct send could
+    /// overtake them); elsewhere events reach the channel from `persist()`
+    /// synchronously, so a direct send is ordered. Returns whether an
+    /// exporter is wired (`false`: the marker is dropped).
+    fn enqueue_export_marker(&self, marker: ExportBatch) -> bool {
         if let Some(cell) = self.shared_exporter.as_ref() {
             match self.writer.as_ref() {
                 Some(writer) => {
@@ -3962,25 +4917,27 @@ impl Journal {
                             events: 0,
                             partition: self.partition_id,
                             events_arc: None,
-                            fence: Some(fence),
+                            marker: Some(marker),
                             ack,
                         }))
                         .is_ok()
                     {
                         // The writer decrements `inflight` once per processed
-                        // request, fences included.
+                        // request, markers included.
                         crate::metrics::inflight_inc();
                     }
                 }
                 None => {
-                    forward_shared_fence(&Some(Arc::clone(cell)), self.partition_id, Some(fence))
+                    forward_shared_marker(&Some(Arc::clone(cell)), self.partition_id, Some(marker))
                 }
             }
-            return Some(rx);
+            return true;
         }
-        let exporter = self.exporter.as_ref()?;
-        let _ = exporter.send(ExportBatch::fence(fence));
-        Some(rx)
+        let Some(exporter) = self.exporter.as_ref() else {
+            return false;
+        };
+        let _ = exporter.send(marker);
+        true
     }
 
     /// The read-model exporter sender currently wired to this journal's
@@ -4035,7 +4992,7 @@ impl Journal {
             events: 0,
             partition: self.partition_id,
             events_arc: None,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -4057,6 +5014,13 @@ impl Journal {
     /// refcount bump rather than a deep copy of the (up to 50 KB) payloads — the
     /// single command thread never clones them. Empty batches and in-memory
     /// journals are already durable, so they return a ready commit.
+    /// #2847: the single counting step for job-lock expiries — feeds the
+    /// process-global metric and this journal's own tally.
+    fn record_job_lock_expirations(&mut self, events: &[Event]) {
+        let n = crate::metrics::record_job_lock_expirations(events);
+        self.job_lock_expirations = self.job_lock_expirations.saturating_add(n);
+    }
+
     fn persist(&mut self, events: &Arc<Vec<Event>>) -> Result<Commit, EngineError> {
         self.persist_with(events, None)
     }
@@ -4158,11 +5122,14 @@ impl Journal {
         // `set_exporter`), so `exported_position` stays a true global prefix
         // across partitions. Forwarding here too would double-project.
         let shared_backed = self.shared_exporter.is_some();
-        if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
+        if !shared_backed && self.exporter.is_some() {
             // Non-shared path (in-memory / legacy single-file): forward with a
             // zero byte estimate — this path has no exporter-queue backpressure
             // gauge, so it never accounts (and never sheds) here.
-            let _ = exporter.send(ExportBatch::events(Arc::clone(events), 0));
+            let batch = self.local_export_batch(events);
+            if let Some(exporter) = self.exporter.as_ref() {
+                let _ = exporter.send(batch);
+            }
         }
 
         let Some(bytes) = framed else {
@@ -4234,7 +5201,7 @@ impl Journal {
             events: events_count,
             partition: self.partition_id,
             events_arc,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -4290,10 +5257,55 @@ impl Journal {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        // #2700: the caller of the engine job (or task) applying it; `None`
+        // for engine-generated work outside any request scope.
+        let caller = crate::caller_scope::engine_caller();
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            caller.as_ref(),
+        )
+    }
+
+    /// [`apply_command_ref_at`](Self::apply_command_ref_at) for a command
+    /// carrying its authenticated caller (#2700): the engine records it once,
+    /// as the command's lead record
+    /// ([`Engine::apply_command_records_attributed_at`](nanobpmn_engine_core::Engine::apply_command_records_attributed_at)),
+    /// which this journal persists and exports like any other record.
+    pub fn apply_command_caller_ref_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            &BTreeMap::new(),
+            caller,
+        )
+    }
+
+    /// [`apply_command_stamped_at`](Self::apply_command_stamped_at) with the
+    /// command's authenticated caller (#2700); the one journal apply body
+    /// every variant delegates to.
+    pub fn apply_command_attributed_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        terminal_deadlines: &BTreeMap<Key, u64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         // Environmental + retryable: a peer (or this replica once rebuilt
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
+        self.arm_local_start_admission(&command);
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -4310,14 +5322,38 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
+        let audited = self.audited_rejection(&command, caller);
+        // #3209: resident state cannot prove a draining definition has no
+        // cold instance, so a hosted engine never finalizes a drained
+        // deletion inline; the host proposes the live-gated
+        // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
+        // every apply, so a replaced or restored engine cannot miss it.
+        self.engine.set_inline_drain_finalize(false);
+        let records = match self.engine.apply_command_records_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            caller,
+        ) {
+            Ok(records) => records,
+            Err(e) => {
+                if let Some(rejection) = audited {
+                    rejection.record(now);
+                }
+                return Err(e);
+            }
+        };
+        // #2578 review: persist the EFFECTIVE reference the engine stamped,
+        // not the caller's argument — a tick-proposed `ContinueFanout` chunk
+        // passes `None` but runs under its originating command's reference.
+        // `stamp_all` stamps one value on every record, so the first record's
+        // is the batch's; an eventless batch persists nothing.
+        let operation_reference = records
+            .first()
+            .map_or(operation_reference, |record| record.operation_reference);
         let events = Arc::new(
-            self.engine
-                .apply_command_records_stamped_at(
-                    command,
-                    now,
-                    operation_reference,
-                    terminal_deadlines,
-                )?
+            records
                 .into_iter()
                 .map(|record| record.event)
                 .collect::<Vec<_>>(),
@@ -4342,6 +5378,9 @@ impl Journal {
                 self.orphan_stamp_superseded(*instance_key);
             }
         }
+        // #2847: durable lock expiries are counted here, the one journal
+        // apply body every command goes through.
+        self.record_job_lock_expirations(&events);
         if let Some(key) = orphan_settled
             && !superseded
         {
@@ -4367,6 +5406,11 @@ impl Journal {
             buffer
                 .1
                 .extend(std::iter::repeat_n(operation_reference, events.len()));
+            // Charge the spill backstop's skip window per command even though
+            // the entry checks once at commit: a batched entry can create many
+            // spill candidates (#2866 review).
+            self.spill_check_skip = self.spill_check_skip.saturating_sub(1);
+            self.charge_spill_window(&events);
             return Ok((events, Commit::ready()));
         }
         // An eventless success (an idempotent settlement replay, #1181) has
@@ -4388,6 +5432,7 @@ impl Journal {
             // events that were never journaled.
             self.persist_with(&events, operation_reference)?
         };
+        self.charge_spill_window(&events);
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4436,8 +5481,11 @@ impl Journal {
                 events.len() as u64,
                 compress,
             )?;
-            if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
-                let _ = exporter.send(ExportBatch::events(Arc::clone(&events), 0));
+            if !shared_backed && self.exporter.is_some() {
+                let batch = self.local_export_batch(&events);
+                if let Some(exporter) = self.exporter.as_ref() {
+                    let _ = exporter.send(batch);
+                }
             }
             self.send_write(frame, &events, shared_backed)
         } else {
@@ -4556,6 +5604,72 @@ impl Journal {
         self.engine.agent_instance_ownership(agent_instance_key)
     }
 
+    /// #2705: the `FAIL` audit entry a rejection of `command` by `caller`
+    /// writes, captured BEFORE the apply (the owning instance is resolved from
+    /// the pre-apply state). `None` for an unattributed or unaudited command,
+    /// so nothing else pays the clone. Every journal apply path records its
+    /// rejections through this one helper (#2815).
+    fn audited_rejection<'c>(
+        &self,
+        command: &Command,
+        caller: Option<&'c nanobpmn_engine_core::CallerClaims>,
+    ) -> Option<AuditedRejection<'c>> {
+        match (caller, &self.audit_store) {
+            (Some(caller), Some(store))
+                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
+            {
+                // The instance the entry is about: the owner of the command's
+                // keyed target, else the instance the command itself names
+                // (a cancel, suspension, ...). Its definition is read from the
+                // engine NOW: the read model trails it, so its instance row
+                // may be missing, deleted, or still pre-migration (#2815).
+                let owner = self
+                    .engine
+                    .command_target_instance(command)
+                    .or_else(|| {
+                        nanobpmn_read_model::audit_log::AuditFacts::of_command(command)
+                            .process_instance_key
+                    })
+                    .map(|key| nanobpmn_read_model::audit_log::AuditOwner {
+                        instance_key: key,
+                        definition: self
+                            .engine
+                            .instance(key)
+                            .filter(|i| i.process_definition_key != 0)
+                            .map(|i| (i.process_definition_key, i.process_id.clone())),
+                    });
+                Some(AuditedRejection {
+                    owner,
+                    command: command.clone(),
+                    caller,
+                    store: Arc::clone(store),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Read-only authorization preflight of `command` for `caller` (#2703
+    /// review), audited exactly as the journaled apply audits a rejection:
+    /// a refused caller leaves the same `FAIL` entry its deciding command
+    /// would have, through the one [`audited_rejection`](Self::audited_rejection)
+    /// path. Nothing is applied or journaled.
+    pub fn preflight_authorization_audited(
+        &self,
+        command: &Command,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        let verdict = self.engine.preflight_authorization(command, caller);
+        if verdict.is_err()
+            && let Some(rejection) = self.audited_rejection(command, caller)
+        {
+            // The host clock, as `apply_command` stamps a rejection: preflight
+            // never advances the engine clock (the last applied command's).
+            rejection.record(now_millis());
+        }
+        verdict
+    }
+
     /// Applies a durable command using the engine's current clock, journaling its
     /// events on success. Mirrors [`Engine::apply_command`].
     pub fn apply_command(
@@ -4564,8 +5678,33 @@ impl Journal {
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
-        let events = Arc::new(self.engine.apply_command(command)?);
+        self.arm_local_start_admission(&command);
+        // #2700: the ambient caller, as for every other apply.
+        let caller = crate::caller_scope::engine_caller();
+        let audited = self.audited_rejection(&command, caller.as_ref());
+        // #3209: as on the shared apply body, a hosted engine never
+        // finalizes a drained deletion inline (a cold instance may remain).
+        self.engine.set_inline_drain_finalize(false);
+        let events = match self
+            .engine
+            .apply_command_attributed(command, caller.as_ref())
+        {
+            Ok(events) => Arc::new(events),
+            Err(e) => {
+                if let Some(rejection) = audited {
+                    // The engine's logical clock is the last supplied time
+                    // (zero on a fresh engine), so this node-local entry is
+                    // stamped with wall-clock time instead (#2815).
+                    rejection.record(now_millis());
+                }
+                return Err(e);
+            }
+        };
+        // #2847: this entry point bypasses the shared apply body, so it
+        // counts its own lock expiries.
+        self.record_job_lock_expirations(&events);
         let commit = self.persist(&events)?;
+        self.charge_spill_window(&events);
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4610,6 +5749,9 @@ impl Journal {
         self.engine.resident_variable_bytes()
     }
 
+    /// The skip window counts commands: buffered Raft-entry commands charge it
+    /// as they apply, so a batched entry cannot slip many new candidates past
+    /// one check (#2866 review).
     fn maybe_spill(&mut self) {
         if self.fenced {
             return;
@@ -4625,15 +5767,129 @@ impl Journal {
         // when the resident set already fits the cap nothing can be over it.
         if self.engine.resident_instance_count() <= cap {
             self.spill_check_skip = 0;
+            self.spill_shed_resume = None;
             return;
         }
-        // Over the cheap bound: amortise the precise scan/shed across commands.
-        if self.spill_check_skip > 0 {
+        // Over the cheap bound: amortise the precise scan/shed across commands,
+        // unless candidate additions (`spill_charge`) have used up its headroom.
+        if self.spill_check_skip > 0 && self.spill_charge <= self.spill_allowance {
             self.spill_check_skip -= 1;
             return;
         }
-        self.spill_check_skip = SPILL_CHECK_INTERVAL;
-        self.shed_variables(cap);
+        // Continue an unfinished chunked shed without re-counting (#2879): the
+        // candidates left after the last chunk plus the window's charge bound the
+        // current count from above.
+        // A resumed chunk also sheds the window's additions (#2879 review); a
+        // fresh scan measured them already.
+        let (resident, from, plan_target, skip, added) = match self.spill_shed_resume.take() {
+            Some(r) => (
+                r.remaining.saturating_add(self.spill_charge),
+                r.from,
+                r.target,
+                r.skip,
+                self.spill_charge,
+            ),
+            None => {
+                self.spill_scans = self.spill_scans.saturating_add(1);
+                let resident = self.engine.spill_candidate_count();
+                let (target, skip) = spill_backstop_plan(cap, resident);
+                // #3188: lets a perf rerun see the backstop's scan cadence
+                // (`RUST_LOG=nano_server_storage::journal=debug`).
+                tracing::debug!(
+                    scans = self.spill_scans,
+                    instances = self.engine.resident_instance_count(),
+                    candidates = resident,
+                    target,
+                    skip,
+                    "var-spill backstop full scan"
+                );
+                (resident, Key::MIN, target, skip, 0)
+            }
+        };
+        // Shed at most one bounded chunk per command (#2879); an unfinished plan
+        // re-checks on the next command rather than arming the skip window.
+        let (target, more) = spill_backstop_chunk(resident, plan_target, added);
+        let (shed, next_from) = self.shed_variables_from(resident, target, from);
+        self.spill_last_shed = shed;
+        self.spill_shed_checks = self.spill_shed_checks.saturating_add(1);
+        let skip = spill_backstop_skip_after(target, resident, skip, shed);
+        let remaining = resident.saturating_sub(shed);
+        if more && shed >= resident.saturating_sub(target) {
+            self.spill_check_skip = 0;
+            self.spill_shed_resume = Some(SpillShedResume {
+                from: next_from,
+                remaining,
+                target: plan_target,
+                skip,
+            });
+        } else {
+            self.spill_check_skip = skip;
+        }
+        self.spill_charge = 0;
+        self.spill_last_resident = self.engine.resident_instance_count();
+        // Charge the window by candidate additions too (#2866 review): one create can
+        // add several candidates (parent + called child), so a count of commands
+        // alone could let candidates outrun the cap. New instances may consume at
+        // most the measured headroom left under the cap before the next scan.
+        // A short shed (store writes failed) leaves no headroom to measure; it
+        // keeps the plain short retry window rather than rescanning every command.
+        // Floored at SPILL_CHECK_INTERVAL (#2866 review): a small or exhausted
+        // headroom (zero budget, or a cap's worth of candidates plus empty-variable
+        // creates that shed nothing) must not force a full scan on every create.
+        let allowance = if remaining > target {
+            skip as usize
+        } else {
+            cap.saturating_sub(remaining)
+        }
+        .max(SPILL_CHECK_INTERVAL as usize);
+        self.spill_allowance = allowance;
+    }
+
+    /// Charges one applied command against the backstop skip window (see
+    /// `spill_charge`). An instance can only become a spill candidate through
+    /// a state change, and every such change emits an event naming it, so the
+    /// count of distinct instances the command's events touch bounds the
+    /// candidates it added (#2866 review): a released waiter and the child it
+    /// creates count as two, while a create emitting hundreds of lifecycle
+    /// events for one instance counts as one. Events naming no instance are
+    /// charged one each (fail closed). Positive instance growth is a floor, so
+    /// evicting terminal shells never masks additions.
+    ///
+    /// A no-op without a per-command spill cap: [`maybe_spill`] never consumes
+    /// the window then, so the event walk would be pure hot-path waste.
+    fn charge_spill_window(&mut self, events: &[Event]) {
+        if self
+            .spill
+            .as_ref()
+            .and_then(|vs| vs.trigger.per_command_cap())
+            .is_none()
+        {
+            return;
+        }
+        let now = self.engine.resident_instance_count();
+        let growth = now.saturating_sub(self.spill_last_resident);
+        self.spill_last_resident = now;
+        let touched = spill_touched_instances(events);
+        self.spill_charge = self.spill_charge.saturating_add(growth.max(touched));
+    }
+
+    /// Ends the backstop skip window so the next command runs a full scan.
+    /// Used when the engine is replaced wholesale: the installed state is fully
+    /// resident and was never charged against the window (#2866 review).
+    fn reset_spill_window(&mut self) {
+        self.spill_check_skip = 0;
+        self.spill_shed_resume = None;
+        self.spill_charge = 0;
+        self.spill_allowance = 0;
+        self.spill_last_resident = self.engine.resident_instance_count();
+    }
+
+    /// Rehydrates `key`'s spilled variables and charges the backstop window
+    /// (see `spill_charge`). Every rehydrate outside the shed loop's own
+    /// failed-write rollback goes through here.
+    fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
+        self.engine.rehydrate_variables(key, variables);
+        self.spill_charge = self.spill_charge.saturating_add(1);
     }
 
     /// Sheds the oldest spill-candidate instances' variables to disk until the
@@ -4641,9 +5897,17 @@ impl Journal {
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
-        let resident = self.engine.resident_spillable_count();
+        let resident = self.engine.spill_candidate_count();
+        self.shed_variables_from(resident, target, Key::MIN).0
+    }
+
+    /// [`shed_variables`](Self::shed_variables) with the spill-candidate count
+    /// already measured, so a caller that just counted does not scan twice.
+    /// Considers only candidates keyed `>= from`, and also returns the key the
+    /// next chunk should continue from (#2879).
+    fn shed_variables_from(&mut self, resident: usize, target: usize, from: Key) -> (usize, Key) {
         if resident <= target {
-            return 0;
+            return (0, from);
         }
         // Lean mode: spill write-through targets the authoritative durable store
         // (the row must be durable before the payload leaves RAM, since the store
@@ -4652,11 +5916,13 @@ impl Journal {
         let varstore = self.varstore.clone();
         let spill_store = self.spill.as_ref().map(|vs| Arc::clone(&vs.store));
         if varstore.is_none() && spill_store.is_none() {
-            return 0;
+            return (0, from);
         }
         let over = resident - target;
         let mut shed = 0;
-        for key in self.engine.spillable_instances(over) {
+        let mut next_from = from;
+        for key in self.engine.spill_candidates_from(from, over) {
+            next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
                 let ok = if let Some(vstore) = varstore.as_ref() {
                     vstore.put_current(self.partition_id, key, &vars).is_ok()
@@ -4676,7 +5942,7 @@ impl Journal {
                 }
             }
         }
-        shed
+        (shed, next_from)
     }
 
     /// Adaptive variable spill — the RAM-pressure tier. Run on the periodic sweep
@@ -4767,7 +6033,7 @@ impl Journal {
         let deadline = std::time::Instant::now() + SPILL_TICK_BUDGET;
         let mut total = 0usize;
         loop {
-            let resident_candidates = self.engine.resident_spillable_count();
+            let resident_candidates = self.engine.spill_candidate_count();
             if resident_candidates == 0 {
                 break;
             }
@@ -4789,6 +6055,25 @@ impl Journal {
         }
     }
 
+    /// Test hook: candidates the last per-command backstop check shed (#2879).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_last_shed(&self) -> usize {
+        self.spill_last_shed
+    }
+
+    /// Test hook: backstop checks that shed a chunk, including resumed chunks
+    /// (#2879 review).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_shed_check_count(&self) -> u64 {
+        self.spill_shed_checks
+    }
+
+    /// Test hook: how many precise spillable scans the per-command backstop ran.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_scan_count(&self) -> u64 {
+        self.spill_scans
+    }
+
     /// Test hook: force an immediate, un-throttled spill scan. Production spills
     /// are amortised (see [`maybe_spill`]/[`SPILL_CHECK_INTERVAL`]), so tests that
     /// assert on the fully-shed state drive it deterministically through here
@@ -4801,6 +6086,7 @@ impl Journal {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn force_spill_scan(&mut self) {
         self.spill_check_skip = 0;
+        self.spill_shed_resume = None;
         self.maybe_spill();
     }
 
@@ -5089,8 +6375,7 @@ impl Journal {
         // tier is wired and also has no row; otherwise it fails closed.
         match self.peek_spilled_variables(instance_key)? {
             Some(vars) => {
-                self.engine
-                    .rehydrate_variables(instance_key, Arc::new(vars));
+                self.rehydrate_variables(instance_key, Arc::new(vars));
                 if !lean {
                     // Classic: the payload is resident again — only now is the
                     // destructive cache row dead (#1388).
@@ -5122,7 +6407,7 @@ impl Journal {
                     .instance(instance_key)
                     .map(|i| Arc::clone(&i.variables))
                     .unwrap_or_default();
-                self.engine.rehydrate_variables(instance_key, resident);
+                self.rehydrate_variables(instance_key, resident);
                 // Under replicated (Raft) application this path runs inside the
                 // state machine: raising the incident here would mint a
                 // replica-local key and stamp wall-clock time, diverging replicas
@@ -5170,8 +6455,14 @@ impl Journal {
         {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
+        self.arm_local_start_admission(&Command::TriggerTimers { now });
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events)?;
+        // Fired timers can release waiters into spill candidates without
+        // instance growth: charge the backstop window like any applied
+        // command (#2866 review).
+        self.charge_spill_window(&events);
+        self.maybe_spill();
         Ok((events, commit))
     }
 
@@ -5202,26 +6493,43 @@ impl Journal {
         {
             return None;
         }
+        let first_sweep = self.stranded_sweep_at.is_none();
         self.stranded_sweep_at = Some(now);
         if self.cold.is_some() {
-            let parents: BTreeSet<Key> = self
-                .engine
-                .state()
-                .instances
-                .values()
-                .filter(|i| {
-                    matches!(
-                        i.state,
-                        ProcessInstanceState::Active
+            // #3216: only the first (startup) sweep walks every resident
+            // instance — that is where a pre-pin binary's legacy shapes
+            // surface. Later sweeps page in the parents of the stranded
+            // suspects only, so a sweep costs O(stranded work), not
+            // O(backlog); a legacy child paged in later by the cold cursor
+            // below brings its ancestors with it (`rehydrate_cold`).
+            let suspects = (!first_sweep).then(|| self.engine.stranded_suspects());
+            let state = self.engine.state();
+            let parents: BTreeSet<Key> = suspects
+                .as_ref()
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| state.instances.get(k))
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    state
+                        .instances
+                        .values()
+                        .filter(|i| {
+                            matches!(
+                                i.state,
+                                ProcessInstanceState::Active
                             | ProcessInstanceState::Suspended
                             | ProcessInstanceState::Terminating
                             // #2087 review: a completed child with a cold
                             // parent is the legacy lost-release shape.
                             | ProcessInstanceState::Completed
-                    )
-                })
-                .filter_map(|i| i.parent_process_instance_key)
-                .collect();
+                            )
+                        })
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                });
             // Walk each chain through any residency mix (#2104): a resident
             // parent may sit under a cold grandparent the cascade reaches.
             for parent in parents {
@@ -5250,7 +6558,7 @@ impl Journal {
                 let _ = self.rehydrate_cold(child);
             }
         }
-        let command = self.engine.stranded_completion_command();
+        let command = self.engine.stranded_completion_command_indexed();
         if let Some(command) = &command {
             tracing::warn!(
                 ?command,
@@ -5277,20 +6585,34 @@ impl Journal {
         }
     }
 
+    /// Whether the Raft tick should propose `TriggerTimers` (#2277): any due
+    /// timer, except that due process-level start timers alone do not count
+    /// while `start_timers_held` (the leader's start-admission shed is active)
+    /// — the shed tick would only re-hold them, so proposing would write an
+    /// empty entry every tick on a partition already under disk pressure.
+    /// They count again once the shed clears, so held starts resume.
+    pub fn timer_tick_due(&self, now: u64, start_timers_held: bool) -> bool {
+        self.has_due_timers_except_start_timers(now)
+            || (!start_timers_held && self.engine.state().has_due_start_timer(now))
+    }
+
     pub fn has_due_timers(&self, now: u64) -> bool {
-        // Mirror the engine's own due filter (`TriggerTimers` fires only
-        // `Created` timers — fired ones are retained so they never re-fire).
-        let hot_due = self
-            .engine
-            .state()
-            .timers
-            .values()
-            .any(|t| t.state == nanobpmn_engine_core::TimerState::Created && t.due_at <= now);
+        self.timer_tick_due(now, false)
+    }
+
+    fn has_due_timers_except_start_timers(&self, now: u64) -> bool {
+        // Armed (`Created`) timers only — fired ones are retained so they
+        // never re-fire — read from the due index in O(log n) (#3215).
+        let hot_due = self.engine.state().has_due_timer(now);
         hot_due
             // Deferred message starts past their TTL (#2137) are swept by
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.
             || self.engine.state().has_expired_deferred_start(now)
+            // A capped expiry sweep (#2578) can leave buffered messages past
+            // their deadline after the last due timer fired; keep ticking
+            // until that backlog is swept.
+            || self.engine.state().has_expired_buffered_message(now)
             || self
                 .cold
                 .as_ref()
@@ -5304,7 +6626,17 @@ impl Journal {
         if self.admit_write().is_err() {
             return Vec::new();
         }
-        self.engine.expire_jobs_by_durability(now, false)
+        let events = self.engine.expire_jobs_by_durability(now, false);
+        self.record_job_lock_expirations(&events);
+        // #3189: a soft expiry is never journaled, so a journal tap cannot see
+        // why a job was delivered again. Log each key so a per-key trace can
+        // attribute the redelivery to this sweep (`RUST_LOG=nanobpm::job_lock=debug`).
+        for event in &events {
+            if let Event::JobLockExpired { job_key, .. } = event {
+                tracing::debug!(target: "nanobpm::job_lock", job_key, "soft job lock expired (not journaled)");
+            }
+        }
+        events
     }
 
     /// Read-only access to the underlying engine (for projections that take an
@@ -5348,6 +6680,27 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a routed message
+    /// subscription opening may carry the subscribing process id (#3927; see
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)):
+    /// the leader's replicated decision on a Raft host, the host's own
+    /// capability decision on a non-replicated journal.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_subscription_process_id(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether every cluster member
+    /// advertises `boundary-canceling-listeners-v1` (#3464; see
+    /// [`Engine::set_boundary_canceling_listeners`]): the first interrupting
+    /// timer boundary it lets defer behind `canceling` task listeners records
+    /// the replicated latch. Armed and disarmed exactly like
+    /// [`set_event_gateway_runtime`](Self::set_event_gateway_runtime).
+    pub fn set_boundary_canceling_listeners(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_boundary_canceling_listeners(enabled);
+    }
+
     /// Sets, for the NEXT applied command, the activation-budget semantics
     /// stamped into its replicated entry (#2370; see
     /// [`Engine::set_budget_scope`]). Not a capability: every replica applies
@@ -5356,6 +6709,215 @@ impl Journal {
     /// the entry boundary, so no local command inherits a legacy stamp.
     pub fn set_budget_scope(&mut self, scope: nanobpmn_engine_core::BudgetScope) {
         self.engine.set_budget_scope(scope);
+    }
+
+    /// Sets, for the NEXT applied command, the per-command fan-out cap marked
+    /// into its replicated entry (#2578; see [`Engine::set_fanout_cap`]):
+    /// applied as written on every replica, so an entry written before every
+    /// member bounded fan-out runs unbounded everywhere. Reset to the current
+    /// cap at the entry boundary, so no local command inherits a legacy mark.
+    pub fn set_fanout_cap(&mut self, cap: usize) {
+        self.engine.set_fanout_cap(cap);
+    }
+
+    /// Sets, for the NEXT applied command, the #2584 fan-out emitted-bytes
+    /// budget marked into its replicated entry (see
+    /// [`Engine::set_fanout_byte_budget`]): an unmarked entry (`u64::MAX`)
+    /// chunks a broadcast by count only, as the previous release did. Reset
+    /// to the bounded budget at the entry boundary, so no local command
+    /// inherits a legacy mark.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.engine.set_fanout_byte_budget(budget);
+    }
+
+    /// Sets, for the NEXT applied command, the #632 ad-hoc tool-boundary
+    /// semantics marked into its replicated entry (see
+    /// [`Engine::set_adhoc_tool_boundaries`]): applied as written on every
+    /// replica, so an entry written before every member supports them applies
+    /// the previous release's routing everywhere. Reset to the current
+    /// semantics at the entry boundary, so no local command inherits a
+    /// legacy mark.
+    pub fn set_adhoc_tool_boundaries(&mut self, enabled: bool) {
+        self.engine.set_adhoc_tool_boundaries(enabled);
+    }
+
+    /// Sets whether the next commands run the #2906 ad-hoc script-tool
+    /// semantics (see
+    /// [`Engine::set_adhoc_script_tools`](nanobpmn_engine_core::Engine::set_adhoc_script_tools)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
+        self.engine.set_adhoc_script_tools(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether the #3049 fan-out
+    /// teardown continuations run (see
+    /// [`Engine::set_fanout_teardown_continuations`](nanobpmn_engine_core::Engine::set_fanout_teardown_continuations)):
+    /// applied as written on every replica from the entry's mark, so an
+    /// entry written before every member supports them tears down inline
+    /// everywhere. Reset to enabled at the entry boundary, so no local
+    /// command inherits a legacy mark.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.engine.set_fanout_teardown_continuations(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether a scope teardown stages
+    /// its announcements (#3698, see
+    /// [`Engine::set_scope_teardown_stages`](nanobpmn_engine_core::Engine::set_scope_teardown_stages)):
+    /// applied as written on every replica from the entry's mark. Reset to
+    /// enabled at the entry boundary.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.engine.set_scope_teardown_stages(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, whether a byte-bounded broadcast
+    /// may stage an oversized signal recipient output (#3611, #4052, see
+    /// [`Engine::set_signal_output_staging`](nanobpmn_engine_core::Engine::set_signal_output_staging)):
+    /// applied as written on every replica from the entry's mark. Reset to
+    /// enabled at the entry boundary.
+    pub fn set_signal_output_staging(&mut self, enabled: bool) {
+        self.engine.set_signal_output_staging(enabled);
+    }
+
+    /// Whether the next applied command may stage signal recipient output.
+    pub fn signal_output_staging(&self) -> bool {
+        self.engine.signal_output_staging()
+    }
+
+    /// Whether the next applied command stages scope-teardown announcements.
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.engine.scope_teardown_stages()
+    }
+
+    /// Whether the next applied command runs the #3049 fan-out teardown
+    /// continuations.
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.engine.fanout_teardown_continuations()
+    }
+
+    /// Sets whether the next commands name the reused definition on an
+    /// identical redeployment (#3080, see
+    /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.engine.set_deployment_reused_definition(enabled);
+    }
+
+    /// Sets whether the next commands apply an ad-hoc sub-process's own
+    /// output mappings on completion (#4222, see
+    /// [`Engine::set_adhoc_container_outputs`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.engine.set_adhoc_container_outputs(enabled);
+    }
+
+    /// Sets, for the NEXT applied command, the replicated entry's
+    /// `adhoc_container_outputs` mark (#4222; see
+    /// [`Engine::set_adhoc_container_outputs_envelope`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs_envelope)):
+    /// the first command applied under a marked entry records the
+    /// partition's one-way activation latch, after which an unmarked entry
+    /// still applies the mappings. Refused outside a Raft entry on a
+    /// replicated-apply journal, like the other capability envelopes.
+    pub fn set_adhoc_container_outputs_envelope(&mut self, marked: bool) {
+        let marked = marked && self.capability_envelope_armable();
+        self.engine.set_adhoc_container_outputs_envelope(marked);
+    }
+
+    /// Sets, for the NEXT applied command, the capabilities the replicated
+    /// entry activates through the generic one-way latch (#4237; see
+    /// [`Engine::set_capability_activation_envelope`](nanobpmn_engine_core::Engine::set_capability_activation_envelope)).
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other capability envelopes.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        let features = if self.capability_envelope_armable() {
+            features
+        } else {
+            Vec::new()
+        };
+        self.engine.set_capability_activation_envelope(features);
+    }
+
+    /// Whether the partition durably activated `feature` through the
+    /// generic latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.engine.capability_activated(feature)
+    }
+
+    /// Every capability the partition durably activated (#4237), including
+    /// names this build may not know (recovered from a newer snapshot).
+    pub fn activated_capabilities(&self) -> &nanobpmn_engine_core::shared_map::SharedSet<String> {
+        self.engine.activated_capabilities()
+    }
+
+    /// Whether the partition recorded the one-way
+    /// `adhoc-container-outputs-v1` activation latch (#4222).
+    pub fn adhoc_container_outputs_latched(&self) -> bool {
+        self.engine.adhoc_container_outputs_latched()
+    }
+
+    /// Whether the next applied command applies ad-hoc container outputs.
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.engine.adhoc_container_outputs()
+    }
+
+    /// Sets whether the next configuration commands run the ordered
+    /// distribution semantics (#3606, #3733; see
+    /// [`Engine::set_config_distribution`](nanobpmn_engine_core::Engine::set_config_distribution)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.engine.set_config_distribution(enabled);
+    }
+
+    /// Sets whether the next commands journal `UserTaskAssigned::assigned_at`
+    /// (#3278, see
+    /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.engine.set_usage_assigned_at(enabled);
+    }
+
+    /// The keys of every pending chunked fan-out (#2578), for the standalone
+    /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
+    /// each in its OWN engine-actor turn, so queued client work interleaves
+    /// between chunks instead of waiting out every overlapping fan-out.
+    pub fn pending_fanout_keys(&self) -> Vec<nanobpmn_engine_core::Key> {
+        self.engine.pending_fanout_keys()
+    }
+
+    /// Applies the next chunk of the pending fan-out at `key` (#2578): the
+    /// standalone tick's counterpart of the Raft leader proposing
+    /// `ContinueFanout` through the log. Returns the chunk's events and the
+    /// originating command's `operationReference` (read BEFORE the chunk, as
+    /// the final chunk clears the continuation), so the caller routes the
+    /// chunk's cross-partition follow-ups under that reference.
+    pub fn continue_fanout(
+        &mut self,
+        key: nanobpmn_engine_core::Key,
+        now: u64,
+    ) -> (Vec<Event>, Option<i64>) {
+        let operation_reference = self.engine.fanout_operation_reference(key);
+        match self.apply_command_at(Command::ContinueFanout { key }, now) {
+            Ok((applied, commit)) => {
+                commit.detach();
+                (applied.iter().cloned().collect(), operation_reference)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, key, "fan-out continuation deferred");
+                (Vec::new(), operation_reference)
+            }
+        }
+    }
+
+    /// Sets, for the NEXT applied command, the input bounds marked into its
+    /// replicated entry (#2390; see [`Engine::set_input_bounds`]): applied as
+    /// written on every replica, so an entry written before every member
+    /// supported the bounds keeps the previous release's limits. Reset to
+    /// the current bounds at the entry boundary, so no local command inherits
+    /// a legacy mark.
+    pub fn set_input_bounds(&mut self, bounds: nanobpmn_engine_core::InputBounds) {
+        self.engine.set_input_bounds(bounds);
     }
 
     /// Sets, for the NEXT applied command, the replicated
@@ -5378,6 +6940,37 @@ impl Journal {
         self.engine.set_start_dispatch_ack(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated start-admission
+    /// stamp (#2277; see [`Engine::set_start_admission_shed`]): the proposing
+    /// leader's disk-pressure decision, applied as written on every replica.
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other envelope bits.
+    pub fn set_start_admission_shed(&mut self, shed: bool) {
+        let shed = shed && self.capability_envelope_armable();
+        self.engine.set_start_admission_shed(shed);
+    }
+
+    /// Points a non-replicated journal's start admission (#2277) at
+    /// `pressure` instead of the process-wide rail (tests).
+    pub fn set_disk_pressure(&mut self, pressure: &'static crate::disk_pressure::DiskPressure) {
+        self.disk_pressure = pressure;
+    }
+
+    /// The start-admission decision of a NON-replicated journal (#2277),
+    /// armed before each local apply: with no Raft log this apply is the
+    /// proposal, so the node's own disk pressure decides, for the commands
+    /// that can start an instance on the engine's initiative. Its events (not
+    /// the command) are journaled, so replay never re-decides it. A
+    /// replicated journal (or an open Raft entry) keeps the envelope's stamp.
+    fn arm_local_start_admission(&mut self, command: &Command) {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return;
+        }
+        let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
+            && self.disk_pressure.degraded();
+        self.engine.set_start_admission_shed(shed);
+    }
+
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
     /// now: always on a non-replicated journal (its local tick is the only
     /// arbiter), only inside an open Raft entry on a replicated one (#2054).
@@ -5392,10 +6985,37 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_start_dispatch_ack(false);
+            self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine.set_boundary_canceling_listeners(false);
+            self.engine.set_subscription_process_id(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
+            self.engine
+                .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
+            self.engine
+                .set_fanout_byte_budget(nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+            self.engine
+                .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
+            self.engine.set_adhoc_tool_boundaries(true);
+            self.engine.set_adhoc_script_tools(true);
+            self.engine.set_deployment_reused_definition(true);
+            self.engine.set_adhoc_container_outputs(true);
+            self.engine.set_config_distribution(true);
+            self.engine.set_usage_assigned_at(true);
+            // #4237 review: the activation list too, so an entry whose
+            // command was rejected or deferred never lends it to a later
+            // local command.
+            self.engine.set_capability_activation_envelope(Vec::new());
         }
+        // #3558: a fresh engine (snapshot restore, replacement) starts with
+        // the teardown continuations off; a local command always runs them,
+        // and a replicated entry re-sets them from its mark before applying.
+        self.engine.set_fanout_teardown_continuations(true);
+        // #3698: likewise the staged scope-teardown announcements.
+        self.engine.set_scope_teardown_stages(true);
+        // #4052: likewise the staged signal recipient output.
+        self.engine.set_signal_output_staging(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -5405,6 +7025,18 @@ impl Journal {
     pub fn set_legacy_lenient_completion(&mut self, lenient: bool) {
         self.legacy_lenient_completion = lenient;
         self.engine.set_legacy_lenient_completion(lenient);
+    }
+
+    /// Sets whether this journal's engine records the enforcement-policy
+    /// downgrade fence inline (#3597; see
+    /// [`Engine::set_enforcement_policy_fence_inline`]). Host config for a
+    /// journal no other binary replicates (a single node); never armed on a
+    /// replicated journal, whose fence is a replicated Raft command. Kept
+    /// across snapshot restores / engine replacement.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        let enabled = enabled && !self.replicated_apply;
+        self.enforcement_policy_fence_inline = enabled;
+        self.engine.set_enforcement_policy_fence_inline(enabled);
     }
 
     /// The currently-held activation leases `(job_key, deadline)` on the
@@ -5606,7 +7238,7 @@ impl Journal {
             // A cold orphan (#1481) is not resident — nothing to rehydrate; its
             // incident is recorded by `raise_quarantine_incident`'s cold arm.
             if let Some(resident) = self.engine.instance(key).map(|i| Arc::clone(&i.variables)) {
-                self.engine.rehydrate_variables(key, resident);
+                self.rehydrate_variables(key, resident);
             }
             // Idempotent: an orphan already carrying an active incident is a no-op.
             self.raise_quarantine_incident(key, "snapshot");
@@ -5651,13 +7283,20 @@ impl Journal {
                 stamp: None,
             }
         };
+        self.engine.set_inline_drain_finalize(false);
         match self.engine.apply_command_at(command, now_millis()) {
             Ok(events) => {
                 // The incident's durability is carried by the writer's ordered
                 // group commit (any later barrier covers it); nothing here waits
                 // on it, so abandon the receipt explicitly (#1855).
-                match self.persist(&Arc::new(events)) {
-                    Ok(commit) => commit.detach(),
+                let events = Arc::new(events);
+                match self.persist(&events) {
+                    Ok(commit) => {
+                        commit.detach();
+                        // Every persisted batch charges the spill window
+                        // (#2866 review).
+                        self.charge_spill_window(&events);
+                    }
                     Err(error) => {
                         // The incident's own write fenced the journal: the
                         // partition is out of service; leave the index as is.
@@ -5905,9 +7544,9 @@ impl Journal {
             .engine
             .state()
             .instances
-            .values()
-            .filter(|i| i.variables_spilled)
-            .map(|i| i.key)
+            .iter()
+            .filter(|(_, i)| i.variables_spilled)
+            .map(|(k, _)| *k)
             .collect();
         let mut orphans = Vec::new();
         for key in spilled {
@@ -5921,7 +7560,7 @@ impl Journal {
                     .get(&key)
                     .map(|i| Arc::clone(&i.variables))
                     .unwrap_or_default();
-                self.engine.rehydrate_variables(key, current);
+                self.rehydrate_variables(key, current);
                 self.quarantined
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -6058,23 +7697,19 @@ impl Journal {
         if self.fenced {
             return None;
         }
+        // Only the clone runs here; the O(live state) decomposition into the
+        // control skeleton + per-instance payloads is deferred to the off-actor
+        // writer (#3218, `StreamingCapture::into_parts`).
         let full = self.engine.snapshot();
-        // Move the captured state into decomposition (rather than cloning it):
-        // `Engine::snapshot` already cloned the resident `State` off the live
-        // engine, and `decompose_state_for_streaming` consumes it by value, so a
-        // second clone here would keep an unnecessary extra copy of its maps
-        // alive during decomposition — raising peak memory on exactly the
-        // memory-constrained nodes this change targets (#1464 review).
-        let (control_state, resident) = Engine::decompose_state_for_streaming(full.state);
-        let control = nanobpmn_engine_core::EngineSnapshot {
-            state: control_state,
-            partition_id: full.partition_id,
-            next_local: full.next_local,
-            num_partitions: full.num_partitions,
-            now: full.now,
-            start_dispatch_rr: full.start_dispatch_rr,
-            raft_applied: full.raft_applied,
-        };
+        // The variable-spilled resident instances, whose off-heap rows must be
+        // pinned at capture time (a key scan, not a decomposition).
+        let spilled: Vec<Key> = full
+            .state
+            .instances
+            .values()
+            .filter(|i| i.variables_spilled)
+            .map(|i| i.key)
+            .collect();
         let cold_keys: Vec<Key> = self
             .cold
             .as_ref()
@@ -6096,17 +7731,20 @@ impl Journal {
             // snapshot writer: a definitive absence it hits is reported to the
             // leader-propose machinery (#1447) before the build fails closed.
             absences: self.replicated_apply.then(|| self.orphans.inbox.clone()),
-            pins: self.pin_offheap_rows(
-                cold_keys.iter().copied().chain(
-                    resident
-                        .iter()
-                        .filter(|s| s.instance.variables_spilled)
-                        .map(|s| s.instance.key),
-                ),
-            ),
+            pins: self.pin_offheap_rows(cold_keys.iter().copied().chain(spilled.iter().copied())),
+            // Lean mode (#1893): the var store's capture-bound read view over
+            // the variable-spilled instances, so a re-spill after capture
+            // never leaks a newer payload into the snapshot.
+            varstore_pin: self
+                .varstore
+                .as_ref()
+                .map(|vs| vs.pin_view(spilled.iter().copied())),
+            // A row the writer cannot resolve requests a full revalidation on
+            // the next capture (#3579).
+            revalidate: Some(self.offheap_validated.signal.clone()),
         };
         Some((
-            crate::snapstream::StreamingCapture { control, resident },
+            crate::snapstream::StreamingCapture::deferred(full),
             cold_keys,
             stores,
         ))
@@ -6293,15 +7931,17 @@ impl Journal {
     /// so the whole cold/spilled set is never resident at once on the local
     /// (non-Raft) snapshot path either.
     ///
-    /// Fail-closed exactly like [`snapshot_and_rotate`](Journal::snapshot_and_rotate):
-    /// every off-heap row is validated **before** the seal, but row-at-a-time and
-    /// dropped immediately (never folded into one in-memory snapshot — that would
-    /// recreate the whole-cold-set peak this path exists to avoid, #1463 review).
-    /// A definitively-absent row is quarantined with its journaled
-    /// `VariablesLost` incident before the seal (#1384), and a proven-absent COLD
-    /// key is excluded from the returned `cold_keys` so the streaming writer does
-    /// not reject the lost row on every tick (which would block snapshots and
-    /// compaction forever).
+    /// Fail-closed like [`snapshot_and_rotate`](Journal::snapshot_and_rotate),
+    /// but without peeking every off-heap row on the engine actor (#3579): the
+    /// off-actor writer reads every row and aborts the write on a missing or
+    /// unreadable one (an incomplete snapshot is never sealed), recording the
+    /// key. The NEXT capture re-peeks that key; a definitively-absent row is
+    /// then quarantined with its journaled `VariablesLost` incident before the
+    /// seal (#1384), together with every other lost row (a full sweep), and a
+    /// proven-absent COLD key is excluded from the returned `cold_keys` so the
+    /// streaming writer does not reject the lost row on every tick (which would
+    /// block snapshots and compaction forever). Rows are peeked one at a time
+    /// and dropped (never folded into one in-memory snapshot, #1463 review).
     ///
     /// **Capture→write races (#1463 review):** the returned store handles are
     /// shared `Arc`s, so a command resuming between the capture and the off-thread
@@ -6326,36 +7966,177 @@ impl Journal {
             return None;
         }
         self.seg.as_ref()?;
-        // Validate + quarantine row-at-a-time (journaling any `VariablesLost`
-        // incident BEFORE the seal), collecting the cold keys proven ABSENT so
-        // they are excluded from the streaming write. No whole-set fold happens
-        // here — each peeked row is dropped before the next is read.
+        let started = std::time::Instant::now();
+        let out = self.streaming_snapshot_and_rotate_inner();
+        crate::metrics::observe_snapshot_capture(started.elapsed());
+        out
+    }
+
+    fn streaming_snapshot_and_rotate_inner(
+        &mut self,
+    ) -> Option<(
+        crate::snapstream::StreamingCapture,
+        Vec<Key>,
+        crate::snapstream::SpillStores,
+        u64,
+    )> {
+        // Re-peek only the rows the last streaming write could not resolve
+        // (#3579), quarantining any lost row (journaling its `VariablesLost`
+        // incident BEFORE the seal) and collecting the cold keys proven ABSENT
+        // so they are excluded from the streaming write.
+        // Every phase runs ON the engine actor, so its duration is time no
+        // command is served. Log each phase so a stalled drain names the phase
+        // it is stuck in (#3270), and warn when the whole capture is slow.
+        let started = std::time::Instant::now();
+        tracing::debug!("snapshot capture: validating off-heap rows");
         let absent_cold = self.validate_offheap_for_streaming()?;
+        let validated = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = validated.as_millis() as u64,
+            "snapshot capture: collecting streaming parts"
+        );
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts()?;
         let cold_keys: Vec<Key> = cold_keys
             .into_iter()
             .filter(|k| !absent_cold.contains(k))
             .collect();
+        let parts = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = parts.as_millis() as u64,
+            "snapshot capture: sealing the active segment"
+        );
         let covered = self.rotate_sealing()?;
+        let total = started.elapsed();
+        let fields = (
+            validated.as_millis() as u64,
+            parts.saturating_sub(validated).as_millis() as u64,
+            total.saturating_sub(parts).as_millis() as u64,
+            cold_keys.len(),
+        );
+        if total >= SLOW_CAPTURE_WARN {
+            tracing::warn!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture held the engine actor for {} ms (no commands served meanwhile)",
+                total.as_millis()
+            );
+        } else {
+            tracing::debug!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture finished"
+            );
+        }
         Some((capture, cold_keys, stores, covered))
     }
 
-    /// The fail-closed, row-at-a-time off-heap validation behind
+    /// The fail-closed off-heap validation behind
     /// [`streaming_snapshot_and_rotate`](Journal::streaming_snapshot_and_rotate)
-    /// (#1463 review): the streaming counterpart of
-    /// [`try_engine_snapshot_quarantining_with_incidents`](Journal::try_engine_snapshot_quarantining_with_incidents)
-    /// that never materializes the whole cold/spilled set.
-    ///
-    /// Every resident spilled instance and every indexed cold row is peeked
-    /// (read + dropped, never folded into one snapshot). An UNREADABLE row fails
-    /// closed (`None` — abort before the seal, retry next tick). A DEFINITIVELY
-    /// ABSENT row is quarantined and its `VariablesLost` incident journaled
-    /// before the seal (local policy; under replicated apply the capture is
-    /// STRICT — an orphan aborts the rotation, #1384 — but is first handed to
-    /// the leader-propose channel so the loss is reported by a replicated
-    /// incident, #1447). Returns the cold keys proven absent (to be excluded
-    /// from the streaming write).
+    /// (#1463 review, #3579). No row is peeked on the engine actor unless the
+    /// last streaming write failed on one: the writer reads every row off the
+    /// actor and records the failing key. Those keys are re-peeked here and the
+    /// pure kernel [`recheck_decision`](crate::offheap_validation::recheck_decision)
+    /// decides: an UNREADABLE row aborts (`None`, retry next tick); a
+    /// DEFINITIVELY ABSENT row runs the full
+    /// [`sweep`](Journal::sweep_offheap_for_streaming), which quarantines every
+    /// lost row before the seal; otherwise the capture proceeds. Returns the cold
+    /// keys proven absent (to be excluded from the streaming write).
     fn validate_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
+        use crate::offheap_validation::{Recheck, recheck_decision};
+
+        // Off-actor validation (#3579): the streaming writer reads every row
+        // and records any key it could not resolve. Only those keys are peeked
+        // here; a capture with no writer failure makes no store reads at all.
+        let signalled = self.offheap_validated.signal.take();
+        if signalled.is_empty() {
+            self.fold_succeeded();
+            return Some(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let mut probes = Vec::with_capacity(signalled.len());
+        let mut unreadable: Option<(Key, String)> = None;
+        for &key in &signalled {
+            let (probe, err) = self.probe_offheap(key);
+            if let (Some(err), None) = (err, unreadable.as_ref()) {
+                unreadable = Some((key, err));
+            }
+            probes.push(probe);
+        }
+        let decision = recheck_decision(&probes);
+        tracing::info!(
+            signalled = signalled.len(),
+            decision = ?decision,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "snapshot capture: re-peeked the off-heap rows the last streaming write \
+             could not resolve"
+        );
+        match decision {
+            Recheck::Proceed => {
+                self.fold_succeeded();
+                Some(Vec::new())
+            }
+            Recheck::Abort => {
+                // Keep the keys pending so the retry re-peeks them even if no
+                // writer runs in between.
+                for &key in &signalled {
+                    self.offheap_validated.signal.raise(key);
+                }
+                self.begin_fold();
+                if let Some((key, err)) = unreadable {
+                    self.note_blocker(
+                        key,
+                        Some(&err),
+                        "snapshot: an off-heap row could not be read; aborting this \
+                         snapshot (will retry)",
+                    );
+                }
+                None
+            }
+            Recheck::FullSweep => self.sweep_offheap_for_streaming(),
+        }
+    }
+
+    /// One signalled key's re-peek: whether it is still off-heap, and if so
+    /// whether its row is present, definitively absent, or unreadable (with
+    /// the error).
+    fn probe_offheap(&mut self, key: Key) -> (crate::offheap_validation::Probe, Option<String>) {
+        use crate::offheap_validation::Probe;
+        let spilled = self
+            .engine
+            .instance(key)
+            .is_some_and(|i| i.variables_spilled);
+        let cold = !spilled && self.cold.as_ref().is_some_and(|c| c.index.contains(key));
+        if !spilled && !cold {
+            return (Probe::NotOffheap, None);
+        }
+        self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
+        let peeked = if spilled {
+            self.peek_spilled_variables(key).map(|row| row.is_some())
+        } else {
+            self.peek_cold_instance(key).map(|row| row.is_some())
+        };
+        match peeked {
+            Ok(true) => (Probe::Present, None),
+            Ok(false) => (Probe::Absent, None),
+            Err(err) => (Probe::Unreadable, Some(err)),
+        }
+    }
+
+    /// The full off-heap sweep, run only after a signalled row proved
+    /// definitively absent (a real loss): every resident spilled instance and
+    /// every indexed cold row is peeked (read + dropped), so EVERY lost row is
+    /// quarantined in this one capture. An UNREADABLE row fails closed (`None`
+    /// — abort before the seal, retry next tick). A DEFINITIVELY ABSENT row is
+    /// quarantined and its `VariablesLost` incident journaled before the seal
+    /// (local policy; under replicated apply the capture is STRICT — an orphan
+    /// aborts the rotation, #1384 — but is first handed to the leader-propose
+    /// channel so the loss is reported by a replicated incident, #1447).
+    /// Returns the cold keys proven absent (excluded from the streaming write).
+    fn sweep_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
         use std::collections::BTreeSet;
         let strict = self.replicated_apply;
         let mut absent_cold: Vec<Key> = Vec::new();
@@ -6363,7 +8144,7 @@ impl Journal {
 
         self.begin_fold();
 
-        // Resident spilled instances: peek each payload (dropped immediately).
+        // Resident spilled instances: peek each new payload (dropped immediately).
         let spilled_keys: Vec<Key> = self
             .engine
             .state()
@@ -6372,7 +8153,11 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        for key in spilled_keys {
+        let validate_started = std::time::Instant::now();
+        let spilled_total = spilled_keys.len();
+        for (i, &key) in spilled_keys.iter().enumerate() {
+            log_validate_progress("spilled", i, spilled_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -6415,7 +8200,10 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        for key in cold_keys {
+        let cold_total = cold_keys.len();
+        for (i, &key) in cold_keys.iter().enumerate() {
+            log_validate_progress("cold", i, cold_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
@@ -6448,6 +8236,16 @@ impl Journal {
             }
         }
         self.fold_succeeded();
+        let swept = validate_started.elapsed();
+        let peeks = spilled_total.saturating_add(cold_total);
+        tracing::warn!(
+            spilled_rows = spilled_total,
+            cold_rows = cold_total,
+            lost_rows = orphans.len(),
+            elapsed_ms = swept.as_millis() as u64,
+            per_peek_us = (swept.as_micros() / (peeks.max(1) as u128)) as u64,
+            "snapshot capture: full off-heap sweep on the engine actor after a lost row"
+        );
 
         // Journal the VariablesLost incident for each orphan BEFORE the seal
         // (#1384), mirroring `try_engine_snapshot_quarantining_with_incidents`.
@@ -6461,10 +8259,18 @@ impl Journal {
                 .instance(key)
                 .map(|i| Arc::clone(&i.variables))
                 .unwrap_or_default();
-            self.engine.rehydrate_variables(key, resident);
+            self.rehydrate_variables(key, resident);
             self.raise_quarantine_incident(key, "snapshot");
         }
         Some(absent_cold)
+    }
+
+    /// How many off-heap store reads streaming-capture validation has made
+    /// on the engine actor (#3579): the cost-ratchet observable — zero while no
+    /// streaming write has failed, never proportional to the backlog except in
+    /// the full sweep after a lost row.
+    pub fn offheap_validation_reads(&self) -> u64 {
+        self.offheap_validated.reads
     }
 
     /// The seal half of a snapshot rotation, shared by
@@ -6696,6 +8502,28 @@ impl Journal {
         self.engine.instance(key)
     }
 
+    /// Instance `key` wherever this journal holds it: resident, or parked in
+    /// the cold tier (read from the spill store WITHOUT rehydrating, so a read
+    /// never mutates engine state). `Ok(None)` when the journal holds no such
+    /// instance; `Err` when an indexed cold row cannot be read. For read paths
+    /// that must not miss a spilled instance (#4165).
+    pub fn instance_any(
+        &self,
+        key: Key,
+    ) -> Result<Option<std::borrow::Cow<'_, ProcessInstance>>, String> {
+        if let Some(inst) = self.engine.instance(key) {
+            return Ok(Some(std::borrow::Cow::Borrowed(inst)));
+        }
+        match self.cold.as_ref() {
+            Some(cold) if cold.index.contains(key) => match cold.store.try_get_cold(key) {
+                Ok(Some(snap)) => Ok(Some(std::borrow::Cow::Owned(snap.instance))),
+                Ok(None) => Err(format!("cold instance {key} has no spill-store row")),
+                Err(e) => Err(format!("cold instance {key} unreadable: {e}")),
+            },
+            _ => Ok(None),
+        }
+    }
+
     pub fn incident(&self, key: Key) -> Option<&Incident> {
         self.engine.incident(key)
     }
@@ -6718,6 +8546,54 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3732 review: a fresh (e.g. rebuilt replica) journal reports no
+    /// exporter until one is wired, so a promoted projection can rebind it.
+    #[test]
+    fn has_exporter_tracks_set_exporter() {
+        let mut journal = Journal::in_memory_partition(3);
+        assert!(!journal.has_exporter());
+        let (tx, _rx) = std::sync::mpsc::channel::<ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        assert!(journal.has_exporter());
+    }
+
+    /// #3558: a local (single-node / log-less) journal always runs the #3049
+    /// fan-out teardown continuations, whichever way its engine was built or
+    /// replaced; a replicated entry's mark overrides them for that entry only
+    /// (an unmarked entry tears down inline, as the previous release did).
+    #[test]
+    fn local_journals_run_fanout_teardown_continuations() {
+        assert!(
+            !Engine::new().fanout_teardown_continuations(),
+            "engine default off"
+        );
+        let mut journal = Journal::in_memory();
+        assert!(journal.fanout_teardown_continuations());
+        assert!(Journal::in_memory_partition(1).fanout_teardown_continuations());
+        assert!(Journal::in_memory_from_events(0, Vec::new()).fanout_teardown_continuations());
+        journal.set_fanout_teardown_continuations(false);
+        assert!(
+            !journal.fanout_teardown_continuations(),
+            "an unmarked entry applies as before"
+        );
+        journal.replace_engine(Engine::new());
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "a replaced engine is re-armed"
+        );
+        journal.set_replicated_apply(true);
+        journal.set_fanout_teardown_continuations(false);
+        journal.set_scope_teardown_stages(false);
+        journal.set_signal_output_staging(false);
+        journal.set_replicated_apply(true);
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "reset at the entry boundary"
+        );
+        assert!(journal.scope_teardown_stages(), "#3698: reset alike");
+        assert!(journal.signal_output_staging(), "#4052: reset alike");
+    }
+
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------
 
     // The bomb is `cfg!(debug_assertions)`-only, so the panic tests are gated
@@ -6811,6 +8687,73 @@ mod tests {
         assert!(!b.wait_durable().await);
     }
 
+    /// #2839 review: `hold_until_settled` keeps its token alive for exactly as
+    /// long as the write is pending (a stalled fsync stays "in flight") and
+    /// relays the durable / lost outcome unchanged.
+    #[tokio::test]
+    async fn commit_hold_until_settled_keeps_token_until_write_settles() {
+        let live = std::sync::Arc::new(());
+        assert!(
+            Commit::ready()
+                .hold_until_settled(live.clone())
+                .wait_durable()
+                .await
+        );
+        assert_eq!(std::sync::Arc::strong_count(&live), 1);
+
+        let (tx, rx) = oneshot::channel();
+        let held = Commit(CommitInner::Pending(rx)).hold_until_settled(live.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(std::sync::Arc::strong_count(&live), 2, "held while pending");
+        tx.send(()).unwrap();
+        assert!(held.wait_durable().await);
+        assert_eq!(
+            std::sync::Arc::strong_count(&live),
+            1,
+            "released once durable"
+        );
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let held = Commit(CommitInner::Pending(rx)).hold_until_settled(live.clone());
+        drop(tx);
+        assert!(!held.wait_durable().await);
+        assert_eq!(std::sync::Arc::strong_count(&live), 1);
+    }
+
+    /// #2839 review (cancellation): the direct settlement path attaches the
+    /// token on the engine thread (outside the runtime, via an entered handle)
+    /// and the requester may be gone. The token must still live until the
+    /// write settles, not until the abandoned result is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn token_held_from_engine_thread_survives_dropped_result() {
+        let live = std::sync::Arc::new(());
+        let (tx, rx) = oneshot::channel();
+        let rt = tokio::runtime::Handle::current();
+        let keep = live.clone();
+        let held = std::thread::spawn(move || {
+            let _rt = rt.enter();
+            Commit(CommitInner::Pending(rx)).hold_until_settled(keep)
+        })
+        .join()
+        .unwrap();
+        // The cancelled requester abandons the result.
+        held.detach();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(std::sync::Arc::strong_count(&live), 2, "held while pending");
+        tx.send(()).unwrap();
+        for _ in 0..100 {
+            if std::sync::Arc::strong_count(&live) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&live),
+            1,
+            "released once settled"
+        );
+    }
+
     /// #1582: a write that never reached the writer (enqueue failed / writer
     /// gone) must NOT report durable — otherwise a routing gate could forward a
     /// delivery key whose source records were lost, and the peer's durable
@@ -6825,6 +8768,240 @@ mod tests {
         let (a, b) = Commit::failed().tee();
         assert!(!a.wait_durable().await);
         assert!(!b.wait_durable().await);
+    }
+
+    /// #2700: a command applied as a caller (the engine job's ambient caller,
+    /// as the engine mailbox establishes it) journals the caller as its lead
+    /// record; the journal reads back with it and replays (a no-op record);
+    /// a command applied with no caller journals none.
+    #[test]
+    fn caller_round_trips_through_the_journal_and_replay() {
+        use nanobpmn_engine_core::CallerClaims;
+        let dir = std::env::temp_dir().join(format!("nanobpmn-caller-{}", std::process::id()));
+        let path = dir.join("test.journal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bob = CallerClaims::client("static:bob");
+        {
+            let mut journal = Journal::open(&path).unwrap();
+            let (events, commit) = crate::caller_scope::run_as(Some(Arc::new(bob.clone())), || {
+                journal
+                    .apply_command(Command::DeployProcess(demo()))
+                    .unwrap()
+            });
+            commit.blocking_wait();
+            assert!(matches!(
+                events.first(),
+                Some(Event::CallerAttributed { .. })
+            ));
+            let (events, commit) = journal
+                .apply_command(Command::create_instance("demo"))
+                .unwrap();
+            commit.blocking_wait();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::CallerAttributed { .. }))
+            );
+        }
+        let persisted = Journal::read_events(&path).unwrap();
+        let callers: Vec<_> = persisted
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallerAttributed {
+                    caller, command, ..
+                } => Some((command.clone(), caller.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(callers, vec![("deploy_process".to_string(), bob)]);
+        // `replay_verified` rebuilds the engine from the records and verifies
+        // it: the caller record is a replay no-op.
+        Journal::replay_verified(0, persisted).expect("replays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2815: a caller's command the engine rejects is a `FAIL` audit entry
+    /// on EVERY journal apply path, the clock-less `apply_command` (the local
+    /// deployment path) as much as `apply_command_at`.
+    #[test]
+    fn every_apply_path_audits_a_rejected_callers_command() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob.clone(), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::cancel_instance(4243), 5)
+                    .is_err()
+            );
+        });
+        let mut keys: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .filter_map(|r| r.entity_key)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![4242, 4243]);
+    }
+
+    /// #2815 review: a rejection on a fresh journal (engine clock still zero)
+    /// is stamped with wall-clock time, never 1970.
+    #[test]
+    fn a_rejection_on_a_fresh_journal_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let before = now_millis();
+        crate::caller_scope::run_as(Some(Arc::new(CallerClaims::user("bob"))), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #3409 review: a preflight denial is stamped with the host clock, not
+    /// the engine clock (here still zero: the last applied command's time).
+    #[test]
+    fn a_preflight_denial_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        journal
+            .apply_command_at(
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                1,
+            )
+            .map(|_| ())
+            .unwrap();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let before = now_millis();
+        let bob = CallerClaims::user("bob");
+        assert!(
+            journal
+                .preflight_authorization_audited(&Command::DeployProcess(def), Some(&bob))
+                .is_err()
+        );
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #2815 review: a rejected command's `FAIL` entry names the definition
+    /// its instance is on in the ENGINE when refused, attributed to the
+    /// refusing caller, whatever the trailing read model holds: here its
+    /// instance row is exported but still pre-migration, and the migration is
+    /// exported only after the rejection.
+    #[test]
+    fn a_rejection_names_the_engine_definition_despite_a_delayed_migration_export() {
+        use nanobpmn_engine_core::{CallerClaims, ProcessBuilder};
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let mut deploy = |id: &str| {
+            let def = ProcessBuilder::new(id)
+                .start_event("s")
+                .service_task("t", "w")
+                .end_event("e")
+                .connect("s", "t")
+                .connect("t", "e")
+                .build()
+                .unwrap();
+            let (events, _) = journal
+                .apply_command_at(Command::DeployProcess(def), 1)
+                .unwrap();
+            let key = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessDeployed {
+                        process_definition_key,
+                        ..
+                    } => Some(*process_definition_key),
+                    _ => None,
+                })
+                .unwrap();
+            (events.to_vec(), key)
+        };
+        let (mut early, _) = deploy("p");
+        let (more, target) = deploy("q");
+        early.extend(more.iter().cloned());
+        let (created, _) = journal
+            .apply_command_at(Command::create_instance("p"), 2)
+            .unwrap();
+        early.extend(created.iter().cloned());
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let job = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap();
+        // The read model has the instance on `p` ...
+        store.export(&early.iter().collect::<Vec<_>>()).unwrap();
+        // ... while the engine migrates it to `q`, not yet exported.
+        let (migrated, _) = journal
+            .apply_command_at(
+                Command::migrate_instance(pik, target, vec![("t".into(), "t".into())]),
+                3,
+            )
+            .unwrap();
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::update_job_retries(job, -1), 4)
+                    .is_err()
+            );
+        });
+        store.export(&migrated.iter().collect::<Vec<_>>()).unwrap();
+        let fails: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .collect();
+        assert_eq!(fails.len(), 1, "{fails:#?}");
+        assert_eq!(fails[0].facts.process_instance_key, Some(pik));
+        assert_eq!(fails[0].facts.process_definition_key, Some(target));
+        assert_eq!(fails[0].facts.process_definition_id.as_deref(), Some("q"));
+        assert_eq!(fails[0].actor_id.as_deref(), Some("bob"), "{fails:#?}");
     }
 
     /// #1582: a journal whose writer thread is gone reports non-durable on
@@ -6912,6 +9089,103 @@ mod tests {
             .expect("valid demo process")
     }
 
+    /// #3270: the bounded durability wait reports each outcome, and a write
+    /// the writer never answers (a wedged writer) resolves as `TimedOut`
+    /// instead of stranding the waiter.
+    #[tokio::test]
+    async fn bounded_durable_wait_never_strands_the_waiter() {
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        assert_eq!(
+            Commit::ready().wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        assert_eq!(
+            Commit::failed().wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        let (_held, rx) = oneshot::channel::<()>();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::TimedOut
+        );
+    }
+
+    #[test]
+    fn most_stuck_stage_prefers_the_wedged_writer_over_a_fresh_idle_one() {
+        // Partition A wedged in fsync since t=100; partition B just went idle.
+        let slots = [(WriterStage::Fsync, 100), (WriterStage::Idle, 990)];
+        assert_eq!(
+            most_stuck_stage(&slots, 1000),
+            (WriterStage::Fsync, Duration::from_millis(900))
+        );
+        let rev = [(WriterStage::Idle, 990), (WriterStage::Fsync, 100)];
+        assert_eq!(most_stuck_stage(&rev, 1000).0, WriterStage::Fsync);
+        // Even an older idle writer does not mask a busy one.
+        let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
+        assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
+        assert_eq!(
+            most_stuck_stage(&[], 5),
+            (WriterStage::Idle, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn writer_stage_reports_a_wedged_writer_while_another_keeps_transitioning() {
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = thread::spawn(move || {
+            enter_writer_stage(WriterStage::Fsync);
+            ready_tx.send(()).ok();
+            wedged_rx.recv().ok();
+            enter_writer_stage(WriterStage::Idle);
+        });
+        ready_rx.recv().ok();
+        thread::sleep(Duration::from_millis(5));
+        let healthy = thread::spawn(|| {
+            for _ in 0..100 {
+                enter_writer_stage(WriterStage::Write);
+                enter_writer_stage(WriterStage::Ack);
+                enter_writer_stage(WriterStage::Idle);
+            }
+        });
+        healthy.join().ok();
+        // Other tests' writers share the registry, so assert on membership:
+        // the healthy writer's transitions did not overwrite the wedged slot.
+        assert!(
+            writer_stage_snapshots()
+                .iter()
+                .any(|&(s, _)| s == WriterStage::Fsync)
+        );
+        assert_ne!(writer_stage().0, WriterStage::Idle);
+        wedged_tx.send(()).ok();
+        wedged.join().ok();
+    }
+
+    #[test]
+    fn writer_stage_round_trips_every_stage() {
+        for stage in [
+            WriterStage::Idle,
+            WriterStage::Write,
+            WriterStage::Fsync,
+            WriterStage::Ack,
+            WriterStage::Seal,
+        ] {
+            assert_eq!(WriterStage::from_code(stage.code()), stage);
+        }
+    }
+
     /// Epic #1357 failure-injection guard: a poisoned shared-exporter-cell
     /// mutex must be RECOVERED (the guard is taken from the poison), never a
     /// panic — a poisoned cell must not take down the journal write path.
@@ -6950,7 +9224,13 @@ mod tests {
 
         let events = std::sync::Arc::new(vec![Event::ProcessInstanceCompleted { instance_key: 7 }]);
         let bytes: u32 = 42;
-        forward_shared_export(&Some(cell), 0, Some(std::sync::Arc::clone(&events)), bytes);
+        forward_shared_export(
+            &Some(cell),
+            0,
+            Some(std::sync::Arc::clone(&events)),
+            bytes,
+            None,
+        );
 
         let batch = rx
             .try_recv()
@@ -7051,6 +9331,122 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #2847: every job-lock expiry — the leader-local soft sweep and the
+    /// journaled durable one — is counted in
+    /// `nanobpm_job_lock_expirations_total`, so 404s on late completes can be
+    /// tied to activation timeouts and re-activation.
+    #[test]
+    fn job_lock_expirations_are_counted_on_both_expiry_paths() {
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        for _ in 0..2 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let leased = nanobpmn_engine_core::JobActivationOptions {
+            with_lease: true,
+            ..Default::default()
+        };
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "soft", 1, 10, 0);
+
+        // A second durable lease, expired through `apply_synced` (the
+        // `apply_command` entry point, which bypasses the shared apply body).
+        let _ = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased2",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+
+        // The per-journal tally is test-local, so each path is asserted to
+        // add EXACTLY its own expiries: a missing or doubled increment on any
+        // one path fails here regardless of concurrent tests.
+        assert_eq!(journal.job_lock_expirations, 0);
+        assert_eq!(journal.expire_jobs(10).len(), 1, "soft lock expires");
+        assert_eq!(journal.job_lock_expirations, 1, "soft sweep counts once");
+        assert!(journal.expire_jobs(10).is_empty(), "nothing left to sweep");
+        assert_eq!(
+            journal.job_lock_expirations, 1,
+            "empty sweep counts nothing"
+        );
+
+        let (durable, _) = journal
+            .apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 10,
+                    durable: true,
+                },
+                10,
+            )
+            .unwrap();
+        let durable_n = durable
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(durable_n, 2, "both durable leases expire");
+        assert_eq!(
+            journal.job_lock_expirations, 3,
+            "durable apply body counts once each"
+        );
+
+        // Re-lease one job, then expire it through `apply_synced`.
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options("demo-work", "leased3", 1, 10, 20, leased),
+                20,
+            )
+            .unwrap();
+        let synced = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        let synced_n = synced
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(synced_n, 1, "apply_synced expiry");
+        assert_eq!(journal.job_lock_expirations, 4, "apply_synced counts once");
+        let empty = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            journal.job_lock_expirations, 4,
+            "empty durable sweep counts nothing"
+        );
     }
 
     /// #1181 regression: an eventless success (an idempotent settlement replay)
@@ -7251,6 +9647,7 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first copy really deletes");
@@ -8640,6 +11037,50 @@ mod tests {
         );
     }
 
+    /// #4165: a replica's by-key read must see an instance it cold-spilled.
+    /// `instance_any` finds it without rehydrating, answers `None` for an
+    /// unknown key, and fails closed on an unreadable cold row.
+    #[test]
+    fn instance_any_reads_cold_instances_without_rehydrating() {
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        log.extend(engine.apply_command(Command::create_instance("p")).unwrap());
+        let key = *engine.state().instances.keys().next().unwrap();
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(Arc::clone(&store), 1, 0);
+        assert!(journal.instance_any(key).unwrap().is_some(), "resident hit");
+        assert!(journal.force_cold_spill_all() > 0, "precondition: spilled");
+        assert!(journal.instance(key).is_none(), "precondition: cold");
+
+        let cold = journal
+            .instance_any(key)
+            .unwrap()
+            .expect("cold instance found");
+        assert_eq!(cold.key, key);
+        assert!(
+            journal.instance(key).is_none(),
+            "the read did not rehydrate"
+        );
+        assert!(journal.instance_any(key + 999).unwrap().is_none());
+
+        assert!(store.corrupt_cold_row(key));
+        assert!(
+            journal.instance_any(key).is_err(),
+            "unreadable fails closed"
+        );
+    }
+
     /// #2145 (mixed-version rollout): stranded-completion evidence is
     /// retained (the child rests on its end event), a pre-pin binary evicts
     /// the tree to cold (`legacy_spill_unpinned`), and the cluster is then
@@ -8940,12 +11381,12 @@ mod tests {
             .any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == key)));
     }
 
-    /// #1954 review: `DeleteResource`'s live-instance gate is residency
-    /// independent. A replica holding the definition's only live instance
-    /// cold-spilled must reject the deletion exactly as one holding it
-    /// resident does, not accept it against replica-local spill state.
+    /// #1954 review, #3209: `DeleteResource`'s live-instance gate is
+    /// residency independent. A replica holding the definition's only live
+    /// instance cold-spilled must drain the deletion exactly as one holding
+    /// it resident does, never delete it against replica-local spill state.
     #[test]
-    fn resource_deletion_rejects_a_cold_spilled_live_instance_like_a_resident_one() {
+    fn resource_deletion_drains_a_cold_spilled_live_instance_like_a_resident_one() {
         let mut hot = cold_journal();
         let mut cold = cold_journal();
         let mut definition = 0;
@@ -8961,21 +11402,76 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
-        let hot_err = hot.apply_synced(delete()).unwrap_err();
-        let cold_err = cold.apply_synced(delete()).unwrap_err();
+        let hot_events = hot.apply_synced(delete()).unwrap();
+        let cold_events = cold.apply_synced(delete()).unwrap();
         assert!(
-            matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-            "{hot_err:?}"
+            matches!(
+                hot_events.as_slice(),
+                [Event::ResourceDeletionDraining { .. }]
+            ),
+            "{hot_events:?}"
         );
-        assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+        assert_eq!(cold_events, hot_events);
+        // Hosted: no inline finalize, and the live-gated finalize pages the
+        // cold witness in, so it finalizes nothing on either replica.
+        let finalize = Command::FinalizeResourceDeletion {
+            resource_key: definition,
+        };
+        assert!(hot.apply_synced(finalize.clone()).unwrap().is_empty());
+        assert!(cold.apply_synced(finalize).unwrap().is_empty());
+        assert!(cold.engine.state().process_by_key(definition).is_some());
     }
 
-    /// #2447 review: every live-instance-gated command
-    /// (`Command::live_instance_gate`) — the deciding deletion, the attempt
-    /// begin and an installing fence — rejects a cold-spilled live instance
-    /// exactly as a resident one, and fails closed on a missing cold row, so
-    /// hot and cold replicas never journal different fences.
+    /// #3209 review: `apply_command` / `apply_synced` bypass the shared
+    /// apply body, so they too must never finalize a drained deletion
+    /// inline: ending (here: cancelling) the last RESIDENT instance must not delete the
+    /// definition while another live instance sits cold.
+    #[test]
+    fn apply_synced_never_finalizes_inline_with_a_cold_instance_left() {
+        let mut journal = cold_journal();
+        let cold_key = deploy_and_create(&mut journal);
+        let definition = journal.instance(cold_key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let events = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let hot_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        assert!(journal.instance(hot_key).is_some());
+        let drained = journal
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+                drain: true,
+            })
+            .unwrap();
+        assert!(
+            matches!(drained.as_slice(), [Event::ResourceDeletionDraining { .. }]),
+            "{drained:?}"
+        );
+        let events = journal
+            .apply_synced(Command::CancelInstance {
+                instance_key: hot_key,
+                terminate_suspended: false,
+            })
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+            "finalized inline with a cold instance still live: {events:?}"
+        );
+        assert!(journal.engine.state().process_by_key(definition).is_some());
+    }
+
+    /// #2447 review, #3209: every live-instance-gated command
+    /// (`Command::live_instance_gate`) — the deciding deletion, a process
+    /// copy and the finalize — decides over a cold-spilled live instance
+    /// exactly as over a resident one, and fails closed on a missing cold
+    /// row, so hot and cold replicas never journal different records.
     #[test]
     fn every_live_instance_gated_command_is_residency_independent() {
         let gated = |definition| {
@@ -8985,14 +11481,17 @@ mod tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
-                Command::BeginResourceDeletion {
+                Command::DeleteResource {
                     resource_key: definition,
+                    distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
                 },
-                Command::FenceResourceDeletion {
+                Command::FinalizeResourceDeletion {
                     resource_key: definition,
-                    release: false,
-                    attempt: 1,
                 },
             ]
         };
@@ -9006,6 +11505,19 @@ mod tests {
                 let key = deploy_and_create(journal);
                 definition = journal.instance(key).unwrap().process_definition_key;
                 lost_key = key;
+                // The finalize reads the live count only while draining:
+                // decide the deletion while the instance is still resident.
+                if index == 2 {
+                    journal
+                        .apply_synced(Command::DeleteResource {
+                            resource_key: definition,
+                            distributed: None,
+                            attempt: 0,
+                            delete_history: false,
+                            drain: true,
+                        })
+                        .unwrap();
+                }
             }
             assert_eq!(cold.force_cold_spill_all(), 1);
             assert_eq!(lost.force_cold_spill_all(), 1);
@@ -9016,17 +11528,15 @@ mod tests {
                 .forget(&[lost_key])
                 .unwrap();
             let command = gated(definition)[index].clone();
-            let hot_err = hot.apply_synced(command.clone()).unwrap_err();
-            let cold_err = cold.apply_synced(command.clone()).unwrap_err();
+            let hot_events = hot.apply_synced(command.clone()).unwrap();
+            let cold_events = cold.apply_synced(command.clone()).unwrap();
             assert!(
-                matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-                "{command:?}: {hot_err:?}"
+                !hot_events
+                    .iter()
+                    .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+                "{command:?}: {hot_events:?}"
             );
-            assert_eq!(
-                format!("{cold_err:?}"),
-                format!("{hot_err:?}"),
-                "{command:?}"
-            );
+            assert_eq!(cold_events, hot_events, "{command:?}");
             let lost_err = lost.apply_synced(command.clone()).unwrap_err();
             assert!(
                 matches!(lost_err, EngineError::InstanceUnavailable { instance_key } if instance_key == lost_key),
@@ -9048,6 +11558,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert_eq!(lost.force_cold_spill_all(), 1);
@@ -9062,6 +11573,7 @@ mod tests {
                 resource_key: definition,
                 release: false,
                 attempt: 1,
+                drain: true,
             })
             .unwrap();
         assert!(events.is_empty(), "{events:?}");
@@ -9080,6 +11592,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert!(lost.force_cold_spill_all() >= 1);
@@ -9095,6 +11608,7 @@ mod tests {
                 distributed: None,
                 attempt: 1,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -9120,7 +11634,10 @@ mod tests {
             .forget(&[key])
             .unwrap();
         for resource_key in [0, 0x7fff_ffff_ffff] {
-            let command = Command::BeginResourceDeletion { resource_key };
+            let command = Command::BeginResourceDeletion {
+                resource_key,
+                drain: true,
+            };
             assert_eq!(lost.engine.consulted_live_instance_gate(&command), None);
             let err = lost.apply_synced(command).unwrap_err();
             assert!(
@@ -9147,6 +11664,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             },
             &snapshot
         ));
@@ -9177,6 +11695,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -9216,6 +11735,7 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let err = journal.apply_synced(delete()).unwrap_err();
         assert!(
@@ -9234,11 +11754,13 @@ mod tests {
         );
     }
 
-    /// #2380 (review) — a DISTRIBUTED deletion copy applies an already-decided
-    /// deletion, so a pending cold loss must not make this replica reject it
-    /// while a resident replica applies it (divergence).
+    /// #2380 (review), #3209 — a DISTRIBUTED process deletion copy decides
+    /// drain-or-delete on the live count, so a pending cold loss fails it
+    /// closed exactly like the deciding deletion (a resident replica would
+    /// drain, never delete); a copy of a non-process resource reads no live
+    /// count and is never gated.
     #[test]
-    fn distributed_resource_deletion_is_not_gated_by_a_pending_cold_loss() {
+    fn distributed_resource_deletion_is_gated_by_a_pending_cold_loss_only_for_a_process() {
         let mut journal = cold_journal();
         journal.set_replicated_apply(true);
         let key = deploy_and_create(&mut journal);
@@ -9259,6 +11781,18 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
+        });
+        assert!(
+            matches!(result, Err(EngineError::InstanceUnavailable { instance_key }) if instance_key == key),
+            "{result:?}"
+        );
+        let result = journal.apply_synced(Command::DeleteResource {
+            resource_key: definition,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
+            attempt: 0,
+            delete_history: false,
+            drain: true,
         });
         assert!(
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
@@ -9764,7 +12298,9 @@ mod tests {
         let snapshot = journal.engine_snapshot();
         let mut recovered = Journal::in_memory();
         recovered.set_cold_spill(Arc::clone(&store), 1, 0);
-        recovered.restore_engine_from_snapshot(snapshot);
+        recovered
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(
             recovered.instance(live_key).is_some(),
             "recovery restored the live instance"
@@ -10180,6 +12716,265 @@ mod tests {
         assert!(!journal.engine.is_variables_spilled(key), "rehydrated");
     }
 
+    /// #3397: a call activity's output mapping written into a SPILLED parent
+    /// root scope must be visible to the parent's next job. The spilled set is
+    /// merged with post-spill writes, the newest value winning — never the
+    /// stale spilled payload.
+    #[test]
+    fn call_activity_output_into_spilled_parent_reaches_the_next_job() {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        fn child() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("child")
+                .start_event("c_start")
+                .service_task("c_work", "child-work")
+                .end_event("c_end")
+                .connect("c_start", "c_work")
+                .connect("c_work", "c_end")
+                .build()
+                .expect("valid child")
+        }
+        fn parent() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("parent")
+                .start_event("start")
+                .call_activity_with_propagation("implement", "child", true, false)
+                .with_io(
+                    "implement",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs: vec![Mapping {
+                            source: "=status".to_string(),
+                            target: "status".to_string(),
+                        }],
+                    },
+                )
+                .service_task("record", "record-work")
+                .end_event("done")
+                .connect("start", "implement")
+                .connect("implement", "record")
+                .connect("record", "done")
+                .build()
+                .expect("valid parent")
+        }
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(child()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent()))
+            .unwrap();
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+
+        // Spill the parent (parked on the call activity) while the child runs.
+        // The sweep may not pick a job-less parent; shed it by hand exactly as
+        // the sweep would (the production incident had such rows on disk).
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(
+            journal.engine.is_variables_spilled(parent_key),
+            "the call-activity-parked parent spilled its root payload"
+        );
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1, "the child job activates");
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        // Re-spill whatever went resident, then activate the parent's next job.
+        journal.force_spill_scan();
+
+        let jobs = journal.activate_jobs("record-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "the parent's next job activates");
+        assert_eq!(
+            jobs[0].variables.get("status"),
+            Some(&Value::Str("opened".to_string())),
+            "the child's mapped output wins over the stale spilled value"
+        );
+        assert_eq!(
+            jobs[0].variables.get("data"),
+            Some(&Value::Str("payload".to_string())),
+            "the untouched spilled variable is restored"
+        );
+    }
+
+    /// Parent `parent` calling `child` (a job `child-work`, or a user task),
+    /// propagating `status` back; after the call activity an exclusive
+    /// gateway reads the untouched root variable `data` before any job
+    /// activates, routing to `record` (job `record-work`) or `wrong`.
+    fn spilled_parent_fixture(
+        journal: &mut Journal,
+        store: &Arc<crate::varspill::VarSpillStore>,
+        child_user_task: bool,
+    ) -> Key {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        let c = ProcessBuilder::new("child").start_event("c_start");
+        let c = if child_user_task {
+            c.user_task("c_work")
+        } else {
+            c.service_task("c_work", "child-work")
+        };
+        let child = c
+            .end_event("c_end")
+            .connect("c_start", "c_work")
+            .connect("c_work", "c_end")
+            .build()
+            .expect("valid child");
+        let parent = ProcessBuilder::new("parent")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "child", true, false)
+            .with_io(
+                "implement",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![Mapping {
+                        source: "=status".to_string(),
+                        target: "status".to_string(),
+                    }],
+                },
+            )
+            .exclusive_gateway("route")
+            .service_task("record", "record-work")
+            .service_task("wrong", "wrong-work")
+            .end_event("done")
+            .end_event("wrong_done")
+            .connect("start", "implement")
+            .connect("implement", "route")
+            .connect_when("route", "record", "=data = \"payload\"")
+            .connect_when("route", "wrong", "=not(data = \"payload\")")
+            .connect("record", "done")
+            .connect("wrong", "wrong_done")
+            .build()
+            .expect("valid parent");
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(journal.engine.is_variables_spilled(parent_key));
+        parent_key
+    }
+
+    /// #3397 review: the parent's continuation (a gateway reading an
+    /// untouched spilled root variable) runs inside the child's completion,
+    /// before any job activates, so the activation-time merge cannot mask a
+    /// missing eager restore: without it the gateway sees `data` absent and
+    /// routes to `wrong`.
+    #[test]
+    fn spilled_parent_gateway_reads_restored_variables_during_child_completion() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _parent = spilled_parent_fixture(&mut journal, &store, false);
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1);
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        assert!(
+            journal
+                .activate_jobs("wrong-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the gateway must not evaluate against the empty spill placeholder"
+        );
+        assert_eq!(
+            journal
+                .activate_jobs("record-work", "w", 1, 60_000, 0)
+                .len(),
+            1,
+            "the gateway read the restored `data`"
+        );
+    }
+
+    /// #3397 review: a retried settlement of an already-settled job or a
+    /// terminal user task resolves without cascading, so an unreadable spill
+    /// row on its (now re-spilled) owner's ancestor must not turn the normal
+    /// replay/terminal result into `InstanceUnavailable`.
+    #[test]
+    fn settled_retry_ignores_unreadable_spill_rows_of_its_ancestors() {
+        use nanobpmn_engine_core::Value;
+
+        for user_task in [false, true] {
+            let path = restart_store_path(if user_task {
+                "retry-ut-3397"
+            } else {
+                "retry-job-3397"
+            });
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_spill(Arc::clone(&store), 0);
+            let parent = spilled_parent_fixture(&mut journal, &store, user_task);
+
+            let mut out = std::collections::BTreeMap::new();
+            out.insert("status".to_string(), Value::Str("opened".to_string()));
+            let settle = if user_task {
+                let task_key = *journal
+                    .engine
+                    .state()
+                    .user_tasks
+                    .keys()
+                    .next()
+                    .expect("child user task");
+                Command::CompleteUserTask {
+                    user_task_key: task_key,
+                    variables: out,
+                }
+            } else {
+                let jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+                Command::complete_job_with(jobs[0].key, out)
+            };
+            let _ = journal.apply_synced(settle.clone()).unwrap();
+
+            // Re-spill the parent, then make its row unreadable.
+            if !journal.engine.is_variables_spilled(parent) {
+                let payload = journal.engine.spill_variables(parent).expect("spillable");
+                store.put(parent, &payload).expect("row written");
+            }
+            corrupt_row(&path, "spill", "vars", parent);
+
+            if let Err(EngineError::InstanceUnavailable { .. }) = journal.apply_synced(settle) {
+                panic!(
+                    "a settled retry (user_task={user_task}) must not read its ancestors' spill rows"
+                );
+            }
+        }
+    }
+
     #[test]
     fn migration_of_a_spilled_instance_arms_boundaries_with_restored_variables() {
         use nanobpmn_engine_core::{Event, ProcessBuilder, Value};
@@ -10430,7 +13225,9 @@ mod tests {
             src.engine_snapshot()
         };
 
-        receiver.restore_engine_from_snapshot(captured);
+        receiver
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         assert!(!receiver.is_fresh());
         assert_eq!(
@@ -10440,6 +13237,730 @@ mod tests {
              routing index, so no later command can rehydrate_cold a superseded row \
              over the freshly installed resident state"
         );
+    }
+
+    #[test]
+    fn spill_backstop_scans_stay_rare_over_the_cap() {
+        // #2840 ratchet: a create flood far past the per-command spill cap must
+        // not re-run the O(N) spillable scan every SPILL_CHECK_INTERVAL creates.
+        // Count the precise scans (deterministic, no wall clock): with the
+        // low-water hysteresis they run about once per cap/8 creates.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 8192;
+        const CREATES: usize = 40_000;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..CREATES {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let scans = journal.spill_scan_count();
+        // Before the fix: ~(CREATES - CAP) / 256 ≈ 124 scans.
+        // Now ≈ (CREATES - CAP) / (CAP / 8) ≈ 31.
+        let bound = (CREATES / (CAP / 8)) as u64 + CREATES as u64 / CAP as u64 + 2;
+        assert!(
+            scans <= bound,
+            "{scans} spillable scans for {CREATES} creates over a {CAP} cap (bound {bound}): \
+             the per-create scan share grows with backlog again"
+        );
+        assert!(
+            journal.engine.resident_spillable_count() <= CAP + super::SPILL_CHECK_INTERVAL as usize,
+            "the backstop still bounds resident spill candidates near the cap"
+        );
+    }
+
+    /// #3188 ratchet: the drain's backstop scan rate must not depend on where
+    /// the pre-created backlog happened to stop. A FIFO drain rehydrates one
+    /// spilled instance per activation and completes it, so the resident spill
+    /// candidate count stays flat for the whole drain. When the create flood
+    /// stopped with that count just under the cap, the skip window (the headroom
+    /// left under the cap) was tiny, so the drain ran a full O(backlog) scan
+    /// every few hundred completions instead of every `cap/8`: at 750k (cap
+    /// 262,144) the scan rate jumped ~7x over 600k and drain collapsed ~9x.
+    /// Every scan must leave at least the `cap/8` window, whatever the backlog
+    /// size, so drain scans stay bounded by completions / (cap/8).
+    #[test]
+    fn spill_backstop_drain_scan_rate_is_independent_of_backlog_size() {
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 4096;
+        let window = CAP / 8;
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        // Sweep where the flood stops inside a shed window, including just short
+        // of the cap (the 750k cell's shape) and right after a shed (600k's).
+        for extra in [0, window / 2, window - 64, window - 8] {
+            let backlog = 2 * CAP + extra;
+            let mut journal = Journal::in_memory();
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_var_spill_adaptive(
+                Arc::clone(&store),
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                CAP,
+            );
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            for _ in 0..backlog {
+                let _ = journal
+                    .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                    .unwrap();
+            }
+            let scans_before = journal.spill_scan_count();
+            let mut completed = 0usize;
+            loop {
+                let jobs = journal.activate_jobs("demo-work", "w", 32, 600_000, 0);
+                if jobs.is_empty() {
+                    break;
+                }
+                for job in jobs {
+                    let _ = journal
+                        .apply_synced(Command::complete_job(job.key))
+                        .unwrap();
+                    completed += 1;
+                }
+            }
+            assert_eq!(completed, backlog, "the drain completes the whole backlog");
+            let scans = journal.spill_scan_count() - scans_before;
+            // A drain job charges the window twice (its activation rehydrates a
+            // candidate, its completion touches it), so a full window lasts
+            // cap/16 jobs.
+            let bound = (2 * completed / window) as u64 + 2;
+            assert!(
+                scans <= bound,
+                "backlog {backlog}: {scans} backstop scans during a {completed}-job drain \
+                 (bound {bound}: one per cap/16 completions)"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_backstop_sheds_in_bounded_chunks() {
+        // #2879 ratchet: the low-water plan sheds cap/8 candidates; no single
+        // command may shed more than SPILL_SHED_CHUNK of them synchronously, and
+        // the chunked shed must still finish the plan and hold the cap.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 40_000; // cap/8 = 5,000 > SPILL_SHED_CHUNK
+        const CREATES: usize = 60_000;
+        const _: () = assert!(CAP / 8 > super::SPILL_SHED_CHUNK);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut largest = 0usize;
+        let mut full_chunks = 0usize;
+        for _ in 0..CREATES {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let shed = journal.spill_last_shed();
+            largest = largest.max(shed);
+            if shed >= super::SPILL_SHED_CHUNK {
+                full_chunks += 1;
+            }
+        }
+        assert!(
+            // A resumed chunk also sheds the one create since the last check.
+            largest <= super::SPILL_SHED_CHUNK + 1,
+            "one command shed {largest} candidates synchronously (chunk {})",
+            super::SPILL_SHED_CHUNK
+        );
+        assert!(
+            full_chunks > 0,
+            "the shed was never chunked: the ratchet is vacuous"
+        );
+        // Every chunk bumps the shed-check counter, but only a fresh plan runs a
+        // precise scan; more checks than scans proves some chunk resumed the
+        // plan without recounting (the continuation path, not a full rescan).
+        let checks = journal.spill_shed_check_count();
+        let scans = journal.spill_scan_count();
+        assert!(
+            checks > scans,
+            "{checks} shed checks vs {scans} precise scans: no chunk resumed without recounting"
+        );
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident spill candidates over a {CAP} cap after the chunked shed"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_chunk_caps_the_shed_at_the_chunk() {
+        let chunk = super::SPILL_SHED_CHUNK;
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 90_000, 0),
+            (100_000 - chunk, true)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(90_000 + chunk, 90_000, 0),
+            (90_000, false)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(90_001, 90_000, 0),
+            (90_000, false)
+        );
+        assert_eq!(super::spill_backstop_chunk(10, 90_000, 0), (90_000, false));
+        assert_eq!(super::spill_backstop_chunk(0, 0, 0), (0, false));
+        // A resumed chunk sheds the window's additions on top (#2879 review).
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, 5_120),
+            (100_000 - chunk - 5_120, true)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, usize::MAX),
+            (0, false)
+        );
+    }
+
+    /// #2879 measurement harness (not a CI gate: wall-clock). Floods creates far
+    /// past the default 262,144 hard cap and reports per-command apply latency
+    /// percentiles, including the commands that run the backstop shed. Run:
+    /// `cargo test --release -p nano-server-storage spill_backstop_shed_latency_profile
+    /// -- --ignored --nocapture` (`SPILL_PROFILE_BACKLOG` overrides 750,000).
+    #[test]
+    #[ignore = "perf measurement (#2879); wall-clock, run on demand in --release"]
+    fn spill_backstop_shed_latency_profile() {
+        use std::time::Instant;
+
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 262_144;
+        let backlog: usize = std::env::var("SPILL_PROFILE_BACKLOG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(750_000);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut all = Vec::with_capacity(backlog);
+        let mut shed_cmds = Vec::new();
+        for _ in 0..backlog {
+            let checks = journal.spill_shed_check_count();
+            let started = Instant::now();
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let micros = started.elapsed().as_micros() as u64;
+            all.push(micros);
+            if journal.spill_shed_check_count() > checks {
+                shed_cmds.push(micros);
+            }
+        }
+        let pct = |v: &mut Vec<u64>, p: f64| -> u64 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable();
+            let idx = ((v.len() as f64 * p).ceil() as usize).clamp(1, v.len()) - 1;
+            v[idx]
+        };
+        // Only the over-cap tail: the phase where the backstop runs.
+        let mut tail: Vec<u64> = all[CAP.min(all.len())..].to_vec();
+        println!(
+            "backlog={backlog} cap={CAP} over-cap commands={} p50={}us p99={}us p99.9={}us p99.99={}us max={}us",
+            tail.len(),
+            pct(&mut tail, 0.50),
+            pct(&mut tail, 0.99),
+            pct(&mut tail, 0.999),
+            pct(&mut tail, 0.9999),
+            pct(&mut tail, 1.0),
+        );
+        println!(
+            "shed commands={} p50={}us p99={}us max={}us",
+            shed_cmds.len(),
+            pct(&mut shed_cmds, 0.50),
+            pct(&mut shed_cmds, 0.99),
+            pct(&mut shed_cmds, 1.0),
+        );
+    }
+
+    #[test]
+    fn spill_backstop_holds_the_cap_under_raft_batched_creates() {
+        // #2866 review: one Raft entry batches many creates but triggers one
+        // backstop check, so a skip counted per check (not per command) let
+        // resident candidates run far past the cap. Check after every entry.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 1024;
+        const BATCH: usize = 64;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for index in 1..=200u64 {
+            journal.begin_raft_entry();
+            for _ in 0..BATCH {
+                let _ = journal
+                    .apply_command_at(Command::create_instance_with("demo", vars.clone()), 0)
+                    .unwrap();
+            }
+            let _ = journal.commit_raft_entry(index, String::new()).unwrap();
+            let resident = journal.engine.resident_spillable_count();
+            assert!(
+                resident <= CAP + super::SPILL_CHECK_INTERVAL as usize + BATCH,
+                "entry {index}: {resident} resident spill candidates over a {CAP} cap"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_backstop_chunked_shed_outpaces_large_raft_batches() {
+        // #2879 review: a Raft entry runs one backstop check for its whole
+        // batch, so an entry adding more candidates than SPILL_SHED_CHUNK must
+        // not out-grow a fixed-size resumed chunk and ratchet the resident set
+        // upwards without bound.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 40_000;
+        const BATCH: usize = super::SPILL_SHED_CHUNK + 1024;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut peak = 0usize;
+        for index in 1..=40u64 {
+            journal.begin_raft_entry();
+            for _ in 0..BATCH {
+                let _ = journal
+                    .apply_command_at(Command::create_instance_with("demo", vars.clone()), 0)
+                    .unwrap();
+            }
+            let _ = journal.commit_raft_entry(index, String::new()).unwrap();
+            peak = peak.max(journal.engine.resident_spillable_count());
+        }
+        assert!(
+            peak <= CAP + BATCH,
+            "{peak} resident spill candidates over a {CAP} cap plus one {BATCH}-create entry"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_holds_the_cap_under_multi_candidate_creates() {
+        // #2866 review: one create can add several spill candidates (a parallel
+        // parent parked on a job plus a called child parked on its own job), so
+        // a skip window counted in commands alone let candidates run past the
+        // cap. The window is also charged by resident-instance growth.
+        use nanobpmn_engine_core::Value;
+
+        // #3484: the loop samples the O(resident) reference scan after every
+        // create (and in a debug build each backstop scan re-derives the
+        // candidate index too), so the test is quadratic in CAP: 8192 timed
+        // out at nextest's 180 s debug limit. The smallest cap whose cap/8
+        // skip window is not below the SPILL_CHECK_INTERVAL floor keeps the
+        // property: an uncharged window of cap/8 two-candidate creates
+        // overshoots the cap/8 headroom by cap/8, far over the `+ 2` slack
+        // (verified: with the charge check disabled this fails at 2304).
+        const CAP: usize = 2048;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
+        let child = ProcessBuilder::new("mc_child")
+            .start_event("cs")
+            .service_task("cwork", "child-work")
+            .end_event("ce")
+            .connect("cs", "cwork")
+            .connect("cwork", "ce")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("mc_parent")
+            .start_event("ps")
+            .parallel_gateway("fork")
+            .service_task("pwork", "parent-work")
+            .call_activity_with_propagation("call", "mc_child", true, false)
+            .parallel_gateway("join")
+            .end_event("pe")
+            .connect("ps", "fork")
+            .connect("fork", "pwork")
+            .connect("fork", "call")
+            .connect("pwork", "join")
+            .connect("call", "join")
+            .connect("join", "pe")
+            .build()
+            .unwrap();
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut worst = 0;
+        for _ in 0..3 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("mc_parent", vars.clone()))
+                .unwrap();
+            worst = worst.max(journal.engine.resident_spillable_count());
+        }
+        assert!(
+            worst <= CAP + 2,
+            "{worst} resident spill candidates over a {CAP} cap under two-candidate creates"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_keeps_the_min_interval_at_zero_headroom() {
+        // #2866 review: a cap's worth of candidates followed by empty-variable
+        // creates leaves zero headroom and sheds nothing; the growth guard must
+        // still wait SPILL_CHECK_INTERVAL creates, not rescan on every create.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 1024;
+        const EMPTY: usize = 4096;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let before = journal.spill_scan_count();
+        for _ in 0..EMPTY {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let scans = journal.spill_scan_count() - before;
+        let bound = (EMPTY / super::SPILL_CHECK_INTERVAL as usize) as u64 + 1;
+        assert!(
+            scans <= bound,
+            "{scans} scans for {EMPTY} empty creates (bound {bound})"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_charges_rehydrates_against_the_window() {
+        // #2866 review: rehydrating spilled payloads (job activation) makes
+        // instances resident candidates without growing the instance count, so
+        // it must end the skip window like instance growth does.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 8192;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let spilled: Vec<_> = journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .filter(|(_, i)| i.variables_spilled)
+            .map(|(k, _)| *k)
+            .collect();
+        assert!(spilled.len() > CAP / 2, "the backstop spilled the backlog");
+        let payload = Arc::new(vars.clone());
+        let rehydrated = spilled.len();
+        for key in spilled {
+            journal.rehydrate_variables(key, Arc::clone(&payload));
+        }
+        // The shed is chunked (#2879): the window ends on the first create and
+        // the cap is restored within the chunks the overshoot needs.
+        for _ in 0..=rehydrated.div_ceil(super::SPILL_SHED_CHUNK) {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after rehydrates"
+        );
+    }
+
+    /// #2866 review: the per-command charge counts distinct touched instances,
+    /// not raw events — a released waiter plus the child it creates is two, and
+    /// a create emitting hundreds of events for one instance is one.
+    #[test]
+    fn spill_touched_instances_counts_distinct_instances() {
+        let created = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let one_instance: Vec<Event> = (0..500).map(|_| created(7)).collect();
+        assert_eq!(spill_touched_instances(&one_instance), 1);
+        let waiter_and_child = vec![created(7), created(8), created(7), created(8)];
+        assert_eq!(spill_touched_instances(&waiter_and_child), 2);
+        assert_eq!(spill_touched_instances(&[]), 0);
+    }
+
+    fn spill_backstop_journal(cap: usize) -> Journal {
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, cap);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        journal
+    }
+
+    fn spill_payload() -> std::collections::BTreeMap<String, nanobpmn_engine_core::Value> {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert(
+            "data".to_string(),
+            nanobpmn_engine_core::Value::Str("payload".to_string()),
+        );
+        vars
+    }
+
+    #[test]
+    fn spill_backstop_charges_released_timer_waiters() {
+        // #2866 review: a standalone timer tick (`Journal::trigger_timers`)
+        // releases waiters into spillable service tasks without instance
+        // growth; it must charge the skip window like an applied command.
+        const CAP: usize = 1024;
+        const WAITERS: usize = 4 * CAP;
+        let waiter = ProcessBuilder::new("timer_waiter")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 5)
+            .service_task("work", "timer-work")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut journal = spill_backstop_journal(CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(waiter))
+            .unwrap();
+        let vars = spill_payload();
+        for _ in 0..WAITERS {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("timer_waiter", vars.clone()))
+                .unwrap();
+        }
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let (fired, _commit) = journal.trigger_timers(u64::MAX / 2).unwrap();
+        assert!(!fired.is_empty(), "the tick fired the waiters' timers");
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", vars.clone()))
+            .unwrap();
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after a timer tick released {WAITERS} waiters"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_charges_released_signal_waiters() {
+        // #2866 review: a broadcast releases async waiters into spillable
+        // service-task instances without growing the instance count; the event
+        // fan-out must end the skip window.
+        const CAP: usize = 1024;
+        const WAITERS: usize = 4 * CAP;
+        let waiter = ProcessBuilder::new("sig_waiter")
+            .start_event("s")
+            .signal_intermediate_catch_event("wait", "go")
+            .service_task("work", "sig-work")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut journal = spill_backstop_journal(CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(waiter))
+            .unwrap();
+        let vars = spill_payload();
+        for _ in 0..WAITERS {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("sig_waiter", vars.clone()))
+                .unwrap();
+        }
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let _ = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".to_string(),
+                variables: Default::default(),
+                signal_key: None,
+            })
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", vars.clone()))
+            .unwrap();
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after releasing {WAITERS} waiters"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_evictions_do_not_mask_growth() {
+        // #2866 review: the window charge must be monotonic. A drop in the
+        // resident count (terminal shells evicted) must not offset later growth.
+        let mut journal = spill_backstop_journal(1024);
+        let resident = journal.engine.resident_instance_count();
+        journal.spill_charge = 0;
+        // As if 100 shells were evicted since the last charge.
+        journal.spill_last_resident = resident + 100;
+        journal.charge_spill_window(&[]);
+        assert_eq!(journal.spill_charge, 0);
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", spill_payload()))
+            .unwrap();
+        assert!(
+            journal.spill_charge >= 1,
+            "growth after an eviction is still charged"
+        );
+    }
+
+    #[test]
+    fn spill_window_charges_cold_restores_directly() {
+        // #2866 review: a cold restore adds a resident spill candidate without
+        // necessarily emitting an event, and a same-command eviction can hide
+        // it from the net growth delta. Each restore is charged on its own.
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let _ = journal.force_cold_spill_all();
+        journal.spill_charge = 0;
+        assert_eq!(journal.rehydrate_cold(key), ColdRehydration::Restored);
+        assert_eq!(journal.spill_charge, 1, "a cold restore charges the window");
+    }
+
+    #[test]
+    fn spill_window_is_not_charged_without_a_per_command_cap() {
+        // #2866 review: with no per-command spill cap the window is never
+        // consumed, so charging it (allocating and sorting event keys) is waste.
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", spill_payload()))
+            .unwrap();
+        assert_eq!(journal.spill_charge, 0);
+    }
+
+    #[test]
+    fn spill_backstop_window_resets_on_engine_replacement() {
+        // #2866 review: restoring or replacing the engine installs fully
+        // resident state that was never charged; a long skip armed before must
+        // not survive it.
+        const CAP: usize = 1024;
+        let vars = spill_payload();
+        let mut source = Journal::in_memory();
+        let _ = source.apply_synced(Command::DeployProcess(demo())).unwrap();
+        // No more instances than the target holds, so instance growth alone
+        // cannot end the window: only the reset does.
+        for _ in 0..2 * CAP {
+            let _ = source
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        for replace in [false, true] {
+            let mut journal = spill_backstop_journal(CAP);
+            for _ in 0..2 * CAP {
+                let _ = journal
+                    .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                    .unwrap();
+            }
+            assert!(journal.spill_check_skip > 0, "a long skip is armed");
+            if replace {
+                journal.replace_engine(Engine::from_snapshot(source.engine.snapshot()));
+            } else {
+                journal
+                    .restore_engine_from_snapshot(source.engine.snapshot())
+                    .expect("restore");
+            }
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let resident = journal.engine.resident_spillable_count();
+            assert!(
+                resident <= CAP,
+                "replace={replace}: {resident} resident candidates over a {CAP} cap"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_backstop_retries_soon_after_a_failed_shed() {
+        // #2866 review: the long headroom skip is only earned by a shed that
+        // actually reached its target; a shed that came up short (store writes
+        // failed and payloads were restored) keeps the short retry interval.
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 1000),
+            1000
+        );
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 0),
+            super::SPILL_CHECK_INTERVAL,
+            "a failed shed keeps the short retry interval"
+        );
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 999),
+            super::SPILL_CHECK_INTERVAL,
+            "a partial shed keeps the short retry interval"
+        );
+        assert_eq!(super::spill_backstop_skip_after(8000, 100, 1000, 0), 1000);
+    }
+
+    #[test]
+    fn spill_backstop_plan_sheds_to_low_water_with_headroom_skip() {
+        assert_eq!(super::spill_backstop_plan(800, 900), (700, 256));
+        assert_eq!(super::spill_backstop_plan(8000, 9000), (7000, 1000));
+        // Far under the cap the skip is still clamped to cap/8 (#2866 review).
+        assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 1000));
+        // Under the cap but above low-water still sheds to low-water, so the
+        // skip keeps the full cap/8 window (#3188), not the sliver under the cap.
+        assert_eq!(super::spill_backstop_plan(8000, 7900), (7000, 1000));
+        assert_eq!(super::spill_backstop_plan(8000, 7000), (8000, 1000));
+        assert_eq!(super::spill_backstop_plan(1, 3), (1, 256));
+        assert_eq!(super::spill_backstop_plan(0, 5), (0, 256));
     }
 
     #[test]
@@ -10469,6 +13990,38 @@ mod tests {
             journal.engine.resident_spillable_count(),
             1,
             "the hard-cap backstop sheds the backlog down to hard_cap"
+        );
+    }
+
+    /// #3927 review: installing a pre-latch (v0.27.0) leader's snapshot that
+    /// holds neither the `subscription-process-id-v1` latch nor any
+    /// id-bearing subscription must not clear the requirement this replica
+    /// already recorded, or a later snapshot-only restart loses it.
+    #[test]
+    fn legacy_snapshot_install_keeps_the_subscription_process_id_latch() {
+        let mut journal = Journal::in_memory_partition(0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut latched = journal.engine_snapshot();
+        latched.state.subscription_process_id_latched = true;
+        journal.restore_engine_from_snapshot(latched).unwrap();
+        assert!(journal.engine().state().subscription_process_id_latched);
+
+        let mut legacy = journal.engine_snapshot();
+        legacy.state.subscription_process_id_latched = false;
+        assert!(legacy.state.message_subscriptions.is_empty());
+        journal.restore_engine_from_snapshot(legacy).unwrap();
+        assert!(
+            journal.engine().state().subscription_process_id_latched,
+            "a legacy snapshot install must keep the recorded latch"
+        );
+        // It survives into the next snapshot (what a restart restores from).
+        assert!(
+            journal
+                .engine_snapshot()
+                .state
+                .subscription_process_id_latched
         );
     }
 
@@ -10509,7 +14062,9 @@ mod tests {
         let mut journal = Journal::in_memory_partition(0);
         journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
 
-        journal.restore_engine_from_snapshot(captured);
+        journal
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         // The snapshot's terminal shell is shed (it never flows through this node's
         // exporter, so it must not linger in hot state), while the live instance
@@ -10532,9 +14087,24 @@ mod tests {
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
         let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        // #2291 review: the adoption first queues the marker that disables the
+        // shard's correlation GC (snapshot-only instances were never projected),
+        // AHEAD of every event projected after the adoption.
+        let marker = rx
+            .try_recv()
+            .expect("snapshot adoption must queue the correlation-GC disable marker");
+        assert!(marker.disable_correlation_gc && marker.events.is_empty());
+        // #2589: the marker carries the adopted state (taken before the
+        // terminal-shell eviction) for the read-model reseed.
+        let adopted = marker
+            .adopted_state
+            .as_ref()
+            .expect("the adoption marker must carry the adopted state for the reseed");
+        assert!(adopted.instances.contains_key(&completed_key));
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
+        assert!(!batch.disable_correlation_gc);
         assert!(
             batch.events.iter().any(|e| e.instance_key() == Some(key)),
             "the created instance's events must reach the preserved exporter"
@@ -11018,7 +14588,9 @@ mod tests {
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(path)).unwrap());
         journal.set_spill(store, usize::MAX);
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         journal
     }
 
@@ -11118,7 +14690,9 @@ mod tests {
         assert_eq!(journal.cold_count(), 1, "live cold state untouched");
 
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(snapshot);
+        rebooted
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(rebooted.instance(key).is_some(), "recovered after restart");
         assert_eq!(
             rebooted.activate_jobs("demo-work", "w", 1, 60_000, 0).len(),
@@ -11435,6 +15009,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2589 review: on the shared multi-partition writer the snapshot
+    /// adoption's reconcile marker rides the writer queue like a projection
+    /// fence. The writer acks a write BEFORE forwarding its events, so a marker
+    /// sent straight to the exporter channel could overtake a pre-adoption
+    /// write, and the exporter would then project those older events over the
+    /// adopted state. The adoption also leaves a durable "reconcile pending"
+    /// marker for a restart before the exporter reconciles.
+    #[test]
+    fn adoption_marker_trails_pending_writes_on_the_shared_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-journal-2589-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let captured = {
+                let mut src = Journal::in_memory_partition(0);
+                let _ = src.apply_synced(Command::DeployProcess(demo())).unwrap();
+                let _ = src.apply_synced(Command::create_instance("demo")).unwrap();
+                src.engine_snapshot()
+            };
+            let (writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+            let mut engines: BTreeMap<u64, nanobpmn_engine_core::Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = Journal::from_engine_shared(0, engines.remove(&0).unwrap(), true, &writer);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            // Several pre-adoption writes still in the writer's queue.
+            let mut commits = Vec::new();
+            for _ in 0..8 {
+                let (_, commit) = j0
+                    .apply_command(Command::DeployProcess(demo()))
+                    .expect("deploy");
+                commits.push(commit);
+            }
+            j0.restore_engine_from_snapshot(captured).expect("restore");
+            for commit in commits {
+                commit.blocking_wait();
+            }
+            let mut events_before_marker = 0usize;
+            let marker = loop {
+                let batch = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the adoption marker reaches the exporter");
+                if batch.adopted_state.is_some() {
+                    break batch;
+                }
+                events_before_marker += 1;
+            };
+            assert_eq!(
+                events_before_marker, 8,
+                "every pre-adoption write must reach the exporter before the marker"
+            );
+            let pending = marker
+                .reseed_pending
+                .as_ref()
+                .expect("a durable journal persists the reconcile-pending marker");
+            assert!(pending.exists());
+            assert_eq!(
+                crate::seglog::pending_reseeds(&dir, 0).unwrap(),
+                vec![pending.clone()]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1487 RED/GREEN: a lean variable spill taken while a Raft entry is being
     /// applied (before its frame is durable) must not reach the variables
     /// recovery loads. Crash with the frame torn (never written), restart lean:
@@ -11518,6 +15159,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #3579: capture validation reads nothing on the engine actor until a
+    /// streaming write signals a key; then it re-peeks only that key. A
+    /// signalled row that is present costs one read and quarantines nothing.
+    #[test]
+    fn capture_repeeks_only_signalled_keys() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        assert!(journal.instance(keys[0]).unwrap().variables_spilled);
+
+        let before = journal.offheap_validation_reads();
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads(),
+            before,
+            "no signal, no reads"
+        );
+
+        journal.offheap_validated.signal.raise(keys[1]);
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            1,
+            "only the signalled key is re-peeked"
+        );
+        assert!(journal.quarantined_orphans().is_empty());
+        assert!(
+            journal.offheap_validated.signal.take().is_empty(),
+            "the signal is consumed"
+        );
+    }
+
+    /// #3579: a signalled key whose row is definitively absent triggers the
+    /// full sweep in the same capture, quarantining EVERY lost row (not one
+    /// row per tick), including lost rows the writer never reached.
+    #[test]
+    fn signalled_absent_row_sweeps_and_quarantines_every_lost_row() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        // Lose every pending spill row (none were made durable).
+        varstore.discard_pending(&[0]).unwrap();
+
+        // The writer failed on the first key only (it stops at the first).
+        journal.offheap_validated.signal.raise(keys[0]);
+        let before = journal.offheap_validation_reads();
+        assert!(
+            journal.validate_offheap_for_streaming().is_some(),
+            "a local capture quarantines, it does not abort"
+        );
+        assert!(
+            journal.offheap_validation_reads() - before > 1,
+            "the absence escalated to the full sweep"
+        );
+        for key in &keys {
+            assert!(
+                journal.quarantined_orphans().contains(key),
+                "lost row {key} quarantined in this capture"
+            );
+            assert!(!journal.instance(*key).unwrap().variables_spilled);
+        }
+    }
+
     // #1331 (lean path): a cold-spilled (wholly off-heap) instance must survive a
     // restart from a LEAN checkpoint too. Lean mode and cold spill are configured
     // independently, so they co-occur; `snapshot_control_only` omits the cold
@@ -11592,7 +15330,9 @@ mod tests {
 
         let mut rebooted = Journal::in_memory();
         rebooted.set_varstore(Arc::clone(&varstore));
-        rebooted.restore_engine_from_snapshot(snap);
+        rebooted
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         if let Some(stored) = varstore.try_get(key).unwrap() {
             rebooted.engine.install_variables(key, stored);
         }
@@ -12159,7 +15899,9 @@ mod tests {
         // backlog — but the journaled supersede in the surviving tail must
         // re-park the still-pending report.
         let adopted = journal.engine_snapshot();
-        journal.restore_engine_from_snapshot(adopted);
+        journal
+            .restore_engine_from_snapshot(adopted)
+            .expect("restore");
         assert_eq!(
             journal.orphan_backlog(),
             vec![keys[0]],
@@ -12217,7 +15959,9 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         receiver.set_orphan_sink(sink.clone());
         receiver.set_orphan_leadership(true);
-        receiver.restore_engine_from_snapshot(snap);
+        receiver
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         assert_eq!(
             receiver.orphan_backlog(),
             vec![keys[0]],
@@ -12230,7 +15974,7 @@ mod tests {
         other.set_replicated_apply(true);
         other.set_orphan_leadership(true);
         let own = other.engine_snapshot();
-        other.restore_engine_from_snapshot(own);
+        other.restore_engine_from_snapshot(own).expect("restore");
         assert!(other.orphan_backlog().is_empty(), "no cross-partition park");
 
         drop(store);
@@ -12281,7 +16025,7 @@ mod tests {
         );
         // The payload is restored before adoption.
         store.put(keys[0], &saved).unwrap();
-        journal.restore_engine_from_snapshot(snap);
+        journal.restore_engine_from_snapshot(snap).expect("restore");
         assert!(
             journal.orphan_backlog().is_empty(),
             "a restored payload settles the rebuilt report"
@@ -12903,6 +16647,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    // #3218: the engine-actor capture only clones; the O(live state)
+    // decomposition is deferred to the off-actor writer, and the deferred
+    // capture decomposes to exactly what an on-actor decomposition produced.
+    #[test]
+    fn streaming_capture_defers_decomposition_off_the_actor() {
+        let path = restart_store_path("deferred-decompose-3218");
+        let (journal, keys) = spilled_journal(&path, 3);
+        let (capture, _cold_keys, stores) = journal.streaming_snapshot_parts().unwrap();
+        assert!(
+            capture.is_deferred(),
+            "the actor-side capture must not decompose (#3218)"
+        );
+        // The spilled rows are still pinned at capture time, from a key scan.
+        let pinned = stores.varstore_pin.is_some() || !stores.pins.is_empty();
+        assert!(pinned, "spilled instances pinned at capture");
+        assert_eq!(
+            capture.state().snapshot_format_version(),
+            journal.engine.snapshot().state.snapshot_format_version()
+        );
+
+        let full = journal.engine.snapshot();
+        let (want_state, want_resident) = Engine::decompose_state_for_streaming(full.state);
+        let (control, resident) = capture.into_parts();
+        assert_eq!(
+            serde_json::to_value(&control.state).unwrap(),
+            serde_json::to_value(&want_state).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&resident).unwrap(),
+            serde_json::to_value(&want_resident).unwrap()
+        );
+        assert_eq!(resident.len(), keys.len());
+        assert_eq!(control.partition_id, full.partition_id);
+        assert_eq!(control.next_local, full.next_local);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn absent_spill_row_on_activation_is_quarantined() {
         let path = restart_store_path("absent-spill-1388");
@@ -13072,6 +16854,573 @@ mod tests {
             .expect("valid timed process")
     }
 
+    fn signal_wait_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigwait")
+            .start_event("s")
+            .signal_intermediate_catch_event("sig", "go")
+            .end_event("e")
+            .connect("s", "sig")
+            .connect("sig", "e")
+            .build()
+            .expect("valid signal process")
+    }
+
+    // #2578 review: a `ContinueFanout` signal chunk prepares only the
+    // subscribers left in its saved window. An unreadable cold subscriber
+    // created AFTER the broadcast cannot receive it, so it must not reject the
+    // chunk (under Raft apply that would halt the state machine).
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_post_watermark_subscriber() {
+        let (_, mut journal, mut keys, paths) =
+            replica_pair("fanout-window-2578", signal_wait_model, 3);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        assert!(!events.is_empty());
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        let (late_events, _) = journal
+            .apply_command_at(Command::create_instance("sigwait"), 0)
+            .unwrap();
+        let late = late_events.iter().find_map(|e| e.instance_key()).unwrap();
+        keys.push(late);
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", late);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the late subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining snapshot recipients");
+    }
+
+    // Two cancel records per instance (a job, cancelled first, and a signal
+    // subscription), so a cap-1 cancel is chunked with the subscription open.
+    fn signal_and_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .signal_intermediate_catch_event("sig", "go")
+            .service_task("wait", "sigtask-work")
+            .end_event("e1")
+            .end_event("e2")
+            .connect("s", "fork")
+            .connect("fork", "sig")
+            .connect("fork", "wait")
+            .connect("sig", "e1")
+            .connect("wait", "e2")
+            .build()
+            .expect("valid signal-and-task process")
+    }
+
+    // #2578 review: a recipient that enters a chunked cancel between
+    // broadcast chunks is skipped by the chunk, so an unreadable cold row in
+    // its tree must not reject the continuation either.
+    #[test]
+    fn signal_chunk_does_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-cancel-2578", signal_and_task_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        // The cancelling instance stays resident, so guard the selector that
+        // decides whose trees (and cold call-activity rows) get prepared.
+        journal.fanout_signal_window = journal.engine.fanout_signal_window(fanout);
+        let prepared = journal.resident_trigger_instances(&Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        });
+        journal.fanout_signal_window = None;
+        assert!(prepared.contains(&keys[1]), "a live recipient is prepared");
+        assert!(
+            !prepared.contains(&keys[2]),
+            "the pending-cancel recipient is skipped by the chunk, so not prepared"
+        );
+        journal
+            .apply_synced(Command::ContinueFanout { key: fanout })
+            .expect("the chunk applies");
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    // #2578 review: between cancel chunks, a command the pending cancel
+    // rejects (or a repeated cancel) reads no instance tree, so an unreadable
+    // cold call-activity descendant must not turn its deterministic outcome
+    // into `InstanceUnavailable` (which halts Raft apply).
+    #[test]
+    fn pending_cancel_rejection_skips_cold_descendant_preparation() {
+        let child = ProcessBuilder::new("pcchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("pctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "pcchild")
+            .service_task("w1", "pc-work")
+            .service_task("w2", "pc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("pending-cancel-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("pctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        let job_key = *journal
+            .engine
+            .state()
+            .jobs
+            .iter()
+            .find(|(_, j)| j.instance_key == top_key)
+            .expect("precondition: a job of the cancelling instance is left")
+            .0;
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child_key);
+        journal.set_replicated_apply(true);
+        assert_eq!(
+            journal.apply_command(Command::complete_job(job_key)).err(),
+            Some(EngineError::JobNotFound { job_key }),
+            "a rejected command must not prepare the cold descendant"
+        );
+        // A routed correlation for the halted instance never advances its
+        // token, so it must not prepare the cold descendant either.
+        journal
+            .apply_synced(Command::CorrelateMessageSubscription {
+                subscription_key: 999_999,
+                message_key: 999_998,
+                instance_key: top_key,
+                element_instance_key: top_key,
+                element_id: "c".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                variables: BTreeMap::new(),
+                delivery_key: 0,
+                ack_partition: None,
+            })
+            .expect("a halted correlation is not InstanceUnavailable");
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .expect("a repeated cancel is a no-op, not InstanceUnavailable");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a capped `ActivateJobsByKey` applies only its prefix,
+    // so residency preparation must not read a discarded key's cold row: an
+    // unreadable one would reject the entry and halt Raft apply.
+    #[test]
+    fn capped_keyed_activation_skips_a_discarded_unreadable_job() {
+        let def = ProcessBuilder::new("capact")
+            .start_event("s")
+            .service_task("w", "capact-work")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let path = restart_store_path("capped-activation-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            instances.push(
+                journal
+                    .apply_synced(Command::create_instance("capact"))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap(),
+            );
+        }
+        let job_of = |journal: &Journal, instance: Key| {
+            *journal
+                .engine
+                .state()
+                .jobs
+                .iter()
+                .find(|(_, j)| j.instance_key == instance)
+                .unwrap()
+                .0
+        };
+        let job_keys = vec![
+            job_of(&journal, instances[0]),
+            job_of(&journal, instances[1]),
+        ];
+        force_mixed_residency(&mut journal, &instances, &[true, true]);
+        corrupt_row(&path, "cold", "snapshot", instances[1]);
+        // Replicated apply resets the cap to the (unmarked) entry default, so
+        // mark this entry's cap after switching to it.
+        journal.set_replicated_apply(true);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::ActivateJobsByKey {
+                job_keys: job_keys.clone(),
+                worker: "w".into(),
+                timeout: 1_000,
+                now: 0,
+                fetch_variables: Vec::new(),
+                with_lease: false,
+            })
+            .expect("the discarded key is not prepared");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::JobActivated { job_key, .. } if *job_key == job_keys[0])
+            ),
+            "the capped prefix activates"
+        );
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a cancel continuation's proxy IS the pending
+    // `CancelInstance`, so the pending-cancel shortcut must not skip its
+    // preparation: a call-activity child spilled cold between chunks has to
+    // be paged in and cancelled by the cascade, not left alive.
+    #[test]
+    fn cancel_continuation_prepares_child_spilled_between_chunks() {
+        let child = ProcessBuilder::new("ccchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("cctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "ccchild")
+            .service_task("w1", "cc-work")
+            .service_task("w2", "cc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("cancel-continuation-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("cctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        let mut child_events = 0usize;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            let events = journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("a cancel chunk pages its cold descendant in");
+            child_events += events
+                .iter()
+                .filter(|e| e.instance_key() == Some(child_key))
+                .count();
+        }
+        assert!(
+            !journal.engine.cancel_is_pending(top_key),
+            "the cancel completed"
+        );
+        assert!(
+            child_events > 0,
+            "the cascade terminates the child paged in from cold"
+        );
+        assert!(
+            journal
+                .instance(child_key)
+                .is_none_or(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active),
+            "the child is not left alive"
+        );
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // Timer, message and job waits in parallel, so a cap-1 cancel is chunked
+    // with the timer and the message subscription still open.
+    fn timer_message_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("tmtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .service_task("wait", "tmtask-work")
+            .timer_intermediate_catch_event("t", 1_000)
+            .message_intermediate_catch_event("m", "ping", "=\"k\"")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "wait")
+            .connect("fork", "t")
+            .connect("fork", "m")
+            .connect("wait", "e1")
+            .connect("t", "e2")
+            .connect("m", "e3")
+            .build()
+            .expect("valid timer-message-task process")
+    }
+
+    // #2578 review: timer ticks and message publications skip a recipient
+    // under a chunked cancel, so residency preparation must skip it too.
+    #[test]
+    fn timer_and_message_do_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("tm-cancel-2578", timer_message_task_model, 3);
+        // replica_pair spills every instance cold; a fresh one stays resident
+        // as the live control recipient.
+        let (live_events, _) = journal
+            .apply_command_at(Command::create_instance("tmtask"), 0)
+            .unwrap();
+        let live = live_events.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        for command in [
+            Command::TriggerTimers { now: u64::MAX },
+            Command::correlate_message("ping", "k"),
+        ] {
+            let prepared = journal.resident_trigger_instances(&command);
+            assert!(
+                prepared.contains(&live),
+                "a live recipient is prepared for {command:?}"
+            );
+            assert!(
+                !prepared.contains(&keys[2]),
+                "the pending-cancel recipient is not prepared for {command:?}"
+            );
+        }
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    fn persistent_signal_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigpersist")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                nanobpmn_engine_core::EventSubProcessTrigger::Signal {
+                    signal_name: "go".into(),
+                },
+                false,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .expect("valid persistent-signal process")
+    }
+
+    // #2578 review: a non-interrupting signal event sub-process keeps its
+    // subscription OPEN after delivery. Once delivered (subscription key at or
+    // below the chunk's cursor) it is outside the remaining window, so an
+    // unreadable cold row for it must not reject a later chunk either — the
+    // cold index must window on the SUBSCRIPTION key, not the instance key.
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_already_delivered_persistent_subscriber() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-delivered-2578", persistent_signal_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        // The first recipient was delivered and still holds its open
+        // subscription; spill it again and make its row unreadable.
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", keys[0]);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the delivered subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining recipients");
+    }
+
+    // #2578 review: a capped buffered-message expiry sweep can leave a backlog
+    // after the final timer fired; the Raft tick gate must keep proposing
+    // `TriggerTimers` until it is swept.
+    #[test]
+    fn has_due_timers_covers_expired_buffered_messages() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        // The cap is raised to the tick's source count (#2662): five
+        // expired messages leave one after the first sweep.
+        for i in 0..5 {
+            journal
+                .apply_synced(Command::CorrelateMessage {
+                    synchronous_correlation: false,
+                    message_name: format!("nobody-{i}"),
+                    correlation_key: "c".into(),
+                    variables: BTreeMap::new(),
+                    business_id: None,
+                    message_key: None,
+                    time_to_live: Some(10),
+                    message_id: None,
+                    deadline: None,
+                })
+                .unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(
+            journal.has_due_timers(now),
+            "expired messages await a sweep"
+        );
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped sweep left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog swept");
+    }
+
+    // #2578 review: process-level start timers are capped per tick too; the
+    // tick gate must see a due start-timer backlog with no ordinary timer.
+    // A cap below the tick's source count is raised to it (#2662), so one
+    // more start timer than that leaves a backlog after the first tick.
+    #[test]
+    fn has_due_timers_covers_due_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        for i in 0..5 {
+            let def = ProcessBuilder::new(format!("delayed-{i}"))
+                .timer_start_event_once("start", 10)
+                .end_event("end")
+                .connect("start", "end")
+                .build()
+                .unwrap();
+            journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(journal.has_due_timers(now), "due start timers await a tick");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped tick left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog fired");
+    }
+
     // #1470: the same shape for a due cold timer under Raft apply.
     #[test]
     fn replicated_trigger_timers_fails_closed_on_unreadable_due_cold_timer() {
@@ -13194,7 +17543,7 @@ mod tests {
     // #1383: a spilled instance whose variable row is DEFINITIVELY absent (the
     // store reads fine, the row is gone) must not block snapshots forever — its
     // variables are already lost, and failing closed only stalled compaction for
-    // every other instance (23 days, 5.5 GiB on merlin). The fold quarantines
+    // every other instance (23 days, 5.5 GiB on the engine host). The fold quarantines
     // it: snapshotted resident with an empty variable set; every other spilled
     // instance keeps its payload.
     #[test]
@@ -13451,7 +17800,9 @@ mod tests {
             let mut journal = Journal::open(&journal_path).unwrap();
             let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
             journal.set_spill(store, usize::MAX);
-            journal.restore_engine_from_snapshot(legacy);
+            journal
+                .restore_engine_from_snapshot(legacy)
+                .expect("restore");
             assert!(
                 journal.engine.is_variables_spilled(key),
                 "precondition: orphan"
@@ -13655,7 +18006,9 @@ mod tests {
         let mut orphan_journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
         orphan_journal.set_spill(store, 0);
-        orphan_journal.restore_engine_from_snapshot(legacy);
+        orphan_journal
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         assert!(orphan_journal.engine.is_variables_spilled(key));
 
         // Activation discovers the orphan, quarantines it and raises the
@@ -13838,7 +18191,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         assert!(rebooted.try_engine_snapshot_quarantining().is_none());
         assert!(rebooted.reconcile_offheap_orphans().is_empty());
@@ -13859,7 +18214,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         for command in [
             Command::migrate_instance(keys[0], 0, Vec::new()),
@@ -13917,7 +18274,9 @@ mod tests {
         drop(journal);
         let vpath = restart_store_path("orphan-lean-unwired-vs");
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         let varstore = Arc::new(crate::varstore::VarStore::open(Some(&vpath)).unwrap());
         rebooted.set_varstore(varstore);
 
@@ -14004,7 +18363,9 @@ mod tests {
         );
 
         // A healthy, self-contained snapshot is installed.
-        journal.restore_engine_from_snapshot(healthy);
+        journal
+            .restore_engine_from_snapshot(healthy)
+            .expect("restore");
         assert!(journal.orphan_backlog().is_empty(), "backlog discarded");
         assert!(
             !journal.orphans.inbox.contains(keys[0] + 1),
@@ -14089,6 +18450,7 @@ mod tests {
             kind,
             metadata: Default::default(),
             distributed: false,
+            revision: 0,
         };
         let dir = temp_dir_1556("cluster-vars");
         let before = {
@@ -14132,6 +18494,140 @@ mod tests {
         assert_eq!(j.engine().cluster_variables(), &before);
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2578 review: the standalone tick routes each chunk's cross-partition
+    /// follow-ups under the originating command's `operationReference`, so
+    /// `continue_fanout` must report it for EVERY chunk — including the final
+    /// one, which clears the continuation the reference is recorded on.
+    #[test]
+    fn continue_fanout_reports_the_originating_reference_for_every_chunk() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        let (_, c) = journal
+            .apply_command_at(
+                Command::DeployProcess(
+                    ProcessBuilder::new("sigwait")
+                        .start_event("s")
+                        .signal_intermediate_catch_event("sig", "go")
+                        .end_event("e")
+                        .connect("s", "sig")
+                        .connect("sig", "e")
+                        .build()
+                        .unwrap(),
+                ),
+                1,
+            )
+            .unwrap();
+        c.detach();
+        for t in 0..3 {
+            let (_, c) = journal
+                .apply_command_at(Command::create_instance("sigwait"), 2 + t)
+                .unwrap();
+            c.detach();
+        }
+        let (_, c) = journal
+            .apply_command_ref_at(
+                Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                10,
+                Some(42),
+            )
+            .unwrap();
+        c.detach();
+        let mut chunks = 0;
+        while let Some(key) = journal.pending_fanout_keys().first().copied() {
+            let (events, reference) = journal.continue_fanout(key, 11);
+            assert!(!events.is_empty(), "each chunk delivers");
+            assert_eq!(reference, Some(42), "chunk {chunks} keeps the reference");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two recipients left after chunk 1");
+        assert_eq!(journal.continue_fanout(1, 12).1, None, "nothing pending");
+    }
+
+    /// #2578 review: a tick-proposed `ContinueFanout` chunk carries no caller
+    /// reference, yet its persisted records must carry the originating
+    /// command's — in both the standalone and the Raft-buffered path.
+    #[test]
+    fn continuation_chunks_persist_the_originating_operation_reference() {
+        for raft in [false, true] {
+            let dir = temp_dir_1556(if raft {
+                "fanout-ref-raft"
+            } else {
+                "fanout-ref"
+            });
+            {
+                let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+                j.set_fanout_cap(1);
+                let model = ProcessBuilder::new("sigwait")
+                    .start_event("s")
+                    .signal_intermediate_catch_event("sig", "go")
+                    .end_event("e")
+                    .connect("s", "sig")
+                    .connect("sig", "e")
+                    .build()
+                    .unwrap();
+                let (_, c) = j
+                    .apply_command_ref_at(Command::DeployProcess(model), 1, None)
+                    .unwrap();
+                c.blocking_wait();
+                for t in 0..3 {
+                    let (_, c) = j
+                        .apply_command_ref_at(Command::create_instance("sigwait"), 2 + t, None)
+                        .unwrap();
+                    c.blocking_wait();
+                }
+                let (_, c) = j
+                    .apply_command_ref_at(
+                        Command::BroadcastSignal {
+                            signal_name: "go".into(),
+                            variables: BTreeMap::new(),
+                            signal_key: None,
+                        },
+                        10,
+                        Some(77),
+                    )
+                    .unwrap();
+                c.blocking_wait();
+                let mut chunk_events = 0;
+                let mut index = 100;
+                while let Some(key) = j.engine.pending_fanout_keys().first().copied() {
+                    if raft {
+                        j.begin_raft_entry();
+                    }
+                    let (events, c) = j
+                        .apply_command_ref_at(Command::ContinueFanout { key }, 11, None)
+                        .unwrap();
+                    chunk_events += events.len();
+                    let c = if raft {
+                        index += 1;
+                        j.commit_raft_entry(index, format!("s{index}")).unwrap().1
+                    } else {
+                        c
+                    };
+                    c.blocking_wait();
+                }
+                assert!(chunk_events > 0, "the broadcast must have been chunked");
+            }
+            let records = segment_records_1556(&dir);
+            let signal_at = records
+                .iter()
+                .position(|r| r.operation_reference == Some(77))
+                .expect("the broadcast is stamped");
+            let tail: Vec<_> = records[signal_at..]
+                .iter()
+                .filter(|r| !matches!(r.event, Event::RaftEntryApplied { .. }))
+                .collect();
+            assert!(
+                tail.iter().all(|r| r.operation_reference == Some(77)),
+                "every continuation record carries the originating reference: {tail:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2447 review: a non-Raft multi-event command batch is ONE atomic frame on
@@ -14243,17 +18739,22 @@ mod tests {
         let mut attempt = 0;
         for (i, step) in ["begin", "abort", "begin", "decide"].iter().enumerate() {
             let command = match *step {
-                "begin" => Command::BeginResourceDeletion { resource_key: key },
+                "begin" => Command::BeginResourceDeletion {
+                    resource_key: key,
+                    drain: true,
+                },
                 "abort" => Command::FenceResourceDeletion {
                     resource_key: key,
                     release: true,
                     attempt,
+                    drain: true,
                 },
                 _ => Command::DeleteResource {
                     resource_key: key,
                     distributed: None,
                     attempt,
                     delete_history: false,
+                    drain: true,
                 },
             };
             let (events, c) = j
@@ -14926,6 +19427,7 @@ mod tests {
                 e,
                 Event::RemoteBufferedDeliveryActivated { .. }
                     | Event::MessageCorrelationAckV2Activated { .. }
+                    | Event::CapabilitiesActivated { .. }
             )
         })
     }
@@ -14978,6 +19480,7 @@ mod tests {
         journal.begin_raft_entry();
         journal.set_remote_buffered_delivery(true);
         journal.set_message_correlation_ack_v2(true);
+        journal.set_capability_activation_envelope(vec!["terminal-deadlines-v1".to_string()]);
         assert!(
             journal
                 .apply_command(Command::create_instance("no-such-process"))
@@ -15076,7 +19579,9 @@ mod tests {
             .apply_command(Command::DeployProcess(gateway_race()))
             .expect("deploy");
         let snapshot = journal.engine().snapshot();
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         let (events, _) = journal.apply_command(create_race()).expect("create");
         assert!(!latches_gateway_runtime(&events), "{events:?}");
         journal.replace_engine(nanobpmn_engine_core::Engine::new());
@@ -15327,6 +19832,255 @@ mod tests {
                 &mut follower,
                 &mut known,
             );
+        }
+    }
+}
+
+/// #2277: a non-replicated journal stamps its own disk-pressure start
+/// admission on the commands that can start an instance on the engine's
+/// initiative, and a replicated one only ever applies the envelope's stamp.
+#[cfg(test)]
+mod start_admission_tests {
+    use nanobpmn_engine_core::{Command, Event, ProcessBuilder};
+
+    use super::Journal;
+    use crate::disk_pressure::DiskPressure;
+
+    fn deployed() -> Journal {
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("p")
+            .message_start_event("ms", "go")
+            .end_event("end")
+            .connect("ms", "end")
+            .build()
+            .unwrap();
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        journal
+    }
+
+    fn created(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .count()
+    }
+
+    fn degraded() -> &'static DiskPressure {
+        let p: &'static DiskPressure = Box::leak(Box::new(DiskPressure::new()));
+        p.set_reserve(1024);
+        p.observe(Some(1));
+        assert!(p.degraded());
+        p
+    }
+
+    #[test]
+    fn a_local_journal_sheds_message_starts_under_disk_pressure() {
+        let mut journal = deployed();
+        journal.set_disk_pressure(degraded());
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 0, "{events:?}");
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_replicated_journal_ignores_local_pressure_and_applies_the_envelope() {
+        let mut journal = deployed();
+        journal.set_replicated_apply(true);
+        journal.set_disk_pressure(degraded());
+        journal.begin_raft_entry();
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "k"), 1)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "local pressure never decides a replica's apply: {events:?}"
+        );
+        journal.set_start_admission_shed(true);
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "j"), 2)
+            .unwrap();
+        assert_eq!(created(&events), 0, "the envelope stamp sheds: {events:?}");
+        journal.abort_raft_entry();
+    }
+
+    // #2277: a shed tick holds a due process-level start timer armed. The
+    // Raft tick pre-check (`has_due_timers`) must still see it as due, or an
+    // idle partition never proposes the tick that fires it once pressure
+    // clears.
+    #[test]
+    fn has_due_timers_covers_held_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("delayed-start")
+            .timer_start_event_once("start", 10)
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(def), 0)
+            .unwrap();
+        assert!(!journal.has_due_timers(9), "not yet due");
+        assert!(journal.has_due_timers(10), "start timer due");
+
+        journal.set_disk_pressure(degraded());
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 10 }, 10)
+            .unwrap();
+        assert_eq!(created(&events), 0, "shed tick holds it: {events:?}");
+        assert!(
+            journal.has_due_timers(10),
+            "a held start timer stays visible to the tick pre-check"
+        );
+        assert!(
+            !journal.timer_tick_due(10, true),
+            "while starts are shed, held start timers alone propose no empty tick"
+        );
+        assert!(
+            journal.timer_tick_due(10, false),
+            "once the shed clears, held start timers drive the tick again"
+        );
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 11 }, 11)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "fires once pressure clears: {events:?}"
+        );
+        assert!(!journal.has_due_timers(u64::MAX), "one-shot fired");
+    }
+}
+
+/// #3707: a running instance whose first parallel branch's embedded
+/// sub-process has ended, while a sibling sub-process polls on a timer, must
+/// stay in the engine's live set through every spill/rehydrate cycle — the
+/// read model retires any `Active` row absent from it as `Completed`.
+#[cfg(test)]
+mod issue_3707_live_set {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use nanobpmn_engine_core::{Command, Event, Key, Value};
+
+    use super::Journal;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:serviceTask id="n0_work">
+            <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_work" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_work" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn assert_live(journal: &Journal, inst: Key, at: &str) {
+        let mut live = std::collections::BTreeSet::new();
+        journal.collect_live_instance_keys(&mut live);
+        assert!(
+            live.contains(&inst),
+            "{at}: running instance missing from the live set"
+        );
+    }
+
+    #[test]
+    fn running_instance_stays_live_across_spill_cycles() {
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("store"));
+        journal.set_cold_spill(store, 1, 0);
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let events = journal.apply_synced(Command::create_instance("p")).unwrap();
+        let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                journal.force_cold_spill_all();
+                assert_live(&journal, inst, &format!("round {round} before {ty}"));
+                let evs = journal
+                    .apply_synced(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<Key> = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::JobActivated { job_key, .. } => Some(*job_key),
+                        _ => None,
+                    })
+                    .collect();
+                for k in keys {
+                    journal.force_cold_spill_all();
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    let evs = journal
+                        .apply_synced(Command::complete_job_with(k, vars))
+                        .unwrap();
+                    assert!(
+                        !evs.iter()
+                            .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })),
+                        "round {round} {ty}: engine completed the instance"
+                    );
+                    assert_live(&journal, inst, &format!("round {round} after {ty}"));
+                    journal.force_cold_spill_all();
+                    assert_live(&journal, inst, &format!("round {round} after {ty} spill"));
+                }
+            }
+            now += 301_000;
+            journal.force_cold_spill_all();
+            let _ = journal.trigger_timers(now).unwrap();
+            assert_live(&journal, inst, &format!("round {round} after timer"));
         }
     }
 }

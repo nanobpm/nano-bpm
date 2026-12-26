@@ -10,8 +10,13 @@
   },
   "type": "commonjs",
   "main": "./dist/extension.js",
-  "categories": ["Debuggers"],
-  "activationEvents": ["onDebugResolve:nanobpmn", "onCommand:nanobpmn.showDiagram"],
+  "categories": [
+    "Debuggers"
+  ],
+  "activationEvents": [
+    "onDebugResolve:nanobpmn",
+    "onCommand:nanobpmn.showDiagram"
+  ],
   "contributes": {
     "commands": [
       {
@@ -19,17 +24,26 @@
         "title": "nanobpmn: Show BPMN debug diagram"
       }
     ],
-    "breakpoints": [{ "language": "xml" }],
+    "breakpoints": [
+      {
+        "language": "xml"
+      }
+    ],
     "debuggers": [
       {
         "type": "nanobpmn",
         "label": "nanobpmn BPMN",
         "program": "../dap-adapter/dist/index.js",
         "runtime": "node",
-        "languages": ["xml"],
+        "languages": [
+          "xml"
+        ],
         "configurationAttributes": {
           "launch": {
-            "required": ["bpmn", "processId"],
+            "required": [
+              "bpmn",
+              "processId"
+            ],
             "properties": {
               "bpmn": {
                 "type": "string",
@@ -71,10 +85,10 @@
     "bpmn-js": "^17.0.0"
   },
   "devDependencies": {
-    "@types/node": "^22.20.1",
+    "@types/node": "^18.19.130",
     "@types/vscode": "~1.85.0",
-    "esbuild": "^0.24.0",
-    "typescript": "^5.5.0",
-    "vitest": "^2.1.0"
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

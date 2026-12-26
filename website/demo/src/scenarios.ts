@@ -2,6 +2,7 @@ import type { BojtosControls, JobHandler, Snapshot } from "@nanobpm/bojtos-react
 import convergenceLoopBpmn from "./convergence-loop.bpmn?raw";
 import publishVideoBpmn from "./publish-video.bpmn?raw";
 import reviewBpmn from "./review.bpmn?raw";
+import shipBpmn from "./ship.bpmn?raw";
 import { makeWorkers, type ReviewStep } from "./workers";
 
 export type LogKind = "submit" | "task" | "review" | "msg" | "done";
@@ -127,10 +128,17 @@ async function driveFlow(
     startLog: string;
     workers: Record<string, JobHandler>;
     answers: Record<string, Answer[]>;
+    /**
+     * Scripted external events for the flow's `signal` steps, keyed by the
+     * catch event's element id. At most one waiting signal fires per beat, in
+     * declaration order, so parallel waits visibly resolve one at a time.
+     */
+    signals?: Record<string, Signal>;
     doneLog: string;
   },
 ) {
   const asked: Record<string, number> = {};
+  const fired: Record<string, number> = {};
   // Collect what each worker returns in the current step. Only the step that
   // ENDS the instance is noted (DriveCtx.noteVars): its root writes are the
   // ones no later snapshot shows. While the instance runs, the engine snapshot
@@ -166,8 +174,27 @@ async function driveFlow(
       if (done(snap)) noteVars(answer.vars);
       await beat();
     }
+    const waiting = Object.entries(run.signals ?? {}).find(([id]) => snap?.activeElementIds.includes(id));
+    if (waiting && snap) {
+      const [id, s] = waiting;
+      const n = fired[id] ?? 0;
+      fired[id] = n + 1;
+      log("msg", s.logs[Math.min(n, s.logs.length - 1)]);
+      snap = bojtos.correlateMessage(s.message, s.key, "{}") ?? snap;
+      await beat();
+    }
   }
   if (!cancelled() && done(snap)) log("done", run.doneLog);
+}
+
+/** A scripted external event (a webhook) correlated to a waiting `signal` step. */
+interface Signal {
+  /** The BPMN message name (`<flowId>:<step>`). */
+  message: string;
+  /** The correlation key value (the step's correlationKey variable at start). */
+  key: string;
+  /** What the log says each time it fires (the last one repeats). */
+  logs: string[];
 }
 
 // review (website/snippets/nage-review.ts)
@@ -272,7 +299,8 @@ const review: Scenario = {
 
 // publish-video (website/snippets/publish-video.ts)
 
-const VIDEO = "/Users/you/Movies/launch-talk.mp4";
+export type VideoDraft = { title: string; description: string; chapters: string[] };
+export const VIDEO = "/Users/you/Movies/launch-talk.mp4";
 
 /** The human's answers at the `review` user task, in order. */
 export const VIDEO_REVIEWS: Answer[] = [
@@ -291,7 +319,7 @@ export const VIDEO_REVIEWS: Answer[] = [
  * fails its check once, so the run shows the agent retry loop as well as the
  * human redo loop.
  */
-export function makeVideoWorkers(log: DriveCtx["log"]): Record<string, JobHandler> {
+export function makeVideoWorkers(log: DriveCtx["log"], onDraft?: (draft: VideoDraft) => void): Record<string, JobHandler> {
   let describeChecks = 0;
   return {
     "publish-video:transcribe": () => {
@@ -306,16 +334,23 @@ export function makeVideoWorkers(log: DriveCtx["log"]): Record<string, JobHandle
       log("review", "Agent drafted the title, description, chapters and tags");
       return {};
     },
-    "publish-video:check-description": () => {
+    "publish-video:check-description": (job) => {
       describeChecks += 1;
       if (describeChecks === 1) {
         log("msg", "Check failed: no CHAPTERS block → back to the agent");
         return { describeState: "retry", errors: "no CHAPTERS block" };
       }
+      const demoFirst = job.variables.feedback === "Lead with the live demo";
+      const draft = {
+        title: demoFirst ? "Live demo: run an agent graph on one laptop" : "Agent graphs on your laptop — launch talk",
+        description: demoFirst ? "Watch an agent hand a draft to a human, then see the graph that coordinates the handoff." : "Learn how a local workflow combines scripts, coding agents and human review, even after you close the chat.",
+        chapters: ["00:00  Why workflows outlive chat", "02:18  Live demo", "09:41  Inside the graph"],
+      };
+      onDraft?.(draft);
       log("task", "Description checked");
       return {
-        ytTitle: "Agent graphs on your laptop — launch talk",
-        ytDescription: "How to run an agent fleet on one laptop…",
+        ytTitle: draft.title,
+        ytDescription: [draft.description, "CHAPTERS", ...draft.chapters].join("\n"),
         describeState: "done",
         errors: "",
       };
@@ -349,7 +384,89 @@ function done(snap: Snapshot | null): boolean {
   return !!snap && snap.completedInstances >= 1;
 }
 
-export const SCENARIOS: Scenario[] = [review, publishVideo, prReview];
+// ship (website/snippets/ship-sequence.ts)
+
+/** The issues the plan starts from: the correlation keys of its `signal` steps. */
+export const SHIP_START = { parserIssue: "parser#412", rendererIssue: "renderer#88", appIssue: "app#1290" };
+
+/** Your answer when the first performance run regresses. */
+export const SHIP_ANSWERS: Answer[] = [
+  {
+    log: "You reviewed the regression → fix: “batch the renderer calls in the import path”",
+    vars: { decision: "fix", guidance: "Batch the renderer calls in the import path" },
+  },
+];
+
+/** The release webhooks that resume each waiting branch (keys from {@link SHIP_START}). */
+export const SHIP_SIGNALS: Record<string, Signal> = {
+  "parser-published": {
+    message: "ship:parser-published",
+    key: SHIP_START.parserIssue,
+    logs: ["Release webhook: parser 3.2.1 published to npm"],
+  },
+  "renderer-published": {
+    message: "ship:renderer-published",
+    key: SHIP_START.rendererIssue,
+    logs: ["Release webhook: renderer 1.9.0 published to npm (the join now has both)"],
+  },
+  "app-published": {
+    message: "ship:app-published",
+    key: SHIP_START.appIssue,
+    logs: ["Release webhook: app 4.7.0 published", "Release webhook: app 4.7.1 published"],
+  },
+};
+
+/**
+ * Scripted stand-ins for the ship flow's agents and its benchmark. Round 1 of
+ * the integration regresses p99 and goes to you; round 2 applies your guidance
+ * and passes.
+ */
+export function makeShipWorkers(log: DriveCtx["log"]): Record<string, JobHandler> {
+  let perfRuns = 0;
+  return {
+    // One job type for all three agent steps; the element says which one.
+    "senior:feature": (job) => {
+      if (job.elementId === "fix-parser") {
+        log("review", "Agent fixed parser#412, review converged, PR merged");
+      } else if (job.elementId === "fix-renderer") {
+        log("review", "Agent fixed renderer#88, review converged, PR merged");
+      } else if (perfRuns === 0) {
+        log("review", "Agent integrated parser 3.2.1 + renderer 1.9.0 into the app, PR merged");
+      } else {
+        log("review", "Agent batched the renderer calls (your guidance), PR merged");
+      }
+      return {};
+    },
+    "ship:perf-test": () => {
+      perfRuns += 1;
+      if (perfRuns === 1) {
+        log("task", "GCP perf test: p99 import latency +18% vs the last release");
+        return { regressed: true, report: "p99 import latency +18% vs the last release (3 nodes, 10k docs)" };
+      }
+      log("task", "GCP perf test: within 2% of the last release on every metric");
+      return { regressed: false, report: "within 2% on every metric" };
+    },
+  };
+}
+
+const ship: Scenario = {
+  id: "ship",
+  label: "Ship across repos",
+  title: "ship agent graph",
+  bpmn: shipBpmn,
+  wide: true,
+  drive: (ctx) =>
+    driveFlow(ctx, {
+      start: SHIP_START,
+      startLog: "Started ship: parser#412 + renderer#88, then app#1290, then perf on GCP",
+      workers: makeShipWorkers(ctx.log),
+      answers: { "review-regression": SHIP_ANSWERS },
+      signals: SHIP_SIGNALS,
+      doneLog: "Shipped across three repos, performance verified ✅",
+    }),
+};
+
+export const SCENARIOS: Scenario[] = [review, ship, publishVideo, prReview];
 
 /** `?scenario=<id>` selects the starting scenario; unknown ids fall back to the first. */
 export function initialScenario(search: string): Scenario {

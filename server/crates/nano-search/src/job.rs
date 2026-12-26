@@ -132,10 +132,6 @@ pub fn activated_job_result(
             .business_id
             .map_or(types::Nullable::Null, types::Nullable::Present),
         priority: job.priority,
-        // Deprecation window (#1283): also emit the pre-8.10 `leaseToken` name so
-        // workers that have not yet moved to `jobLeaseToken` keep receiving their
-        // token. Mirrors jobLeaseToken exactly (null when the job is unleased).
-        lease_token: Some(job_lease_token.clone()),
         job_lease_token,
     }
 }

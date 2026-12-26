@@ -8,6 +8,8 @@
 // schemas here — that would be a second source of truth that can drift from
 // what an agent is actually offered.
 
+import { consoleFetch } from "./consoleSession";
+
 /** One JSON-Schema property of a tool's `inputSchema` (nested for a
  * data-envelope-derived schema, issue #1738). */
 export interface McpInputProperty {
@@ -149,7 +151,7 @@ export function normalizeCatalog(body: unknown): McpProcessesCatalog {
 
 /** Fetch the MCP processes catalog. */
 export async function getMcpProcesses(): Promise<McpProcessesCatalog> {
-  const res = await fetch("/console/api/mcp/processes");
+  const res = await consoleFetch("/console/api/mcp/processes");
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `mcp/processes → HTTP ${res.status}`);

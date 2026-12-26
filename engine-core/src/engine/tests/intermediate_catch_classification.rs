@@ -38,12 +38,14 @@ fn expected_catch(kind: &ElementKind) -> bool {
         | ElementKind::LinkIntermediateThrowEvent { .. }
         | ElementKind::LinkIntermediateCatchEvent { .. }
         | ElementKind::Task
+        | ElementKind::ReceiveTask { .. }
         | ElementKind::ScriptTask { .. }
         | ElementKind::CallActivity { .. }
         | ElementKind::SignalBoundaryEvent { .. }
         | ElementKind::ConditionalBoundaryEvent { .. }
         | ElementKind::CompensationBoundaryEvent { .. }
         | ElementKind::CompensationThrowEvent
+        | ElementKind::CompensationActivityThrowEvent { .. }
         | ElementKind::AgentTask { .. } => false,
     }
 }
@@ -87,9 +89,11 @@ fn variant_index(kind: &ElementKind) -> usize {
         ElementKind::CompensationBoundaryEvent { .. } => 33,
         ElementKind::CompensationThrowEvent => 34,
         ElementKind::AgentTask { .. } => 35,
+        ElementKind::CompensationActivityThrowEvent { .. } => 36,
+        ElementKind::ReceiveTask { .. } => 37,
     }
 }
-const VARIANT_COUNT: usize = 36;
+const VARIANT_COUNT: usize = 38;
 
 /// A definition holding one element of every `ElementKind` variant, with an
 /// event-based gateway `gw` flowing into each of them.
@@ -133,6 +137,7 @@ fn every_kind() -> ProcessDefinition {
         .link_intermediate_throw_event("linkT", "L")
         .link_intermediate_catch_event("linkC", "L")
         .task("task")
+        .receive_task("recv", "M", "=k")
         .script_task("script", "=1", "r")
         .call_activity("call", "other")
         .signal_intermediate_catch_event("sigC", "S")
@@ -141,6 +146,7 @@ fn every_kind() -> ProcessDefinition {
         .conditional_boundary_event("condB", "svc", "=x")
         .compensation_boundary_event("compB", "svc", "task")
         .compensation_throw_event("compT")
+        .compensation_throw_event_for("compTA", "svc")
         .agent_task("agent", "job", crate::agent::AgentType::AiAgentTask)
         .connect("start", "gw");
     let mut def = b.build().unwrap();
@@ -162,6 +168,7 @@ fn every_kind() -> ProcessDefinition {
     let gw = def.elements.get_mut("gw").unwrap();
     for to in ids {
         gw.outgoing.push(crate::model::SequenceFlow {
+            id: None,
             to,
             condition: None,
             is_default: false,

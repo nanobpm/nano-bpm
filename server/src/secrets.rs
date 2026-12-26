@@ -109,6 +109,8 @@ pub(crate) trait SecretStore: Send + Sync {
     fn store_id(&self) -> &str;
     /// The secret's plaintext, or `None` when it does not exist.
     fn get(&self, name: &str) -> Option<String>;
+    /// Every secret name the store holds, sorted (`GET /v2/secrets`, #3206).
+    fn names(&self) -> Vec<String>;
 }
 
 /// The ADR 0027 §5 env-pointer secret store.
@@ -140,6 +142,35 @@ impl SecretStore for EnvSecretStore {
     fn get(&self, name: &str) -> Option<String> {
         std::env::var(format!("{}{name}", self.prefix)).ok()
     }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter_map(|k| k.strip_prefix(self.prefix.as_str()).map(str::to_string))
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// Longest `camunda.secrets.<name>` reference `/v2/secrets/resolve` accepts
+/// (`spec/secrets.yaml`, `maxLength: 256`).
+pub(crate) const MAX_SECRET_REFERENCE_LEN: usize = 256;
+
+/// The `camunda.secrets.<name>` reference for a stored secret name, or `None`
+/// when the reference would violate `spec/secrets.yaml`'s constraints (a
+/// non-empty name of ASCII letters, digits, `_` and `-`, at most
+/// [`MAX_SECRET_REFERENCE_LEN`] long), so `listSecrets` (#3206) never lists a
+/// reference `/v2/secrets/resolve` must reject.
+pub(crate) fn listable_secret_reference(name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let reference = format!("camunda.secrets.{name}");
+    (valid && reference.len() <= MAX_SECRET_REFERENCE_LEN).then_some(reference)
 }
 
 /// An unresolvable secret: the incident message mirrors upstream Zeebe's.
@@ -266,6 +297,10 @@ impl SecretStore for MapSecretStore {
 
     fn get(&self, name: &str) -> Option<String> {
         self.0.get(name).cloned()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
     }
 }
 

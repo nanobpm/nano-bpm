@@ -137,6 +137,10 @@ impl Check {
                 message_name,
                 correlation_key,
             }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
+            }
             | ElementKind::MessageBoundaryEvent {
                 message_name,
                 correlation_key,
@@ -239,7 +243,8 @@ impl Check {
                 attached_to: _,
                 handler: _,
             }
-            | ElementKind::CompensationThrowEvent => {}
+            | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. } => {}
         }
     }
 
@@ -290,6 +295,7 @@ impl Check {
             to,
             condition,
             is_default: _,
+            id: _,
         } in outgoing
         {
             self.condition(id, to, condition);
@@ -324,6 +330,10 @@ impl Check {
                     self.field(element_id, job_type, Feel::Marked)
                 }
                 AdHocToolKind::UserTask(props) => self.user_task(element_id, props),
+                AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable: _,
+                } => self.field(element_id, expression, Feel::Always),
                 AdHocToolKind::CallActivity {
                     process_id,
                     propagate_all_parent_variables: _,
@@ -337,6 +347,7 @@ impl Check {
             from,
             to,
             condition,
+            id: _,
         } in inner_flows
         {
             self.condition(from, to, condition);

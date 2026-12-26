@@ -1174,6 +1174,18 @@ fn data_map_fields_cover_every_engine_map_field() {
     );
 }
 
+/// #3376: a `SharedMap` field (the structurally shared `BTreeMap` stand-in,
+/// #3220) serializes as a JSON object whose keys are DATA, so the map-field
+/// derivation must recognise it exactly like a `BTreeMap`, path-qualified or
+/// not; a `SharedSet` / `SharedQueue` serializes as a sequence, not a map.
+#[test]
+fn map_fields_in_recognises_shared_maps() {
+    let src = "pub struct S {\n    pub a: SharedMap<String, u64>,\n    pub b: crate::shared_map::SharedMap<Key, u64>,\n    c: Option<SharedMap<Key, u64>>,\n    pub d: SharedSet<Key>,\n    pub e: SharedQueue<Key>,\n}\n";
+    let got = compare::map_fields_in(src);
+    let want: BTreeSet<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(got, want);
+}
+
 /// #1700: every allowlist entry declares how a cluster may upgrade across it
 /// — exactly `feature-gated` or `upgrade-boundary`, no default — and its
 /// rationale names that mode.

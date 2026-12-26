@@ -104,17 +104,63 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
 /// peer cannot inflate a tiny deflate stream into unbounded memory (#2302).
 pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
+/// Floor on the decoded-RPC cap: room for one minimal AppendEntries.
+pub const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Output amplification bound (#2427): the journal events one applied Raft
+/// entry emits are ASSUMED to be at most this many times the entry's
+/// serialized bytes. The journal writes one entry's events as ONE atomic frame
+/// bounded by [`nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES`] and fails closed
+/// past it, so NEW-entry admission is derived from `frame / amplification`.
+///
+/// CAVEAT: nothing enforces this factor. State-dependent commands (e.g. a
+/// `BroadcastSignal` fanning a payload out to many subscriptions) can emit
+/// more than 8x their own size; an engine-level emitted-bytes bound or
+/// byte-bounded continuations are tracked as a follow-up. This clamp closes
+/// the configuration drift surface only (a raised `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// no longer raises the admitted entry size past the frame-derived bound).
+/// Defined once in engine-core, which also derives the fan-out byte budget
+/// from it (#2584 review r4908026997).
+pub use nanobpmn_engine_core::ENTRY_OUTPUT_AMPLIFICATION;
+
+/// Largest serialized Raft entry whose amplified output still fits one
+/// atomic journal frame. Derived from the single frame cap.
+pub const MAX_FRAME_DERIVED_ENTRY_BYTES: u64 =
+    nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION;
+
+/// Largest RPC cap the NEW-entry admission bounds are derived from
+/// ([`replication_bounds_for_cap`]). Only admission is clamped: transport,
+/// decode and the retained-log startup check keep the configured cap, so a
+/// node restarts over entries admitted under a larger cap before an upgrade.
+pub const MAX_FRAME_DERIVED_RPC_BYTES: usize = MAX_FRAME_DERIVED_ENTRY_BYTES as usize;
+
+const _: () = assert!(
+    DEFAULT_MAX_RPC_PAYLOAD_BYTES <= MAX_FRAME_DERIVED_RPC_BYTES
+        && MIN_RPC_PAYLOAD_BYTES < MAX_FRAME_DERIVED_RPC_BYTES
+        && (MAX_FRAME_DERIVED_RPC_BYTES as u64) * ENTRY_OUTPUT_AMPLIFICATION
+            <= nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES
+);
+
+/// Pure transport cap from a configured `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// (`None` = unset or unparsable → default), floored at 64 KiB. NOT clamped
+/// by the frame-derived bound (see [`MAX_FRAME_DERIVED_RPC_BYTES`]).
+pub fn rpc_cap_from_config(configured: Option<usize>) -> usize {
+    configured
+        .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
+        .max(MIN_RPC_PAYLOAD_BYTES)
+}
+
 /// The configured cap on a decoded Raft RPC payload
 /// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
-/// floored at 64 KiB). Read once per process.
+/// floored at 64 KiB by [`rpc_cap_from_config`]). Read once per process.
 pub fn max_rpc_payload_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
-            .max(64 * 1024)
+        rpc_cap_from_config(
+            std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok()),
+        )
     })
 }
 
@@ -123,10 +169,25 @@ pub fn max_rpc_payload_bytes() -> usize {
 /// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
 /// peer dialer apply it so neither side buffers an unbounded frame (#2302).
 pub fn max_cluster_ws_message_bytes() -> usize {
-    max_rpc_payload_bytes()
-        .saturating_mul(2)
-        .saturating_add(64 * 1024)
+    cluster_ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
 }
+
+/// [`max_cluster_ws_message_bytes`] for an explicit RPC cap, so a test can
+/// derive the limit a node started with a small `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// enforces without mutating the process-wide cap (#3374).
+pub fn ws_message_bytes_for_rpc_cap(rpc_cap: usize) -> usize {
+    cluster_ws_message_bytes_for_rpc_cap(rpc_cap)
+}
+
+/// The intra-cluster WebSocket message bound for a decoded-RPC `cap`.
+pub const fn cluster_ws_message_bytes_for_rpc_cap(cap: usize) -> usize {
+    cap.saturating_mul(2).saturating_add(64 * 1024)
+}
+
+/// The smallest intra-cluster WebSocket message bound any configuration
+/// allows: what a reply must fit under to reach every peer.
+pub const MIN_CLUSTER_WS_MESSAGE_BYTES: usize =
+    cluster_ws_message_bytes_for_rpc_cap(MIN_RPC_PAYLOAD_BYTES);
 
 /// Headroom reserved in a decoded InstallSnapshot RPC for everything other
 /// than the chunk bytes (vote, snapshot meta incl. membership, offset, enum
@@ -217,6 +278,9 @@ pub fn replication_bounds_for_cap(
     configured_fill_bytes: u64,
     configured_payload_entries: u64,
 ) -> ReplicationBounds {
+    // #2427: NEW-entry admission is clamped to the frame-derived bound; the
+    // transport/decode cap stays as configured.
+    let cap = cap.min(MAX_FRAME_DERIVED_RPC_BYTES);
     let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
     let room =
         u64::try_from(cap.saturating_sub(envelope)).unwrap_or(u64::MAX) / ENTRY_JSON_EXPANSION;
@@ -446,15 +510,58 @@ pub trait RaftTransport: Send + Sync + 'static {
     fn cluster_supports<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
+    /// Whether THIS node's own binary supports cluster `feature` (#2585).
+    /// Every capability gate counts the local member too: a leader running a
+    /// release without `feature` must never stamp it into an entry, or each
+    /// upgraded follower records `feature` as required on receipt and, since
+    /// that requirement is node-wide, refuses its links to this member for
+    /// every partition. In-process transports are this same binary: `true`.
+    fn local_supports(&self, _feature: &'static str) -> bool {
+        true
+    }
+}
+
+/// The node an inbound RPC names as its leader or candidate (`None` when its
+/// vote names no node). The single source every inbound lineage guard reads.
+pub fn sender_of(req: &RaftRpcRequest) -> Option<NodeId> {
+    match req {
+        RaftRpcRequest::AppendEntries(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::Vote(r) => r.vote.leader_id().voted_for(),
+        RaftRpcRequest::InstallSnapshot(r) => r.vote.leader_id().voted_for(),
+    }
 }
 
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
+///
+/// An RPC from another lineage's leader or candidate to a group whose sole
+/// voter is this node is refused before openraft sees it (#4105, see
+/// [`crate::lineage_guard`]).
 pub async fn dispatch(
     raft: &openraft::Raft<RaftConfig>,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
+    let sender = sender_of(&req);
+    // Read the membership from the Raft core itself, not its metrics: right
+    // after `initialize()` the metrics may not be published yet, and an
+    // empty voter set would let a superseded lineage's RPC through.
+    // The node id is fixed at construction, so the metrics always carry it.
+    let me = raft.metrics().borrow().id;
+    let (voters, committed) = raft
+        .with_raft_state(|s| {
+            let ms = &s.membership_state;
+            let voters: Vec<NodeId> = ms.effective().membership().voter_ids().collect();
+            let committed: Vec<NodeId> = ms.committed().membership().voter_ids().collect();
+            (voters, committed)
+        })
+        .await?;
+    if crate::lineage_guard::refuses(me, &voters, &committed, sender) {
+        anyhow::bail!(
+            "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
+             group, so the sender leads another lineage (#4105)"
+        );
+    }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => {
             RaftRpcResponse::AppendEntries(raft.append_entries(r).await?)
@@ -751,11 +858,19 @@ impl RaftTransport for LocalCluster {
 #[derive(Clone)]
 pub struct PeerTransport {
     peers: PeerSet,
+    /// This node's own feature support (#2585), the answer to
+    /// [`RaftTransport::local_supports`].
+    local: LocalFeatureSupport,
 }
 
+/// Whether this node's own binary supports a cluster feature (#2585). Always
+/// `true` in production; a mixed-version test models an older release by
+/// answering `false` for the features that release lacks.
+pub type LocalFeatureSupport = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl PeerTransport {
-    pub fn new(peers: PeerSet) -> Self {
-        Self { peers }
+    pub fn new(peers: PeerSet, local: LocalFeatureSupport) -> Self {
+        Self { peers, local }
     }
 }
 
@@ -825,20 +940,57 @@ impl RaftTransport for PeerTransport {
     }
 
     fn peer_supports<'a>(&'a self, target: NodeId, feature: &'static str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.peers.peer_advertises(target as u32, feature).await })
+        Box::pin(async move {
+            self.peers
+                .member_gate_supports(target as u32, feature)
+                .await
+        })
+    }
+
+    fn local_supports(&self, feature: &'static str) -> bool {
+        (self.local)(feature)
     }
 }
 
 /// The replicated-command features a peer must advertise to decode `req`
 /// (#1661). Single canonical mapping from log content to wire requirement.
+/// Includes the model-shape capabilities (#2750) of every process
+/// definition a deploy or install entry carries.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
+    required_features_for_with(
+        req,
+        nanobpmn_engine_core::model_capability::element_kind_capability,
+    )
+}
+
+/// [`required_features_for`] under an explicit model-shape capability
+/// table, so a mixed-version test can model a not-yet-released element.
+pub fn required_features_for_with(
+    req: &RaftRpcRequest,
+    capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
+) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+        FEATURE_ADHOC_CONTAINER_OUTPUTS, FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+        FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_CALLER_ATTRIBUTION,
+        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES, FEATURE_CONFIG_DISTRIBUTION,
+        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
+        FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
+        FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION, FEATURE_EXPORTING_SOFT_PAUSE,
+        FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
+        FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
+        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
+        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_SIGNAL_OUTPUT_STAGING,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
+        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -868,6 +1020,13 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             if item.event_gateway_runtime && !required.contains(&FEATURE_EVENT_GATEWAY_RUNTIME) {
                 required.push(FEATURE_EVENT_GATEWAY_RUNTIME);
             }
+            // #3464: an entry that may latch the boundary `canceling`-listener
+            // deferral would interrupt synchronously on a pre-#3464 peer.
+            if item.boundary_canceling_listeners
+                && !required.contains(&FEATURE_BOUNDARY_CANCELING_LISTENERS)
+            {
+                required.push(FEATURE_BOUNDARY_CANCELING_LISTENERS);
+            }
             // #2037: an entry that may record the v2 latch, or an ack
             // carrying the resolved element, is v2 output a v1 peer would
             // drop.
@@ -889,6 +1048,35 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             ) && !required.contains(&FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
             {
                 required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
+            }
+            // #3209: only a drain-stamped deletion entry may drain (an older
+            // peer would reject live instances, or delete under one, instead
+            // and never decodes the drain record). An unstamped entry keeps
+            // the legacy semantics every version applies alike, so it ships
+            // to an older peer and a retained pre-upgrade log replays as it
+            // was written.
+            if matches!(
+                item.command,
+                Command::DeleteResource { drain: true, .. }
+                    | Command::BeginResourceDeletion { drain: true, .. }
+                    | Command::FenceResourceDeletion { drain: true, .. }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_DRAIN);
+            }
+            // #3273/#3407: a drain-stamped `deleteHistory` deletion defers
+            // its history cleanup (`HistoryCleanupDeferral`), a record an
+            // older peer cannot decode.
+            if matches!(
+                item.command,
+                Command::DeleteResource {
+                    drain: true,
+                    delete_history: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY);
             }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
@@ -915,11 +1103,244 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             {
                 required.push(FEATURE_START_DISPATCH_ACK);
             }
+            // #2390: an entry marked for the input bounds would apply with
+            // the previous release's limits on a peer without them.
+            if item.stored_value_bounds && !required.contains(&FEATURE_STORED_VALUE_BOUNDS) {
+                required.push(FEATURE_STORED_VALUE_BOUNDS);
+            }
+            // #2608: an entry marked for the shared DMN evaluation budget
+            // would apply with v0.18.0's limits on a peer without it.
+            if item.stored_value_bounds_v2 && !required.contains(&FEATURE_STORED_VALUE_BOUNDS_V2) {
+                required.push(FEATURE_STORED_VALUE_BOUNDS_V2);
+            }
+            // #2277: a peer without it ignores the start-admission stamp and
+            // would start the instances every other replica withholds.
+            if item.start_admission_shed && !required.contains(&FEATURE_START_ADMISSION_SHED) {
+                required.push(FEATURE_START_ADMISSION_SHED);
+            }
+            // #2578: an entry marked for the fan-out bounds would run
+            // unbounded on a peer without them.
+            if item.fanout_bounds && !required.contains(&FEATURE_FANOUT_BOUNDS) {
+                required.push(FEATURE_FANOUT_BOUNDS);
+            }
+            // #632: an entry marked for the ad-hoc tool-boundary semantics
+            // would route an interrupting tool boundary the previous way on
+            // a peer without them.
+            if item.adhoc_tool_boundaries && !required.contains(&FEATURE_ADHOC_TOOL_BOUNDARIES) {
+                required.push(FEATURE_ADHOC_TOOL_BOUNDARIES);
+            }
+            // #2584: an entry marked for the fan-out emitted-bytes bound
+            // would chunk a broadcast by count only on a peer without it.
+            if item.fanout_byte_bounds && !required.contains(&FEATURE_FANOUT_BYTE_BOUNDS) {
+                required.push(FEATURE_FANOUT_BYTE_BOUNDS);
+            }
+            // #3049: an entry marked for the fan-out teardown continuations
+            // would tear a signal recipient's descendants down inline on a
+            // peer without them.
+            if item.fanout_teardown_continuations
+                && !required.contains(&FEATURE_FANOUT_TEARDOWN_CONTINUATIONS)
+            {
+                required.push(FEATURE_FANOUT_TEARDOWN_CONTINUATIONS);
+            }
+            // #3698: an entry marked for the staged scope-teardown
+            // announcements would announce every container at once on a peer
+            // without them.
+            if item.scope_teardown_stages && !required.contains(&FEATURE_SCOPE_TEARDOWN_STAGES) {
+                required.push(FEATURE_SCOPE_TEARDOWN_STAGES);
+            }
+            // #4052: an entry marked for the staged signal recipient output
+            // journals `SignalOutputStaged` records a peer without the
+            // capability cannot decode.
+            if item.signal_output_staging && !required.contains(&FEATURE_SIGNAL_OUTPUT_STAGING) {
+                required.push(FEATURE_SIGNAL_OUTPUT_STAGING);
+            }
+            // #3080: an entry marked for the reused-definition record would
+            // journal an identical redeployment's `DeploymentCreated`
+            // without it on a peer without the capability.
+            if item.deployment_reused_definition
+                && !required.contains(&FEATURE_DEPLOYMENT_REUSED_DEFINITION)
+            {
+                required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
+            }
+            // #4222: an entry marked for the ad-hoc container output mappings
+            // would complete the container without them on a peer without
+            // the capability.
+            if item.adhoc_container_outputs && !required.contains(&FEATURE_ADHOC_CONTAINER_OUTPUTS)
+            {
+                required.push(FEATURE_ADHOC_CONTAINER_OUTPUTS);
+            }
+            // #4237: an activating entry is cluster version 23, and every
+            // replica latches each named capability on applying it, so a
+            // peer must advertise the latch AND every capability it names.
+            if !item.activate_capabilities.is_empty() {
+                let latch = crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH;
+                if !required.contains(&latch) {
+                    required.push(latch);
+                }
+                for name in &item.activate_capabilities {
+                    // A name outside the table cannot decode; the decoder
+                    // already refused it, so nothing to map here.
+                    if let Some(feature) = crate::raft::LATCHABLE_FEATURES
+                        .iter()
+                        .find(|f| **f == name.as_str())
+                        && !required.contains(feature)
+                    {
+                        required.push(feature);
+                    }
+                }
+            }
+            // #3278 (#3357 review): an entry marked `usage_assigned_at` is
+            // cluster version 14, undecodable on a peer without usage
+            // metrics; a retained marked entry must not ship to one.
+            if item.usage_assigned_at && !required.contains(&FEATURE_USAGE_METRICS) {
+                required.push(FEATURE_USAGE_METRICS);
+            }
+            // #2906: an entry marked for the ad-hoc script-tool semantics
+            // would route a tool's job result the previous way on a peer
+            // without them, and a script-task tool definition is undecodable
+            // there.
+            if (item.adhoc_script_tools || item.command.carries_adhoc_script_tools())
+                && !required.contains(&FEATURE_ADHOC_SCRIPT_TOOLS)
+            {
+                required.push(FEATURE_ADHOC_SCRIPT_TOOLS);
+            }
+            // #2701: identity records (a command, or an install carrying a
+            // live copy or a whole-state sync, possibly as a fragment) are
+            // undecodable on a peer without identity.
+            if command_carries_identity(&item.command) && !required.contains(&FEATURE_IDENTITY) {
+                required.push(FEATURE_IDENTITY);
+            }
+            // #2827: the enforcement policy (command or installed record) is
+            // undecodable on a peer without it, and #2828 misapplied by one
+            // that does not enforce it (`-v2`). #3597: an entry stamped past
+            // v0.24.1 (the leader's fence stamp) additionally needs a peer
+            // that reads the stamp (`-v3`), and the replicated fence command
+            // a peer that decodes it: the distinct fence capability, which a
+            // #3455 `-v3` peer lacks.
+            if item.command.carries_enforcement_policy()
+                && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE);
+            }
+            if item.command.carries_enforcement_policy()
+                && item.enforcement_policy_fenced
+                && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY);
+            }
+            if matches!(item.command, Command::FenceEnforcementPolicy)
+                && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE);
+            }
+            // #4091: the guarded policy command is undecodable on a peer
+            // without it.
+            if matches!(
+                item.command,
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicyGuarded { .. },
+                    ..
+                }
+            ) && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD);
+            }
+            // #2803: identity revisions (a stamping command, or an install
+            // carrying a stamped record) are dropped by a peer without them.
+            if item.command.carries_identity_revision()
+                && !required.contains(&FEATURE_IDENTITY_REVISION)
+            {
+                required.push(FEATURE_IDENTITY_REVISION);
+            }
+            // #3606: a configuration write marked for the ordered
+            // distribution semantics (#3733), a revisioned copy or an
+            // acknowledgement is applied differently (or not decoded) by a
+            // peer without it. An UNMARKED write journals the previous
+            // release's records, so it ships to an older peer.
+            if (item.config_distribution || item.command.carries_distribution_revision())
+                && !required.contains(&FEATURE_CONFIG_DISTRIBUTION)
+            {
+                required.push(FEATURE_CONFIG_DISTRIBUTION);
+            }
+            // #3927: a peer without the envelope bit drops it on decode and
+            // re-encodes its log without it, so its committed bytes (and its
+            // routed openings) would diverge from the leader's.
+            if item.subscription_process_id
+                && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE)
+            {
+                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE);
+            }
+            // #2751: a receive-task definition (deploy command or install
+            // record) is undecodable on a peer without it.
+            if item.command.carries_receive_task() && !required.contains(&FEATURE_RECEIVE_TASK) {
+                required.push(FEATURE_RECEIVE_TASK);
+            }
+            // #2700: a peer without it ignores the caller and journals no
+            // `CallerAttributed` record, so its digest chain would diverge.
+            if item.caller.is_some() && !required.contains(&FEATURE_CALLER_ATTRIBUTION) {
+                required.push(FEATURE_CALLER_ATTRIBUTION);
+            }
+            // #2750: a deployment carrying a model shape (an `ElementKind`
+            // variant) newer than a peer's release is undecodable there.
+            for cap in item.command.required_model_capabilities_with(capability_of) {
+                if !required.contains(&cap) {
+                    required.push(cap);
+                }
+            }
+            // #3454: a legacy peer would authorize a synchronous correlation
+            // as a publication and diverge. Accumulated independently of the
+            // single-feature match below, so a correlation that also buffers
+            // or carries a message id requires both capabilities.
+            if matches!(
+                item.command,
+                Command::CorrelateMessage {
+                    synchronous_correlation: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
+            {
+                required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
+            }
+            // #3427: a legacy exporting-control peer discards the revision
+            // and would apply the command with different semantics.
+            if matches!(item.command, Command::SetExportingPhase { revision, .. } if revision != 0)
+                && !required.contains(&FEATURE_EXPORTING_REVISION)
+            {
+                required.push(FEATURE_EXPORTING_REVISION);
+            }
+            // #3430: a pre-#3430 peer applies a soft pause without the atomic
+            // hold and phase-restore guarantees soft pause relies on.
+            if matches!(
+                item.command,
+                Command::SetExportingPhase {
+                    phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_EXPORTING_SOFT_PAUSE)
+            {
+                required.push(FEATURE_EXPORTING_SOFT_PAUSE);
+            }
+            // #3595: a legacy peer drops the canonical subscription's process
+            // id and would authorize a correlation matching it differently.
+            if matches!(
+                item.command,
+                Command::OpenMessageSubscription {
+                    process_id: Some(_),
+                    ..
+                }
+            ) && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID)
+            {
+                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID);
+            }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
+                Command::SetExportingPhase { .. } => FEATURE_EXPORTING_CONTROL,
                 Command::CreateClusterVariable { .. }
                 | Command::UpdateClusterVariable { .. }
                 | Command::DeleteClusterVariable { .. } => FEATURE_CLUSTER_VARIABLES,
+                Command::CreateGlobalTaskListener { .. }
+                | Command::UpdateGlobalTaskListener { .. }
+                | Command::DeleteGlobalTaskListener { .. } => FEATURE_GLOBAL_LISTENERS,
                 // #1874: a positive TTL buffers and a message id changes the
                 // command seed; a legacy peer would ignore both and diverge.
                 Command::CorrelateMessage {
@@ -933,6 +1354,10 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     terminate_suspended: true,
                     ..
                 } => FEATURE_CANCEL_SUSPENDED_INSTANCE,
+                // #2614: a legacy peer ignores failure variables and diverges.
+                Command::FailJob { ref variables, .. } if !variables.is_empty() => {
+                    FEATURE_FAIL_JOB_VARIABLES
+                }
                 Command::AcknowledgeMessageCorrelation { .. }
                 | Command::ResumeMessageSubscription { .. }
                 | Command::ConfirmMessageSubscriptionResume { .. }
@@ -948,6 +1373,16 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 // #2387: a staged install batch (entry version 3) is
                 // published at once by a pre-staging replica, so it never
                 // ships to a peer that does not advertise staging.
+                // #2423: a marker-published staged batch needs the commit
+                // marker, which a staging-only replica cannot decode.
+                // #2420: a fragment-carrying batch needs fragment
+                // reassembly, which a marker-only replica would skip.
+                Command::InstallDeployment {
+                    fragment: Some(_), ..
+                } => FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
+                Command::InstallDeployment { stage, .. } if stage.is_marked() => {
+                    FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER
+                }
                 Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
@@ -961,6 +1396,10 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
+                Command::FinalizeResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_DRAIN,
+                Command::CompleteDeferredHistoryCleanup { .. } => {
+                    FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY
+                }
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -972,6 +1411,35 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         }
     }
     required
+}
+
+/// Whether `command` carries identity content an identity-less binary
+/// cannot decode (#2701): an identity command, or an install whose records
+/// (nested staged ones included) or fragment hold an `IdentityChanged`.
+/// A command's [`InstallFragment`](nanobpmn_engine_core::InstallFragment)
+/// is an arbitrary slice of one record's JSON, so its classification is
+/// never inferred from the bytes (a continuation slice of any record can
+/// start with `{"IdentityChanged":`): it is the typed `identity` flag the
+/// fragmenter stamps on every slice of an `IdentityChanged` record, and
+/// that a journaled `DeploymentInstallFragmentStaged` event nested in the
+/// batch carries over from it.
+pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool {
+    use nanobpmn_engine_core::{Command, Event};
+    fn event_carries(e: &Event) -> bool {
+        match e {
+            Event::IdentityChanged { .. } => true,
+            Event::DeploymentInstallStaged { records, .. } => records.iter().any(event_carries),
+            Event::DeploymentInstallFragmentStaged { identity, .. } => *identity,
+            _ => false,
+        }
+    }
+    match command {
+        Command::Identity { .. } => true,
+        Command::InstallDeployment {
+            events, fragment, ..
+        } => events.iter().any(event_carries) || fragment.as_ref().is_some_and(|f| f.identity),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1039,6 +1507,857 @@ mod codec_tests {
         );
     }
 
+    /// #2427: whatever the operator configures, a committed coalesced entry's
+    /// worst-case applied output (entry bytes x the output amplification
+    /// bound) fits ONE atomic journal frame, so a replica never stops on a
+    /// frame overflow after Raft has committed the entry. Guards the class:
+    /// every configured RPC cap / entry budget, including `usize::MAX`.
+    #[test]
+    fn configured_limits_clamp_so_a_committed_entry_fits_one_frame() {
+        let frame = nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES;
+        for configured in [
+            None,
+            Some(0),
+            Some(64 * 1024),
+            Some(DEFAULT_MAX_RPC_PAYLOAD_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES + 1),
+            Some(u32::MAX as usize),
+            Some(usize::MAX),
+        ] {
+            let cap = rpc_cap_from_config(configured);
+            assert!(cap >= 64 * 1024, "{configured:?} -> {cap}");
+            for fill in [1, 1024 * 1024, u64::MAX] {
+                for entries in [1, 16, u64::MAX] {
+                    let b = replication_bounds_for_cap(cap, fill, entries);
+                    let out =
+                        u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION);
+                    assert!(
+                        out <= u128::from(frame),
+                        "{configured:?}/{fill}/{entries}: {b:?}"
+                    );
+                }
+            }
+        }
+        // Clamping also holds when the pure derivation is handed an unclamped cap.
+        let b = replication_bounds_for_cap(usize::MAX, u64::MAX, u64::MAX);
+        assert!(
+            u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION)
+                <= u128::from(frame),
+            "{b:?}"
+        );
+        // The default is unchanged by the clamp.
+        assert_eq!(rpc_cap_from_config(None), DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+    }
+
+    /// #2427 review: the frame-derived clamp applies to NEW-entry admission
+    /// only. The transport/decode cap and the retained-log startup check keep
+    /// the configured cap, so a node that retains an entry admitted under a
+    /// larger cap (e.g. 600 MiB, before the upgrade) still restarts with that
+    /// configuration instead of being refused with no way to compact.
+    #[test]
+    fn frame_clamp_does_not_shrink_transport_or_retained_log_check() {
+        let one_gib = 1024 * 1024 * 1024;
+        let cap = rpc_cap_from_config(Some(one_gib));
+        assert_eq!(cap, one_gib, "transport cap must not be frame-clamped");
+        assert!(cap > MAX_FRAME_DERIVED_RPC_BYTES);
+        let retained = 600 * 1024 * 1024;
+        assert!(retained > MAX_FRAME_DERIVED_ENTRY_BYTES);
+        assert_eq!(check_retained_entries_fit_cap(retained, cap), Ok(()));
+        // ...while new admission under the same cap stays frame-bounded.
+        let b = replication_bounds_for_cap(cap, u64::MAX, u64::MAX);
+        assert!(
+            b.max_entry_bytes() <= MAX_FRAME_DERIVED_ENTRY_BYTES,
+            "{b:?}"
+        );
+        // The floor still holds.
+        assert_eq!(rpc_cap_from_config(Some(0)), MIN_RPC_PAYLOAD_BYTES);
+    }
+
+    /// #2390: an entry marked for the input bounds never ships to a peer
+    /// that does not enforce them (it would apply the previous release's
+    /// limits and diverge); an unmarked entry requires nothing.
+    #[test]
+    fn a_bounds_marked_entry_requires_stored_value_bounds() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |stored_value_bounds| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.stored_value_bounds = stored_value_bounds;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3427: a revision-bearing exporting-phase entry never ships to a peer
+    /// that would discard the revision; a revision-0 (legacy) one needs only
+    /// exporting control.
+    #[test]
+    fn a_revisioned_exporting_phase_entry_requires_exporting_revision() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+        };
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |revision| {
+            let item = crate::raft::ReplicatedCommand::new(
+                Command::SetExportingPhase {
+                    phase: ExportingPhase::Paused,
+                    revision,
+                },
+                0,
+            );
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let with = required_features_for(&req(7));
+        assert!(with.contains(&ER) && with.contains(&EC), "{with:?}");
+        assert_eq!(required_features_for(&req(0)), vec![EC]);
+    }
+
+    /// #3430 review: a soft-pause entry never ships to a peer without safe
+    /// soft pause; a hard pause does not need it.
+    #[test]
+    fn a_soft_pause_entry_requires_exporting_soft_pause() {
+        use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_SOFT_PAUSE as SP;
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |phase| {
+            let item = crate::raft::ReplicatedCommand::new(
+                Command::SetExportingPhase { phase, revision: 0 },
+                0,
+            );
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(required_features_for(&req(ExportingPhase::SoftPaused)).contains(&SP));
+        assert!(!required_features_for(&req(ExportingPhase::Paused)).contains(&SP));
+    }
+
+    /// #2750: a deploy or install entry carrying a model shape newer than a
+    /// peer's release requires that shape's capability, so it never ships to
+    /// a previous-release peer (modelled by withholding the capability);
+    /// a baseline deployment requires nothing.
+    #[test]
+    fn a_deploy_carrying_a_new_model_shape_requires_its_capability() {
+        use nano_falcon_protocol::cluster_join::{
+            features_header_without, local_features_header, parse_features,
+        };
+        use nanobpmn_engine_core::{Command, ElementKind, Event, ProcessBuilder};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        const CAP: &str = "model-test-v1";
+        fn fake(kind: &ElementKind) -> Option<&'static str> {
+            matches!(kind, ElementKind::Task).then_some(CAP)
+        }
+        let def = |new_shape: bool| {
+            let b = ProcessBuilder::new("p").start_event("s");
+            let b = if new_shape {
+                b.task("a")
+            } else {
+                b.exclusive_gateway("a")
+            };
+            b.end_event("e")
+                .connect("s", "a")
+                .connect("a", "e")
+                .build()
+                .unwrap()
+        };
+        let req = |command| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
+                        crate::raft::ReplicatedCommand::new(command, 0),
+                    ])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let install = |process| Command::InstallDeployment {
+            events: vec![Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 2,
+                version: 1,
+                process,
+            }],
+            stage: Default::default(),
+            fragment: None,
+        };
+        let bundle = |process| {
+            Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                processes: vec![process],
+                ..Default::default()
+            })
+        };
+        // A previous release lacks the capability; the current one has it.
+        let old_peer = parse_features(Some(&features_header_without(&[CAP])));
+        let new_peer: Vec<String> = parse_features(Some(&local_features_header()))
+            .into_iter()
+            .chain([CAP.to_string()])
+            .collect();
+        let ships_to = |peer: &[String], r: &RaftRpcRequest| {
+            required_features_for_with(r, fake)
+                .iter()
+                .all(|f| peer.iter().any(|p| p == f))
+        };
+        for command in [bundle(def(true)), install(def(true))] {
+            let r = req(command);
+            assert_eq!(required_features_for_with(&r, fake), vec![CAP]);
+            assert!(!ships_to(&old_peer, &r), "never ships to the old peer");
+            assert!(ships_to(&new_peer, &r));
+        }
+        for command in [bundle(def(false)), install(def(false))] {
+            let r = req(command);
+            assert!(required_features_for_with(&r, fake).is_empty());
+            assert!(ships_to(&old_peer, &r));
+        }
+        // The production table: every current shape is released baseline.
+        assert!(required_features_for(&req(bundle(def(true)))).is_empty());
+        // r4903612036: a fragment-only batch (no whole record, as another
+        // partition's leader replicates it) is gated by the stamp every
+        // slice carries; a stamp this build does not know fails closed,
+        // so it ships to neither peer.
+        let fragment = |caps: Vec<String>| Command::InstallDeployment {
+            events: Vec::new(),
+            stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+            fragment: Some(nanobpmn_engine_core::InstallFragment {
+                bytes: "{\"ProcessDeployed\"".to_string(),
+                last: false,
+                identity: false,
+                model_capabilities: caps,
+                revision: false,
+            }),
+        };
+        let unknown = nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN;
+        let stamped = req(fragment(vec![CAP.to_string()]));
+        assert!(required_features_for_with(&stamped, fake).contains(&unknown));
+        assert!(!ships_to(&old_peer, &stamped));
+        assert!(!ships_to(&new_peer, &stamped));
+        let unstamped = req(fragment(Vec::new()));
+        assert!(!required_features_for_with(&unstamped, fake).contains(&unknown));
+        assert!(ships_to(&new_peer, &unstamped));
+    }
+
+    /// #2578: an entry marked for the fan-out bounds never ships to a peer
+    /// that would apply it unbounded; an unmarked entry requires nothing.
+    #[test]
+    fn a_fanout_marked_entry_requires_fanout_bounds() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_bounds = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+        // The same latch that requires the capability stamps the fan-out
+        // cluster version: advertisement and version share one mark.
+        let mut marked = crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+        marked.fanout_bounds = true;
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            json.contains(&format!(
+                r#""cluster_version":{}"#,
+                crate::raft::CLUSTER_VERSION_FANOUT_BOUNDS
+            )),
+            "{json}"
+        );
+    }
+
+    /// #2906: an entry marked for the ad-hoc script-tool semantics, or one
+    /// carrying a script-task ad-hoc tool definition (undecodable on a
+    /// previous release), never ships to a peer without
+    /// `adhoc-script-tools-v1`; an unmarked plain entry requires nothing.
+    #[test]
+    fn an_adhoc_script_tools_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        const AST: &str = nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS;
+        let req = |command: Command, marked| {
+            let mut item = crate::raft::ReplicatedCommand::new(command, 0);
+            item.adhoc_script_tools = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="agentic">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="agent">
+              <bpmn:scriptTask id="tool">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let timers = Command::TriggerTimers { now: 1 };
+        assert_eq!(required_features_for(&req(timers.clone(), true)), vec![AST]);
+        assert!(required_features_for(&req(timers, false)).is_empty());
+        assert!(required_features_for(&req(Command::DeployProcess(def), false)).contains(&AST));
+    }
+
+    /// #632: an entry marked for the ad-hoc tool-boundary semantics never
+    /// ships to a peer without `adhoc-tool-boundaries-v1` (it would route an
+    /// interrupting tool boundary the previous way and diverge); an unmarked
+    /// one requires nothing.
+    #[test]
+    fn an_adhoc_tool_boundaries_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.adhoc_tool_boundaries = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2584: an entry marked for the fan-out emitted-bytes bound never ships
+    /// to a peer without `fanout-byte-bounds-v1` (it would chunk a broadcast
+    /// by count only and diverge); an unmarked one requires nothing.
+    #[test]
+    fn a_fanout_byte_bounds_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_byte_bounds = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3080: an entry marked for the reused-definition record never ships to
+    /// a peer without `deployment-reused-definition-v1` (it would journal an
+    /// identical redeployment's `DeploymentCreated` without it and diverge);
+    /// an unmarked one requires nothing.
+    #[test]
+    fn a_deployment_reused_definition_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.deployment_reused_definition = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #4222: an entry marked for the ad-hoc container output mappings never
+    /// ships to a peer without `adhoc-container-outputs-v1` (it would
+    /// complete the container without them and diverge); an unmarked one
+    /// requires nothing.
+    #[test]
+    fn an_adhoc_container_outputs_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.adhoc_container_outputs = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #4237: an entry activating capabilities never ships to a peer that
+    /// lacks the latch or any capability it names (the peer would not
+    /// record the latch, or would apply the feature differently); an entry
+    /// activating nothing requires nothing.
+    #[test]
+    fn a_capability_activating_entry_requires_the_latch_and_each_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |features: &[&'static str]| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.activate_capabilities(features);
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(required_features_for(&req(&[])).is_empty());
+        for feature in crate::raft::LATCHABLE_FEATURES {
+            let mut required = required_features_for(&req(&[feature]));
+            required.sort_unstable();
+            let mut expected = vec![crate::raft::FEATURE_CAPABILITY_ACTIVATION_LATCH, feature];
+            expected.sort_unstable();
+            assert_eq!(required, expected);
+        }
+        let all = required_features_for(&req(&crate::raft::LATCHABLE_FEATURES));
+        assert_eq!(all.len(), crate::raft::LATCHABLE_FEATURES.len() + 1);
+    }
+
+    /// #3733: a configuration entry marked for the ordered distribution
+    /// semantics never ships to a peer without `config-distribution-v1` (it
+    /// would journal the previous release's records and diverge); the same
+    /// write unmarked — an older leader's entry, or a retained legacy one —
+    /// requires nothing beyond its family's base capability.
+    #[test]
+    fn a_config_distribution_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item = crate::raft::ReplicatedCommand::new(
+                Command::DeleteGlobalTaskListener {
+                    id: "l".into(),
+                    distributed: false,
+                    revision: 0,
+                },
+                0,
+            );
+            item.config_distribution = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let cd = nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION;
+        assert!(required_features_for(&req(true)).contains(&cd));
+        assert!(!required_features_for(&req(false)).contains(&cd));
+    }
+
+    /// #3049: an entry marked for the fan-out teardown continuations never
+    /// ships to a peer without `fanout-teardown-continuations-v1` (it would
+    /// tear a signal recipient's descendants down inline and diverge); an
+    /// unmarked one requires nothing.
+    #[test]
+    fn a_fanout_teardown_continuations_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_teardown_continuations = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3698: an entry marked for the staged scope-teardown announcements
+    /// never ships to a peer without `scope-teardown-stages-v1`; an unmarked
+    /// one requires nothing.
+    #[test]
+    fn a_scope_teardown_stages_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.scope_teardown_stages = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #4052: an entry marked for the staged signal recipient output never
+    /// ships to a peer without `signal-output-staging-v1`; an unmarked one
+    /// requires nothing.
+    #[test]
+    fn a_signal_output_staging_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.signal_output_staging = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
+    /// never ships to a peer without `usage-metrics-v1`; an unmarked one
+    /// requires nothing.
+    #[test]
+    fn a_usage_assigned_at_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.usage_assigned_at = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2751: an entry carrying a receive-task definition never ships to a
+    /// peer without `receive-task-v1` (it cannot deserialize the element
+    /// kind); one without requires nothing.
+    #[test]
+    fn a_receive_task_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let model = |message_ref: &str| {
+            nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+                <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+                <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let req = |command| {
+            let item = crate::raft::ReplicatedCommand::new(command, 0);
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(Command::DeployProcess(model(r#"messageRef="M" "#)))),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK]
+        );
+        assert!(required_features_for(&req(Command::DeployProcess(model("")))).is_empty());
+    }
+
+    /// #3927 (upgrade harness red): a binary without
+    /// `subscription-process-id-envelope-v1` drops the envelope bit on decode
+    /// and re-encodes its log without it, so its committed bytes diverge from
+    /// the leader's. An entry carrying the bit never ships to such a peer; an
+    /// entry without it requires nothing.
+    #[test]
+    fn a_subscription_process_id_entry_requires_the_envelope_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |carried: bool| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.subscription_process_id = carried;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2700: an attributed entry never ships to a peer without
+    /// `caller-attribution-v1` (it would journal no `CallerAttributed` record
+    /// and its digest chain would diverge); an unattributed one requires
+    /// nothing.
+    #[test]
+    fn an_attributed_entry_requires_caller_attribution() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |attributed: bool| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            if attributed {
+                item.caller = Some(nanobpmn_engine_core::CallerClaims::client("static:ci"));
+            }
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2608: an entry marked for the shared DMN evaluation budget never
+    /// ships to a peer without `stored-value-bounds-v2` (a v0.18.0 peer would
+    /// apply it with v1 limits and diverge); a v1-only entry requires only v1.
+    #[test]
+    fn a_bounds_v2_marked_entry_requires_stored_value_bounds_v2() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        };
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |v2| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.stored_value_bounds = true;
+            item.stored_value_bounds_v2 = v2;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2]
+        );
+        assert_eq!(
+            required_features_for(&req(false)),
+            vec![FEATURE_STORED_VALUE_BOUNDS]
+        );
+    }
+
+    /// #2277: an entry stamped with the disk-pressure start admission never
+    /// ships to a peer that would ignore the stamp and start the instances
+    /// every other replica withholds; an unstamped entry requires nothing.
+    #[test]
+    fn a_shed_stamped_entry_requires_start_admission_shed() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |shed| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.start_admission_shed = shed;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3595: an open carrying the subscribing instance's process id never
+    /// ships to a peer that would drop it (and so authorize a correlation
+    /// differently); an id-less open requires nothing, and several id-bearing
+    /// opens in one batch require the capability once.
+    #[test]
+    fn an_id_bearing_subscription_open_requires_subscription_process_id() {
+        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID;
+        use nanobpmn_engine_core::{Command, MessageSubscriptionKind};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let open = |key, process_id: Option<&str>| {
+            crate::raft::ReplicatedCommand::new(
+                Command::OpenMessageSubscription {
+                    subscription_key: key,
+                    instance_key: 1,
+                    element_instance_key: 2,
+                    element_id: "catch".to_string(),
+                    message_name: "M".to_string(),
+                    correlation_key: "c".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: process_id.map(str::to_string),
+                },
+                0,
+            )
+        };
+        let req = |items| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(items)),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(vec![open(10, Some("p"))])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+        assert!(required_features_for(&req(vec![open(10, None)])).is_empty());
+        assert_eq!(
+            required_features_for(&req(vec![
+                open(10, Some("p")),
+                open(11, None),
+                open(12, Some("q")),
+            ])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -1053,11 +2372,30 @@ mod codec_tests {
                     command,
                     now: 0,
                     operation_reference: None,
+                    caller: None,
                     terminal_deadlines: std::collections::BTreeMap::new(),
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
+                    boundary_canceling_listeners: false,
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
+                    stored_value_bounds: false,
+                    stored_value_bounds_v2: false,
+                    start_admission_shed: false,
+                    fanout_bounds: false,
+                    adhoc_tool_boundaries: false,
+                    adhoc_script_tools: false,
+                    fanout_byte_bounds: false,
+                    fanout_teardown_continuations: false,
+                    deployment_reused_definition: false,
+                    config_distribution: false,
+                    usage_assigned_at: false,
+                    scope_teardown_stages: false,
+                    signal_output_staging: false,
+                    adhoc_container_outputs: false,
+                    activate_capabilities: Vec::new(),
+                    subscription_process_id: false,
+                    enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1078,37 +2416,69 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION]
         );
         assert!(required_features_for(&req(vec![])).is_empty());
-        // #1657: every cluster-variable command requires cluster-variables-v1.
-        for command in [
-            Command::CreateClusterVariable {
-                tenant_id: None,
-                name: "x".into(),
-                value: nanobpmn_engine_core::Value::Int(1),
-                kind: Default::default(),
-                metadata: Default::default(),
-                distributed: false,
-            },
-            Command::UpdateClusterVariable {
-                tenant_id: None,
-                name: "x".into(),
-                value: nanobpmn_engine_core::Value::Int(2),
-                metadata: Default::default(),
-            },
-            Command::DeleteClusterVariable {
-                tenant_id: None,
-                name: "x".into(),
-                distributed: true,
-            },
+        // #1657: every cluster-variable command requires cluster-variables-v1;
+        // #3606/#3733: an UNMARKED authoritative write or legacy copy journals
+        // the previous release's records, so it does not require
+        // config-distribution-v1 (a revisioned copy does; marked entries are
+        // covered by `a_config_distribution_marked_entry_requires_the_capability`).
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_CLUSTER_VARIABLES, FEATURE_CONFIG_DISTRIBUTION,
+        };
+        for (command, revisioned) in [
+            (
+                Command::CreateClusterVariable {
+                    tenant_id: None,
+                    name: "x".into(),
+                    value: nanobpmn_engine_core::Value::Int(1),
+                    kind: Default::default(),
+                    metadata: Default::default(),
+                    distributed: false,
+                    revision: 0,
+                },
+                false,
+            ),
+            (
+                Command::UpdateClusterVariable {
+                    tenant_id: None,
+                    name: "x".into(),
+                    value: nanobpmn_engine_core::Value::Int(2),
+                    metadata: Default::default(),
+                },
+                false,
+            ),
+            (
+                Command::DeleteClusterVariable {
+                    tenant_id: None,
+                    name: "x".into(),
+                    distributed: true,
+                    revision: 3,
+                },
+                true,
+            ),
+            (
+                Command::DeleteClusterVariable {
+                    tenant_id: None,
+                    name: "x".into(),
+                    distributed: true,
+                    revision: 0,
+                },
+                false,
+            ),
         ] {
-            assert_eq!(
-                required_features_for(&req(vec![entry(command)])),
-                vec![nano_falcon_protocol::cluster_join::FEATURE_CLUSTER_VARIABLES]
-            );
+            let mut got = required_features_for(&req(vec![entry(command)]));
+            got.sort_unstable();
+            let mut want = vec![FEATURE_CLUSTER_VARIABLES];
+            if revisioned {
+                want.push(FEATURE_CONFIG_DISTRIBUTION);
+            }
+            want.sort_unstable();
+            assert_eq!(got, want);
         }
         // #1874: a buffering publication (positive TTL) or one carrying a
         // message id requires message-buffering-v1; a plain one requires
         // nothing (TTL 0 / None never buffers).
         let publish = |time_to_live, message_id: Option<&str>| Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "k".into(),
             variables: Default::default(),
@@ -1130,6 +2500,47 @@ mod codec_tests {
         }
         for command in [publish(None, None), publish(Some(0), None)] {
             assert!(required_features_for(&req(vec![entry(command)])).is_empty());
+        }
+        // #3454: a synchronous correlation requires correlation authz on
+        // top of buffering, never instead of it (no arm shadows the other).
+        let sync = |time_to_live, message_id: Option<&str>| match publish(time_to_live, message_id)
+        {
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+                ..
+            } => Command::CorrelateMessage {
+                synchronous_correlation: true,
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+            },
+            other => other,
+        };
+        assert_eq!(
+            required_features_for(&req(vec![entry(sync(None, None))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ]
+        );
+        for command in [sync(Some(1_000), None), sync(None, Some("id"))] {
+            let required = required_features_for(&req(vec![entry(command)]));
+            assert!(
+                required.contains(&nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING)
+                    && required.contains(
+                        &nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ
+                    ),
+                "{required:?}"
+            );
         }
         // #1874: the ack and an ack-paced correlation require the ack
         // feature; an un-paced correlation requires nothing.
@@ -1193,6 +2604,16 @@ mod codec_tests {
         assert_eq!(
             required_features_for(&req(vec![gateway])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME]
+        );
+        // #3464: an entry that may latch the boundary canceling-listener
+        // deferral never ships to a peer that would interrupt synchronously.
+        let mut boundary = entry(Command::cancel_instance(1));
+        if let EntryPayload::Normal(batch) = &mut boundary.payload {
+            batch.items[0].boundary_canceling_listeners = true;
+        }
+        assert_eq!(
+            required_features_for(&req(vec![boundary])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS]
         );
         // #2037: an entry that may record the v2 latch, or an ack carrying
         // the resolved element (v2 output), never ships to a v1 peer.
@@ -1258,15 +2679,67 @@ mod codec_tests {
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
         );
-        // #1954: a resource deletion never ships to a peer that cannot decode it.
+        // #1954: a resource deletion never ships to a peer that cannot decode
+        // it; #3209: an unstamped (legacy) one needs nothing more, while a
+        // drain-stamped one, a deciding command or a per-partition copy,
+        // also needs a peer that drains.
+        for distributed in [
+            None,
+            Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: false,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            );
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
+                })])),
+                vec![
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+                ]
+            );
+        }
+        // #3209: nor does the finalize of a draining deletion.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::FinalizeResourceDeletion {
+                resource_key: 1,
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN]
+        );
+        // #3407: a drain-stamped `deleteHistory` deletion defers its history
+        // cleanup, and its completion is likewise new to an older peer.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::DeleteResource {
                 resource_key: 1,
                 distributed: None,
                 attempt: 0,
-                delete_history: false,
+                delete_history: true,
+                drain: true,
             })])),
-            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+            ]
+        );
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::CompleteDeferredHistoryCleanup {
+                resource_key: 1
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY]
         );
         // #2387: a staged install batch never ships to a peer that cannot
         // stage it; an unstaged (`Publish`) install requires nothing new.
@@ -1279,17 +2752,46 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::InstallDeployment {
                     events: Vec::new(),
                     stage,
+                    fragment: None,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
                 "{stage:?}"
+            );
+            // #2423: its marker-published twin needs the commit marker.
+            let marked = stage.with_marker(true);
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage: marked,
+                    fragment: None,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER],
+                "{marked:?}"
             );
         }
         assert!(
             required_features_for(&req(vec![entry(Command::InstallDeployment {
                 events: Vec::new(),
                 stage: nanobpmn_engine_core::InstallStage::Publish,
+                fragment: None,
             })]))
             .is_empty()
+        );
+        // #2420: a fragment-carrying batch never ships to a peer that does
+        // not reassemble fragments.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+                fragment: Some(nanobpmn_engine_core::InstallFragment {
+                    bytes: "{".to_string(),
+                    last: false,
+                    identity: false,
+                    model_capabilities: Vec::new(),
+                    revision: false,
+                }),
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
         );
         // The partition-0 staging latch never ships to a pre-staging peer.
         assert_eq!(
@@ -1306,6 +2808,7 @@ mod codec_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: true,
+                drain: false,
             })])),
             vec![
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -1313,22 +2816,48 @@ mod codec_tests {
             ]
         );
         // #2279: nor does its cross-partition start fence.
+        // #3209: a drain-stamped fence also needs a peer that drains.
         for release in [false, true] {
             assert_eq!(
                 required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
                     resource_key: 1,
                     release,
                     attempt: 2,
+                    drain: false,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
             );
         }
-        // #2447: nor does the attempt that opens a deletion on partition 0.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
+                resource_key: 1,
+                release: false,
+                attempt: 2,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
+        );
+        // #2447: nor does the attempt that opens a deletion on partition 0;
+        // #3209: a drain-stamped one also needs a peer that drains.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
                 resource_key: 1,
+                drain: false,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+        );
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
+                resource_key: 1,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
         );
         // #2447: nor does the release outbox (the monotone release and its
         // acknowledgement), so an older member never sees its records.
@@ -1360,6 +2889,315 @@ mod codec_tests {
                 Vec::<&str>::new()
             );
         }
+        // #2701: an identity command, and an install carrying identity
+        // (top-level, nested in a staged batch, or as a fragment), never
+        // ship to a peer without identity; a plain install requires nothing.
+        {
+            use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY as ID;
+            use nanobpmn_engine_core::Event;
+            use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
+            let id_event = Event::IdentityChanged {
+                revision: 0,
+                record: IdentityRecord::Initialized,
+            };
+            let install = |events: Vec<Event>, fragment| Command::InstallDeployment {
+                events,
+                stage: Default::default(),
+                fragment,
+            };
+            for command in [
+                Command::Identity {
+                    command: IdentityCommand::Initialize(Default::default()),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                install(vec![id_event.clone()], None),
+                install(
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![id_event.clone()],
+                        unit: 1,
+                        seq: 0,
+                        marked: true,
+                    }],
+                    None,
+                ),
+            ] {
+                assert_eq!(required_features_for(&req(vec![entry(command)])), vec![ID]);
+            }
+            // #2803: identity revisions (a stamping command or a stamped
+            // installed record, top-level or nested) also need the revision
+            // feature; unstamped identity content does not.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION as REV;
+                let stamped = Event::IdentityChanged {
+                    record: IdentityRecord::Initialized,
+                    revision: 3,
+                };
+                for command in [
+                    Command::Identity {
+                        command: IdentityCommand::Initialize(Default::default()),
+                        local_users_enabled: false,
+                        stamp_revisions: true,
+                    },
+                    install(vec![stamped.clone()], None),
+                    install(
+                        vec![Event::DeploymentInstallStaged {
+                            records: vec![stamped.clone()],
+                            unit: 1,
+                            seq: 0,
+                            marked: true,
+                        }],
+                        None,
+                    ),
+                ] {
+                    assert!(required_features_for(&req(vec![entry(command)])).contains(&REV));
+                }
+                assert!(
+                    !required_features_for(&req(vec![entry(install(
+                        vec![id_event.clone()],
+                        None
+                    ))]))
+                    .contains(&REV)
+                );
+            }
+            let first_fragment = serde_json::to_string(&id_event).unwrap();
+            let fragment = install(
+                Vec::new(),
+                Some(nanobpmn_engine_core::InstallFragment {
+                    bytes: first_fragment[..first_fragment.len() / 2].to_string(),
+                    last: false,
+                    identity: true,
+                    model_capabilities: Vec::new(),
+                    revision: false,
+                }),
+            );
+            assert!(required_features_for(&req(vec![entry(fragment.clone())])).contains(&ID));
+            // #2803: a fragmented stamped record has no `events`, so its
+            // typed revision flag (on the fragment, or on a nested staged
+            // fragment record) is what requires the revision feature.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION as REV;
+                assert!(!required_features_for(&req(vec![entry(fragment)])).contains(&REV));
+                let stamped_fragment = install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: "{".to_string(),
+                        last: false,
+                        identity: true,
+                        revision: true,
+                        model_capabilities: Vec::new(),
+                    }),
+                );
+                let nested_fragment = install(
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![Event::DeploymentInstallFragmentStaged {
+                            unit: 1,
+                            seq: 1,
+                            bytes: "{".to_string(),
+                            identity: true,
+                            model_capabilities: Vec::new(),
+                            revision: true,
+                        }],
+                        unit: 1,
+                        seq: 0,
+                        marked: true,
+                    }],
+                    None,
+                );
+                for command in [stamped_fragment, nested_fragment] {
+                    assert!(required_features_for(&req(vec![entry(command)])).contains(&REV));
+                }
+            }
+            // #2827: the enforcement policy, as a command or an installed
+            // record (top-level or nested), also needs the policy feature;
+            // other identity content does not.
+            {
+                use nano_falcon_protocol::cluster_join::{
+                    FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+                    FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+                    FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
+                };
+                let policy = nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                };
+                let policy_event = Event::IdentityChanged {
+                    revision: 0,
+                    record: IdentityRecord::EnforcementPolicySet(policy),
+                };
+                for command in [
+                    Command::Identity {
+                        command: IdentityCommand::SetEnforcementPolicy(policy),
+                        local_users_enabled: false,
+                        stamp_revisions: false,
+                    },
+                    install(vec![policy_event.clone()], None),
+                    install(
+                        vec![Event::DeploymentInstallStaged {
+                            records: vec![policy_event.clone()],
+                            unit: 1,
+                            seq: 0,
+                            marked: true,
+                        }],
+                        None,
+                    ),
+                ] {
+                    // #3597: before the transition, a peer that enforces
+                    // the policy (`-v2`) suffices ...
+                    assert_eq!(
+                        required_features_for(&req(vec![entry(command.clone())])),
+                        vec![ID, EPE]
+                    );
+                    // ... once the leader stamps it fenced, `-v3` too.
+                    let mut fenced = entry(command);
+                    if let EntryPayload::Normal(batch) = &mut fenced.payload {
+                        for item in &mut batch.items {
+                            item.enforcement_policy_fenced = true;
+                        }
+                    }
+                    assert_eq!(required_features_for(&req(vec![fenced])), vec![ID, EPE, EP]);
+                }
+                // The replicated downgrade fence itself needs the distinct
+                // fence capability: a #3455 peer reads `-v3` stamps but
+                // cannot decode the fence (#3597 review).
+                assert_eq!(
+                    required_features_for(&req(vec![entry(Command::FenceEnforcementPolicy)])),
+                    vec![EPF]
+                );
+                // #4091: the guarded policy command also needs a peer that
+                // decodes it.
+                assert_eq!(
+                    required_features_for(&req(vec![entry(Command::Identity {
+                        command: IdentityCommand::SetEnforcementPolicyGuarded {
+                            policy,
+                            forwarded_claims: vec!["dept".into()],
+                        },
+                        local_users_enabled: false,
+                        stamp_revisions: false,
+                    })])),
+                    vec![
+                        ID,
+                        EPE,
+                        nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD
+                    ]
+                );
+                assert!(
+                    !required_features_for(&req(vec![entry(install(
+                        vec![id_event.clone()],
+                        None
+                    ))]))
+                    .contains(&EP)
+                );
+            }
+            assert!(
+                !required_features_for(&req(vec![entry(install(Vec::new(), None))])).contains(&ID)
+            );
+            // A non-identity record whose DATA mentions the text (top-level
+            // fragment or nested staged fragment) is not identity traffic.
+            let decoy =
+                r#"{"DeploymentCreated":{"name":"IdentityChanged","xml":"\"IdentityChanged\""#;
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: decoy.to_string(),
+                        last: false,
+                        identity: false,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }),
+                ))]))
+                .contains(&ID)
+            );
+            // A CONTINUATION slice of a non-identity record can begin with
+            // the identity tag (inside a `ProcessDeployed`'s data): the
+            // typed flag, not the bytes, decides.
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
+                        last: false,
+                        identity: false,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }),
+                ))]))
+                .contains(&ID)
+            );
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: decoy.to_string(),
+                        identity: false,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+            // A nested staged CONTINUATION slice of a non-identity record
+            // that opens with the identity tag is not either: the staged
+            // event's typed flag, not its bytes, decides.
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
+                        identity: false,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+            // ...while a nested slice of an identity record is, even one
+            // whose bytes do not open the record.
+            assert!(
+                required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: "\"tail\"}".to_string(),
+                        identity: true,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+            assert!(
+                required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: first_fragment[..first_fragment.len() / 2].to_string(),
+                        identity: true,
+                        model_capabilities: Vec::new(),
+                        revision: false,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+        }
+        // #2614: a variables-bearing failure never ships to a peer that
+        // would ignore the variables; a bare failure requires nothing.
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("x".to_string(), nanobpmn_engine_core::Value::Int(1));
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::fail_job_with_variables(
+                1, 1, "e", 0, vars
+            ))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES]
+        );
+        assert!(required_features_for(&req(vec![entry(Command::fail_job(1, 1, "e"))])).is_empty());
         // #1863: a SUSPENDED-terminating cancel never ships to a peer that
         // would reject it; the legacy cancel requires nothing.
         assert_eq!(
@@ -1558,11 +3396,30 @@ mod codec_tests {
                         },
                         now: 0,
                         operation_reference: None,
+                        caller: None,
                         terminal_deadlines: std::collections::BTreeMap::new(),
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
+                        boundary_canceling_listeners: false,
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
+                        stored_value_bounds: false,
+                        stored_value_bounds_v2: false,
+                        start_admission_shed: false,
+                        fanout_bounds: false,
+                        adhoc_tool_boundaries: false,
+                        adhoc_script_tools: false,
+                        fanout_byte_bounds: false,
+                        fanout_teardown_continuations: false,
+                        deployment_reused_definition: false,
+                        config_distribution: false,
+                        usage_assigned_at: false,
+                        scope_teardown_stages: false,
+                        signal_output_staging: false,
+                        adhoc_container_outputs: false,
+                        activate_capabilities: Vec::new(),
+                        subscription_process_id: false,
+                        enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

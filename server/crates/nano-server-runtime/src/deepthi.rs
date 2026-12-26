@@ -70,6 +70,12 @@ pub struct ActorStats {
     /// Depth of the `Low` (creation) queue (mirrors the create-admission gate's
     /// backlog signal).
     pub lo_depth: AtomicUsize,
+    /// Queue wait (ms) of the most recently dequeued `High` job: the observed
+    /// latency of the completion lane, read by the inbound-command admission
+    /// gate (#4020, [`crate::command_admission`]).
+    pub hi_last_wait_ms: AtomicU64,
+    /// Queue wait (ms) of the most recently dequeued `Low` job.
+    pub lo_last_wait_ms: AtomicU64,
     /// [`mono_ms`] at which the currently-running job started, or `0` when the
     /// thread is idle (parked in `pop`). A sampler computes the in-progress job's
     /// elapsed time as `mono_ms() - job_start_mono_ms`; an unbounded climb is the
@@ -100,6 +106,8 @@ impl ActorStats {
             jobs: AtomicU64::new(0),
             hi_depth: AtomicUsize::new(0),
             lo_depth: AtomicUsize::new(0),
+            hi_last_wait_ms: AtomicU64::new(0),
+            lo_last_wait_ms: AtomicU64::new(0),
             job_start_mono_ms: AtomicU64::new(0),
             alive: AtomicBool::new(true),
             busy_nanos: AtomicU64::new(0),
@@ -117,6 +125,18 @@ impl ActorStats {
             mono_ms().saturating_sub(start)
         }
     }
+}
+
+/// Outcome of [`DeepthiHandle::try_with_admitted`] (#4020).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admitted<R> {
+    /// The command ran on the engine thread.
+    Ran(R),
+    /// Rejected by bounded admission or shed past its queue deadline: never
+    /// ran, safe to retry.
+    Overloaded,
+    /// The engine actor is dead and can never answer.
+    Dead,
 }
 
 /// Scheduling priority for a queued [`Job`].
@@ -158,8 +178,10 @@ struct Mailbox {
 }
 
 struct MailboxInner {
-    hi: VecDeque<Job>,
-    lo: VecDeque<Job>,
+    /// Queued jobs with the [`Instant`] they were enqueued, so the consumer
+    /// can publish each lane's observed queue wait (#4020).
+    hi: VecDeque<(Instant, Job)>,
+    lo: VecDeque<(Instant, Job)>,
     /// Live [`DeepthiHandle`] count. When it hits zero with both queues drained,
     /// the consumer loop exits (mirrors an mpsc channel disconnect).
     producers: usize,
@@ -191,24 +213,53 @@ impl Mailbox {
     /// caller terminates instead of hanging. Closure and enqueue are decided
     /// under the same mutex as the drain, so no ordering can strand a job.
     fn push(&self, priority: Priority, job: Job) {
+        let _ = self.push_gated(priority, job, None);
+    }
+
+    /// [`push`](Self::push), but when `admission` is set the #4020 admission
+    /// check runs under the SAME mutex as the enqueue, so concurrent producers
+    /// cannot all observe a depth below the cap and then all append. Returns
+    /// `false` (job dropped unqueued) when admission refuses it.
+    fn push_gated(
+        &self,
+        priority: Priority,
+        job: Job,
+        admission: Option<crate::command_admission::CommandAdmission>,
+    ) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = admission {
+            let (depth, last_wait) = match priority {
+                Priority::High => (g.hi.len(), &self.stats.hi_last_wait_ms),
+                Priority::Low => (g.lo.len(), &self.stats.lo_last_wait_ms),
+            };
+            if !crate::command_admission::admit_on_enqueue(
+                depth,
+                last_wait.load(Ordering::Relaxed),
+                policy,
+            ) {
+                drop(g);
+                drop(job);
+                return false;
+            }
+        }
         if g.closed {
             drop(g);
             drop(job);
-            return;
+            return true;
         }
         match priority {
             Priority::High => {
-                g.hi.push_back(job);
+                g.hi.push_back((Instant::now(), job));
                 self.stats.hi_depth.store(g.hi.len(), Ordering::Relaxed);
             }
             Priority::Low => {
-                g.lo.push_back(job);
+                g.lo.push_back((Instant::now(), job));
                 self.stats.lo_depth.store(g.lo.len(), Ordering::Relaxed);
             }
         }
         drop(g);
         self.signal.notify_one();
+        true
     }
 
     /// Blocks until a job is available, returning High-priority work first.
@@ -219,12 +270,18 @@ impl Mailbox {
     fn pop(&self) -> Option<(Job, Priority)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(job) = g.hi.pop_front() {
+            if let Some((queued, job)) = g.hi.pop_front() {
                 self.stats.hi_depth.store(g.hi.len(), Ordering::Relaxed);
+                self.stats
+                    .hi_last_wait_ms
+                    .store(queued.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some((job, Priority::High));
             }
-            if let Some(job) = g.lo.pop_front() {
+            if let Some((queued, job)) = g.lo.pop_front() {
                 self.stats.lo_depth.store(g.lo.len(), Ordering::Relaxed);
+                self.stats
+                    .lo_last_wait_ms
+                    .store(queued.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some((job, Priority::Low));
             }
             if g.producers == 0 {
@@ -563,24 +620,139 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.try_with_priority(Priority::High, f).await
+    }
+
+    /// #3723 review: bounded [`try_with`](DeepthiHandle::try_with). Returns
+    /// `None` when the actor is dead OR has not STARTED the job within
+    /// `bound`. The queued job is cancelled before it can run when the bound
+    /// elapses OR when this future is dropped (caller aborted), so a queued
+    /// closure never executes after the caller gave up. If the job already
+    /// began when the bound elapses, it is waited for (it is running, not
+    /// stalled in the queue). While queued the job holds only a WEAK handle to
+    /// `lease`, so a cancelled job stuck behind a stalled actor never pins the
+    /// lifecycle lock (recovery can still take it exclusively). The job
+    /// upgrades it to a strong handle before the PENDING→RUNNING transition and
+    /// holds it until the closure returns, so running work keeps its lifecycle
+    /// fence even if the caller is aborted and drops its own handle.
+    pub async fn try_with_within<R, F, L>(
+        &self,
+        bound: std::time::Duration,
+        lease: &Arc<L>,
+        f: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+        L: Send + Sync + 'static,
+    {
+        use std::sync::atomic::AtomicU8;
+        const PENDING: u8 = 0;
+        const RUNNING: u8 = 1;
+        const CANCELLED: u8 = 2;
+        /// Cancels a still-queued job when the awaiting future is dropped.
+        struct CancelOnDrop(Arc<AtomicU8>);
+        impl CancelOnDrop {
+            fn cancel(&self) -> bool {
+                self.0
+                    .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            }
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                let _ = self.cancel();
+            }
+        }
+        let state = Arc::new(AtomicU8::new(PENDING));
+        let job_state = Arc::clone(&state);
+        let job_lease = Arc::downgrade(lease);
+        let cancel = CancelOnDrop(state);
+        let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            // Upgrade BEFORE claiming RUNNING: if the caller is gone the lease
+            // may be gone too, and the job must not run unfenced.
+            let job_lease = job_lease.upgrade()?;
+            let started = job_state
+                .compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            let r = started.then(|| f(journal));
+            drop(job_lease);
+            r
+        }));
+        match tokio::time::timeout(bound, fut.as_mut()).await {
+            Ok(r) => r.flatten(),
+            Err(_) => {
+                if cancel.cancel() {
+                    None
+                } else {
+                    fut.await.flatten()
+                }
+            }
+        }
+    }
+
+    /// Fallible [`with_low`](DeepthiHandle::with_low): like
+    /// [`try_with`](DeepthiHandle::try_with) but at [`Priority::Low`], for
+    /// off-hot-path reads that must answer an error rather than panic when the
+    /// actor is dead (#3357 review: the usage-metrics ledger read).
+    pub async fn try_with_low<R, F>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_priority(Priority::Low, f).await
+    }
+
+    /// Fallible [`with_priority`](DeepthiHandle::with_priority): `None` when
+    /// the actor is dead (already, or unwinding with the job still queued).
+    pub async fn try_with_priority<R, F>(&self, priority: Priority, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_priority_gated(priority, None, f)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`try_with_priority`](Self::try_with_priority) with an optional
+    /// admission check performed atomically with the enqueue (#4020).
+    /// `Err(())` = refused by admission (never queued, never ran).
+    async fn try_with_priority_gated<R, F>(
+        &self,
+        priority: Priority,
+        admission: Option<crate::command_admission::CommandAdmission>,
+        f: F,
+    ) -> Result<Option<R>, ()>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         if !self.is_alive() {
-            return None;
+            return Ok(None);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        // #2700: the job runs on the engine thread, not this task, so carry
+        // the request's caller across for the journal apply to record.
+        let caller = nano_server_storage::caller_scope::current_shared();
         let job: Job = Box::new(move |journal| {
+            let reply = nano_server_storage::caller_scope::run_as(caller, || f(journal));
             // A dropped receiver (caller cancelled) is fine; the command still ran.
             // The undeliverable reply may own pending commit receipts; nobody is
             // left to wait on them, so drop it as detached rather than tripping
             // the #1855 drop bomb on (and killing) the engine thread.
-            if let Err(undelivered) = reply_tx.send(f(journal)) {
+            if let Err(undelivered) = reply_tx.send(reply) {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
-        self.mb.push(Priority::High, job);
+        if !self.mb.push_gated(priority, job, admission) {
+            return Err(());
+        }
         // `Err` means the sender was dropped without answering: the actor is
         // dead and its `AliveGuard` drained the queue (the panic hook already
         // captured the cause).
-        DetachingReply(reply_rx).recv().await.ok()
+        Ok(DetachingReply(reply_rx).recv().await.ok())
     }
 
     /// Like [`with`](DeepthiHandle::with) but at [`Priority::Low`] — the engine
@@ -603,12 +775,16 @@ impl DeepthiHandle {
         R: Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
+        // #2700: the job runs on the engine thread, not this task, so carry
+        // the request's caller across for the journal apply to record.
+        let caller = nano_server_storage::caller_scope::current_shared();
         let job: Job = Box::new(move |journal| {
+            let reply = nano_server_storage::caller_scope::run_as(caller, || f(journal));
             // A dropped receiver (caller cancelled) is fine; the command still ran.
             // The undeliverable reply may own pending commit receipts; nobody is
             // left to wait on them, so drop it as detached rather than tripping
             // the #1855 drop bomb on (and killing) the engine thread.
-            if let Err(undelivered) = reply_tx.send(f(journal)) {
+            if let Err(undelivered) = reply_tx.send(reply) {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
@@ -627,6 +803,61 @@ impl DeepthiHandle {
             .recv()
             .await
             .expect("engine thread answered")
+    }
+
+    /// The bounded-admission run of a client command (#4020): like
+    /// [`try_with`](Self::try_with), but under the [`crate::command_admission`]
+    /// policy. The command is rejected at once, without queueing, when the
+    /// `High` lane is already slower than the wait budget (or at the depth
+    /// cap); and it is dropped unexecuted when its queue `deadline` passed
+    /// before the engine reached it. Either rejection is
+    /// [`Admitted::Overloaded`]: the command never ran, so a retry is safe.
+    /// The deadline is stamped at enqueue by
+    /// [`crate::command_admission::enqueue_deadline`]: engine-generated work
+    /// (outside a client `ingress`) is never shed.
+    pub async fn try_with_admitted<R, F>(&self, f: F) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_admitted_under(crate::command_admission::CommandAdmission::get(), f)
+            .await
+    }
+
+    /// [`try_with_admitted`](Self::try_with_admitted) under an explicit
+    /// admission `policy`.
+    pub async fn try_with_admitted_under<R, F>(
+        &self,
+        policy: crate::command_admission::CommandAdmission,
+        f: F,
+    ) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        use crate::command_admission::{deadline_passed, enqueue_deadline_under};
+        // Admission is gated on the client-work marker, NOT on a deadline
+        // existing: a zero wait budget disables shedding but must keep the
+        // independently configured hard depth cap (#4020 review).
+        let client = nano_server_storage::caller_scope::is_client_command();
+        let deadline = enqueue_deadline_under(policy, Instant::now());
+        let outcome = self
+            .try_with_priority_gated(Priority::High, client.then_some(policy), move |journal| {
+                if deadline_passed(deadline, Instant::now()) {
+                    None
+                } else {
+                    Some(f(journal))
+                }
+            })
+            .await;
+        let Ok(outcome) = outcome else {
+            return Admitted::Overloaded;
+        };
+        match outcome {
+            Some(Some(r)) => Admitted::Ran(r),
+            Some(None) => Admitted::Overloaded,
+            None => Admitted::Dead,
+        }
     }
 
     /// Enqueues `f` to run on the engine thread (at [`Priority::High`]) without
@@ -775,6 +1006,128 @@ mod tests {
     use super::*;
     use crate::journal::Journal;
 
+    /// #4020: drives client commands into a saturated actor (each command
+    /// takes `SERVICE`) far faster than it drains, and returns every
+    /// command's answer latency plus how many ran. `admitted` selects the
+    /// bounded-admission path; otherwise the plain unbounded `try_with`.
+    async fn saturated_drain(admitted: bool) -> (Vec<Duration>, usize) {
+        const SERVICE: Duration = Duration::from_millis(10);
+        const COMMANDS: usize = 120;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let mut waiters = Vec::new();
+        for _ in 0..COMMANDS {
+            let h = h.clone();
+            waiters.push(tokio::spawn(nano_server_storage::caller_scope::ingress(
+                None,
+                async move {
+                    let sent = Instant::now();
+                    let ran = if admitted {
+                        matches!(
+                            h.try_with_admitted_under(
+                                crate::command_admission::CommandAdmission {
+                                    max_wait_ms: 100,
+                                    max_depth: 0,
+                                },
+                                |_| std::thread::sleep(SERVICE),
+                            )
+                            .await,
+                            Admitted::Ran(())
+                        )
+                    } else {
+                        h.try_with(|_| std::thread::sleep(SERVICE)).await.is_some()
+                    };
+                    (sent.elapsed(), ran)
+                },
+            )));
+        }
+        let mut latencies = Vec::new();
+        let mut ran = 0;
+        for w in waiters {
+            let (latency, r) = w.await.expect("waiter");
+            latencies.push(latency);
+            ran += usize::from(r);
+        }
+        latencies.sort();
+        (latencies, ran)
+    }
+
+    fn p99(latencies: &[Duration]) -> Duration {
+        latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)]
+    }
+
+    /// #4020 red/green: under a drain the engine cannot keep up with, the
+    /// unbounded queue answers its tail long past any client deadline (every
+    /// command eventually runs, late: "outcome unknown" at the worker). The
+    /// bounded-admission path answers every command within the wait budget
+    /// plus one service time, and the excess gets a retryable rejection
+    /// instead of a late success.
+    #[test]
+    fn bounded_admission_bounds_the_queue_wait_of_a_saturated_drain() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (unbounded, ran) = rt.block_on(saturated_drain(false));
+        assert_eq!(ran, 120, "the unbounded queue runs everything");
+        assert!(
+            p99(&unbounded) > Duration::from_millis(600),
+            "the defect: an unbounded queue answers its tail late ({:?})",
+            p99(&unbounded)
+        );
+        let (bounded, ran) = rt.block_on(saturated_drain(true));
+        assert!(
+            p99(&bounded) < Duration::from_millis(400),
+            "queue wait is bounded under saturation (p99 {:?})",
+            p99(&bounded)
+        );
+        assert!(ran > 0, "admitted work still runs");
+        assert!(ran < 120, "the excess is rejected, not run late");
+    }
+
+    /// #4020 review: with the wait budget OFF (`0`) the hard depth cap still
+    /// applies to client work, and the cap is enforced atomically with the
+    /// enqueue: concurrent client submits against a blocked actor with cap 1
+    /// queue exactly one, the rest are refused unqueued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn depth_cap_holds_with_zero_wait_budget_under_concurrency() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_| {
+            let _ = gate_rx.recv();
+        });
+        let stats = Arc::clone(h.stats());
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 0);
+        let policy = crate::command_admission::CommandAdmission {
+            max_wait_ms: 0,
+            max_depth: 1,
+        };
+        let mut waiters = Vec::new();
+        for _ in 0..16 {
+            let h = h.clone();
+            waiters.push(tokio::spawn(nano_server_storage::caller_scope::ingress(
+                None,
+                async move { h.try_with_admitted_under(policy, |_| ()).await },
+            )));
+        }
+        // Deterministic sync, no sleep: the actor is gated, so exactly one
+        // submit can be admitted and stay pending; every other submit must
+        // have RETURNED (refused) before we check the depth. Waiting for all
+        // 15 to finish means no producer can still be racing the cap.
+        wait_until(|| waiters.iter().filter(|w| w.is_finished()).count() == 15);
+        assert_eq!(stats.hi_depth.load(Ordering::Relaxed), 1, "cap exceeded");
+        gate_tx.send(()).expect("release");
+        let mut ran = 0;
+        for w in waiters {
+            match w.await.expect("waiter") {
+                Admitted::Ran(()) => ran += 1,
+                Admitted::Overloaded => {}
+                Admitted::Dead => panic!("actor died"),
+            }
+        }
+        assert_eq!(ran, 1, "exactly the one admitted command ran");
+    }
+
     /// #2275 review: a poisoned lifecycle refuses members bound BEFORE and
     /// AFTER the poisoning; a foreign guard poisons nothing.
     #[test]
@@ -816,6 +1169,100 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("condition not met within 3s");
+    }
+
+    /// #3723 review: a job still queued behind a stalled actor when the bound
+    /// elapses is cancelled and never runs after the caller gave up.
+    #[tokio::test]
+    async fn try_with_within_cancels_a_job_the_stalled_actor_never_started() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = gate_rx.recv();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = Arc::clone(&ran);
+        let r = h
+            .try_with_within(Duration::from_millis(50), &Arc::new(()), move |_j| {
+                ran2.store(true, Ordering::SeqCst);
+            })
+            .await;
+        assert!(r.is_none(), "timed out");
+        gate_tx.send(()).expect("release gate");
+        h.spawn_job(|_journal| {});
+        wait_until(|| stats.jobs.load(Ordering::Relaxed) >= 3);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "cancelled job must not run late"
+        );
+        assert_eq!(
+            h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
+                .await,
+            Some(7)
+        );
+    }
+
+    /// #3723 review: aborting the caller while its job is queued behind a
+    /// stalled actor cancels the job, and a running job holds the lease.
+    #[tokio::test]
+    async fn try_with_within_aborted_caller_cancels_queued_job_and_running_job_holds_lease() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = gate_rx.recv();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = Arc::clone(&ran);
+        let h2 = h.clone();
+        let queued_lease = Arc::new(());
+        let queued_weak = Arc::downgrade(&queued_lease);
+        let task = tokio::spawn(async move {
+            h2.try_with_within(Duration::from_secs(60), &queued_lease, move |_j| {
+                ran2.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        // The cancelled job is still queued behind the stalled actor, yet it
+        // must not pin the lease (recovery needs the exclusive lifecycle lock).
+        assert!(
+            queued_weak.upgrade().is_none(),
+            "a cancelled queued job must not hold the lease"
+        );
+        gate_tx.send(()).expect("release gate");
+        h.spawn_job(|_journal| {});
+        wait_until(|| stats.jobs.load(Ordering::Relaxed) >= 3);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "aborted caller's job must not run"
+        );
+
+        // Running job: the lease outlives the caller's own handle.
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let h3 = h.clone();
+        let task = tokio::spawn(async move {
+            h3.try_with_within(Duration::from_secs(60), &lease, move |_j| {
+                let _ = in_tx.send(());
+                let _ = go_rx.recv();
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || in_rx.recv())
+            .await
+            .expect("join")
+            .expect("job started");
+        task.abort();
+        let _ = task.await;
+        assert!(weak.upgrade().is_some(), "running job must hold the lease");
+        go_tx.send(()).expect("release job");
+        wait_until(|| weak.upgrade().is_none());
     }
 
     /// #1855: a caller cancelled before its reply is delivered must not let the

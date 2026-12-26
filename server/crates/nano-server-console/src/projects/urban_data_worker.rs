@@ -2,7 +2,7 @@
 //!
 //! A single-shot gateway spawns a fresh Node process (pair) for
 //! every Data-panel op; #1329 bounded how many run at once, but each op still
-//! paid a cold Node start. `@nanobpm/urban` >= 0.100.0 ships a serve mode
+//! paid a cold Node start. `@nanobpm/urban` >= 0.100.0 ships a serve mode (the console requires >= 0.107.6, #3585)
 //! (nanobpm/nano-ide#627): one JSON request per stdin line carrying an `id`,
 //! one JSON reply per stdout line echoing it, errors as replies, a clean exit
 //! on stdin EOF. This module keeps at most one such worker alive per project
@@ -467,6 +467,20 @@ impl Lease {
         self
     }
 
+    /// Register an in-flight op of a gateway outside this module (the embedded
+    /// `data-cli.ts`, issue #2369) with the leased slot, or `None` if the
+    /// lease is revoked. Hold the result from spawn until the child has
+    /// exited: retirement drains the slot's waiters, so a delete/rename waits
+    /// for (or fails closed on) the op instead of moving the directory under
+    /// a live writer. The waiter is registered *before* the revocation check,
+    /// as in [`run_serve_op`]: a concurrent retirement either sees this op in
+    /// its drain or has already marked the slot retired, which is seen here.
+    pub(super) fn hold(&self, limiter: &DataGatewayLimiter) -> Option<LeaseHold> {
+        self.slot.waiters.fetch_add(1, Ordering::AcqRel);
+        let waiting = Waiting(self.slot.clone());
+        (!self.revoked(&limiter.workers)).then_some(LeaseHold(waiting))
+    }
+
     /// Whether retirement (or loss of the name binding) has invalidated this
     /// lease.
     fn revoked(&self, registry: &WorkerRegistry) -> bool {
@@ -475,6 +489,11 @@ impl Lease {
             || self.binding.as_ref().is_some_and(|b| !b())
     }
 }
+
+/// An in-flight op registered on a leased slot by [`Lease::hold`]; dropping it
+/// leaves the slot.
+#[must_use = "the op leaves the slot when this hold drops"]
+pub(super) struct LeaseHold(#[allow(dead_code, reason = "held for its Drop")] Waiting);
 
 /// Take a [`Lease`] on `dir`'s slot, or `None` while the path is being
 /// deleted/renamed.
@@ -937,10 +956,10 @@ async fn reap_until_exit(budget: &Arc<ReapBudget>, child: &mut Child, pid: &Tree
 }
 
 /// Counts one worker teardown against the live-process budget until dropped.
-struct Reaping(Arc<ReapBudget>);
+pub(super) struct Reaping(Arc<ReapBudget>);
 
 impl Reaping {
-    fn new(limiter: &DataGatewayLimiter) -> Self {
+    pub(super) fn new(limiter: &DataGatewayLimiter) -> Self {
         limiter.reaping.count.fetch_add(1, Ordering::AcqRel);
         Self(limiter.reaping.clone())
     }
@@ -1439,6 +1458,17 @@ pub(super) async fn run_serve_op(
         if lease.revoked(&limiter.workers) {
             return Err(retired());
         }
+        // #3585: the toolkit can change while this op waited (turn,
+        // admission, teardown, reap). Re-check the version floor right before
+        // the spawn, and bind it to the identity being launched: if the
+        // toolkit changed between the fingerprint and the check, refuse.
+        if !crate::urban::urban_meets_data_min_version(urban)
+            || toolkit_fingerprint(urban, dir) != fingerprint
+        {
+            return Err(DataError::Gateway(
+                super::UPGRADE_URBAN_FOR_SERVE.to_string(),
+            ));
+        }
         use_.worker = Some(spawn_worker(urban, dir, fingerprint)?);
         #[cfg(test)]
         {
@@ -1545,6 +1575,78 @@ mod tests {
         super::run_serve_op(limiter, urban, lease, request).await
     }
 
+    /// #2369: an embedded-gateway op holding its lease is in flight on the
+    /// slot, so retirement waits for it (failing closed if it does not drain)
+    /// instead of deleting the directory under it; a hold taken after
+    /// retirement is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn embedded_lease_hold_blocks_retirement_until_dropped() {
+        let dir = project("embedded-hold");
+        let lim = limiter();
+        lim.reaping.short_waits.store(true, Ordering::Release);
+        let l = lease(&lim, &dir).unwrap();
+        let hold = l.hold(&lim).expect("live lease admits");
+        let r = retire_project_worker_blocking(&lim, &dir);
+        assert!(
+            matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "retirement must not proceed past an in-flight embedded op"
+        );
+        drop(r);
+        assert!(l.hold(&lim).is_none(), "a retired lease admitted an op");
+        drop(hold);
+        drop(retire_project_worker_blocking(&lim, &dir).unwrap());
+    }
+
+    /// #2369 end to end: a running embedded gateway child keeps its project
+    /// busy; retirement fails closed while it runs and succeeds once it exits.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_embedded_gateway_blocks_retirement() {
+        let dir = project("embedded-running");
+        let lim = Arc::new(limiter());
+        lim.reaping.short_waits.store(true, Ordering::Release);
+        let l = Arc::new(lease(&lim, &dir).unwrap());
+        let started = dir.join("started");
+        let mut cmd = tokio::process::Command::new("sh");
+        // The child stays alive behind an explicit release gate until
+        // retirement has returned, so scheduling delays cannot let it exit
+        // early and turn the WouldBlock assertion into a race.
+        let release = dir.join("release");
+        cmd.arg("-c").arg(format!(
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo '{{}}'",
+            started.display(),
+            release.display()
+        ));
+        let (lim2, l2) = (lim.clone(), l.clone());
+        let op = tokio::spawn(async move {
+            super::super::pipe_data_gateway_limited(&lim2, cmd, &serde_json::json!({}), || {
+                l2.hold(&lim2)
+            })
+            .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (lim3, d3) = (lim.clone(), dir.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            retire_project_worker_blocking(&lim3, &d3).map(drop)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "retirement proceeded under a running embedded gateway"
+        );
+        std::fs::write(&release, b"").unwrap();
+        let _ = op.await.unwrap();
+        drop(retire_project_worker_blocking(&lim, &dir).unwrap());
+    }
+
     /// #1881: a lease taken before retirement (i.e. before the op's async
     /// capability probes finished) is revoked by it — the op fails closed and
     /// never spawns a worker, even after the tombstone has lifted — while a
@@ -1612,6 +1714,45 @@ mod tests {
             "a deleted alias spawned a worker"
         );
         assert_eq!(spawn_count(&spawns), 0, "a deleted alias spawned a worker");
+    }
+
+    /// #3585: a toolkit downgraded below the floor while an op is queued
+    /// (here: parked on teardown capacity) is re-checked right before the
+    /// spawn, so the unhardened version is never launched.
+    #[tokio::test]
+    async fn toolkit_downgraded_while_queued_never_spawns() {
+        let dir = project("queued-downgrade");
+        let spawns = dir.join("spawns.txt");
+        let nm = dir.join("node_modules");
+        let pkg = nm.join("@nanobpm").join("urban");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(nm.join(".bin")).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        let built = serve_stub(&dir, &spawns, 0);
+        let stub = nm.join(".bin").join("urban");
+        std::fs::rename(&built, &stub).unwrap();
+        let lim = DataGatewayLimiter::with_timeout(1, 8, std::time::Duration::from_secs(10));
+        let ticket = Reaping::new(&lim);
+        let l = lease(&lim, &dir).unwrap();
+        let req = serde_json::json!({"op":"schema"});
+        let op = super::run_serve_op(&lim, &stub, l, &req);
+        tokio::pin!(op);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut op)
+                .await
+                .is_err(),
+            "op did not park on teardown capacity"
+        );
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        drop(ticket);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), op)
+            .await
+            .expect("op hung");
+        assert!(
+            matches!(&r, Err(DataError::Gateway(m)) if m.contains("0.107.6")),
+            "{r:?}"
+        );
+        assert_eq!(spawn_count(&spawns), 0, "a downgraded toolkit was spawned");
     }
 
     /// #1881: an alias deleted while its op waits for the project's turn
@@ -2787,7 +2928,9 @@ mod tests {
         let _ticket = Reaping::new(&lim);
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat"]);
-        let r = super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({})).await;
+        let r =
+            super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({}), || Some(()))
+                .await;
         assert!(matches!(r, Err(DataError::Busy(_))), "got {r:?}");
     }
 

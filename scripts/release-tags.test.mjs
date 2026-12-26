@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   GITHUB_MAX_TAGS_PER_PUSH,
   TRAINS,
+  ENGINE_TESTKIT_PLACEHOLDER_VERSION,
   cargoPackageVersion,
   hasNewRun,
   parseLsRemoteTags,
@@ -194,8 +195,20 @@ test("every tag-triggered release/publish workflow belongs to a train", () => {
   // coordinated engine release) are listed here explicitly, with a reason.
   const independent = new Set([
     "release-ai-assert-npm.yml", // @nanobpm/ai-assert: own versioning, own RELEASING.md
-    "release-engine-testkit-npm.yml", // @nanobpm/engine-testkit: own versioning
     "release-nano-app-schema-npm.yml", // @nanobpm/nano-app-schema: own versioning
   ]);
   assert.deepEqual(orphans.filter((f) => !independent.has(f)), [], "add the workflow to TRAINS or to the independent list");
+});
+
+// #3833: @nanobpm/engine-testkit ships with the engine, at the engine's version.
+// A real version in its package.json would be a second source that drifts from
+// server/Cargo.toml (it did: 0.2.0 was bumped and never tagged).
+test("engine-testkit carries only the placeholder version and ships with the gateway", () => {
+  const pkg = JSON.parse(readRepo("clients/engine-testkit/package.json"));
+  assert.equal(pkg.version, ENGINE_TESTKIT_PLACEHOLDER_VERSION);
+  const lock = JSON.parse(readRepo("clients/engine-testkit/package-lock.json"));
+  assert.equal(lock.version, ENGINE_TESTKIT_PLACEHOLDER_VERSION);
+  assert.equal(lock.packages[""].version, ENGINE_TESTKIT_PLACEHOLDER_VERSION);
+  const gateway = TRAINS.find((t) => t.id === "gateway");
+  assert.ok(gateway.workflows.includes("release-engine-testkit-npm.yml"));
 });

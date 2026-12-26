@@ -1066,7 +1066,7 @@ fn eval_variables(
 /// `CorrelateMessage`). A non-2xx or transport error is a transient
 /// [`TriggerError::Apply`], so the row is retried.
 async fn perform_over_gateway(base_url: &str, call: &EngineCall) -> Result<(), TriggerError> {
-    let client = reqwest::Client::new();
+    let client = nano_tls::reqwest_client();
     let (url, payload) = match call {
         EngineCall::Start { process, variables } => (
             format!("{base_url}/v2/process-instances"),
@@ -2471,87 +2471,6 @@ await new Promise((r) => setTimeout(r, Number(env.NANOBPMN_DRIVER_TAIL_MS || 600
         );
     }
 
-    /// Security gate (#460): a pack that is **not** trusted must have its
-    /// out-of-process trigger driver *withheld* — nothing may reach the ingress.
-    /// The symmetric happy path above approves the pack first; this is its
-    /// negative twin, and the regression guard that an untrusted pack cannot get
-    /// code execution the moment its app runs.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn pack_driver_withheld_when_untrusted() {
-        let _g = lock();
-        if !runtime_available() {
-            eprintln!("skipping: no JS runtime");
-            return;
-        }
-
-        static N: AtomicU64 = AtomicU64::new(0);
-        let ext_root = std::env::temp_dir().join(format!(
-            "nano-trig-untrusted-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let pack = ext_root.join("nano-ide-trigger-untrusted");
-        let _ = std::fs::remove_dir_all(&ext_root);
-        std::fs::create_dir_all(&pack).unwrap();
-        std::fs::write(
-            pack.join("nano-ide.ext.json"),
-            r#"{
-                "id": "nano-ide-trigger-untrusted",
-                "kind": "trigger",
-                "displayName": "Untrusted trigger pack",
-                "triggerSources": [
-                    { "kind": "testmqtt", "displayName": "Test MQTT", "driver": "driver.ts" }
-                ]
-            }"#,
-        )
-        .unwrap();
-        write_driver_pack(&pack, TEST_DRIVER_TS);
-        unsafe {
-            std::env::set_var("NANOBPMN_EXTENSIONS_DIR", &ext_root);
-        }
-        // Deliberately do NOT approve the pack: no trust.json is written, so
-        // `is_trusted("nano-ide-trigger-untrusted")` is false.
-
-        let name = setup_app(
-            r#", "triggers": [
-                { "id": "sensor", "type": "testmqtt", "config": { "topic": "test/topic" }, "action": { "start": "p" } }
-            ]"#,
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, crate::test_ingress_router())
-                .await
-                .ok();
-        });
-        workers::set_gateway_port(port);
-
-        let manifest = read_manifest(&name).unwrap();
-        let handle = LoopHandle::new_running();
-        crate::trigger_sources::spawn_sources(&name, &manifest, handle.clone());
-
-        // Give a would-be driver the full grace period to launch + emit (a real
-        // launch posts within ~1s), then check the inbox once. A single expensive
-        // inbox query instead of a tight poll keeps the test bounded (~8s) rather
-        // than paying ~500ms per iteration across a long window.
-        tokio::time::sleep(WITHHELD_GRACE).await;
-        let pending = inbox_status(&name).await.map(|s| s.pending).unwrap_or(0);
-
-        handle.stop_for_test();
-        server.abort();
-        unsafe {
-            std::env::remove_var("NANOBPMN_EXTENSIONS_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&ext_root);
-
-        assert_eq!(
-            pending, 0,
-            "an untrusted pack's trigger driver must not launch or emit"
-        );
-    }
-
     /// Defect-class guard for #1543: a pack driver that **ignores** the ingress
     /// response (the pre-#1543 contract) silently drops an event when the emit
     /// fails; the checked, retrying emit (the `emitEvent` contract, inlined in
@@ -2695,88 +2614,327 @@ await new Promise((r) => setTimeout(r, Number(env.NANOBPMN_DRIVER_TAIL_MS || 600
         );
     }
 
-    /// A minimal connector worker: on startup it repeatedly reaches out to the
-    /// gateway (`NANOBPMN_BASE_URL`). We don't need a real job stream — a single
-    /// TCP connection to the test server is proof the child launched.
-    const TEST_WORKER_MJS: &str = r#"
-const env = process.env;
-const base = env.NANOBPMN_BASE_URL;
-for (let i = 0; i < 100; i++) {
-  try { await fetch(`${base}/hit`); } catch (_) {}
+    // --- pack launch gate (#460), observed through a launch probe ----------
+
+    /// Pack code whose only job is to prove it ran: it repeatedly requests the
+    /// probe path carrying the token baked into **this pack's** source. Valid as
+    /// both a worker and a trigger-driver entry.
+    fn probe_source(token: &str) -> String {
+        format!(
+            r#"
+const base = process.env.NANOBPMN_BASE_URL;
+for (let i = 0; i < 100; i++) {{
+  try {{ await fetch(`${{base}}/launched/{token}`); }} catch (_) {{}}
   await new Promise((r) => setTimeout(r, 100));
-}
-"#;
-
-    /// Stand up a throwaway connector-worker pack (declaring `workers[]` with an
-    /// `entry`) plus an App that enables its job `type`, and a TCP server the
-    /// launched worker will connect to. Returns `(app name, ext_root, hit flag,
-    /// server task)`. `approve` writes trust for the pack when true.
-    async fn setup_worker_pack(
-        approve: bool,
-    ) -> (
-        String,
-        std::path::PathBuf,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let ext_root = std::env::temp_dir().join(format!(
-            "nano-conn-ext-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let pack = ext_root.join("nano-ide-connector-testpack");
-        let _ = std::fs::remove_dir_all(&ext_root);
-        std::fs::create_dir_all(&pack).unwrap();
-        std::fs::write(
-            pack.join("nano-ide.ext.json"),
-            r#"{
-                "id": "nano-ide-connector-testpack",
-                "kind": "app",
-                "displayName": "Test connector pack",
-                "workers": [
-                    { "type": "test:job", "entry": "worker.mjs", "displayName": "Test worker" }
-                ]
-            }"#,
+}}
+"#
         )
-        .unwrap();
-        std::fs::write(pack.join("worker.mjs"), TEST_WORKER_MJS).unwrap();
-        unsafe {
-            std::env::set_var("NANOBPMN_EXTENSIONS_DIR", &ext_root);
-        }
-        if approve {
-            super::super::extensions::save_trust(&super::super::extensions::TrustStore {
-                yolo: false,
-                approved: ["nano-ide-connector-testpack".to_string()]
-                    .into_iter()
-                    .collect(),
-            })
-            .unwrap();
-        }
-
-        let name = setup_app(r#", "workers": [ { "type": "test:job" } ]"#);
-
-        // A TCP server on the gateway port: any accepted connection = the worker
-        // launched and reached out. Reply with a minimal 200 so `fetch` resolves.
-        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        workers::set_gateway_port(port);
-        let hit_srv = hit.clone();
-        let server = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                hit_srv.store(true, Ordering::Relaxed);
-                use tokio::io::AsyncWriteExt;
-                let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                    .await;
-            }
-        });
-        (name, ext_root, hit, server)
     }
 
-    /// Class-scoped twin of the trigger-driver happy path, for the connector
-    /// **worker** edge (#460): an approved pack's worker child is launched.
+    /// Stands in for the gateway and detects a pack launch.
+    ///
+    /// The gateway port is process-wide and an ephemeral port can be reached by
+    /// anything on the machine, so "something connected" is not evidence that
+    /// the pack ran (#4406). Only a request for `/launched/<token>` counts: the
+    /// token exists nowhere but in the pack source under test. Every other
+    /// connection is kept for the failure message.
+    struct LaunchProbe {
+        port: u16,
+        token: String,
+        launched: Arc<AtomicBool>,
+        others: Arc<std::sync::Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl LaunchProbe {
+        async fn start() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let token = format!(
+                "{}-{}-{nanos}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let launched = Arc::new(AtomicBool::new(false));
+            let others = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let expected = format!("GET /launched/{token} HTTP/1.1");
+            let (hit, seen) = (launched.clone(), others.clone());
+            let server = tokio::spawn(async move {
+                while let Ok((sock, peer)) = listener.accept().await {
+                    // One task per connection: a peer that connects and sends
+                    // nothing must not hide a launch behind it.
+                    let (expected, hit, seen) = (expected.clone(), hit.clone(), seen.clone());
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+                        let mut sock = BufReader::new(sock);
+                        let mut line = Vec::new();
+                        let _ = (&mut sock).take(1024).read_until(b'\n', &mut line).await;
+                        let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                        if line == expected {
+                            hit.store(true, Ordering::Relaxed);
+                        } else {
+                            seen.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(format!("{peer}: {line:?}"));
+                        }
+                        let _ = sock
+                            .get_mut()
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            )
+                            .await;
+                    });
+                }
+            });
+            Self {
+                port,
+                token,
+                launched,
+                others,
+                server,
+            }
+        }
+
+        fn launched(&self) -> bool {
+            self.launched.load(Ordering::Relaxed)
+        }
+
+        /// Connections that were not this pack's, as `peer: "request line"`.
+        fn others(&self) -> Vec<String> {
+            self.others
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        /// Connect, send `request`, and wait until the probe has classified it
+        /// (it closes the connection only afterwards).
+        async fn send(&self, request: &str) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+                .await
+                .unwrap();
+            sock.write_all(request.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+            // A close with unread request bytes may surface as a reset; either
+            // way the probe has classified the connection.
+            let _ = sock.read_to_end(&mut Vec::new()).await;
+        }
+    }
+
+    impl Drop for LaunchProbe {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// The defect of #4406: any accepted connection used to count as a launch.
+    /// Unrelated connections must be reported, not counted, while the pack's own
+    /// request still is — even with a silent peer holding a connection open.
+    #[tokio::test]
+    async fn launch_probe_counts_only_its_own_pack() {
+        let probe = LaunchProbe::start().await;
+        let _silent = tokio::net::TcpStream::connect(("127.0.0.1", probe.port))
+            .await
+            .unwrap();
+        probe.send("").await;
+        probe.send("GET /v2/topology HTTP/1.1\r\n\r\n").await;
+        let other = LaunchProbe::start().await;
+        probe
+            .send(&format!("GET /launched/{} HTTP/1.1\r\n\r\n", other.token))
+            .await;
+
+        assert!(
+            !probe.launched(),
+            "an unrelated connection counted as a launch"
+        );
+        let others = probe.others();
+        assert_eq!(others.len(), 3, "every stray is reported: {others:?}");
+        assert!(others[1].contains("GET /v2/topology"), "{others:?}");
+
+        probe
+            .send(&format!("GET /launched/{} HTTP/1.1\r\n\r\n", probe.token))
+            .await;
+        assert!(probe.launched(), "the pack's own request is a launch");
+        assert_eq!(probe.others().len(), 3, "a launch is not a stray");
+    }
+
+    /// Which pack edge a gate test drives.
+    #[derive(Clone, Copy, Debug)]
+    enum Edge {
+        /// Inbound: a trigger source's `driver`.
+        Driver,
+        /// Outbound: a connector's worker `entry`.
+        Worker,
+    }
+
+    /// A throwaway pack declaring one [`Edge`], plus an App that enables it.
+    /// Holds process-wide state, so the caller must hold [`lock`].
+    struct GatePack {
+        edge: Edge,
+        app: String,
+        ext_root: std::path::PathBuf,
+    }
+
+    impl GatePack {
+        fn install(edge: Edge, pack_id: &str, approve: bool, source: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let ext_root = std::env::temp_dir().join(format!(
+                "nano-gate-ext-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&ext_root);
+            let pack = ext_root.join("testpack");
+            std::fs::create_dir_all(&pack).unwrap();
+            let (contributes, enables) = match edge {
+                Edge::Driver => (
+                    json!({ "triggerSources": [
+                        { "kind": "testmqtt", "displayName": "T", "driver": "entry.mjs" }
+                    ] }),
+                    r#", "triggers": [
+                        { "id": "sensor", "type": "testmqtt", "action": { "start": "p" } }
+                    ]"#,
+                ),
+                Edge::Worker => (
+                    json!({ "workers": [
+                        { "type": "test:job", "displayName": "T", "entry": "entry.mjs" }
+                    ] }),
+                    r#", "workers": [ { "type": "test:job" } ]"#,
+                ),
+            };
+            let mut manifest = contributes;
+            manifest["id"] = json!(pack_id);
+            manifest["kind"] = json!("app");
+            manifest["displayName"] = json!("Gate test pack");
+            std::fs::write(pack.join("nano-ide.ext.json"), manifest.to_string()).unwrap();
+            std::fs::write(pack.join("entry.mjs"), source).unwrap();
+            unsafe {
+                std::env::set_var("NANOBPMN_EXTENSIONS_DIR", &ext_root);
+            }
+            if approve {
+                super::super::extensions::save_trust(&super::super::extensions::TrustStore {
+                    yolo: false,
+                    approved: [pack_id.to_string()].into_iter().collect(),
+                })
+                .unwrap();
+            }
+            Self {
+                edge,
+                app: setup_app(enables),
+                ext_root,
+            }
+        }
+
+        /// The gate's own verdict, with no process or network involved.
+        fn passes_gate(&self) -> bool {
+            use crate::trigger_sources::{approved_source_driver, approved_worker_driver};
+            match self.edge {
+                Edge::Driver => approved_source_driver(&self.app, "testmqtt").is_some(),
+                Edge::Worker => approved_worker_driver(&self.app, "test:job").is_some(),
+            }
+        }
+
+        /// Launch through the real source/worker layer.
+        fn spawn(&self) -> Arc<LoopHandle> {
+            let manifest = read_manifest(&self.app).unwrap();
+            let handle = LoopHandle::new_running();
+            match self.edge {
+                Edge::Driver => {
+                    crate::trigger_sources::spawn_sources(&self.app, &manifest, handle.clone())
+                }
+                Edge::Worker => {
+                    crate::trigger_sources::spawn_workers(&self.app, &manifest, handle.clone())
+                }
+            }
+            handle
+        }
+    }
+
+    impl Drop for GatePack {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("NANOBPMN_EXTENSIONS_DIR");
+            }
+            let _ = std::fs::remove_dir_all(&self.ext_root);
+        }
+    }
+
+    /// Stop the supervisors and wait until each has reaped its child (they hold
+    /// the only other references to `handle`), so no pack process outlives the
+    /// test's hold on [`lock`] and reaches into the next test.
+    async fn stop_and_reap(handle: Arc<LoopHandle>) {
+        handle.stop_for_test();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while Arc::strong_count(&handle) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervisors exit after stop");
+    }
+
+    /// An approved pack's child is launched, and the probe sees it.
+    async fn assert_launches_when_trusted(edge: Edge) {
+        let probe = LaunchProbe::start().await;
+        let pack = GatePack::install(edge, "test-gate-pack", true, &probe_source(&probe.token));
+        workers::set_gateway_port(probe.port);
+        assert!(
+            pack.passes_gate(),
+            "{edge:?}: an approved pack passes the gate"
+        );
+
+        let handle = pack.spawn();
+        for _ in 0..100 {
+            if probe.launched() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop_and_reap(handle).await;
+
+        assert!(
+            probe.launched(),
+            "{edge:?}: an approved pack's child must launch; other connections: {:?}",
+            probe.others()
+        );
+    }
+
+    /// An unapproved pack's child is never launched, whatever else connects.
+    async fn assert_withheld_when_untrusted(edge: Edge) {
+        let probe = LaunchProbe::start().await;
+        let pack = GatePack::install(edge, "test-gate-pack", false, &probe_source(&probe.token));
+        workers::set_gateway_port(probe.port);
+        assert!(
+            !pack.passes_gate(),
+            "{edge:?}: the trust gate let an unapproved pack through"
+        );
+
+        let handle = pack.spawn();
+        // An unrelated client of the shared gateway port (#4406).
+        probe.send("GET /unrelated HTTP/1.1\r\n\r\n").await;
+        // Give a would-be child the full grace period to launch + connect (the
+        // trusted twin observes a launch well inside this budget).
+        tokio::time::sleep(WITHHELD_GRACE).await;
+        stop_and_reap(handle).await;
+
+        assert!(
+            !probe.launched(),
+            "{edge:?}: an unapproved pack's child launched; other connections: {:?}",
+            probe.others()
+        );
+        assert!(
+            probe.others().iter().any(|c| c.contains("/unrelated")),
+            "the probe was listening: {:?}",
+            probe.others()
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn pack_worker_launches_when_trusted() {
@@ -2785,33 +2943,9 @@ for (let i = 0; i < 100; i++) {
             eprintln!("skipping: no JS runtime");
             return;
         }
-        let (name, ext_root, hit, server) = setup_worker_pack(true).await;
-
-        let manifest = read_manifest(&name).unwrap();
-        let handle = LoopHandle::new_running();
-        crate::trigger_sources::spawn_workers(&name, &manifest, handle.clone());
-
-        let mut launched = false;
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if hit.load(Ordering::Relaxed) {
-                launched = true;
-                break;
-            }
-        }
-
-        handle.stop_for_test();
-        server.abort();
-        unsafe {
-            std::env::remove_var("NANOBPMN_EXTENSIONS_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&ext_root);
-
-        assert!(launched, "an approved pack's connector worker must launch");
+        assert_launches_when_trusted(Edge::Worker).await;
     }
 
-    /// Class-scoped twin of the trigger-driver withheld path, for the connector
-    /// **worker** edge (#460): an untrusted pack's worker child must not launch.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn pack_worker_withheld_when_untrusted() {
@@ -2820,29 +2954,48 @@ for (let i = 0; i < 100; i++) {
             eprintln!("skipping: no JS runtime");
             return;
         }
-        let (name, ext_root, hit, server) = setup_worker_pack(false).await;
+        assert_withheld_when_untrusted(Edge::Worker).await;
+    }
 
-        let manifest = read_manifest(&name).unwrap();
-        let handle = LoopHandle::new_running();
-        crate::trigger_sources::spawn_workers(&name, &manifest, handle.clone());
-
-        // Give a would-be worker the full grace period to launch + connect (the
-        // happy-path twin observes a launch well inside this budget), then check
-        // the cheap hit flag once.
-        tokio::time::sleep(WITHHELD_GRACE).await;
-        let launched = hit.load(Ordering::Relaxed);
-
-        handle.stop_for_test();
-        server.abort();
-        unsafe {
-            std::env::remove_var("NANOBPMN_EXTENSIONS_DIR");
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn pack_driver_launches_when_trusted() {
+        let _g = lock();
+        if !runtime_available() {
+            eprintln!("skipping: no JS runtime");
+            return;
         }
-        let _ = std::fs::remove_dir_all(&ext_root);
+        assert_launches_when_trusted(Edge::Driver).await;
+    }
 
-        assert!(
-            !launched,
-            "an untrusted pack's connector worker must not launch"
-        );
+    /// Observes the launch itself, not an inbox row: a leaked driver whose emit
+    /// was refused would leave the inbox empty and look withheld.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn pack_driver_withheld_when_untrusted() {
+        let _g = lock();
+        if !runtime_available() {
+            eprintln!("skipping: no JS runtime");
+            return;
+        }
+        assert_withheld_when_untrusted(Edge::Driver).await;
+    }
+
+    /// A pack declares its own manifest id, so claiming a built-in's id must not
+    /// inherit the built-in's implicit trust. Explicit approval still works.
+    #[test]
+    fn pack_spoofing_a_builtin_id_is_withheld() {
+        let _g = lock();
+        for edge in [Edge::Driver, Edge::Worker] {
+            let pack = GatePack::install(edge, "node", false, "");
+            assert!(
+                !pack.passes_gate(),
+                "{edge:?}: a built-in id is not consent"
+            );
+            drop(pack);
+            let pack = GatePack::install(edge, "node", true, "");
+            assert!(pack.passes_gate(), "{edge:?}: explicit approval is consent");
+        }
     }
 
     #[test]

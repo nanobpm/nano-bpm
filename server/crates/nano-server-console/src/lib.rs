@@ -43,10 +43,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub mod agent_brief;
+pub mod app_log;
+pub mod cache_policy;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
+mod history;
+pub mod log_tail;
+use history::{
+    ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
+};
+pub use history::{
+    ArchiveLookupIncomplete, DEFAULT_MAX_COLD_READS, MAX_COLD_READS_CEILING,
+    instances_with_archive, parse_max_cold_reads, set_max_cold_reads,
+};
 pub mod local_operator;
 pub mod projects;
 pub mod pty;
@@ -219,11 +230,20 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// group (the caller then falls back to the static topology leader).
     fn raft_partition_metrics(&self, partition: u64) -> Option<(Option<u32>, u64)>;
 
+    /// Replication lag (Raft log entries behind the leader) of observer `node`
+    /// on `partition` (ADR 0072, #3591). Known only on the partition's leader,
+    /// so `None` when this node does not lead it or has no replication record
+    /// for the observer yet.
+    fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64>;
+
     /// Overlay the live engine `Activated` lease state onto a set of job keys for
     /// the instance-detail view. Returns an empty map when this node does not
     /// host the partition (non-leader) — the caller then leaves the read-model
     /// rows as-is.
     async fn instance_job_overlay(&self, partition: u64, keys: Vec<u64>) -> HashMap<u64, LiveJob>;
+
+    /// Where this node reads archived (evicted) history from (#1783).
+    fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource;
 }
 
 /// A shared, type-erased handle to the gateway node — the console router's axum
@@ -369,10 +389,21 @@ async fn spa_asset(
     let enc = accepted_encodings(&headers);
     if Assets::get(path).is_some() {
         serve_embedded(path, enc)
+    } else if is_auth_route(path) {
+        // `/console/auth/*` is the login router's namespace. When no login is
+        // mounted it answers a definitive 404 (never the SPA shell), so the
+        // console can tell "no console login" from an HTML error page served
+        // by a proxy in front of the gateway (#2854).
+        StatusCode::NOT_FOUND.into_response()
     } else {
         // SPA fallback: let the client router resolve the route.
         serve_embedded("index.html", enc)
     }
+}
+
+/// Whether `path` (below `/console/`) is in the login router's namespace.
+fn is_auth_route(path: &str) -> bool {
+    path == "auth" || path.starts_with("auth/")
 }
 
 /// Looks an asset up in the embedded bundle and returns it with a guessed
@@ -550,6 +581,24 @@ async fn stack() -> Response {
 }
 
 #[cfg(test)]
+mod spa_auth_namespace_tests {
+    use super::*;
+
+    /// #2854: with no login router mounted, `/console/auth/*` is a definitive
+    /// 404 rather than the SPA shell, so the console can tell "no login" from
+    /// a proxy's HTML error page.
+    #[tokio::test]
+    async fn auth_paths_never_fall_back_to_the_spa_shell() {
+        for p in ["auth", "auth/config", "auth/login"] {
+            let r = spa_asset(axum::extract::Path(p.to_string()), HeaderMap::new()).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        }
+        assert!(!is_auth_route("authors"));
+        assert!(!is_auth_route("apps/auth"));
+    }
+}
+
+#[cfg(test)]
 mod landing_page_tests {
     use super::*;
 
@@ -692,8 +741,10 @@ mod stack_page_tests {
 ///
 /// Prefers `X-Forwarded-Proto`/`Host` (set by a reverse proxy); falls back to the
 /// `Host` header with an `http` scheme, and finally to `http://localhost` when no
-/// host is advertised at all. No trailing slash.
-fn request_base_url(headers: &HeaderMap) -> String {
+/// host is advertised at all. No trailing slash. `native_tls` forces `https`:
+/// the request reached the native-TLS listener over TLS (see
+/// [`arrived_over_native_tls`]).
+fn request_base_url(headers: &HeaderMap, native_tls: bool) -> String {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -709,21 +760,36 @@ fn request_base_url(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| s.eq_ignore_ascii_case("https"))
         .map(|_| "https")
-        .unwrap_or("http");
+        .unwrap_or(if native_tls { "https" } else { "http" });
     format!("{scheme}://{host}")
+}
+
+/// Whether a request reached the native-TLS public listener over TLS (issue
+/// #2627). That listener serves plaintext to loopback peers only, so a
+/// non-loopback peer there is TLS. A loopback peer is reported as plaintext:
+/// `http` links stay reachable for it either way.
+fn arrived_over_native_tls(extensions: &axum::http::Extensions) -> bool {
+    extensions
+        .get::<nano_server_net::NativeTlsListener>()
+        .is_some()
+        && extensions
+            .get::<ConnectInfo<nano_server_net::PeerAddr>>()
+            .is_some_and(|ConnectInfo(peer)| !peer.0.ip().to_canonical().is_loopback())
 }
 
 /// Serves the agent authoring brief (ADR 0051) at `/agent` (+ `/agent.md`) — the
 /// "point your agent here" Markdown, rendered live for this node.
-async fn agent_brief_md(headers: HeaderMap) -> Response {
-    let body = agent_brief::render(&request_base_url(&headers));
+async fn agent_brief_md(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render(&base);
     serve_text("text/markdown; charset=utf-8", body, &headers)
 }
 
 /// Serves the `/llms.txt` discovery index (ADR 0051): a short, link-first pointer
 /// at the agent brief and this node's machine-readable specs.
-async fn llms_txt(headers: HeaderMap) -> Response {
-    let body = agent_brief::render_llms_txt(&request_base_url(&headers));
+async fn llms_txt(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render_llms_txt(&base);
     serve_text("text/plain; charset=utf-8", body, &headers)
 }
 
@@ -851,6 +917,18 @@ struct NodeDto {
     /// `http://host:port` base URL (empty for self in a single-node cluster).
     address: String,
     is_self: bool,
+    /// A non-voting observer node (ADR 0072): it replicates every partition as
+    /// a Raft learner and never owns, leads or votes.
+    is_observer: bool,
+}
+
+/// One observer's replica of a partition (ADR 0072, #3591).
+#[derive(Serialize)]
+struct ObserverReplicaDto {
+    node_id: u32,
+    /// Raft log entries behind the leader. Only the partition's leader knows
+    /// it, so `None` when the answering gateway does not lead the partition.
+    replication_lag: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -872,6 +950,9 @@ struct PartitionDto {
     /// meaningful for partitions this node hosts a Raft group for; `false`
     /// otherwise (this node can't observe their live leader).
     recovering: bool,
+    /// The observer nodes replicating this partition as learners (ADR 0072),
+    /// with their lag. Observers are never in `replicas`.
+    observers: Vec<ObserverReplicaDto>,
 }
 
 /// `GET /console/api/topology` — the cluster/topology view's data source.
@@ -886,6 +967,7 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
             node_id: node,
             address: topology.peer_addr(node).unwrap_or("").to_string(),
             is_self: node == topology.node_id,
+            is_observer: topology.is_observer(node),
         })
         .collect();
 
@@ -909,6 +991,14 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
                 leader,
                 raft_term: term,
                 recovering,
+                observers: topology
+                    .observers
+                    .iter()
+                    .map(|&node_id| ObserverReplicaDto {
+                        node_id,
+                        replication_lag: server.observer_replication_lag(p, node_id),
+                    })
+                    .collect(),
             }
         })
         .collect();
@@ -1032,7 +1122,7 @@ async fn probe_peer(base_url: &str) -> Result<(Option<String>, Duration), String
         return Err("no address configured".to_string());
     }
 
-    // One peer GET path (with the shared bearer, issue #2299) for every probe.
+    // One peer GET path (authenticated as a cluster peer) for every probe.
     let started = std::time::Instant::now();
     let (status, body) = peer_http_get(base_url, "/v2/topology").await?;
 
@@ -1153,7 +1243,7 @@ async fn gateway_proxy(
         .collect();
 
     let url = format!("{target}/{rest}");
-    let client = match reqwest::Client::builder()
+    let client = match nano_tls::reqwest_client_builder()
         .resolve_to_addrs(host, &pinned)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -1342,7 +1432,22 @@ fn app_view_strip_request_header(name: &str) -> bool {
             | "trailer"
             | "upgrade"
             | "content-length"
+            | APP_VIEW_PREFIX_HEADER
     ) || FORWARDING_HEADERS.contains(&name)
+}
+
+/// The request header carrying the proxy's public path prefix upstream (issue
+/// #1038), so a proxied app can reconstruct its own public URL. Always stripped
+/// from the client request (see [`app_view_strip_request_header`]) and set by
+/// the proxy itself, so an app only ever sees the proxy's own value.
+const APP_VIEW_PREFIX_HEADER: &str = "x-forwarded-prefix";
+
+/// The public path prefix an app is served under through the app-view proxy:
+/// `/console/app-view/{name}`. The single source for both the request-side
+/// `X-Forwarded-Prefix` and the response-side `Location` rewrite. `name` must
+/// already have passed [`workspace::is_safe_name`].
+fn app_view_public_prefix(name: &str) -> String {
+    format!("/console/app-view/{name}")
 }
 
 /// Response headers we must not copy back: hop-by-hop, length/transfer framing
@@ -1350,7 +1455,12 @@ fn app_view_strip_request_header(name: &str) -> bool {
 /// `content-security-policy*`) that would otherwise stop the console from
 /// embedding the app, and `service-worker-allowed` (a framed app must not be
 /// able to widen a service-worker scope beyond its own proxy path onto the
-/// console origin). CSP is dropped wholesale rather than surgically edited: an
+/// console origin), and `clear-site-data` (its `"cookies"` directive clears
+/// cookies for the whole registered domain, so an app could wipe the
+/// console's session cookie despite `set-cookie` filtering), and
+/// `x-accel-*` (a reverse proxy such as NGINX in front of the gateway treats
+/// `X-Accel-Redirect` and its siblings as internal routing instructions, so an
+/// app could route outside the app-view proxy boundary). CSP is dropped wholesale rather than surgically edited: an
 /// app's own CSP has no authority over the console origin that now frames it,
 /// and partial rewriting is error-prone. `content-encoding` is deliberately
 /// NOT stripped — reqwest doesn't decode it, so the relayed bytes still match.
@@ -1369,7 +1479,8 @@ fn app_view_strip_response_header(name: &str) -> bool {
             | "content-security-policy"
             | "content-security-policy-report-only"
             | "service-worker-allowed"
-    )
+            | "clear-site-data"
+    ) || name.starts_with("x-accel-")
 }
 
 /// Rewrite an upstream `Location` (redirect) header so the browser stays inside
@@ -1377,20 +1488,33 @@ fn app_view_strip_response_header(name: &str) -> bool {
 /// (`http://127.0.0.1:{port}/foo`) targets; anything else (cross-host absolute,
 /// relative) is passed through unchanged.
 fn app_view_rewrite_location(value: &str, name: &str, port: u16) -> String {
-    let prefix = format!("/console/app-view/{name}");
+    let prefix = app_view_public_prefix(name);
     for origin in [
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
     ] {
         if let Some(rest) = value.strip_prefix(&origin) {
             let rest = if rest.is_empty() { "/" } else { rest };
-            return format!("{prefix}{rest}");
+            return app_view_prefix_path(&prefix, rest);
         }
     }
     if value.starts_with('/') && !value.starts_with("//") {
-        return format!("{prefix}{value}");
+        return app_view_prefix_path(&prefix, value);
     }
     value.to_string()
+}
+
+/// Prepend the mount `prefix` to a root-relative `path`, unless the path is
+/// already under the mount (a prefix-aware app honouring `X-Forwarded-Prefix`).
+/// The check is on a path boundary, so `/console/app-view/acme2` is not treated
+/// as being under `/console/app-view/acme`.
+fn app_view_prefix_path(prefix: &str, path: &str) -> String {
+    if let Some(after) = path.strip_prefix(prefix)
+        && (after.is_empty() || after.starts_with(['/', '?', '#']))
+    {
+        return path.to_string();
+    }
+    format!("{prefix}{path}")
 }
 
 /// Base path (`/console/app-view/{name}`) → redirect to the trailing-slash form
@@ -1402,6 +1526,14 @@ async fn app_view_root_redirect(Path(name): Path<String>) -> Response {
     Redirect::permanent(&format!("/console/app-view/{name}/")).into_response()
 }
 
+/// The optional request extensions the app-view proxy reads: the console
+/// session (#2706), the connecting peer and the gateway-admitted principal.
+type AppViewRequestContext = (
+    Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
+    Option<axum::Extension<nano_server_net::security::Principal>>,
+);
+
 /// Trailing-slash root (`/console/app-view/{name}/`) — proxies path `""`.
 async fn app_view_proxy_index(
     Path(name): Path<String>,
@@ -1409,9 +1541,24 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, String::new(), query, method, headers, ws, body).await
+    app_view_proxy_inner(
+        name,
+        String::new(),
+        query,
+        method,
+        headers,
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
+        body,
+    )
+    .await
 }
 
 /// Wildcard (`/console/app-view/{name}/{*rest}`).
@@ -1421,9 +1568,24 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, rest, query, method, headers, ws, body).await
+    app_view_proxy_inner(
+        name,
+        rest,
+        query,
+        method,
+        headers,
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
+        body,
+    )
+    .await
 }
 
 /// An optional [`WebSocketUpgrade`] extractor: `Some` for a well-formed
@@ -1461,11 +1623,55 @@ async fn app_view_proxy_inner(
     query: Option<String>,
     method: axum::http::Method,
     headers: HeaderMap,
-    ws: Option<WebSocketUpgrade>,
+    // The upgrade (if any) and the console session the request rides on
+    // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
+    // end when the session does.
+    // The connecting peer (`ConnectInfo`) is last; `None` is treated as remote.
+    // The gateway-admitted principal (if any) follows it.
+    (ws, session, peer, principal): (
+        Option<WebSocketUpgrade>,
+        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+        Option<nano_server_net::PeerAddr>,
+        Option<nano_server_net::security::Principal>,
+    ),
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
         return (StatusCode::BAD_REQUEST, "invalid project name").into_response();
+    }
+
+    // Issue #2917: a remote peer may reach an app's `/agentic` channel only
+    // when the app declares SECURE agentic mode in its manifest AND the
+    // running app reports exactly SECURE on its loopback-only
+    // `GET /agentic/mode` (so a runtime override to LOCAL, whose well-known
+    // `nano-local` token must never authorise a remote connection, keeps it
+    // closed). A missing endpoint, an unreadable manifest or report, or any
+    // other value fails closed. Valid gateway credentials (an `Authorization`
+    // the chain verified) also allow it; a console session alone does not.
+    // The run the mode probe vouched for (issue #2917): a credential-free
+    // remote upgrade is tunnelled only to that same port and run.
+    let mut pinned: Option<ProbedRun> = None;
+    if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
+        let credentialed = local_operator::has_gateway_credentials(principal.as_ref(), &headers);
+        let declared = triggers::read_manifest(&name)
+            .map(|m| local_operator::agentic_mode_of(&m))
+            .unwrap_or(local_operator::AgenticMode::Undeclared);
+        let (reported, probed) = if !credentialed && declared == local_operator::AgenticMode::Secure
+        {
+            app_reported_agentic_mode(&name).await
+        } else {
+            (local_operator::AgenticMode::Undeclared, None)
+        };
+        if !local_operator::remote_agentic_allowed(declared, reported, credentialed) {
+            return (
+                StatusCode::FORBIDDEN,
+                "remote access to this app's agentic channel requires the app to \
+                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json and \
+                 report {\"mode\":\"secure\"} on GET /agentic/mode, or valid gateway credentials",
+            )
+                .into_response();
+        }
+        pinned = probed;
     }
 
     // Upgrade streams. Transparent WebSocket tunneling (ADR 0057 §3, issue
@@ -1487,7 +1693,10 @@ async fn app_view_proxy_inner(
             .map(|v| v.eq_ignore_ascii_case("websocket"))
             .unwrap_or(false);
         return match (is_websocket, ws) {
-            (true, Some(ws)) => app_view_ws_tunnel(ws, name, rest, query, headers).await,
+            (true, Some(ws)) => {
+                let session = session.map(|axum::Extension(h)| h);
+                app_view_ws_tunnel(ws, session, name, rest, query, headers, pinned).await
+            }
             (true, None) => (
                 StatusCode::BAD_REQUEST,
                 "malformed WebSocket handshake for the app view",
@@ -1514,7 +1723,7 @@ async fn app_view_proxy_inner(
 
     // Don't follow redirects: we rewrite `Location` so the browser stays inside
     // the proxied namespace.
-    let client = match reqwest::Client::builder()
+    let client = match nano_tls::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
@@ -1536,12 +1745,17 @@ async fn app_view_proxy_inner(
 
     let mut req = client.request(up_method, &url);
     for (k, v) in headers.iter() {
-        if app_view_strip_request_header(k.as_str()) {
+        // Cookies are forwarded below without the gateway's own (#2706).
+        if app_view_strip_request_header(k.as_str()) || k == header::COOKIE {
             continue;
         }
         req = req.header(k, v);
     }
+    if let Some(cookie) = nano_server_net::security::console_login::app_cookie_header(&headers) {
+        req = req.header(header::COOKIE, cookie);
+    }
     req = req.header(local_operator::PROXIED_HEADER, "1");
+    req = req.header(APP_VIEW_PREFIX_HEADER, app_view_public_prefix(&name));
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1559,7 +1773,10 @@ async fn app_view_proxy_inner(
     // Stream the upstream body rather than buffering it: a running app can emit
     // an arbitrarily large (or long-lived) response — e.g. a file download — and
     // buffering it whole in the console would be a memory-exhaustion hazard.
-    let body_stream = axum::body::Body::from_stream(upstream.bytes_stream());
+    // Session-bound (#2706): a long-lived response (SSE feed, download) must
+    // not keep flowing after the console session is logged out or expires.
+    let body_stream =
+        axum::body::Body::from_stream(session_bound(upstream.bytes_stream(), session));
 
     let mut out = Response::new(body_stream);
     *out.status_mut() = status;
@@ -1567,6 +1784,13 @@ async fn app_view_proxy_inner(
     for (k, v) in up_headers.iter() {
         let key = k.as_str();
         if app_view_strip_response_header(key) {
+            continue;
+        }
+        // #2854: an app response must not set, overwrite or clear the
+        // gateway's own cookies (session fixation / forced logout).
+        if key == "set-cookie"
+            && nano_server_net::security::console_login::sets_gateway_cookie(v.as_bytes())
+        {
             continue;
         }
         if key == "location" {
@@ -1582,7 +1806,93 @@ async fn app_view_proxy_inner(
         // `set-cookie` — survive intact.
         out_headers.append(k.clone(), v.clone());
     }
+    if app_view_sse_unbuffered(&up_headers) {
+        out_headers.insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     out
+}
+
+/// Whether the gateway should write its own fixed `X-Accel-Buffering: no`
+/// (review #3371): the app's `x-accel-*` headers are stripped, but a
+/// `text/event-stream` response that opted out of proxy buffering must not
+/// be delayed by a buffering reverse proxy. Only that one fixed value is
+/// ever emitted; every other `X-Accel-*` directive stays stripped.
+fn app_view_sse_unbuffered(up: &axum::http::HeaderMap) -> bool {
+    let sse = up
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    sse && up.get_all("x-accel-buffering").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    })
+}
+
+/// Ask the running app for its effective agentic mode on its loopback-only
+/// `GET /agentic/mode` (issue #2917). Any failure (app not running, no
+/// endpoint, non-200, oversized or unparsable body, timeout) is
+/// [`local_operator::AgenticMode::Undeclared`], so the caller fails closed.
+///
+/// Returns the report together with the [`ProbedRun`] it was read from, so the
+/// WebSocket upgrade can be bound to that same run. The run identity is read
+/// before and after the probe; a change in between (a restart) is unknown.
+async fn app_reported_agentic_mode(name: &str) -> (local_operator::AgenticMode, Option<ProbedRun>) {
+    const UNKNOWN: (local_operator::AgenticMode, Option<ProbedRun>) =
+        (local_operator::AgenticMode::Undeclared, None);
+    let sup = projects::supervisor();
+    let before = sup.run_identity(name).await;
+    let Ok(port) = app_view_resolve_port(name).await else {
+        return UNKNOWN;
+    };
+    // `no_proxy`: the verdict must come from the loopback app the tunnel
+    // connects to directly, never from an `HTTP_PROXY`/`ALL_PROXY`.
+    let Ok(client) = nano_tls::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return UNKNOWN;
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/agentic/mode"))
+        .send()
+        .await
+    else {
+        return UNKNOWN;
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return UNKNOWN;
+    }
+    let Ok(body) = read_capped(resp, 4096).await else {
+        return UNKNOWN;
+    };
+    let mode = serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|v| local_operator::reported_agentic_mode_of(&v))
+        .unwrap_or(local_operator::AgenticMode::Undeclared);
+    let after = sup.run_identity(name).await;
+    if !same_app_run(before, after) {
+        return UNKNOWN;
+    }
+    (mode, after.map(|run| ProbedRun { port, run }))
+}
+
+/// The app run a mode probe was answered by (issue #2917): its loopback port
+/// and its supervisor run identity (pid, start time).
+#[derive(Clone, Copy, Debug)]
+struct ProbedRun {
+    port: u16,
+    run: (u32, u64),
+}
+
+/// Whether two run identities name the same, known run. An unknown identity
+/// on either side is never the same run, so a binding check fails closed.
+fn same_app_run(a: Option<(u32, u64)>, b: Option<(u32, u64)>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 /// Resolve a running app's embedded-UI loopback port, or the error response the
@@ -1637,14 +1947,21 @@ async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
 /// be echoed back to the browser in the same 101 response.
 async fn app_view_ws_tunnel(
     ws: WebSocketUpgrade,
+    session: Option<nano_server_net::security::session::SessionHandle>,
     name: String,
     rest: String,
     query: Option<String>,
     headers: HeaderMap,
+    pinned: Option<ProbedRun>,
 ) -> Response {
-    let port = match app_view_resolve_port(&name).await {
-        Ok(p) => p,
-        Err(resp) => return *resp,
+    // A probed (credential-free remote agentic) upgrade goes to exactly the
+    // port the probe read; every other upgrade resolves it now.
+    let port = match pinned {
+        Some(p) => p.port,
+        None => match app_view_resolve_port(&name).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        },
     };
 
     let target = match query.as_deref() {
@@ -1677,15 +1994,23 @@ async fn app_view_ws_tunnel(
     // otherwise silently fail to authenticate its WebSocket. This forwards
     // credentials the browser already presented — it injects none — so the
     // "self-authenticates end-to-end, injects no credentials" posture holds.
-    for name in [header::COOKIE, header::AUTHORIZATION] {
-        if let Some(v) = headers.get(&name).cloned() {
-            request.headers_mut().insert(name, v);
-        }
+    // The gateway's own cookies (the console session) are removed (#2706): they
+    // are the gateway's credential, not the app's.
+    if let Some(v) = nano_server_net::security::console_login::app_cookie_header(&headers)
+        .and_then(|c| axum::http::HeaderValue::from_str(&c).ok())
+    {
+        request.headers_mut().insert(header::COOKIE, v);
+    }
+    if let Some(v) = headers.get(header::AUTHORIZATION).cloned() {
+        request.headers_mut().insert(header::AUTHORIZATION, v);
     }
     request.headers_mut().insert(
         local_operator::PROXIED_HEADER,
         axum::http::HeaderValue::from_static("1"),
     );
+    if let Ok(prefix) = axum::http::HeaderValue::from_str(&app_view_public_prefix(&name)) {
+        request.headers_mut().insert(APP_VIEW_PREFIX_HEADER, prefix);
+    }
 
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -1697,6 +2022,23 @@ async fn app_view_ws_tunnel(
                 .into_response();
         }
     };
+
+    // Issue #2917: the upstream handshake must have reached the run the mode
+    // probe vouched for. A restart since the probe (a new run, possibly in
+    // LOCAL mode) means the SECURE verdict no longer applies: refuse.
+    if let Some(p) = pinned
+        && !same_app_run(
+            Some(p.run),
+            projects::supervisor().run_identity(&name).await,
+        )
+    {
+        drop(upstream);
+        return (
+            StatusCode::FORBIDDEN,
+            "the app restarted after its agentic mode was checked; retry",
+        )
+            .into_response();
+    }
 
     // Echo the app-selected subprotocol back to the browser. `WebSocketUpgrade`
     // only writes it into the 101 when the browser actually offered it, which it
@@ -1710,7 +2052,7 @@ async fn app_view_ws_tunnel(
         None => ws,
     };
 
-    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream))
+    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream, session))
 }
 
 /// The upstream half of an app-view WebSocket tunnel: a client connection to the
@@ -1727,64 +2069,115 @@ type AppViewUpstream =
 /// socket relies on. When either side closes (a Close frame, EOF, or a transport
 /// error) the close is propagated to the peer and the loop tears both halves
 /// down, so a dead app can never leave a half-open browser socket spinning.
-async fn app_view_ws_bridge(browser: WebSocket, upstream: AppViewUpstream) {
-    let (mut browser_tx, mut browser_rx) = browser.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+/// A tunnel opened with a console session (#2706) also closes both sides when
+/// that session is logged out or expires.
+async fn app_view_ws_bridge(
+    browser: WebSocket,
+    upstream: AppViewUpstream,
+    session: Option<nano_server_net::security::session::SessionHandle>,
+) {
+    let (browser_tx, browser_rx) = browser.split();
+    let (upstream_tx, upstream_rx) = upstream.split();
+    ws_bridge_halves(
+        browser_tx,
+        browser_rx,
+        upstream_tx,
+        upstream_rx,
+        nano_server_net::security::session::ended(session),
+    )
+    .await;
+}
 
-    loop {
-        tokio::select! {
-            from_browser = browser_rx.next() => {
-                match from_browser {
-                    Some(Ok(msg)) => {
-                        let closing = matches!(msg, Message::Close(_));
-                        if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+/// Upper bound on every teardown write (the revocation close frame and the
+/// final socket closes): a peer that has stopped reading must never keep a
+/// revoked tunnel alive (#2706).
+const WS_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// The tunnel body, generic over the four socket halves so it is testable
+/// with a peer that stops reading. The whole forwarding loop is raced against
+/// `session_ended`, so a forwarding `send` blocked on a stalled peer cannot
+/// delay revocation; every teardown write is bounded by [`WS_CLOSE_GRACE`].
+async fn ws_bridge_halves<BTx, BRx, BErr, UTx, URx, UErr>(
+    mut browser_tx: BTx,
+    mut browser_rx: BRx,
+    mut upstream_tx: UTx,
+    mut upstream_rx: URx,
+    session_ended: impl std::future::Future<Output = ()>,
+) where
+    BTx: futures_util::Sink<Message> + Unpin,
+    BRx: Stream<Item = Result<Message, BErr>> + Unpin,
+    UTx: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+    URx: Stream<Item = Result<tokio_tungstenite::tungstenite::Message, UErr>> + Unpin,
+{
+    let relay = async {
+        loop {
+            tokio::select! {
+                from_browser = browser_rx.next() => {
+                    match from_browser {
+                        Some(Ok(msg)) => {
+                            let closing = matches!(msg, Message::Close(_));
+                            if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // Browser closed or errored: signal the app and stop.
+                        _ => {
+                            let _ = upstream_tx
+                                .send(tokio_tungstenite::tungstenite::Message::Close(None))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // Browser closed or errored: signal the app and stop.
-                    _ => {
-                        let _ = upstream_tx
-                            .send(tokio_tungstenite::tungstenite::Message::Close(None))
-                            .await;
-                        break;
                     }
                 }
-            }
-            from_upstream = upstream_rx.next() => {
-                match from_upstream {
-                    Some(Ok(msg)) => {
-                        let closing =
-                            matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
-                        if let Some(msg) = tungstenite_to_axum(msg)
-                            && browser_tx.send(msg).await.is_err()
-                        {
+                from_upstream = upstream_rx.next() => {
+                    match from_upstream {
+                        Some(Ok(msg)) => {
+                            let closing =
+                                matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
+                            if let Some(msg) = tungstenite_to_axum(msg)
+                                && browser_tx.send(msg).await.is_err()
+                            {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // App gone (EOF or transport error) mid-session: close the
+                        // browser socket cleanly with a "going away" frame.
+                        _ => {
+                            let _ = browser_tx
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1001,
+                                    reason: Utf8Bytes::from_static("upstream app closed"),
+                                })))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // App gone (EOF or transport error) mid-session: close the
-                    // browser socket cleanly with a "going away" frame.
-                    _ => {
-                        let _ = browser_tx
-                            .send(Message::Close(Some(CloseFrame {
-                                code: 1001,
-                                reason: Utf8Bytes::from_static("upstream app closed"),
-                            })))
-                            .await;
-                        break;
                     }
                 }
             }
         }
+    };
+    let revoked = tokio::select! {
+        () = relay => false,
+        () = session_ended => true,
+    };
+    if revoked {
+        let _ = tokio::time::timeout(
+            WS_CLOSE_GRACE,
+            browser_tx.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: Utf8Bytes::from_static("console session ended"),
+            }))),
+        )
+        .await;
     }
-
-    let _ = upstream_tx.close().await;
-    let _ = browser_tx.close().await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, upstream_tx.close()).await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, browser_tx.close()).await;
 }
 
 /// Convert a browser (axum) frame into its upstream (tungstenite) equivalent.
@@ -2332,36 +2725,251 @@ fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
-        nano_server_net::cluster_tls::client_config(&paths)
-            .map_err(|e| format!("cluster TLS config: {e}"))
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective();
+        let config = match &tls {
+            // Probes target the peers' public listener (health, metrics), not
+            // the auto-mode cluster identity: trust the public WebPKI roots.
+            nano_server_net::cluster_tls::ClusterTls::Auto(_) => None,
+            _ => tls
+                .client_config()
+                .map_err(|e| format!("cluster TLS config: {e}"))?,
+        };
+        match config {
+            Some(c) => Ok(c),
+            None => nano_server_net::cluster_tls::client_config(
+                &nano_server_net::cluster_tls::ClusterTlsPaths::default(),
+            )
+            .map_err(|e| format!("cluster TLS config: {e}")),
+        }
     })
     .clone()
 }
 
 /// Issues a `GET {base_url}{path}` and returns `(status, body)`, sharing one
 /// plain-HTTP client + the health-probe timeout for both metrics probes.
+/// Authenticates as a cluster peer ([`peer_http_get_as`]).
 async fn peer_http_get(
     base_url: &str,
     path: &str,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    peer_http_get_with_fallback(
+        base_url,
+        path,
+        nano_server_net::secret::outbound_peer_credential(),
+        nano_server_net::remote_auth::outbound_authorization(),
+    )
+    .await
+}
+
+/// Probes with the selected credential ([`select_peer_probe_credential`]) and,
+/// when the cluster secret was presented and the peer answered 401 while an API
+/// bearer is also configured, retries once with that bearer. A peer still on a
+/// binary that admits the cluster secret only on `/cluster` (mixed-version
+/// rolling upgrade) then keeps answering read-only topology/metrics probes.
+async fn peer_http_get_with_fallback(
+    base_url: &str,
+    path: &str,
+    cluster_secret: Option<(&'static str, String)>,
+    api_bearer: Option<String>,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    let used_secret = cluster_secret.is_some();
+    let first = peer_http_get_as(
+        base_url,
+        path,
+        select_peer_probe_credential(cluster_secret, api_bearer.clone()),
+    )
+    .await?;
+    match api_bearer {
+        Some(bearer) if used_secret && first.0 == hyper::StatusCode::UNAUTHORIZED => {
+            peer_http_get_as(base_url, path, Some(("authorization", bearer))).await
+        }
+        _ => Ok(first),
+    }
+}
+
+/// The credential a peer probe presents: the cluster secret when configured,
+/// else the shared `NANOBPM_API_TOKEN` bearer (token-only clusters, #2299,
+/// which the `/cluster` dial also supports). OIDC/basic credentials are never
+/// forwarded.
+fn select_peer_probe_credential(
+    cluster_secret: Option<(&'static str, String)>,
+    api_bearer: Option<String>,
+) -> Option<(&'static str, String)> {
+    cluster_secret.or_else(|| api_bearer.map(|b| ("authorization", b)))
+}
+
+/// A peer base URL to probe, after the auto-mode upgrade.
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeBase {
+    url: String,
+    /// The probe uses the cluster's auto-mode mutual TLS identity and trust:
+    /// an `http://` URL upgraded to TLS, or an `https://` URL, which in auto
+    /// mode is the same secret-derived listener.
+    auto_tls: bool,
+}
+
+/// Under cluster TLS (#2674) a peer is probed on its dedicated internal
+/// cluster listener (same host, derived port), the only listener that
+/// terminates the cluster's TLS; `None` when that port cannot be derived (the
+/// probe then fails rather than present the secret on the public port). In
+/// auto mode (#2575) an `http://` peer URL is probed over TLS, exactly as the
+/// `/cluster` uplink dials it, so the cluster secret the probe presents never
+/// crosses the wire in the clear. An `https://` peer in auto mode presents the
+/// same secret-derived certificate and requires a client certificate, so it
+/// gets the same auto client configuration. Without cluster TLS every URL is
+/// probed as given.
+fn probe_base_url(base_url: &str, auto_mode: bool, cluster_tls: bool) -> Option<ProbeBase> {
+    if !cluster_tls && !auto_mode {
+        return Some(ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: false,
+        });
+    }
+    let internal = nano_server_net::cluster_addr::internal_base_url(base_url)?;
+    if !auto_mode {
+        // Explicit cluster TLS: the internal listener is TLS-only, so the probe
+        // must speak https:// whatever the public scheme is (as peer ws_url does).
+        let url =
+            nano_server_net::cluster_tls::upgrade_plaintext_url(&internal).unwrap_or(internal);
+        return Some(ProbeBase {
+            url,
+            auto_tls: false,
+        });
+    }
+    let base_url = internal.as_str();
+    let has_scheme = |scheme: &str| {
+        base_url
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    };
+    Some(
+        match has_scheme("http://")
+            .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
+            .flatten()
+        {
+            Some(url) => ProbeBase {
+                url,
+                auto_tls: true,
+            },
+            None => ProbeBase {
+                url: base_url.to_string(),
+                auto_tls: has_scheme("https://"),
+            },
+        },
+    )
+}
+
+/// The auto-mode probe client: the node's own rotating cluster identity and
+/// trust in the derived cluster CAs (the `/cluster` uplink's configuration).
+#[cfg(test)]
+mod peer_probe_redaction_tests {
+    /// A peer probe error (surfaced in REST error bodies) never echoes the
+    /// credentials of a configured peer URL.
+    #[tokio::test]
+    async fn probe_error_redacts_peer_credentials() {
+        let err = super::peer_http_get_as(
+            "http://alice:hunter2@host:badport/?token=s3cr3t",
+            "/x",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+    }
+}
+
+fn auto_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        nano_server_net::cluster_tls::ClusterTls::effective()
+            .client_config()
+            .map_err(|e| format!("cluster TLS config: {e}"))?
+            .ok_or_else(|| "cluster TLS: auto mode has no client configuration".to_string())
+    })
+    .clone()
+}
+
+/// [`peer_http_get`] with an explicit peer credential `(header, value)`.
+async fn peer_http_get_as(
+    base_url: &str,
+    path: &str,
+    credential: Option<(&'static str, String)>,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    // `https://` peers (cluster TLS, #2302) are probed with the same trust and
+    // client identity as the `/cluster` uplink; `http://` stays plain only when
+    // cluster TLS is not configured, so the cluster secret never leaves in the clear.
+    // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
+    // TLS on the same port, as the `/cluster` uplink dials it.
+    let transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let first = match probe_base_url(
+        base_url,
+        transport.upgrades_plaintext_urls(),
+        transport.is_enabled(),
+    ) {
+        Some(base) => {
+            peer_http_get_at(base, path, credential.clone(), transport.is_enabled()).await
+        }
+        None => Err(format!(
+            "peer {}: cannot derive its internal cluster port",
+            nano_server_runtime::secret_env::redact_value(base_url)
+        )),
+    };
+    match (
+        first,
+        plaintext_probe_fallback(base_url, transport.accepts_plaintext_peers()),
+    ) {
+        // Enabled but not enforced (#3045): a peer that has not enabled
+        // cluster TLS yet serves no TLS internal listener, so probe it on its
+        // URL as given, exactly as the `/cluster` uplink falls back to a
+        // plaintext link (`PeerLink::connect_requiring`).
+        (Err(e), Some(base)) => {
+            tracing::warn!(
+                peer = %nano_server_runtime::secret_env::redact_value(base_url),
+                "cluster TLS not enforced: TLS probe failed ({e}); falling back to a PLAINTEXT probe"
+            );
+            peer_http_get_at(base, path, credential, false).await
+        }
+        (first, _) => first,
+    }
+}
+
+/// The plaintext probe target an unenforced auto-mode node (#3045) falls back
+/// to after a failed TLS probe: the peer URL as given (the legacy probe
+/// endpoint of a node without cluster TLS). `None` when cluster TLS is
+/// enforced or off, so no fallback ever happens outside the rollout stage.
+fn plaintext_probe_fallback(base_url: &str, accepts_plaintext_peers: bool) -> Option<ProbeBase> {
+    accepts_plaintext_peers.then(|| ProbeBase {
+        url: base_url.to_string(),
+        auto_tls: false,
+    })
+}
+
+/// One probe of `{base.url}{path}`; `refuse_plaintext` refuses an `http://`
+/// target (cluster TLS configured and enforced).
+async fn peer_http_get_at(
+    base: ProbeBase,
+    path: &str,
+    credential: Option<(&'static str, String)>,
+    refuse_plaintext: bool,
 ) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
     use http_body_util::BodyExt;
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
 
-    let uri: hyper::Uri = format!("{}{}", base_url.trim_end_matches('/'), path)
+    let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
-
-    // `https://` peers (cluster TLS, #2302) are probed with the same trust and
-    // client identity as the `/cluster` uplink; `http://` stays plain only when
-    // cluster TLS is not configured, so the API bearer never leaves in the clear.
-    nano_server_net::cluster_tls::refuse_plaintext_peer(
-        uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
-        nano_server_net::cluster_tls::ClusterTlsPaths::from_env().is_configured(),
-    )?;
+    let secure = uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
+    let tls_config = if base.auto_tls {
+        auto_probe_tls()?
+    } else {
+        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, refuse_plaintext)?;
+        peer_probe_tls()?
+    };
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config((*peer_probe_tls()?).clone())
+        .with_tls_config((*tls_config).clone())
         .https_or_http()
         .enable_http1()
         .build();
@@ -2370,9 +2978,14 @@ async fn peer_http_get(
 
     let fut = async {
         let mut req = hyper::Request::get(uri);
-        // Peers exposed beyond loopback require the shared bearer (issue #2299).
-        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
-            req = req.header(hyper::header::AUTHORIZATION, authz);
+        // Probes authenticate as a cluster PEER, never as an API client: the
+        // cluster secret (the receiving gate admits it on the read-only probe
+        // routes only), plus the cluster mTLS client identity presented by
+        // `peer_probe_tls` when configured. So probes work whatever API auth
+        // the peers use (file tokens, OIDC, basic). Token-only clusters fall
+        // back to the shared API bearer (`select_peer_probe_credential`).
+        if let Some((name, value)) = credential {
+            req = req.header(name, value);
         }
         let req = req
             .body(http_body_util::Empty::new())
@@ -2414,11 +3027,13 @@ async fn probe_peer_console_metrics(base_url: &str) -> Result<Option<MetricsDto>
 }
 
 /// Whether a peer's `/console/api/metrics` status means "no console API for
-/// this caller" rather than a failure: 404 (console feature off) or 403 (the
-/// local-operator boundary, #2299, refuses non-loopback callers). Both fall
-/// back to the always-on Prometheus `/metrics` scrape.
+/// this caller" rather than a failure: 404 (console feature off), 403 (the
+/// local-operator boundary, #2299, refuses non-loopback callers) or 401 (the
+/// console API is not a peer-probe route, so the cluster secret we present
+/// is not admitted there). All fall back to the always-on Prometheus
+/// `/metrics` scrape, which the cluster secret does admit.
 fn console_metrics_unavailable(status: u16) -> bool {
-    matches!(status, 403 | 404)
+    matches!(status, 401 | 403 | 404)
 }
 
 /// Scrapes a console-less peer's always-on `GET {base_url}/metrics` Prometheus
@@ -2666,6 +3281,9 @@ struct InstanceDto {
     /// the parent. `None` for a top-level instance. Mirrors C8's
     /// `parentElementInstanceKey`.
     parent_element_instance_key: Option<String>,
+    /// Set only when the instance was read from the history archive (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<ArchiveLocationDto>,
 }
 
 impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
@@ -2691,14 +3309,11 @@ impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
                 // instead of an `as` cast: a value `> i64::MAX` would otherwise
                 // wrap to a negative `i64` and yield an arbitrary *pre-epoch*
                 // datetime rather than the intended epoch fallback.
-                i64::try_from(ms)
-                    .ok()
-                    .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-                    .unwrap_or_default()
-                    .to_rfc3339()
+                ms_to_rfc3339(ms)
             }),
             parent_process_instance_key: r.parent_process_instance_key.map(|k| k.to_string()),
             parent_element_instance_key: r.parent_element_instance_key.map(|k| k.to_string()),
+            archived: None,
         }
     }
 }
@@ -2725,6 +3340,7 @@ mod instance_dto_parent_linkage_tests {
             parent_process_instance_key: parent_pi,
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -2800,6 +3416,9 @@ pub struct InstancePage {
     total: i64,
     page: i64,
     page_size: i64,
+    /// Completeness notice, present only for `include=archive` (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<ArchiveCompletenessDto>,
 }
 
 #[derive(Serialize)]
@@ -2837,6 +3456,19 @@ struct IncidentDto {
     state: String,
     reason: String,
     created_at_ms: u64,
+}
+
+impl From<&nano_server_storage::readstore::IncidentRow> for IncidentDto {
+    fn from(i: &nano_server_storage::readstore::IncidentRow) -> Self {
+        IncidentDto {
+            key: i.key.to_string(),
+            element_id: i.element_id.clone(),
+            kind: format!("{:?}", i.kind),
+            state: format!("{:?}", i.state),
+            reason: i.reason.clone(),
+            created_at_ms: i.created_at_ms,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2947,16 +3579,277 @@ pub fn instances(
         usize,
     ),
 ) -> InstancePage {
-    let page = page.max(0);
-    let page_size = page_size.clamp(1, 500);
-    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let limit = usize::try_from(page_size).unwrap_or(0);
+    let (page, page_size, offset, limit) = page_window(page, page_size);
     let (rows, total) = fetch(offset, limit);
     InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
+        archive: None,
+    }
+}
+
+/// One deployed BPMN process summarised over its versions (#2874).
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionGroupDto {
+    process_definition_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    latest_version: i32,
+    latest_key: String,
+    version_count: i32,
+}
+
+/// `GET /console/api/process-definitions` — one page of processes.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionGroupPage {
+    items: Vec<ProcessDefinitionGroupDto>,
+    total: i64,
+    page: i64,
+    page_size: i64,
+}
+
+/// One deployed version of a process (#2874).
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionVersionDto {
+    key: String,
+    version: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// `GET /console/api/process-definition-versions` — one page of versions.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionVersionPage {
+    items: Vec<ProcessDefinitionVersionDto>,
+    total: i64,
+    page: i64,
+    page_size: i64,
+}
+
+/// The clamped `(page, page_size, offset)` of a console page request, shared by
+/// every paged console list so they clamp identically.
+pub(crate) fn page_window(page: i64, page_size: i64) -> (i64, i64, usize, usize) {
+    let page = page.max(0);
+    let page_size = page_size.clamp(1, 500);
+    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(page_size).unwrap_or(0);
+    (page, page_size, offset, limit)
+}
+
+/// One page of process groups from the per-id summaries the read model
+/// aggregates in SQL (ordered by id), filtered by a case-insensitive substring
+/// of the id or latest name. `total` counts process ids. Pure, for unit tests.
+pub fn process_definition_groups(
+    groups: &[nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow],
+    page: i64,
+    page_size: i64,
+    search: Option<&str>,
+) -> ProcessDefinitionGroupPage {
+    let (page, page_size, offset, limit) = page_window(page, page_size);
+    let groups = groups.iter().map(|g| ProcessDefinitionGroupDto {
+        process_definition_id: g.process_id.clone(),
+        name: g.latest_name.clone(),
+        latest_version: g.latest_version,
+        latest_key: g.latest_key.to_string(),
+        version_count: i32::try_from(g.version_count).unwrap_or(i32::MAX),
+    });
+    let needle = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let matched: Vec<ProcessDefinitionGroupDto> = groups
+        .filter(|g| match &needle {
+            None => true,
+            Some(n) => {
+                g.process_definition_id.to_lowercase().contains(n)
+                    || g.name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(n))
+            }
+        })
+        .collect();
+    let total = i64::try_from(matched.len()).unwrap_or(i64::MAX);
+    ProcessDefinitionGroupPage {
+        items: matched.into_iter().skip(offset).take(limit).collect(),
+        total,
+        page,
+        page_size,
+    }
+}
+
+/// The deployed versions of one process id, newest first, one page. An unknown
+/// id yields an empty page. Pure, for unit tests.
+pub fn process_definition_versions(
+    rows: &[nano_server_storage::readstore::ProcessDefinitionRow],
+    process_definition_id: &str,
+    page: i64,
+    page_size: i64,
+) -> ProcessDefinitionVersionPage {
+    let (page, page_size, offset, limit) = page_window(page, page_size);
+    let mut versions: Vec<&nano_server_storage::readstore::ProcessDefinitionRow> = rows
+        .iter()
+        .filter(|r| r.process_id == process_definition_id)
+        .collect();
+    versions.sort_by(|a, b| b.version.cmp(&a.version).then(b.key.cmp(&a.key)));
+    let total = i64::try_from(versions.len()).unwrap_or(i64::MAX);
+    ProcessDefinitionVersionPage {
+        items: versions
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| ProcessDefinitionVersionDto {
+                key: r.key.to_string(),
+                version: r.version,
+                name: r.name.clone(),
+            })
+            .collect(),
+        total,
+        page,
+        page_size,
+    }
+}
+
+#[cfg(test)]
+mod process_definition_list_tests {
+    use nano_server_storage::readstore::ProcessDefinitionRow;
+    use nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow;
+
+    use super::*;
+
+    fn def(key: u64, id: &str, version: i32, name: Option<&str>) -> ProcessDefinitionRow {
+        ProcessDefinitionRow {
+            key,
+            process_id: id.to_string(),
+            version,
+            name: name.map(str::to_string),
+            is_latest: false,
+            suspended: false,
+        }
+    }
+
+    /// The per-id summaries the read model aggregates in SQL, folded here
+    /// from version rows (latest version's key and name, version count).
+    fn summarise(rows: &[ProcessDefinitionRow]) -> Vec<ProcessDefinitionGroupRow> {
+        let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupRow> =
+            std::collections::BTreeMap::new();
+        for r in rows {
+            let g =
+                groups
+                    .entry(r.process_id.as_str())
+                    .or_insert_with(|| ProcessDefinitionGroupRow {
+                        process_id: r.process_id.clone(),
+                        latest_key: r.key,
+                        latest_version: r.version,
+                        latest_name: r.name.clone(),
+                        version_count: 0,
+                    });
+            g.version_count += 1;
+            if r.version > g.latest_version {
+                g.latest_version = r.version;
+                g.latest_key = r.key;
+                g.latest_name = r.name.clone();
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    /// 7 processes, `p0`..`p6`, where `pN` has N+1 versions.
+    fn corpus() -> Vec<ProcessDefinitionRow> {
+        let mut rows = Vec::new();
+        let mut key = 100;
+        for n in 0..7 {
+            for v in 1..=(n + 1) {
+                key += 1;
+                rows.push(def(
+                    key,
+                    &format!("p{n}"),
+                    v,
+                    Some(&format!("Proc {n} v{v}")),
+                ));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn groups_by_process_id_with_latest_version_and_count() {
+        let page = process_definition_groups(&summarise(&corpus()), 0, 50, None);
+        assert_eq!(page.total, 7);
+        let p3 = &page.items[3];
+        assert_eq!(p3.process_definition_id, "p3");
+        assert_eq!(p3.latest_version, 4);
+        assert_eq!(p3.version_count, 4);
+        assert_eq!(p3.name.as_deref(), Some("Proc 3 v4"));
+    }
+
+    #[test]
+    fn pages_over_more_than_one_page_of_processes() {
+        let rows = summarise(&corpus());
+        let ids = |p: &ProcessDefinitionGroupPage| -> Vec<String> {
+            p.items
+                .iter()
+                .map(|g| g.process_definition_id.clone())
+                .collect()
+        };
+        let first = process_definition_groups(&rows, 0, 3, None);
+        let second = process_definition_groups(&rows, 1, 3, None);
+        let third = process_definition_groups(&rows, 2, 3, None);
+        let past = process_definition_groups(&rows, 3, 3, None);
+        assert_eq!(ids(&first), ["p0", "p1", "p2"]);
+        assert_eq!(ids(&second), ["p3", "p4", "p5"]);
+        assert_eq!(ids(&third), ["p6"]);
+        assert!(past.items.is_empty());
+        for p in [&first, &second, &third, &past] {
+            assert_eq!(p.total, 7);
+            assert_eq!(p.page_size, 3);
+        }
+    }
+
+    #[test]
+    fn search_matches_id_or_latest_name_case_insensitively() {
+        let rows = vec![
+            def(1, "order-flow", 1, Some("Old title")),
+            def(2, "order-flow", 2, Some("Checkout")),
+            def(3, "invoice", 1, None),
+        ];
+        let rows = summarise(&rows);
+        let ids = |q: &str| -> Vec<String> {
+            process_definition_groups(&rows, 0, 50, Some(q))
+                .items
+                .into_iter()
+                .map(|g| g.process_definition_id)
+                .collect()
+        };
+        assert_eq!(ids("ORDER"), ["order-flow"]);
+        assert_eq!(ids("checkout"), ["order-flow"]);
+        // Only the latest version's name counts.
+        assert!(ids("old title").is_empty());
+        assert_eq!(ids("  "), ["invoice", "order-flow"]);
+        assert_eq!(
+            process_definition_groups(&rows, 0, 50, Some("voi")).total,
+            1
+        );
+    }
+
+    #[test]
+    fn versions_are_newest_first_and_paged() {
+        let rows = corpus();
+        let page = process_definition_versions(&rows, "p4", 0, 2);
+        assert_eq!(page.total, 5);
+        let vs: Vec<i32> = page.items.iter().map(|v| v.version).collect();
+        assert_eq!(vs, [5, 4]);
+        let last = process_definition_versions(&rows, "p4", 2, 2);
+        assert_eq!(
+            last.items.iter().map(|v| v.version).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(process_definition_versions(&rows, "nope", 0, 50).total, 0);
     }
 }
 
@@ -3026,10 +3919,23 @@ fn apply_job_activation_overlay(
 }
 
 /// `GET /console/api/instances/{key}` — one instance with its variables, jobs,
-/// and incidents. Returns `None` when the key is malformed or unknown (404).
-pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<InstanceDetailDto> {
-    let key = key.parse::<u64>().ok()?;
-    let row = server.store().process_instance(key)?;
+/// and incidents. Returns `Ok(None)` when the key is malformed or unknown
+/// (404).
+///
+/// A key the hot read model no longer holds is looked up in the history
+/// archive (#1783); a hit is returned with `instance.archived` set, and a
+/// lookup that could not read everything it needed is `Err` (503), never a
+/// 404.
+pub async fn instance_detail(
+    server: &dyn ConsoleServer,
+    key: &str,
+) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
+    let Ok(key) = key.parse::<u64>() else {
+        return Ok(None);
+    };
+    let Some(row) = server.store().process_instance(key) else {
+        return archived_instance_detail(server, key).await;
+    };
 
     let variables: Vec<VariableDto> = server
         .store()
@@ -3044,9 +3950,8 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
 
     let mut jobs: Vec<JobDto> = server
         .store()
-        .jobs()
+        .jobs_of_instance(key)
         .iter()
-        .filter(|j| j.instance_key == key)
         .map(|j| JobDto {
             key: j.key.to_string(),
             element_id: j.element_id.clone(),
@@ -3085,17 +3990,12 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
 
     let incidents: Vec<IncidentDto> = server
         .store()
-        .incidents()
-        .iter()
-        .filter(|i| i.instance_key == key)
-        .map(|i| IncidentDto {
-            key: i.key.to_string(),
-            element_id: i.element_id.clone(),
-            kind: format!("{:?}", i.kind),
-            state: format!("{:?}", i.state),
-            reason: i.reason.clone(),
-            created_at_ms: i.created_at_ms,
+        .incidents_matching(&nano_server_storage::readstore::RowPushdown {
+            instance_keys: Some(vec![key]),
+            ..Default::default()
         })
+        .iter()
+        .map(IncidentDto::from)
         .collect();
 
     let active_elements: Vec<ActiveElementDto> = server
@@ -3111,27 +4011,28 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
 
     // Parent -> child call-activity navigation (#1115): the child instances this
     // instance spawned via call activities, each tagged with the calling
-    // call-activity cell. Children are found by the same parent-linkage scan the
-    // v2 API uses (`parent_process_instance_key == key`); the calling element id
+    // call-activity cell. Children are found through the parent-key index
+    // (`parent_process_instance_key == key`); the calling element id
     // is resolved from the child's `parent_element_instance_key` via a point
     // lookup that ignores element state, so a COMPLETED call activity still
     // resolves. Empty when this instance spawned no children.
     let store = server.store();
-    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = store
-        .process_instances()
+    let mut child_keys = store.child_process_instance_keys(key);
+    child_keys.sort_unstable();
+    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = child_keys
         .into_iter()
-        .filter(|r| r.parent_process_instance_key == Some(key))
+        .filter_map(|k| store.process_instance(k))
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
-    Some(InstanceDetailDto {
+    Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
         variables,
         jobs,
         incidents,
         active_elements,
         called_instances,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -3160,6 +4061,7 @@ mod called_instances_tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -3500,6 +4402,7 @@ pub fn set_trace_config(
 /// intermediaries from dropping an idle connection.
 async fn stream(
     State(server): State<ConsoleServerRef>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let store = server.store().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
@@ -3516,7 +4419,20 @@ async fn stream(
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     });
-    Sse::new(s).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(s, session)).keep_alive(KeepAlive::default())
+}
+
+/// Ends `s` once the console session that opened it is logged out or expires
+/// (#2706), so a session-authenticated SSE stream cannot outlive its session.
+/// Streams admitted by another credential (no session) are unaffected. Every
+/// long-lived console SSE response is wrapped in this.
+fn session_bound<S: Stream>(
+    s: S,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+) -> impl Stream<Item = S::Item> {
+    s.take_until(Box::pin(nano_server_net::security::session::ended(
+        session.map(|axum::Extension(h)| h),
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -3535,37 +4451,44 @@ async fn stream(
 /// `not_deployed` (no deployed definition for the model's primary process id),
 /// `in_sync` (deployed XML is byte-for-byte the file), `modified` (a definition
 /// is deployed but differs), or `unparsable` (the file is not valid BPMN).
-fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
+///
+/// A failed definition read is an error (500), never `not_deployed`: the
+/// status must not assert that no deployment exists when it could not look.
+fn deploy_status_of(store: &ReadModel, xml: &str) -> Result<ModelStatus, (StatusCode, String)> {
     let process_ids: Vec<String> = match parse_bpmn(xml) {
         Ok(defs) => defs.iter().map(|d| d.id.clone()).collect(),
         Err(_) => {
-            return ModelStatus {
+            return Ok(ModelStatus {
                 process_ids: Vec::new(),
                 deploy_status: "unparsable".into(),
                 deployed_version: None,
                 deployed_key: None,
-            };
+            });
         }
     };
     // Status is reported against the file's primary (first) process id; a
     // multi-process resource is rare in the modeler.
     let primary = process_ids.first().cloned();
-    let deployed = primary.as_ref().and_then(|id| {
-        server
-            .store()
-            .process_definitions()
+    let deployed = match primary.as_ref() {
+        None => None,
+        Some(id) => store
+            .process_definitions_by_process_ids(std::slice::from_ref(id))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "deploy status: definition read failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("could not read deployed definitions: {e}"),
+                )
+            })?
             .into_iter()
             // Deploy status compares against the current (latest) version, so
             // ignore superseded versions now that every version is surfaced.
-            .find(|d| &d.process_id == id && d.is_latest)
-    });
+            .find(|d| d.is_latest),
+    };
     let (deploy_status, deployed_version, deployed_key) = match deployed {
         None => ("not_deployed", None, None),
         Some(row) => {
-            let deployed_xml = server
-                .store()
-                .process_definition_xml(row.key)
-                .unwrap_or_default();
+            let deployed_xml = store.process_definition_xml(row.key).unwrap_or_default();
             let status = if deployed_xml == xml {
                 "in_sync"
             } else {
@@ -3574,11 +4497,68 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
             (status, Some(row.version), Some(row.key.to_string()))
         }
     };
-    ModelStatus {
+    Ok(ModelStatus {
         process_ids,
         deploy_status: deploy_status.into(),
         deployed_version,
         deployed_key,
+    })
+}
+
+#[cfg(test)]
+mod deploy_status_tests {
+    use super::*;
+
+    fn model(id: &str, name: &str) -> String {
+        format!(
+            r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="{id}" name="{name}" isExecutable="true"><startEvent id="s"/><endEvent id="e"/><sequenceFlow id="f" sourceRef="s" targetRef="e"/></process></definitions>"#
+        )
+    }
+
+    /// The status compares the file with the LATEST version of its own
+    /// process id only (#4311: read by id, not from every definition).
+    #[test]
+    fn compares_with_the_latest_version_of_its_own_process() {
+        let store = ReadModel::in_memory_partitions(&[1]);
+        for (key, id, version) in [(1, "a", 1), (2, "a", 2), (3, "b", 7)] {
+            let xml = model(id, &format!("v{version}"));
+            store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute_batch(&format!(
+                        "INSERT INTO process_definitions (key, process_id, version, xml) \
+                         VALUES ({key}, '{id}', {version}, '{xml}')"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let status = |id: &str, name: &str| {
+            let s = deploy_status_of(&store, &model(id, name)).unwrap();
+            (s.deploy_status, s.deployed_version, s.deployed_key)
+        };
+        let row = |s: &str, v, k: &str| (s.to_string(), Some(v), Some(k.to_string()));
+        assert_eq!(status("a", "v2"), row("in_sync", 2, "2"));
+        assert_eq!(status("a", "v1"), row("modified", 2, "2"));
+        assert_eq!(status("b", "v7"), row("in_sync", 7, "3"));
+        assert_eq!(status("c", "v1"), ("not_deployed".into(), None, None));
+    }
+
+    /// A failed definition read is a 500, never `not_deployed` (#4388).
+    #[test]
+    fn a_failed_definition_read_is_an_error_not_not_deployed() {
+        let store = ReadModel::in_memory_partitions(&[1]);
+        store.shards()[0]
+            .1
+            .with_read_conn(|c| {
+                c.execute_batch("DROP TABLE process_definitions")?;
+                Ok(())
+            })
+            .unwrap();
+        let err = deploy_status_of(&store, &model("a", "v1"))
+            .err()
+            .expect("a failed read must not report a status");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 
@@ -3626,7 +4606,7 @@ pub fn models(server: &dyn ConsoleServer) -> ApiResult {
         };
         let xml = std::fs::read_to_string(&path).unwrap_or_default();
         let (updated_at_ms, size) = workspace::file_meta(&path);
-        let status = deploy_status_of(server, &xml);
+        let status = deploy_status_of(server.store(), &xml)?;
         out.push(ModelSummaryDto {
             name,
             process_ids: status.process_ids,
@@ -3647,7 +4627,7 @@ pub fn model_get(server: &dyn ConsoleServer, name: &str) -> ApiResult {
     };
     let xml = std::fs::read_to_string(&path)
         .map_err(|_| (StatusCode::NOT_FOUND, "no such model".to_string()))?;
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -3676,7 +4656,7 @@ pub fn model_save(server: &dyn ConsoleServer, name: &str, xml: String) -> ApiRes
             format!("could not save model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -3711,7 +4691,7 @@ pub fn model_create(server: &dyn ConsoleServer, name: String, xml: String) -> Ap
             format!("could not create model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name,
         xml,
@@ -3926,7 +4906,6 @@ async fn workers_export(Json(body): Json<ExportWorkersBody>) -> Response {
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", worker_export::zip_filename()),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -4159,7 +5138,9 @@ enum LogStreamState {
 /// Replays the recent buffer on connect, then streams live lines.
 async fn worker_logs(
     Path(name): Path<String>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = workers::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -4176,7 +5157,8 @@ async fn worker_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn log_event(line: &workers::LogLine) -> Event {
@@ -4283,7 +5265,7 @@ pub fn project_create(
     options: &std::collections::HashMap<String, String>,
 ) -> ApiResult {
     match projects::create_project_with_options(name, description, template, options) {
-        Ok(cfg) => json_response(cfg),
+        Ok(cfg) => json_response(projects::redacted_config(&cfg)),
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("invalid") => Err((StatusCode::BAD_REQUEST, e)),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -4504,7 +5486,7 @@ pub async fn project_detail(name: &str) -> ApiResult {
     });
     let app_ui = sup.app_ui(name).await;
     Ok(serde_json::json!({
-        "config": cfg,
+        "config": projects::redacted_config(&cfg),
         "files": tree,
         "runState": sup.run_state(name).await,
         "appUi": app_ui,
@@ -4597,10 +5579,10 @@ mod missing_toolchain_tests {
 
 /// `DELETE /console/api/projects/{name}` — remove a project (must be stopped).
 pub async fn project_delete(name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before deleting it".to_string(),
+            "stop the application (and wait for any compile) before deleting it".to_string(),
         ));
     }
     // `delete_project` synchronously retires the project's data worker (a
@@ -4615,6 +5597,8 @@ pub async fn project_delete(name: &str) -> ApiResult {
             // project reusing this name re-creates its table on a fresh
             // datasource rather than trusting a stale memo.
             triggers::forget_inbox(name);
+            // Release the project's log sink thread and file (#962).
+            projects::supervisor().forget(name).await;
             Ok(serde_json::Value::Null)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4629,10 +5613,10 @@ pub async fn project_delete(name: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/rename` — rename a project (must be stopped).
 pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before renaming it".to_string(),
+            "stop the application (and wait for any compile) before renaming it".to_string(),
         ));
     }
     // `rename_project` synchronously retires the project's data worker (a
@@ -4650,7 +5634,13 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             // `ensure_inbox` skip the `CREATE`, so enqueue/drain fail on the
             // missing `trigger_inbox` table.
             triggers::forget_inbox(name);
-            json_response(cfg)
+            // The old name's supervisor entry and log sink are dead (#962).
+            // A display-only rename keeps the same identity, so its ring,
+            // subscribers and sink stay.
+            if cfg.name != name {
+                projects::supervisor().forget(name).await;
+            }
+            json_response(projects::redacted_config(&cfg))
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("no such") => Err((StatusCode::NOT_FOUND, e)),
@@ -4659,23 +5649,27 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
     }
 }
 
-/// `GET /console/api/projects/{name}/config` — the project config.
+/// `GET /console/api/projects/{name}/config` — the project config, with
+/// secret env values redacted (#3085).
 pub fn project_config_get(name: &str) -> ApiResult {
     match projects::read_config(name) {
-        Some(cfg) => json_response(cfg),
+        Some(cfg) => json_response(projects::redacted_config(&cfg)),
         None => Err((StatusCode::NOT_FOUND, "no such project".to_string())),
     }
 }
 
 /// `PUT /console/api/projects/{name}/config` — update the project config.
+/// Secret env values are write-only (#3085): an echoed redacted value keeps
+/// the stored one; the response is redacted like `GET`.
 pub fn project_config_put(name: &str, mut cfg: projects::ProjectConfig) -> ApiResult {
-    if projects::read_config(name).is_none() {
+    let Some(stored) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
-    }
+    };
+    projects::restore_redacted_secrets(&mut cfg, &stored).map_err(|e| (StatusCode::CONFLICT, e))?;
     cfg.name = name.to_string();
     cfg.updated_ms = now_ms_proj();
     match projects::write_config(name, &cfg) {
-        Ok(()) => json_response(cfg),
+        Ok(()) => json_response(projects::redacted_config(&cfg)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not save config: {e}"),
@@ -4691,6 +5685,7 @@ pub fn project_run_configs_list(name: &str) -> ApiResult {
     let Some(cfg) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
     };
+    let cfg = projects::redacted_config(&cfg);
     let (configs, active) = match cfg.toolchain.as_ref() {
         Some(tc) => (tc.run_configs.clone(), tc.active_run_config.clone()),
         None => (vec![], None),
@@ -4755,8 +5750,9 @@ pub fn project_files(name: &str) -> ApiResult {
 /// JSON descriptor `{ absPath, size }` so the UI can show a placeholder. Every
 /// response carries `X-File-Binary` (`true`/`false`) and `X-File-Size` (bytes).
 async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuery>) -> Response {
-    let Some(path) = projects::safe_project_path(&name, &q.path) else {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    let path = match projects::file_api_path(&name, &q.path) {
+        Ok(p) => p,
+        Err(e) => return file_api_path_error(e).into_response(),
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -4906,31 +5902,14 @@ pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap
     request_is_loopback_with(peer, headers, trusted_proxies())
 }
 
-/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
-/// headers the console trusts (issue #2299 review). Unset (the default) means
-/// **no** proxy is trusted, so a request carrying any forwarding header is
-/// never local. Unparseable entries are ignored (they trust nothing).
-pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
-
 /// Headers a reverse proxy uses to speak for the original client (the one
 /// shared definition, issue #2299).
 pub use nano_server_net::remote_auth::FORWARDING_HEADERS;
-
-/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
-/// matches the IPv4 peer).
-pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
-    raw.split(',')
-        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .collect()
-}
-
-fn trusted_proxies() -> &'static [std::net::IpAddr] {
-    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
-    TRUSTED.get_or_init(|| {
-        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
-    })
-}
+/// Env var naming the reverse proxies whose forwarding headers are trusted
+/// (issue #2299). Defined once in `nano_server_net::remote_auth`.
+pub use nano_server_net::remote_auth::TRUSTED_PROXIES_ENV;
+pub use nano_server_net::remote_auth::parse_trusted_proxies;
+use nano_server_net::remote_auth::trusted_proxies;
 
 /// The client a trusted proxy reports: the right-most `X-Forwarded-For` hop
 /// (the one the trusted proxy itself appended; anything left of it is
@@ -5182,7 +6161,8 @@ mod loopback_gate_tests {
 #[cfg(test)]
 mod app_view_proxy_tests {
     use super::{
-        app_view_rewrite_location, app_view_strip_request_header, app_view_strip_response_header,
+        app_view_rewrite_location, app_view_sse_unbuffered, app_view_strip_request_header,
+        app_view_strip_response_header,
     };
 
     #[test]
@@ -5214,12 +6194,70 @@ mod app_view_proxy_tests {
     }
 
     #[test]
+    fn strips_client_supplied_forwarded_prefix() {
+        // Issue #1038: the proxy sets its own value; a client one never survives.
+        assert!(app_view_strip_request_header("x-forwarded-prefix"));
+    }
+
+    #[test]
+    fn public_prefix_is_a_safe_header_value_for_every_safe_name() {
+        // Issue #1038: `name` is validated by `is_safe_name` before the prefix is
+        // built, so the value can carry no header/CRLF or extra path separator.
+        for name in ["acme", "my-app", "app_1", "Workforce"] {
+            assert!(super::workspace::is_safe_name(name), "{name}");
+            let p = super::app_view_public_prefix(name);
+            assert_eq!(p, format!("/console/app-view/{name}"));
+            assert!(axum::http::HeaderValue::from_str(&p).is_ok());
+            assert_eq!(p.matches('/').count(), 3, "{p}");
+        }
+        for bad in ["a/b", "a\r\nx: y", "..", "a b", ""] {
+            assert!(
+                !super::workspace::is_safe_name(bad),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sse_buffering_opt_out_is_rewritten_as_a_fixed_value() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mk = |ct: &str, xab: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            if let Some(v) = xab {
+                h.insert("x-accel-buffering", HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert!(app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("no")
+        )));
+        assert!(app_view_sse_unbuffered(&mk(
+            "Text/Event-Stream; charset=utf-8",
+            Some(" NO ")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/event-stream", None)));
+        assert!(!app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("yes")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/html", Some("no"))));
+    }
+
+    #[test]
     fn strips_framing_guards_and_length_from_responses() {
         for h in [
             "x-frame-options",
             "content-security-policy",
             "content-security-policy-report-only",
             "service-worker-allowed",
+            "clear-site-data",
+            "x-accel-redirect",
+            "x-accel-buffering",
+            "x-accel-expires",
+            "x-accel-limit-rate",
+            "x-accel-charset",
             "content-length",
             "connection",
         ] {
@@ -5257,6 +6295,39 @@ mod app_view_proxy_tests {
             app_view_rewrite_location("http://127.0.0.1:3000", "acme", 3000),
             "/console/app-view/acme/"
         );
+    }
+
+    #[test]
+    fn does_not_double_prefix_locations_already_under_the_mount() {
+        // Root-relative, already prefixed (prefix-aware app honouring X-Forwarded-Prefix).
+        for (input, want) in [
+            (
+                "/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            ("/console/app-view/acme", "/console/app-view/acme"),
+            ("/console/app-view/acme?x=1", "/console/app-view/acme?x=1"),
+            // Loopback-absolute, already prefixed.
+            (
+                "http://127.0.0.1:3000/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            (
+                "http://localhost:3000/console/app-view/acme/",
+                "/console/app-view/acme/",
+            ),
+            // Path-boundary: a sibling mount is NOT under ours, so it is prefixed.
+            (
+                "/console/app-view/acme2/x",
+                "/console/app-view/acme/console/app-view/acme2/x",
+            ),
+        ] {
+            assert_eq!(
+                app_view_rewrite_location(input, "acme", 3000),
+                want,
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -5322,7 +6393,12 @@ mod app_view_ws_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
         });
         port
     }
@@ -5384,7 +6460,7 @@ mod app_view_ws_tests {
     /// context. Accepts the upgrade but exchanges no frames.
     #[allow(clippy::type_complexity)]
     async fn start_auth_capturing_upstream(
-        tx: mpsc::UnboundedSender<(Option<String>, Option<String>)>,
+        tx: mpsc::UnboundedSender<(Option<String>, Option<String>, Vec<String>)>,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5400,7 +6476,13 @@ mod app_view_ws_tests {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned)
                         };
-                        let _ = tx.send((get("cookie"), get("authorization")));
+                        let prefixes = req
+                            .headers()
+                            .get_all("x-forwarded-prefix")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        let _ = tx.send((get("cookie"), get("authorization"), prefixes));
                         Ok(resp)
                     };
                     let _ = tokio_tungstenite::accept_hdr_async(stream, callback).await;
@@ -5455,6 +6537,386 @@ mod app_view_ws_tests {
         tokio_tungstenite::connect_async(request).await
     }
 
+    /// A mock app in SECURE agentic mode: accepts the upgrade, then closes
+    /// with 4401 unless the query carries `token=app-secret` and the request
+    /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
+    /// `GET /agentic/mode` answers `{"mode": <reported>}` (the app's runtime
+    /// report, issue #2917), or 404 when `reported` is `None`.
+    async fn start_secure_agentic_upstream(reported: Option<&'static str>) -> u16 {
+        start_secure_agentic_upstream_with(reported, None).await
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RestartAt {
+        ModeProbe,
+        Upgrade,
+    }
+
+    /// [`start_secure_agentic_upstream`] with an optional simulated restart.
+    /// `restart` simulates the supervised app restarting (a new run on the
+    /// same port) for project `.0`: during the `/agentic/mode` probe when `.1`
+    /// is [`RestartAt::ModeProbe`], or on the WebSocket handshake when it is
+    /// [`RestartAt::Upgrade`].
+    async fn start_secure_agentic_upstream_with(
+        reported: Option<&'static str>,
+        restart: Option<(&'static str, RestartAt)>,
+    ) -> u16 {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Peek until the request line is complete (or the
+                    // buffer fills), so a fragmented request is classified
+                    // on its whole first line, not a partial read.
+                    let mut head = [0u8; 64];
+                    let mut n = 0;
+                    for _ in 0..200 {
+                        n = stream.peek(&mut head).await.unwrap_or(0);
+                        if n == 0 || n == head.len() || head[..n].windows(2).any(|w| w == b"\r\n") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let is_probe = head[..n].starts_with(b"GET /agentic/mode ");
+                    if let Some((project, at)) = restart
+                        && (at == RestartAt::ModeProbe) == is_probe
+                    {
+                        super::projects::supervisor()
+                            .test_force_running(project, port)
+                            .await;
+                    }
+                    if is_probe {
+                        let resp = match reported {
+                            Some(m) => {
+                                let body = format!(r#"{{"mode":"{m}"}}"#);
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let ok2 = ok.clone();
+                    let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                         resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let token_ok = req
+                            .uri()
+                            .query()
+                            .is_some_and(|q| q.split('&').any(|kv| kv == "token=app-secret"));
+                        let proxied = req.headers().contains_key(super::local_operator::PROXIED_HEADER);
+                        ok2.store(token_ok && proxied, std::sync::atomic::Ordering::SeqCst);
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await
+                    else {
+                        return;
+                    };
+                    if !ok.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = ws
+                            .send(WsMessage::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: 4401.into(),
+                                    reason: "unauthorized".into(),
+                                },
+                            )))
+                            .await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let WsMessage::Text(_) = msg
+                            && ws.send(msg).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The app-view proxy behind the gateway's real remote-peer bearer gate
+    /// (production exemption) and the console's local-operator guard,
+    /// served with `ConnectInfo` like the gateway.
+    async fn start_gated_console() -> u16 {
+        use nano_server_net::remote_auth::RemoteAuth;
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: super::local_operator::is_self_authenticating_request,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let app = Router::new()
+            .route("/console/app-view/{name}/", any(app_view_proxy_index))
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::middleware::from_fn(
+                super::local_operator::local_operator_guard,
+            ));
+        let app = nano_server_net::security::gate::apply_gate(
+            app,
+            std::sync::Arc::new(nano_server_net::security::gate::ChainGate {
+                chain: auth.chain(),
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        port
+    }
+
+    /// Point the projects root at a fresh temp dir holding one project per
+    /// entry, with the given `nano.app.json` (or none). Caller holds
+    /// `projects::env_lock()`.
+    fn agentic_projects_root(projects: &[(&str, Option<&str>)]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nano-agentic-mode-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, AOrd::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, manifest) in projects {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(m) = manifest {
+                std::fs::write(dir.join("nano.app.json"), m).unwrap();
+            }
+        }
+        unsafe {
+            std::env::set_var("NANOBPMN_PROJECTS_DIR", &root);
+        }
+        root
+    }
+
+    /// Issue #2917 review: a remote peer may reach `/agentic` only for an app
+    /// that declares SECURE mode, or with valid gateway credentials. A
+    /// LOCAL-mode app is refused (even with the well-known `nano-local`
+    /// token), and so is an app with no mode declaration or no manifest at
+    /// all. A loopback operator still reaches a LOCAL-mode app.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_requires_a_secure_mode_declaration() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        let cases = [
+            ("ws_agentic_local", Some(r#"{"agentic":{"mode":"local"}}"#)),
+            ("ws_agentic_undeclared", Some(r#"{"name":"x"}"#)),
+            ("ws_agentic_bogus", Some(r#"{"agentic":{"mode":"SECURE"}}"#)),
+            ("ws_agentic_nomanifest", None),
+            // Declared SECURE, but the running app reports LOCAL (a runtime
+            // override) or has no `/agentic/mode` endpoint: still refused.
+            (
+                "ws_agentic_override",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_noreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_badreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+        ];
+        let root = agentic_projects_root(&cases);
+        let console = start_gated_console().await;
+        for (name, _) in cases {
+            let upstream = match name {
+                "ws_agentic_override" => start_secure_agentic_upstream(Some("local")).await,
+                "ws_agentic_noreport" => start_secure_agentic_upstream(None).await,
+                "ws_agentic_badreport" => start_secure_agentic_upstream(Some("Secure")).await,
+                _ => start_echo_upstream(None).await,
+            };
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            for token in ["nano-local", "app-secret"] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token={token}"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                match tokio_tungstenite::connect_async(r).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        assert_eq!(resp.status(), 403, "{name} {token}")
+                    }
+                    other => panic!(
+                        "{name} {token}: expected 403, got {:?}",
+                        other.map(|(_, r)| r.status())
+                    ),
+                }
+            }
+            // Valid gateway credentials allow it whatever the mode; a bad
+            // credential is verified by the gateway (401), never exempted.
+            for (bearer, want) in [
+                ("0123456789abcdef0123456789abcdef", 101u16),
+                ("ffffffffffffffffffffffffffffffff", 401),
+            ] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=nano-local"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                r.headers_mut().insert(
+                    "authorization",
+                    HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+                );
+                let got = match tokio_tungstenite::connect_async(r).await {
+                    Ok((mut ws, resp)) => {
+                        let _ = ws.close(None).await;
+                        resp.status().as_u16()
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        resp.status().as_u16()
+                    }
+                    Err(e) => panic!("{name} bearer: {e}"),
+                };
+                assert_eq!(got, want, "{name} bearer {bearer}");
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+        // The loopback operator is unaffected by the remote-only rule.
+        let name = "ws_agentic_local";
+        let upstream = start_echo_upstream(None).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let (mut ws, resp) = connect(console, name, "agentic", &[]).await.unwrap();
+        assert_eq!(resp.status(), 101);
+        let _ = ws.close(None).await;
+        super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Issue #2917: a SECURE verdict binds to the run that gave it. If the app
+    /// restarts during the mode probe, or between the probe and the upstream
+    /// handshake, the new run (which may be in LOCAL mode) is refused: 403.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_refused_when_the_app_restarts_after_the_probe() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        for (name, at) in [
+            ("ws_agentic_restart_probe", RestartAt::ModeProbe),
+            ("ws_agentic_restart_upgrade", RestartAt::Upgrade),
+        ] {
+            let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
+            let upstream =
+                start_secure_agentic_upstream_with(Some("secure"), Some((name, at))).await;
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            let console = start_gated_console().await;
+            let mut r = format!(
+                "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=app-secret"
+            )
+            .into_client_request()
+            .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            match tokio_tungstenite::connect_async(r).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    assert_eq!(resp.status(), 403, "{name}")
+                }
+                other => panic!(
+                    "{name}: expected 403, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+    }
+
+    /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
+    /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
+    /// without gateway credentials, and the app authenticates it: the right
+    /// token is held open, a wrong one gets 4401 from the app. Any other app
+    /// path without gateway auth still gets 401.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        let name = "ws_remote_agentic";
+        let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
+        let upstream = start_secure_agentic_upstream(Some("secure")).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_gated_console().await;
+        let remote_request = |path: &str| {
+            let mut r = format!("ws://127.0.0.1:{console}/console/app-view/{name}/{path}")
+                .into_client_request()
+                .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            r
+        };
+
+        // Right app secret: 101, held open, frames round-trip.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=app-secret"))
+                .await
+                .expect("remote agentic upgrade should pass the gateway");
+        assert_eq!(resp.status(), 101);
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("held open")
+            .expect("frame")
+            .expect("ok");
+        assert_eq!(echoed, WsMessage::text("ping"));
+        let _ = ws.close(None).await;
+
+        // Wrong token: the gateway lets it through, the app closes with 4401.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=wrong"))
+                .await
+                .expect("the app, not the gateway, decides");
+        assert_eq!(resp.status(), 101);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("app closes")
+            .expect("frame")
+            .expect("ok");
+        match frame {
+            WsMessage::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 4401),
+            other => panic!("expected a 4401 close, got {other:?}"),
+        }
+
+        // No gateway auth on any other app path: 401.
+        for path in ["app/api/state", "agentic/x", "agentic/../app/api/x"] {
+            match tokio_tungstenite::connect_async(remote_request(path)).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+                    assert_eq!(r.status(), 401, "{path}")
+                }
+                other => panic!(
+                    "{path}: expected 401, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
+            }
+        }
+        super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(_root);
+    }
+
     #[tokio::test]
     async fn upgrade_happy_path_round_trips_frames_and_negotiates_subprotocol() {
         let _g = glock();
@@ -5488,6 +6950,69 @@ mod app_view_ws_tests {
             Some(Ok(WsMessage::Binary(b))) => assert_eq!(&b[..], &[1, 2, 3]),
             other => panic!("expected echoed binary, got {other:?}"),
         }
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    /// #2706: a tunnel opened with a console session closes both sides when
+    /// that session is logged out, instead of outliving it.
+    #[tokio::test]
+    async fn logout_closes_a_session_bound_tunnel() {
+        use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+        let _g = glock();
+        let name = "ws_logout";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_echo_upstream(Some(tx)).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let store = std::sync::Arc::new(SessionStore::new(std::time::Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let handle = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let app = Router::new()
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::Extension(handle));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut ws, _) = connect(console, name, "agentic", &[]).await.unwrap();
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(WsMessage::Text(_)))));
+        store.remove(&n.id);
+        let closed = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(frame))) => break frame.map(|f| f.reason.to_string()),
+                    None | Some(Err(_)) => break None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            closed.ok().flatten().as_deref(),
+            Some("console session ended"),
+            "logout must close the browser socket"
+        );
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK, rx.recv())
+                .await
+                .is_ok(),
+            "and the upstream app's"
+        );
 
         super::projects::supervisor().test_force_stopped(name).await;
     }
@@ -5558,9 +7083,14 @@ mod app_view_ws_tests {
         // can assert the tunnel forwards whatever end-to-end auth arrived.
         let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
         let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("cookie", HeaderValue::from_static("session=abc123"));
+        // The gateway's own cookies (#2706: the console session and the login
+        // binding) are a gateway credential and never reach the app.
+        request.headers_mut().insert(
+            "cookie",
+            HeaderValue::from_static(
+                "__Host-nano_session=sid; session=abc123; __Host-nano_login=bind",
+            ),
+        );
         request
             .headers_mut()
             .insert("authorization", HeaderValue::from_static("Bearer tok-42"));
@@ -5568,7 +7098,7 @@ mod app_view_ws_tests {
             .await
             .expect("handshake should succeed");
 
-        let (cookie, authorization) =
+        let (cookie, authorization, _prefixes) =
             tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .ok()
@@ -5576,6 +7106,90 @@ mod app_view_ws_tests {
                 .expect("upstream should observe the handshake");
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    /// #2706: the HTTP app-view proxy forwards app cookies but never the
+    /// gateway's console session or login-binding cookie.
+    #[tokio::test]
+    async fn http_proxy_strips_gateway_cookies() {
+        let _g = glock();
+        let name = "http_cookie_strip";
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        super::projects::supervisor()
+            .test_force_running(name, port)
+            .await;
+        let console = start_console().await;
+        let resp = nano_tls::reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/x"
+            ))
+            .header(
+                "cookie",
+                "__Host-nano_session=sid; app=1; __Host-nano_login=bind",
+            )
+            .header("cookie", "other=2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let head = server.await.unwrap();
+        assert!(head.contains("cookie: app=1; other=2"), "{head}");
+        assert!(!head.contains("nano_session"), "{head}");
+        assert!(!head.contains("nano_login"), "{head}");
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // Issue #1038: the WS tunnel sets X-Forwarded-Prefix to the public mount
+    // and never forwards a client-supplied value.
+    #[tokio::test]
+    async fn ws_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "ws_prefix";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_auth_capturing_upstream(tx).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_console().await;
+
+        let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-prefix", HeaderValue::from_static("/evil"));
+        let (_ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("handshake should succeed");
+
+        let (_, _, prefixes) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("upstream should observe the handshake");
+        assert_eq!(prefixes, vec![format!("/console/app-view/{name}")]);
 
         super::projects::supervisor().test_force_stopped(name).await;
     }
@@ -5722,6 +7336,47 @@ mod app_view_ws_tests {
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
+    // ---- Issue #1038: X-Forwarded-Prefix on the upstream request ----
+
+    #[tokio::test]
+    async fn app_view_http_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "fwd_prefix";
+        let console = start_console().await;
+        // Mock upstream echoing every x-forwarded-prefix value it received.
+        let up = Router::new().route(
+            "/{*rest}",
+            any(|h: axum::http::HeaderMap| async move {
+                h.get_all("x-forwarded-prefix")
+                    .iter()
+                    .map(|v| v.to_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, up).await.unwrap();
+        });
+        super::projects::supervisor()
+            .test_force_running(name, up_port)
+            .await;
+        let body = nano_tls::reqwest_client()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/api/x"
+            ))
+            .header("x-forwarded-prefix", "/evil")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, format!("/console/app-view/{name}"));
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
     // ---- Issue #2299: the proxies must never reach this server itself ----
 
     #[tokio::test]
@@ -5733,11 +7388,13 @@ mod app_view_ws_tests {
         super::projects::supervisor()
             .test_force_running(name, console)
             .await;
-        let resp = reqwest::get(format!(
-            "http://127.0.0.1:{console}/console/app-view/{name}/"
-        ))
-        .await
-        .unwrap();
+        let resp = nano_tls::reqwest_client()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/"
+            ))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     }
 
@@ -5770,7 +7427,7 @@ mod app_view_ws_tests {
             axum::serve(listener, app).await.unwrap();
         });
         super::local_operator::register_self_port(port);
-        let client = reqwest::Client::builder()
+        let client = nano_tls::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
@@ -5952,10 +7609,25 @@ mod app_view_icon_tests {
     }
 }
 
+/// Maps a refused file-API path to its HTTP error (#3085).
+fn file_api_path_error(e: projects::FileApiPathError) -> (StatusCode, String) {
+    match e {
+        projects::FileApiPathError::Invalid => {
+            (StatusCode::BAD_REQUEST, "invalid path".to_string())
+        }
+        projects::FileApiPathError::ConfigFile => (
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} is managed through the project config API \
+                 (/console/api/projects/{{name}}/config), not the file API",
+                projects::CONFIG_FILE
+            ),
+        ),
+    }
+}
+
 pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -5986,9 +7658,7 @@ pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/file` — create an empty file or a folder.
 pub fn project_path_create(name: &str, rel: &str, dir: bool) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if path.exists() {
         return Err((StatusCode::CONFLICT, "that path already exists".to_string()));
     }
@@ -6037,6 +7707,217 @@ mod inbox_memo_invalidation_tests {
             std::env::set_var("NANOBPMN_PROJECTS_DIR", &p);
         }
         p
+    }
+
+    /// Seeds project `name` with secret-named, URL-credential and plain env
+    /// entries in both the project `env` and a run config's `env` (#3085).
+    fn seed_secret_env(name: &str) {
+        projects::create_project(name, "", "starter").unwrap();
+        let mut cfg = projects::read_config(name).unwrap();
+        cfg.env = [
+            ("NANO_AGENTIC_SECRET", "s3cr3t-agentic"),
+            ("GATEWAY_URL", "https://bob:hunter2pw@gw.test/x"),
+            ("PLAIN", "plain-value"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        cfg.toolchain = Some(
+            serde_json::from_value(serde_json::json!({
+                "run": [], "compile": [],
+                "runConfigs": [{
+                    "id": "rc1", "label": "RC",
+                    "env": { "API_TOKEN": "rc-tok-value", "RC_PLAIN": "rc-plain" }
+                }]
+            }))
+            .unwrap(),
+        );
+        projects::write_config(name, &cfg).unwrap();
+    }
+
+    const LEAKS: [&str; 3] = ["s3cr3t-agentic", "hunter2pw", "rc-tok-value"];
+
+    fn assert_no_leak(what: &str, body: &serde_json::Value) {
+        let s = body.to_string();
+        for leak in LEAKS {
+            assert!(!s.contains(leak), "{what} leaks {leak}: {s}");
+        }
+        assert!(!s.contains("bob:"), "{what} leaks URL userinfo: {s}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn project_config_echo_sites_redact_env_secrets() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("sec");
+
+        let got = project_config_get("sec").unwrap();
+        assert_no_leak("GET config", &got);
+        assert_eq!(got["env"]["NANO_AGENTIC_SECRET"], "***");
+        assert_eq!(got["env"]["PLAIN"], "plain-value", "non-secret verbatim");
+        assert_eq!(
+            got["toolchain"]["runConfigs"][0]["env"]["RC_PLAIN"],
+            "rc-plain"
+        );
+
+        assert_no_leak("project detail", &project_detail("sec").await.unwrap());
+        assert_no_leak("run-configs", &project_run_configs_list("sec").unwrap());
+
+        // GET → PUT round trip: the response is redacted and disk keeps secrets.
+        let cfg: projects::ProjectConfig = serde_json::from_value(got).unwrap();
+        assert_no_leak("PUT config", &project_config_put("sec", cfg).unwrap());
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "s3cr3t-agentic");
+        assert_eq!(disk.env["GATEWAY_URL"], "https://bob:hunter2pw@gw.test/x");
+        assert_eq!(disk.env["PLAIN"], "plain-value");
+        let rc = &disk.toolchain.as_ref().unwrap().run_configs[0];
+        assert_eq!(rc.env["API_TOKEN"], "rc-tok-value");
+
+        // A new value replaces; a missing key deletes; a placeholder for an
+        // unknown key is not stored.
+        let mut cfg: projects::ProjectConfig =
+            serde_json::from_value(project_config_get("sec").unwrap()).unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "rotated".into());
+        cfg.env.remove("PLAIN");
+        cfg.env.insert("NEW_SECRET".into(), "***".into());
+        project_config_put("sec", cfg).unwrap();
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "rotated");
+        assert!(!disk.env.contains_key("PLAIN"));
+        assert!(!disk.env.contains_key("NEW_SECRET"));
+
+        // The export download ships the redacted config too.
+        let zip = projects::export_zip("sec", projects::ExportOptions::default()).unwrap();
+        let zip = String::from_utf8_lossy(&zip);
+        assert!(!zip.contains("rotated") && !zip.contains("hunter2pw"));
+    }
+
+    #[test]
+    fn file_api_refuses_the_project_config_file() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fapi");
+        for rel in [
+            "nanobpm.project.json",
+            "/nanobpm.project.json",
+            "NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                project_file_save("fapi", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+            assert_eq!(
+                project_path_delete("fapi", rel).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                project_path_create("fapi", rel, false).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            projects::read_config("fapi").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic",
+            "the refused writes left the config intact"
+        );
+        // Other files still work.
+        project_file_save("fapi", "README.md", "hi").unwrap();
+    }
+
+    /// #3085: an in-project symlink alias (file or directory) of the config
+    /// resolves to the config file and is refused like the real name.
+    #[cfg(unix)]
+    #[test]
+    fn file_api_refuses_symlink_aliases_of_the_project_config() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("falias");
+        let dir = projects::project_dir("falias").unwrap();
+        std::os::unix::fs::symlink(dir.join(projects::CONFIG_FILE), dir.join("alias.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("d")).unwrap();
+        for rel in [
+            "alias.json",
+            "d/nanobpm.project.json",
+            "d/NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                projects::file_api_path("falias", rel),
+                Err(projects::FileApiPathError::ConfigFile),
+                "{rel}"
+            );
+            assert_eq!(
+                project_file_save("falias", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+        }
+        assert_eq!(
+            projects::read_config("falias").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic"
+        );
+        project_file_save("falias", "d/README.md", "ok").unwrap();
+    }
+
+    /// #3085: a config stored under different casing (case-insensitive
+    /// filesystems) is still redacted in the ZIP export.
+    #[test]
+    fn export_redacts_differently_cased_config_entry() {
+        let mut entries = vec![(
+            "ecase/NANOBPM.project.JSON".to_string(),
+            b"{\"env\":{\"NANO_AGENTIC_SECRET\":\"plain\"}}".to_vec(),
+        )];
+        projects::redact_exported_config_for_test("ecase", &mut entries);
+        assert!(!String::from_utf8_lossy(&entries[0].1).contains("plain"));
+    }
+
+    /// #3085: template-update checkpoint copies of the config are denied to
+    /// the file API and redacted (from their own bytes) in the export.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn checkpoint_config_copies_are_protected() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fckpt");
+        let dir = projects::project_dir("fckpt").unwrap();
+        let ck = dir.join(".nano/checkpoints/1/nanobpm.project.json");
+        std::fs::create_dir_all(ck.parent().unwrap()).unwrap();
+        std::fs::copy(dir.join("nanobpm.project.json"), &ck).unwrap();
+        let resp = project_file_get(
+            Path("fckpt".to_string()),
+            Query(FilePathQuery {
+                path: ".nano/checkpoints/1/nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let mut entries = vec![(
+            "fckpt/.nano/checkpoints/1/nanobpm.project.json".to_string(),
+            std::fs::read(&ck).unwrap(),
+        )];
+        projects::redact_exported_config_for_test("fckpt", &mut entries);
+        let out = String::from_utf8_lossy(&entries[0].1);
+        assert!(!out.contains("s3cr3t-agentic"), "{out}");
+        assert!(out.contains("NANO_AGENTIC_SECRET"), "{out}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn file_api_read_of_project_config_is_forbidden() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fget");
+        let resp = project_file_get(
+            Path("fget".to_string()),
+            Query(FilePathQuery {
+                path: "nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     // Holds the std env-lock across `.await` (`project_rename` reads the
@@ -6709,9 +8590,7 @@ pub fn project_connector_add(
 
 /// `DELETE /console/api/projects/{name}/file?path=...` — remove a file or folder.
 pub fn project_path_delete(name: &str, rel: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     let res = if path.is_dir() {
         std::fs::remove_dir_all(&path)
     } else {
@@ -6812,7 +8691,6 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
                         projects::export_filename(&name)
                     ),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -6834,7 +8712,9 @@ enum ProjLogState {
 /// `GET /console/api/projects/{name}/logs` — SSE stream of run/compile output.
 async fn project_logs(
     Path(name): Path<String>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = projects::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -6850,7 +8730,8 @@ async fn project_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn proj_log_event(line: &projects::LogLine) -> Event {
@@ -7108,10 +8989,10 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // No forwarded proto → http (the console is typically plain-http/local).
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // A proxy's X-Forwarded-Proto https wins so the printed URLs are reachable.
         h.insert("x-forwarded-proto", "https, http".parse().unwrap());
-        assert_eq!(request_base_url(&h), "https://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "https://nano.example.test");
     }
 
     #[test]
@@ -7120,16 +9001,46 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // A bogus/hostile scheme must not leak into emitted links — fall back to http.
         h.insert("x-forwarded-proto", "javascript".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // http is accepted and canonicalised.
         h.insert("x-forwarded-proto", "HTTP".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
+    }
+
+    #[test]
+    fn request_base_url_uses_https_for_native_tls_requests() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "nano.example.test".parse().unwrap());
+        assert_eq!(request_base_url(&h, true), "https://nano.example.test");
+    }
+
+    #[test]
+    fn arrived_over_native_tls_only_for_remote_peers_on_the_tls_listener() {
+        let ext = |marker: bool, ip: &str| {
+            let mut e = axum::http::Extensions::new();
+            if marker {
+                e.insert(nano_server_net::NativeTlsListener);
+            }
+            e.insert(ConnectInfo(nano_server_net::PeerAddr(
+                std::net::SocketAddr::new(ip.parse().unwrap(), 1),
+            )));
+            e
+        };
+        assert!(arrived_over_native_tls(&ext(true, "203.0.113.7")));
+        // Loopback (incl. IPv4-mapped) may be plaintext: keep http.
+        assert!(!arrived_over_native_tls(&ext(true, "127.0.0.1")));
+        assert!(!arrived_over_native_tls(&ext(true, "::ffff:127.0.0.1")));
+        // Plain listener (no marker): never https by inference.
+        assert!(!arrived_over_native_tls(&ext(false, "203.0.113.7")));
     }
 
     #[test]
     fn request_base_url_falls_back_to_localhost() {
         // No Host header at all (e.g. a bare HTTP/1.0 probe) still yields a URL.
-        assert_eq!(request_base_url(&HeaderMap::new()), "http://localhost");
+        assert_eq!(
+            request_base_url(&HeaderMap::new(), false),
+            "http://localhost"
+        );
     }
 
     #[tokio::test]
@@ -7137,7 +9048,7 @@ mod asset_encoding_tests {
         use axum::body::to_bytes;
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local:9000".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_TYPE)
@@ -7157,7 +9068,7 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "node.local".parse().unwrap());
         // Uncompressed branch (no Accept-Encoding) still carries both headers, so a
         // proxy neither caches a per-host body nor mixes up encoding variants.
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CACHE_CONTROL)
@@ -7178,7 +9089,7 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local".parse().unwrap());
         h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_ENCODING)
@@ -7260,8 +9171,446 @@ mod console_metrics_fallback_tests {
     fn guarded_and_console_less_peers_fall_back_to_prometheus() {
         assert!(console_metrics_unavailable(403));
         assert!(console_metrics_unavailable(404));
-        for s in [200u16, 401, 500, 502, 503] {
+        assert!(console_metrics_unavailable(401));
+        for s in [200u16, 500, 502, 503] {
             assert!(!console_metrics_unavailable(s), "{s}");
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_probe_credential_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves one HTTP request on a loopback port and returns the raw request
+    /// head it received.
+    async fn capture_one() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn peer_probes_present_the_cluster_secret_not_an_api_credential() {
+        let (base, server) = capture_one().await;
+        let (status, _) = super::peer_http_get_as(
+            &base,
+            "/v2/topology",
+            Some((
+                nano_server_net::secret::CLUSTER_SECRET_HEADER,
+                "probe-secret".to_string(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.as_u16(), 200);
+        let head = server.await.unwrap();
+        assert!(
+            head.contains("x-nano-cluster-secret: probe-secret"),
+            "{head}"
+        );
+        assert!(!head.contains("authorization:"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn peer_probes_without_a_cluster_secret_send_no_credential() {
+        let (base, server) = capture_one().await;
+        super::peer_http_get_as(&base, "/metrics", None)
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        assert!(!head.contains("authorization:"), "{head}");
+        assert!(!head.contains("x-nano-cluster-secret"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn token_only_cluster_probes_fall_back_to_the_api_bearer() {
+        let cred = super::select_peer_probe_credential(None, Some("Bearer tok".to_string()));
+        let (base, server) = capture_one().await;
+        super::peer_http_get_as(&base, "/metrics", cred)
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        assert!(head.contains("authorization: bearer tok"), "{head}");
+        assert!(!head.contains("x-nano-cluster-secret"), "{head}");
+    }
+
+    /// Serves `statuses.len()` sequential requests, answering each with the
+    /// given status, and returns every request head received.
+    async fn capture_seq(statuses: Vec<u16>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for code in statuses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                heads.push(String::from_utf8_lossy(&head).to_lowercase());
+            }
+            heads
+        });
+        (base, handle)
+    }
+
+    fn secret() -> Option<(&'static str, String)> {
+        Some((
+            nano_server_net::secret::CLUSTER_SECRET_HEADER,
+            "s".to_string(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn old_peer_rejecting_the_cluster_secret_is_retried_with_the_bearer() {
+        for path in ["/v2/topology", "/console/api/metrics", "/metrics"] {
+            let (base, server) = capture_seq(vec![401, 200]).await;
+            let (status, _) = super::peer_http_get_with_fallback(
+                &base,
+                path,
+                secret(),
+                Some("Bearer tok".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.as_u16(), 200, "{path}");
+            let heads = server.await.unwrap();
+            assert!(heads[0].contains("x-nano-cluster-secret: s"), "{heads:?}");
+            assert!(heads[1].contains("authorization: bearer tok"), "{heads:?}");
+            assert!(!heads[1].contains("x-nano-cluster-secret"), "{heads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_retry_without_a_bearer_or_on_non_401() {
+        let (base, server) = capture_seq(vec![401]).await;
+        let (status, _) = super::peer_http_get_with_fallback(&base, "/metrics", secret(), None)
+            .await
+            .unwrap();
+        assert_eq!(status.as_u16(), 401);
+        assert_eq!(server.await.unwrap().len(), 1);
+
+        let (base, server) = capture_seq(vec![403]).await;
+        let (status, _) = super::peer_http_get_with_fallback(
+            &base,
+            "/metrics",
+            secret(),
+            Some("Bearer tok".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.as_u16(), 403);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cluster_secret_wins_over_the_api_bearer() {
+        let cred = super::select_peer_probe_credential(
+            Some((
+                nano_server_net::secret::CLUSTER_SECRET_HEADER,
+                "s".to_string(),
+            )),
+            Some("Bearer tok".to_string()),
+        );
+        assert_eq!(
+            cred,
+            Some((
+                nano_server_net::secret::CLUSTER_SECRET_HEADER,
+                "s".to_string()
+            ))
+        );
+        assert_eq!(super::select_peer_probe_credential(None, None), None);
+    }
+
+    /// #2575 / #2674: under cluster TLS a peer is probed on its internal
+    /// cluster listener (derived port), in auto mode over the cluster TLS, so
+    /// the secret the probe carries never leaves in the clear nor reaches the
+    /// public port; an `https://` peer in auto mode presents the same
+    /// secret-derived listener, so it gets the auto client identity too.
+    #[test]
+    fn unenforced_auto_mode_falls_back_to_the_plaintext_probe() {
+        // #3045: an `off` peer serves no TLS internal listener, so an
+        // unenforced auto-mode node probes it on its URL as given.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", true),
+            Some(super::ProbeBase {
+                url: "http://h:8080".to_string(),
+                auto_tls: false,
+            })
+        );
+        // Enforced (or off/explicit TLS): never fall back to plaintext.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", false),
+            None
+        );
+    }
+
+    #[test]
+    fn cluster_tls_probes_the_internal_listener() {
+        for (url, auto, tls, want_url, want_auto) in [
+            (
+                "http://10.0.0.2:8080",
+                true,
+                true,
+                "https://10.0.0.2:9080",
+                true,
+            ),
+            ("http://node-a", true, true, "https://node-a:1080", true),
+            (
+                "http://node-a/base",
+                true,
+                true,
+                "https://node-a:1080",
+                true,
+            ),
+            ("https://n1:8443", true, true, "https://n1:9443", true),
+            ("HTTPS://n1:8443", true, true, "HTTPS://n1:9443", true),
+            (
+                "HTTP://10.0.0.2:8080",
+                true,
+                true,
+                "https://10.0.0.2:9080",
+                true,
+            ),
+            ("Https://n1:8443", true, true, "Https://n1:9443", true),
+            ("https://n1:8443", false, true, "https://n1:9443", false),
+            ("http://h:8080", false, true, "https://h:9080", false),
+            (
+                "http://10.0.0.2:8080",
+                false,
+                false,
+                "http://10.0.0.2:8080",
+                false,
+            ),
+            ("https://n1:8443", false, false, "https://n1:8443", false),
+        ] {
+            assert_eq!(
+                super::probe_base_url(url, auto, tls),
+                Some(super::ProbeBase {
+                    url: want_url.to_string(),
+                    auto_tls: want_auto
+                }),
+                "{url} auto={auto} tls={tls}"
+            );
+        }
+        assert_eq!(super::probe_base_url("http://h:65000", true, true), None);
+    }
+}
+
+#[cfg(test)]
+mod session_bound_sse_tests {
+    use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+
+    use super::*;
+
+    fn session() -> (Arc<SessionStore>, String, SessionHandle) {
+        let store = Arc::new(SessionStore::new(Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let h = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        (store, n.id, h)
+    }
+
+    /// #2706: logout ends a session-bound SSE stream that would otherwise
+    /// deliver forever.
+    #[tokio::test]
+    async fn logout_ends_a_session_bound_stream() {
+        let (store, id, h) = session();
+        let mut s = Box::pin(session_bound(
+            futures_util::stream::repeat(1u8).then(|x| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                x
+            }),
+            Some(axum::Extension(h)),
+        ));
+        assert_eq!(s.next().await, Some(1));
+        store.remove(&id);
+        let ended = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            while s.next().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "stream must end after logout");
+    }
+
+    /// A sink whose peer has stopped reading: never ready.
+    struct Stalled;
+    impl<T> futures_util::Sink<T> for Stalled {
+        type Error = ();
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: T) -> Result<(), ()> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// #2706: revocation tears a WS tunnel down even when both peers have
+    /// stopped reading (forwarding sends, the close frame and the final
+    /// closes all block).
+    #[tokio::test]
+    async fn ws_tunnel_revocation_is_bounded_when_peers_stop_reading() {
+        type T = tokio_tungstenite::tungstenite::Message;
+        let browser_rx =
+            futures_util::stream::repeat_with(|| Ok::<_, ()>(Message::Text("b".into())));
+        let upstream_rx = futures_util::stream::repeat_with(|| Ok::<_, ()>(T::Text("u".into())));
+        let done = tokio::time::timeout(
+            WS_CLOSE_GRACE * 5,
+            ws_bridge_halves(
+                Stalled,
+                browser_rx,
+                Stalled,
+                upstream_rx,
+                tokio::time::sleep(Duration::from_millis(20)),
+            ),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "revoked tunnel must shut down despite stalled peers"
+        );
+    }
+
+    /// A stream admitted without a session is not cut off.
+    #[tokio::test]
+    async fn sessionless_stream_is_unaffected() {
+        let mut s = Box::pin(session_bound(futures_util::stream::iter([1u8, 2]), None));
+        assert_eq!(s.next().await, Some(1));
+        assert_eq!(s.next().await, Some(2));
+        assert_eq!(s.next().await, None);
+    }
+
+    /// Class guard: every long-lived streaming response (SSE or a streamed
+    /// body) in any source file of this crate is session-bound.
+    #[test]
+    fn every_streaming_response_is_session_bound() {
+        let sources: &[(&str, &str)] = &[
+            ("lib.rs", include_str!("lib.rs")),
+            ("agent_brief.rs", include_str!("agent_brief.rs")),
+            ("app_log.rs", include_str!("app_log.rs")),
+            ("cache_policy.rs", include_str!("cache_policy.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("connectors.rs", include_str!("connectors.rs")),
+            ("extensions.rs", include_str!("extensions.rs")),
+            ("history.rs", include_str!("history.rs")),
+            ("log_tail.rs", include_str!("log_tail.rs")),
+            ("local_operator.rs", include_str!("local_operator.rs")),
+            ("projects.rs", include_str!("projects.rs")),
+            ("pty.rs", include_str!("pty.rs")),
+            ("server_update.rs", include_str!("server_update.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+            ("terminal_settings.rs", include_str!("terminal_settings.rs")),
+            ("trigger_sources.rs", include_str!("trigger_sources.rs")),
+            ("triggers.rs", include_str!("triggers.rs")),
+            ("urban.rs", include_str!("urban.rs")),
+            ("worker_export.rs", include_str!("worker_export.rs")),
+            ("workers.rs", include_str!("workers.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+        ];
+        // The list above must cover every top-level source file.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            if n.ends_with(".rs") {
+                assert!(
+                    sources.iter().any(|(f, _)| *f == n),
+                    "{n} is not scanned by this guard"
+                );
+            }
+        }
+        let needles = [concat!("Sse::", "new("), concat!("Body::", "from_stream(")];
+        for (file, src) in sources {
+            for (i, line) in src.lines().enumerate() {
+                if needles.iter().any(|n| line.contains(n)) {
+                    assert!(
+                        line.contains("session_bound("),
+                        "{file}:{}: streaming response not wrapped in session_bound",
+                        i + 1
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_tail_guard_tests {
+    /// #3822: every log-tail SSE route admits through `log_tail::admit` and is
+    /// bounded by `log_tail::bound`, so a new `/logs` route cannot ship unbounded.
+    #[test]
+    fn every_log_route_is_bounded() {
+        let src = include_str!("lib.rs");
+        let needle = concat!("/logs\"", ", get(");
+        let routes = src.matches(needle).count();
+        assert!(routes >= 2, "expected the worker and project log routes");
+        assert_eq!(
+            src.matches(concat!("log_tail::", "admit()?")).count(),
+            routes
+        );
+        assert_eq!(
+            src.matches(concat!("log_tail::", "bound(stream")).count(),
+            routes
+        );
+    }
+}
+
+#[cfg(test)]
+mod probed_run_tests {
+    use super::same_app_run;
+
+    /// Issue #2917: a mode verdict binds only to the identical run; a restart
+    /// (new pid or start time) or an unknown identity never matches.
+    #[test]
+    fn same_app_run_requires_identical_known_runs() {
+        assert!(same_app_run(Some((7, 100)), Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((8, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((7, 101))));
+        assert!(!same_app_run(None, Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), None));
+        assert!(!same_app_run(None, None));
     }
 }

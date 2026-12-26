@@ -1120,7 +1120,7 @@ fn legacy_unbound_wait_completes_when_its_handlers_finish() {
 /// only after the second. (The two-throw test exercises one handler per wait;
 /// the legacy test clears the keys; this is the keyed single-throw case.)
 #[test]
-fn single_throw_with_two_keyed_handlers_completes_in_reverse_order() {
+fn single_throw_with_two_keyed_handlers_completed_in_reverse_activation_order() {
     let def = ProcessBuilder::new("comp-two-handlers")
         .start_event("s")
         .service_task("bookA", "book-job")
@@ -1757,7 +1757,7 @@ fn whole_scope_throw_runs_handlers_in_creation_order_and_rests_for_all() {
         .clone();
     assert_eq!(wait.pending_handlers.len(), 2);
 
-    // Completing the first (newest) handler alone does not route it onward.
+    // Completing the later-created handler (cancelB) alone does not route it onward.
     let cancel_b = cancel_b_jobs[0].key;
     let events = engine
         .apply_command(Command::complete_job(cancel_b))
@@ -1779,6 +1779,161 @@ fn whole_scope_throw_runs_handlers_in_creation_order_and_rests_for_all() {
         Event::SequenceFlowTaken { from, to, .. } if from == "throw" && to == "done"
     )));
     assert!(engine.is_completed(instance_key));
+}
+
+/// #2711: pins Zeebe's record order for a whole-scope compensation throw over
+/// three completed compensable activities of different shapes — a plain task,
+/// an embedded sub-process (whose inner task is the compensable one) and a
+/// parallel multi-instance task.
+///
+/// Zeebe (`BpmnCompensationSubscriptionBehaviour.triggerCompensationInScope`)
+/// reads the instance's subscriptions from a column family keyed by
+/// subscription record key — the order the activities COMPLETED (oldest
+/// first) — and triggers the throw scope's direct subscriptions in that order,
+/// descending depth-first (`triggerCompensationFromTopToBottom`) into a scope
+/// subscription's nested subscriptions as soon as it is reached. For each
+/// handler-bearing subscription it journals the compensation boundary's
+/// lifecycle and appends an `ACTIVATE_ELEMENT` command for the handler, so
+/// every handler is activated in ONE batch and they run concurrently — not
+/// one after another, and not newest-first.
+///
+/// ```text
+/// start -> bookA(svc, comp -> cancelA)
+///       -> sub[ sub_s -> bookS(svc, comp -> cancelS) -> sub_e ]
+///       -> bookM(svc, MI parallel over items=[1,2], comp -> cancelM)
+///       -> throw(compensation) -> done
+/// ```
+/// A compensation boundary on a multi-instance activity is attached to the MI
+/// body, so its handler runs ONCE for the whole body, not once per completed
+/// child (Zeebe `shouldTriggerCompensationForMultiInstanceActivityOnlyOnce`).
+/// Expected handler activation order: `cancelA`, `cancelS`, `cancelM`
+/// (creation order, depth-first) — with every boundary lifecycle in the same
+/// order, and all three handler jobs live at once.
+#[test]
+fn whole_scope_throw_activates_handlers_in_zeebe_creation_order_depth_first() {
+    let def = ProcessBuilder::new("comp-zeebe-order")
+        .start_event("s")
+        .service_task("bookA", "book-a-job")
+        .compensation_boundary_event("compA", "bookA", "cancelA")
+        .service_task("cancelA", "cancel-job")
+        .sub_process("sub", "sub_s")
+        .start_event("sub_s")
+        .service_task("bookS", "book-s-job")
+        .compensation_boundary_event("compS", "bookS", "cancelS")
+        .service_task("cancelS", "cancel-job")
+        .end_event("sub_e")
+        .contained_in("sub_s", "sub")
+        .contained_in("bookS", "sub")
+        .contained_in("compS", "sub")
+        .contained_in("cancelS", "sub")
+        .contained_in("sub_e", "sub")
+        .service_task("bookM", "book-m-job")
+        .with_multi_instance(
+            "bookM",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .compensation_boundary_event("compM", "bookM", "cancelM")
+        .service_task("cancelM", "cancel-job")
+        .compensation_throw_event("throw")
+        .end_event("done")
+        .connect("s", "bookA")
+        .connect("bookA", "sub")
+        .connect("sub_s", "bookS")
+        .connect("bookS", "sub_e")
+        .connect("sub", "bookM")
+        .connect("bookM", "throw")
+        .connect("throw", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "comp-zeebe-order",
+            vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]),
+        ))
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+
+    complete_one(&mut engine, "book-a-job");
+    complete_one(&mut engine, "book-s-job");
+    let book_m = engine.activate_jobs("book-m-job", "w", 10, 60_000, 0);
+    assert_eq!(book_m.len(), 2, "one bookM child per item");
+    engine
+        .apply_command(Command::complete_job(book_m[0].key))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::complete_job(book_m[1].key))
+        .unwrap();
+
+    let handlers = ["cancelA", "cancelS", "cancelM"];
+    let triggered = events
+        .iter()
+        .find_map(|e| match e {
+            Event::CompensationTriggered {
+                throw_element_id,
+                handlers,
+                ..
+            } if throw_element_id == "throw" => Some(handlers.clone()),
+            _ => None,
+        })
+        .expect("the throw triggers the whole scope");
+    assert_eq!(
+        triggered,
+        vec!["cancelA", "cancelS", "cancelM"],
+        "subscriptions are triggered in creation order, depth-first"
+    );
+    let activating: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ElementActivating { element_id, .. }
+                if handlers.contains(&element_id.as_str()) =>
+            {
+                Some(element_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        activating,
+        vec!["cancelA", "cancelS", "cancelM"],
+        "handler activation records follow Zeebe's creation order (oldest first)"
+    );
+    let boundaries: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ElementCompleted { element_id, .. }
+                if ["compA", "compS", "compM"].contains(&element_id.as_str()) =>
+            {
+                Some(element_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        boundaries,
+        vec!["compA", "compS", "compM"],
+        "compensation boundary lifecycles follow the same order"
+    );
+    // All handlers are activated in one batch: they run concurrently.
+    let cancel_jobs = engine.activate_jobs("cancel-job", "w", 10, 60_000, 0);
+    assert_eq!(cancel_jobs.len(), 3, "every handler is live at once");
+    for job in cancel_jobs {
+        assert!(!engine.is_completed(instance_key));
+        engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+    }
+    assert!(engine.is_completed(instance_key));
+    assert!(engine.instance(instance_key).unwrap().incidents.is_empty());
 }
 
 /// Defect-class guard for the whole-scope wait (#901): a throw that fans out
@@ -3173,4 +3328,123 @@ fn assert_boundary_lifecycle_occurrences(
             "{context}: boundary `{boundary}` occurrence under key {key} must journal its full lifecycle exactly once"
         );
     }
+}
+
+/// Parity (#2763): Zeebe triggers whole-scope compensation in subscription
+/// CREATION order, which is the order the compensable activities COMPLETED,
+/// not the order they are declared in the model.
+///
+/// Verified against camunda/camunda at
+/// `2c7474d0c2936f9dc241c8fa1457548242c266b2` (re-checked line by line in
+/// #3587; paths under `zeebe/engine/src/main/java/io/camunda/zeebe/engine/`):
+/// - Subscription creation: `processing/bpmn/task/JobWorkerTaskProcessor.java`
+///   `finalizeCompletion` (L82-84) calls
+///   `BpmnCompensationSubscriptionBehaviour.createCompensationSubscription`
+///   (L68-90), which takes `keyGenerator.nextKey()` (L73) and writes
+///   `CompensationSubscriptionIntent.CREATED` under that key (L88). So a
+///   subscription's record key is allocated when its activity COMPLETES.
+/// - Scan order: `state/compensation/DbCompensationSubscriptionState.java`
+///   keys the `COMPENSATION_SUBSCRIPTION` column family by
+///   `(tenant, processInstanceKey, recordKey)` (L43-52, `put` L114-121), and
+///   `findSubscriptionsByProcessInstanceKey` (L64-76) collects with
+///   `whileEqualPrefix` on `(tenant, processInstanceKey)`, i.e. in ascending
+///   record-key order: oldest subscription (earliest completion) first.
+/// - Trigger order: `triggerCompensationInScope` (L149-183) keeps that list's
+///   order through its `stream().filter(..).toList()` steps and `forEach`es it
+///   (L179-181). Per subscription, `triggerCompensationForSubscription`
+///   (L210-229) calls `activateCompensationHandler` (L235-258), which writes
+///   the boundary's ELEMENT_ACTIVATING/ACTIVATED/COMPLETING/COMPLETED follow-up
+///   EVENTS (`activateAndCompleteCompensationBoundaryEvent`, L285-313) and
+///   then appends the handler's `ACTIVATE_ELEMENT` follow-up COMMAND
+///   (L252-255); it then writes the `TRIGGERED` event (L315-329) and descends
+///   (`triggerCompensationFromTopToBottom`, L331-342). Follow-up events are
+///   applied in the current batch, follow-up commands are processed after it,
+///   in append order, so every boundary completes before the first handler's
+///   ELEMENT_ACTIVATING, and handlers activate in subscription order, all
+///   from the one throw.
+///
+/// The model declares `bookX` before `bookY`, but `bookY` completes first, so
+/// `cancelY` must come first. A declaration-order traversal fails this test.
+#[test]
+fn whole_scope_throw_follows_completion_order_not_declaration_order() {
+    let def = ProcessBuilder::new("comp-completion-order")
+        .start_event("s")
+        .parallel_gateway("split")
+        .service_task("bookX", "book-x-job")
+        .compensation_boundary_event("compX", "bookX", "cancelX")
+        .service_task("cancelX", "cancel-job")
+        .service_task("bookY", "book-y-job")
+        .compensation_boundary_event("compY", "bookY", "cancelY")
+        .service_task("cancelY", "cancel-job")
+        .parallel_gateway("join")
+        .compensation_throw_event("throw")
+        .end_event("done")
+        .connect("s", "split")
+        .connect("split", "bookX")
+        .connect("split", "bookY")
+        .connect("bookX", "join")
+        .connect("bookY", "join")
+        .connect("join", "throw")
+        .connect("throw", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("comp-completion-order"))
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+
+    complete_one(&mut engine, "book-y-job");
+    let x = engine.activate_jobs("book-x-job", "w", 1, 60_000, 0);
+    assert_eq!(x.len(), 1);
+    let events = engine
+        .apply_command(Command::complete_job(x[0].key))
+        .unwrap();
+
+    let triggered = events
+        .iter()
+        .find_map(|e| match e {
+            Event::CompensationTriggered {
+                throw_element_id,
+                handlers,
+                ..
+            } if throw_element_id == "throw" => Some(handlers.clone()),
+            _ => None,
+        })
+        .expect("the throw triggers the whole scope");
+    assert_eq!(triggered, vec!["cancelY", "cancelX"]);
+
+    // Record order matches Zeebe: the boundary lifecycles are state EVENTS
+    // written in the same batch, while each handler activation is a follow-up
+    // `ACTIVATE_ELEMENT` COMMAND, processed after it. So every boundary
+    // completes before any handler's ELEMENT_ACTIVATING, and the handlers
+    // keep the same subscription order.
+    let order: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ElementCompleted { element_id, .. }
+                if ["compX", "compY"].contains(&element_id.as_str()) =>
+            {
+                Some(element_id.as_str())
+            }
+            Event::ElementActivating { element_id, .. }
+                if ["cancelX", "cancelY"].contains(&element_id.as_str()) =>
+            {
+                Some(element_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, vec!["compY", "compX", "cancelY", "cancelX"]);
+
+    // One batch: both handlers are live at once.
+    let cancel_jobs = engine.activate_jobs("cancel-job", "w", 10, 60_000, 0);
+    assert_eq!(cancel_jobs.len(), 2);
+    for job in cancel_jobs {
+        engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+    }
+    assert!(engine.is_completed(instance_key));
 }

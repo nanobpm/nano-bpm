@@ -42,6 +42,10 @@ struct Metrics {
     /// Wall time of the snapshot file `sync_all()` inside each build — the media
     /// barrier that contends with the Raft-log fsync path and stalls appends.
     raft_snapshot_fsync_seconds: Histogram,
+    /// Wall time the engine actor spends capturing a periodic streaming
+    /// snapshot (validate + clone + seal; decomposition runs off the actor), during which every
+    /// create/complete queued behind it waits (#2840). O(live state).
+    snapshot_capture_seconds: Histogram,
     /// Serialized bytes of the most recently built snapshot (resident-SM size
     /// proxy: why a returning owner's builds are heavier than a survivor's).
     raft_snapshot_bytes: IntGauge,
@@ -57,6 +61,9 @@ struct Metrics {
     /// Time a caller spends awaiting its commit's durability (queueing behind
     /// other commits + the fsync itself). The closed-loop latency clients feel.
     commit_wait_seconds: Histogram,
+    /// Job-command durability waits that hit their bound (#3270): each one is
+    /// a reply answered `503` because the writer did not confirm in time.
+    job_ack_timeouts_total: IntCounter,
     /// Group-commits performed (i.e. number of fsyncs).
     commits_total: IntCounter,
     /// Individual durable writes acknowledged (sum of all batch sizes).
@@ -90,6 +97,12 @@ struct Metrics {
     /// with the retention pruner / WAL checkpoint; sustained growth is the signal
     /// to widen `busy_timeout` or the exporter-queue budget.
     read_model_export_retries_total: IntCounter,
+    /// Job activations whose lock timed out before the worker settled them
+    /// (`JobLockExpired`), making the job activatable again (#2847). A late
+    /// complete from the first worker after a re-activation was settled by
+    /// another worker answers 404 "No job with key": this counter is how an
+    /// operator ties those 404s to activation timeouts.
+    job_lock_expirations_total: IntCounter,
     /// How long a committed resource-deletion fence release (#2486) stayed
     /// owed to a target partition after partition 0 had durably committed it
     /// (i.e. after quorum returned), until it was delivered and acknowledged.
@@ -109,6 +122,9 @@ struct Metrics {
     history_archive_failures_total: IntCounter,
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
+    history_archive_lag_seconds: prometheus::IntGaugeVec,
+    history_archive_retries_total: IntCounter,
+    history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
     history_retention_mode: prometheus::IntGaugeVec,
     disk_pressure_degraded: IntGauge,
@@ -198,6 +214,8 @@ struct Metrics {
     raft_log_entry_bytes_max: IntGauge,
     /// Resident read-model export backlog bytes (forwarded but not yet projected).
     exporter_queue_bytes: IntGauge,
+    /// Export batch bytes held in memory by a hard exporting pause (#3276).
+    exporting_paused_held_bytes: IntGauge,
     /// Approx resident instance variable-payload bytes (burst-balloon attribution).
     resident_var_bytes: IntGauge,
     /// Serialized event bytes queued to the journal writer but not yet fsynced+acked.
@@ -268,6 +286,15 @@ struct Metrics {
     /// service time, and one job type's sojourn stretching while internal latency
     /// stays flat localizes a slow downstream to that specific type.
     job_sojourn_seconds: prometheus::HistogramVec,
+    /// Read-model candidate rows a search route's query read (phase 1 of the
+    /// query layer, epic #3641), per route. Divided by
+    /// `nanobpm_search_rows_returned_total` it is the route's scan amplification:
+    /// a pushed-down route stays near 1, a full-table loader grows with the table.
+    search_rows_scanned_total: prometheus::IntCounterVec,
+    /// Rows a search route returned on its page, per route.
+    search_rows_returned_total: prometheus::IntCounterVec,
+    /// Wall time of one search route's read-model query, per route.
+    search_query_seconds: prometheus::HistogramVec,
     /// Per-partition Raft liveness alarm: 1 when the partition's openraft core has
     /// entered `Shutdown` (terminated, e.g. on a storage error) and is no longer
     /// applying, else 0. A stuck-at-1 partition strands its share of instances and
@@ -295,6 +322,13 @@ struct Metrics {
     /// Per-partition depth of the engine actor's Low (creation) queue. Labelled by
     /// partition.
     actor_lo_depth: prometheus::IntGaugeVec,
+    /// Per-partition cumulative seconds the engine actor spent running jobs
+    /// (#2882). A gauge (no `_total`, like `nanobpm_journal_writer_busy_seconds`);
+    /// it only grows, so `rate()` of it is the actor's busy fraction ρ: ~1 means creates
+    /// queue behind a saturated single writer (apply, fsync, or an on-actor
+    /// snapshot capture — see `nanobpm_snapshot_capture_seconds`), ≪1 means the
+    /// bottleneck is upstream. Labelled by partition.
+    actor_busy_seconds: prometheus::GaugeVec,
 
     /// Cumulative count of admission sheds — one per `createProcessInstance`
     /// rejected by [`admission_shed`](crate::AppServer::admission_shed), labelled
@@ -360,6 +394,9 @@ struct Metrics {
     /// completion (intake≈drain, the metering hold); below `1000` while draining an
     /// overshoot down to the setpoint (intake < drain); `0` under the hard valve.
     drain_mint_permille: prometheus::IntGauge,
+    /// Creates the drain-stall guard held back (`nanobpm_drain_guard_paced_total`):
+    /// a metered credit grant cut short or withheld by the hard valve (#2839).
+    drain_guard_paced_total: IntCounter,
     /// The configured admission thresholds the ceiling rails trip at, labelled by
     /// `limit` (`backlog`, `create_queue` — counts; `pipeline_bytes`,
     /// `mem_watermark` — bytes; `0` = rail disabled). Reference lines so a dashboard
@@ -480,6 +517,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .buckets(snapshot_buckets.clone()),
     )
     .expect("valid histogram opts");
+    let snapshot_capture_seconds = Histogram::with_opts(
+        HistogramOpts::new(
+            "nanobpm_snapshot_capture_seconds",
+            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + seal; decomposition runs off the actor); commands queue behind it.",
+        )
+        .buckets(snapshot_buckets.clone()),
+    )
+    .expect("valid histogram opts");
     let raft_snapshot_fsync_seconds = Histogram::with_opts(
         HistogramOpts::new(
             "nanobpm_raft_snapshot_fsync_seconds",
@@ -518,6 +563,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .buckets(latency_buckets),
     )
     .expect("valid histogram opts");
+
+    let job_ack_timeouts_total = IntCounter::new(
+        "nanobpm_job_ack_timeouts_total",
+        "Job-command durability waits that timed out and were answered 503 (#3270).",
+    )
+    .expect("valid counter opts");
 
     let commits_total = IntCounter::new(
         "nanobpm_journal_commits_total",
@@ -595,6 +646,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid gauge");
 
+    let job_lock_expirations_total = IntCounter::new(
+        "nanobpm_job_lock_expirations_total",
+        "Job activations whose lock timed out before the worker completed or \
+         failed them, returning the job to activatable (it may be re-activated; \
+         a late complete for an already-settled job then answers 404).",
+    )
+    .expect("valid counter");
+
     let read_model_export_retries_total = IntCounter::new(
         "nanobpm_read_model_export_retries_total",
         "Read-model export batches retried after a transient store write failure \
@@ -654,12 +713,35 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          (0 = none yet). Archive lag = now minus this while evictions are due (#1781).",
     )
     .expect("valid gauge");
+    let history_archive_lag_seconds = prometheus::IntGaugeVec::new(
+        Opts::new(
+            "nanobpm_history_archive_lag_seconds",
+            "Seconds since a partition's history archive last acknowledged a batch, \
+             while its evictions are failing to archive (0 while the archive keeps up). \
+             Alert when it grows (#2270).",
+        ),
+        &["partition"],
+    )
+    .expect("valid gauge");
+    let history_archive_retries_total = IntCounter::new(
+        "nanobpm_history_archive_retries_total",
+        "History archive uploads retried after a transient failure (object-storage \
+         target, #2270).",
+    )
+    .expect("valid counter");
+    let history_archive_uploaded_bytes_total = IntCounter::new(
+        "nanobpm_history_archive_uploaded_bytes_total",
+        "Compressed bytes of history archive objects acknowledged by the object-storage \
+         target (#2270).",
+    )
+    .expect("valid counter");
     let history_storage_bytes = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "nanobpm_history_storage_bytes",
             "Read-model history storage figures (#1781): `read_model` (live bytes \
              across shards), `budget` (retention budget), `disk_free` (free bytes on \
-             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS).",
+             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
+             `terminal_archive` (never-pruned terminal-audit archive bytes, #2274).",
         ),
         &["kind"],
     )
@@ -840,6 +922,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid gauge");
 
+    let exporting_paused_held_bytes = IntGauge::new(
+        "nanobpm_exporting_paused_held_bytes",
+        "Export batch bytes held in memory by a hard exporting pause, awaiting resume (all partitions).",
+    )
+    .expect("valid gauge");
+
     let resident_var_bytes = IntGauge::new(
         "nanobpm_resident_var_bytes",
         "Approx resident instance variable-payload bytes across all local partitions (burst-balloon attribution).",
@@ -937,6 +1025,32 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid histogram vec");
 
+    let search_rows_scanned_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_search_rows_scanned_total",
+            "Read-model candidate rows scanned by search route queries, per route (#3641).",
+        ),
+        &["route"],
+    )
+    .expect("valid counter vec");
+    let search_rows_returned_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_search_rows_returned_total",
+            "Rows returned by search route queries, per route (#3641).",
+        ),
+        &["route"],
+    )
+    .expect("valid counter vec");
+    let search_query_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_search_query_seconds",
+            "Wall time of a search route's read-model query, per route (#3641).",
+        )
+        .buckets(prometheus::exponential_buckets(0.0005, 3.0, 12).expect("valid buckets")),
+        &["route"],
+    )
+    .expect("valid histogram vec");
+
     let raft_partition_shutdown = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_raft_partition_shutdown",
@@ -981,6 +1095,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         Opts::new(
             "nanobpm_actor_lo_depth",
             "Depth of the engine actor's Low (creation) queue per partition.",
+        ),
+        &["partition"],
+    )
+    .expect("valid gauge vec");
+    let actor_busy_seconds = prometheus::GaugeVec::new(
+        Opts::new(
+            "nanobpm_actor_busy_seconds",
+            "Cumulative seconds the engine actor spent running jobs per partition; rate() is the single writer's busy fraction (1.0 = saturated) (#2882).",
         ),
         &["partition"],
     )
@@ -1047,6 +1169,11 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         "Drain-stall servo token-bucket level: create submission credits available to grant. Refilled +1 per completion (capped at the burst); while metering, a floor near 0 means intake is fully paced to the completion drain.",
     )
     .expect("valid gauge");
+    let drain_guard_paced_total = IntCounter::new(
+        "nanobpm_drain_guard_paced_total",
+        "Create admissions the drain-stall guard held back: a completion-paced submission-credit grant cut short while metering, or withheld by the hard valve. Non-zero growth with every shed counter at 0 means the guard, not a shed rail, is pacing intake.",
+    )
+    .expect("valid counter");
     let drain_mint_permille = prometheus::IntGauge::new(
         "nanobpm_drain_mint_permille",
         "Drain-stall servo completion→create mint ratio in per-thousand: 1000 = one create token per completion (intake≈drain hold); below 1000 while draining an overshoot toward the setpoint (intake<drain); 0 under the hard valve.",
@@ -1122,11 +1249,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_fsync_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_builds_total.clone())))
         .and(registry.register(Box::new(raft_snapshot_serialize_seconds.clone())))
+        .and(registry.register(Box::new(snapshot_capture_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_fsync_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_bytes.clone())))
         .and(registry.register(Box::new(raft_snapshot_file_bytes.clone())))
         .and(registry.register(Box::new(raft_divergence_total.clone())))
         .and(registry.register(Box::new(commit_wait_seconds.clone())))
+        .and(registry.register(Box::new(job_ack_timeouts_total.clone())))
         .and(registry.register(Box::new(commits_total.clone())))
         .and(registry.register(Box::new(writes_total.clone())))
         .and(registry.register(Box::new(bytes_total.clone())))
@@ -1137,6 +1266,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_frames_total.clone())))
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
+        .and(registry.register(Box::new(job_lock_expirations_total.clone())))
         .and(registry.register(Box::new(resource_deletion_release_delay_seconds.clone())))
         .and(registry.register(Box::new(
             resource_deletion_release_oldest_owed_seconds.clone(),
@@ -1146,6 +1276,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_archive_failures_total.clone())))
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
+        .and(registry.register(Box::new(history_archive_lag_seconds.clone())))
+        .and(registry.register(Box::new(history_archive_retries_total.clone())))
+        .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
         .and(registry.register(Box::new(history_retention_mode.clone())))
         .and(registry.register(Box::new(disk_pressure_degraded.clone())))
@@ -1169,6 +1302,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_log_entry_bytes.clone())))
         .and(registry.register(Box::new(raft_log_entry_bytes_max.clone())))
         .and(registry.register(Box::new(exporter_queue_bytes.clone())))
+        .and(registry.register(Box::new(exporting_paused_held_bytes.clone())))
         .and(registry.register(Box::new(resident_var_bytes.clone())))
         .and(registry.register(Box::new(journal_inflight_bytes.clone())))
         .and(registry.register(Box::new(raft_live_batches.clone())))
@@ -1181,9 +1315,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(job_type_starved.clone())))
         .and(registry.register(Box::new(job_type_dispatched_total.clone())))
         .and(registry.register(Box::new(job_sojourn_seconds.clone())))
+        .and(registry.register(Box::new(search_rows_scanned_total.clone())))
+        .and(registry.register(Box::new(search_rows_returned_total.clone())))
+        .and(registry.register(Box::new(search_query_seconds.clone())))
         .and(registry.register(Box::new(raft_partition_shutdown.clone())))
         .and(registry.register(Box::new(actor_alive.clone())))
         .and(registry.register(Box::new(actor_jobs_total.clone())))
+        .and(registry.register(Box::new(actor_busy_seconds.clone())))
         .and(registry.register(Box::new(actor_current_job_ms.clone())))
         .and(registry.register(Box::new(actor_hi_depth.clone())))
         .and(registry.register(Box::new(actor_lo_depth.clone())))
@@ -1198,6 +1336,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(drain_completes_per_sec.clone())))
         .and(registry.register(Box::new(drain_credit_budget.clone())))
         .and(registry.register(Box::new(drain_mint_permille.clone())))
+        .and(registry.register(Box::new(drain_guard_paced_total.clone())))
         .and(registry.register(Box::new(admission_limit.clone())))
         .and(registry.register(Box::new(backlog_governor.clone())))
         .and(registry.register(Box::new(tier2_pressure.clone())))
@@ -1215,11 +1354,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_fsync_seconds,
         raft_snapshot_builds_total,
         raft_snapshot_serialize_seconds,
+        snapshot_capture_seconds,
         raft_snapshot_fsync_seconds,
         raft_snapshot_bytes,
         raft_snapshot_file_bytes,
         raft_divergence_total,
         commit_wait_seconds,
+        job_ack_timeouts_total,
         commits_total,
         writes_total,
         bytes_total,
@@ -1230,6 +1371,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_frames_total,
         stream_credit_stalls_total,
         read_model_export_retries_total,
+        job_lock_expirations_total,
         resource_deletion_release_delay_seconds,
         resource_deletion_release_oldest_owed_seconds,
         read_model_export_drops_total,
@@ -1237,6 +1379,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_archive_failures_total,
         history_archive_stalled,
         history_archive_last_success_seconds,
+        history_archive_lag_seconds,
+        history_archive_retries_total,
+        history_archive_uploaded_bytes_total,
         history_storage_bytes,
         history_retention_mode,
         disk_pressure_degraded,
@@ -1260,6 +1405,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_log_entry_bytes,
         raft_log_entry_bytes_max,
         exporter_queue_bytes,
+        exporting_paused_held_bytes,
         resident_var_bytes,
         journal_inflight_bytes,
         raft_live_batches,
@@ -1272,9 +1418,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         job_type_starved,
         job_type_dispatched_total,
         job_sojourn_seconds,
+        search_rows_scanned_total,
+        search_rows_returned_total,
+        search_query_seconds,
         raft_partition_shutdown,
         actor_alive,
         actor_jobs_total,
+        actor_busy_seconds,
         actor_current_job_ms,
         actor_hi_depth,
         actor_lo_depth,
@@ -1289,6 +1439,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         drain_completes_per_sec,
         drain_credit_budget,
         drain_mint_permille,
+        drain_guard_paced_total,
         admission_limit,
         backlog_governor,
         tier2_pressure,
@@ -1347,6 +1498,16 @@ pub fn record_commit_wait(wait: Duration) {
     METRICS.commit_wait_seconds.observe(wait.as_secs_f64());
 }
 
+/// Counts one job-command durability wait that hit its bound (#3270).
+pub fn record_job_ack_timeout() {
+    METRICS.job_ack_timeouts_total.inc();
+}
+
+/// Job-command durability waits that timed out since boot (#3270).
+pub fn job_ack_timeouts() -> u64 {
+    METRICS.job_ack_timeouts_total.get()
+}
+
 /// Records the wall time of one Raft-log `sync_all()` barrier. The recovery
 /// admission throttle reads the windowed mean of this (see
 /// [`raft_fsync_sum_count`]) to detect disk saturation on a failover node.
@@ -1375,6 +1536,15 @@ pub fn observe_snapshot_build(serialize: Duration, fsync: Duration, bytes: u64) 
         .raft_snapshot_fsync_seconds
         .observe(fsync.as_secs_f64());
     METRICS.raft_snapshot_bytes.set(bytes as i64);
+}
+
+/// Records how long the engine actor was blocked capturing one periodic
+/// streaming snapshot (#2840), so a harness can see actor stalls that scale
+/// with the live backlog directly.
+pub fn observe_snapshot_capture(capture: Duration) {
+    METRICS
+        .snapshot_capture_seconds
+        .observe(capture.as_secs_f64());
 }
 
 /// Serialized bytes of the most recently built snapshot — a proxy for the resident
@@ -1479,6 +1649,17 @@ pub fn raft_log_entry_appended(len: usize) {
 /// share of the RSS balloon.
 pub fn set_exporter_queue_bytes(bytes: u64) {
     METRICS.exporter_queue_bytes.set(bytes as i64);
+}
+
+/// Adjusts the aggregate hard-pause held-bytes gauge by `delta` (each
+/// partition's exporting gate adds what it holds and subtracts what it releases).
+pub fn add_exporting_paused_held_bytes(delta: i64) {
+    METRICS.exporting_paused_held_bytes.add(delta);
+}
+
+/// Current value of the hard-pause held-bytes gauge.
+pub fn exporting_paused_held_bytes() -> i64 {
+    METRICS.exporting_paused_held_bytes.get()
 }
 
 /// Publishes the aggregate resident instance variable-payload byte gauge (summed
@@ -1597,6 +1778,15 @@ pub fn set_drain_guard(metering: bool, halted: bool, completes_per_sec: f64, cre
 /// (`nanobpm_drain_mint_permille`). Called ~1 Hz from the monitor supervisor.
 pub fn set_drain_mint_permille(permille: i64) {
     METRICS.drain_mint_permille.set(permille);
+}
+
+/// Adds `n` creates the drain-stall guard held back to
+/// `nanobpm_drain_guard_paced_total`. Called ~1 Hz from the monitor supervisor
+/// with the delta of the guard's own counter.
+pub fn add_drain_guard_paced(n: u64) {
+    if n > 0 {
+        METRICS.drain_guard_paced_total.inc_by(n);
+    }
 }
 
 /// Publishes one configured admission threshold as a reference line
@@ -1718,6 +1908,42 @@ pub fn observe_job_sojourn(job_type: &str, seconds: f64) {
         .observe(seconds);
 }
 
+/// Records one search route query (epic #3641): rows the read-model query
+/// layer scanned, rows it returned and its wall time, labelled by `route`
+/// (the route's operation id, a bounded set).
+pub fn observe_search_query(route: &str, rows_scanned: u64, rows_returned: u64, seconds: f64) {
+    METRICS
+        .search_rows_scanned_total
+        .with_label_values(&[route])
+        .inc_by(rows_scanned);
+    METRICS
+        .search_rows_returned_total
+        .with_label_values(&[route])
+        .inc_by(rows_returned);
+    METRICS
+        .search_query_seconds
+        .with_label_values(&[route])
+        .observe(seconds.max(0.0));
+}
+
+/// `(rows scanned, rows returned, queries)` recorded for `route` so far.
+pub fn search_query_totals(route: &str) -> (u64, u64, u64) {
+    (
+        METRICS
+            .search_rows_scanned_total
+            .with_label_values(&[route])
+            .get(),
+        METRICS
+            .search_rows_returned_total
+            .with_label_values(&[route])
+            .get(),
+        METRICS
+            .search_query_seconds
+            .with_label_values(&[route])
+            .get_sample_count(),
+    )
+}
+
 /// Publishes the per-partition Raft `Shutdown` alarm: `down = true` sets the gauge
 /// to 1 (the partition's core has terminated and stopped applying), else 0.
 pub fn set_raft_partition_shutdown(partition: u64, down: bool) {
@@ -1741,8 +1967,13 @@ pub fn set_actor_stats(
     current_job_ms: u64,
     hi_depth: usize,
     lo_depth: usize,
+    busy_nanos: u64,
 ) {
     let p = partition.to_string();
+    METRICS
+        .actor_busy_seconds
+        .with_label_values(&[&p])
+        .set(busy_nanos as f64 / 1e9);
     METRICS
         .actor_alive
         .with_label_values(&[&p])
@@ -1875,7 +2106,7 @@ pub fn gather() -> String {
 /// The field set mirrors the advisor's `Snapshot` one-for-one; the caller (the
 /// gateway bin, which depends on both crates) maps it into the advisor's type.
 /// Storage deliberately does **not** depend on the advisor crate — the advisor is a
-/// shared leaf that ProcessOS also links, and the one-way rule is that Nano never
+/// shared leaf that the optimization plane also links, and the one-way rule is that Nano never
 /// links back into a consumer of its metrics.
 ///
 /// Only the console-gated advisor calls this; allowed (not gated) so the narrow
@@ -2001,6 +2232,27 @@ pub fn record_read_model_export_retry() {
     METRICS.read_model_export_retries_total.inc();
 }
 
+/// Counts the [`Event::JobLockExpired`](nanobpmn_engine_core::Event::JobLockExpired)
+/// records in one applied batch into `nanobpm_job_lock_expirations_total`
+/// (#2847). The single call site is the journal, for both the durable
+/// (journaled) and the leader-local (soft) expiry sweep.
+/// Returns how many it counted.
+pub fn record_job_lock_expirations(events: &[nanobpmn_engine_core::Event]) -> u64 {
+    let n = events
+        .iter()
+        .filter(|e| matches!(e, nanobpmn_engine_core::Event::JobLockExpired { .. }))
+        .count() as u64;
+    if n > 0 {
+        METRICS.job_lock_expirations_total.inc_by(n);
+    }
+    n
+}
+
+/// Current value of `nanobpm_job_lock_expirations_total` (#2847).
+pub fn job_lock_expirations_total() -> u64 {
+    METRICS.job_lock_expirations_total.get()
+}
+
 /// Records one read-model export batch permanently dropped by the remote
 /// transport after a 4xx client error (e.g. `413 Payload Too Large`) that
 /// retrying could never fix. Dropping avoids head-of-line-blocking the export
@@ -2049,6 +2301,38 @@ pub fn record_history_archive_success(unix_secs: u64) {
     METRICS
         .history_archive_last_success_seconds
         .set(unix_secs.min(i64::MAX as u64) as i64);
+}
+
+/// Sets `partition`'s history archive lag in seconds (#2270): time since its
+/// archive last acknowledged a batch while evictions are failing, else 0.
+pub fn set_history_archive_lag_seconds(partition: u64, secs: u64) {
+    METRICS
+        .history_archive_lag_seconds
+        .with_label_values(&[&partition.to_string()])
+        .set(secs.min(i64::MAX as u64) as i64);
+}
+
+/// The `nanobpm_history_archive_lag_seconds` value for `partition` (#2270).
+pub fn history_archive_lag_seconds(partition: u64) -> i64 {
+    METRICS
+        .history_archive_lag_seconds
+        .with_label_values(&[&partition.to_string()])
+        .get()
+}
+
+/// Records one retried history archive upload (#2270).
+pub fn record_history_archive_retry() {
+    METRICS.history_archive_retries_total.inc();
+}
+
+/// The `nanobpm_history_archive_retries_total` value (#2270).
+pub fn history_archive_retries_total() -> u64 {
+    METRICS.history_archive_retries_total.get()
+}
+
+/// Records `bytes` of history archive objects acknowledged by object storage.
+pub fn record_history_archive_uploaded_bytes(bytes: u64) {
+    METRICS.history_archive_uploaded_bytes_total.inc_by(bytes);
 }
 
 /// Sets one read-model history storage figure (`read_model`, `budget`,
@@ -2105,6 +2389,12 @@ pub fn record_stream_frame_processing(elapsed: Duration) {
     METRICS
         .stream_frame_processing_seconds
         .observe(elapsed.as_secs_f64());
+}
+
+/// Cumulative number of stream frames whose processing time was recorded
+/// (#3115: lets tests assert every return path of the frame handler records).
+pub fn stream_frame_processing_count() -> u64 {
+    METRICS.stream_frame_processing_seconds.get_sample_count()
 }
 
 /// Records a process instance create (by protocol: "rest" or "stream").
@@ -2345,12 +2635,30 @@ pub fn snapshot() -> MetricsSnapshot {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn actor_busy_seconds_is_exported_per_partition() {
+        super::set_actor_stats(4_242, true, 7, 0, 0, 0, 2_500_000_000);
+        let out = super::gather();
+        assert!(
+            out.contains("nanobpm_actor_busy_seconds{partition=\"4242\"} 2.5"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn history_archive_stalled_is_per_partition() {
         // #2304: a healthy partition's pruner must not clear another's stall.
         super::set_history_archive_stalled(90_001, true);
         super::set_history_archive_stalled(90_002, false);
         assert_eq!(super::history_archive_stalled(90_001), 1);
         assert_eq!(super::history_archive_stalled(90_002), 0);
+    }
+
+    #[test]
+    fn history_archive_lag_is_per_partition() {
+        super::set_history_archive_lag_seconds(90_011, 42);
+        super::set_history_archive_lag_seconds(90_012, 0);
+        assert_eq!(super::history_archive_lag_seconds(90_011), 42);
+        assert_eq!(super::history_archive_lag_seconds(90_012), 0);
     }
 
     /// Drift guard: every literal reason passed to `record_admission_shed`
@@ -2490,7 +2798,7 @@ mod tests {
     #[test]
     fn provisioning_signals_read_the_same_values_the_exposition_renders() {
         // The narrow reader must agree with the `/metrics` text the advisor used to
-        // parse — otherwise the console panel and the ProcessOS cockpit would see
+        // parse — otherwise the console panel and the optimization cockpit would see
         // different provisioning numbers for the same instant. Unique labels keep
         // the assertion isolated from the shared registry.
         set_job_type_provisioning("test-provsig-type", 9, 4);

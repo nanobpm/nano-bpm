@@ -163,6 +163,14 @@ reference model, the trace module or this runner re-run it on the `ci` bound.
 The formal (tlc) job runs the unit tests (`zeebe-conformance.test.mjs`), which
 check the projection and TLC acceptance on fixed Zeebe-shaped traces.
 
+The check never builds Zeebe cold (#2693). The pinned camunda build and its
+`~/.m2` live in the `zeebe-traces-m2-<pin hash>` cache, which only
+`.github/workflows/zeebe-traces-cache.yml` writes; it runs as the `warm` job
+before this one (and on `main` when the pin changes). The check restores the
+cache and runs `capture.sh` with `NANO_TRACES_OFFLINE=1`, so a missing build
+fails with a distinct `cache miss` message (exit 3) instead of fetching from
+Maven Central. `capture-offline.test.mjs` guards both halves.
+
 ## Findings
 
 - **Event-based gateway correlation is silent.** Zeebe activates the triggered

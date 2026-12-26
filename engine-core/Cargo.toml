@@ -23,7 +23,7 @@ serde = { version = "1", optional = true, features = ["derive", "rc"] }
 # dependency-free (std-only). `raw_value` lets `decode_record_json` borrow the
 # envelope's `event` payload and hand it straight to `decode_event_json` without
 # materializing a full JSON DOM per journal line (#1556 review).
-serde_json = { version = "1", optional = true, features = ["raw_value"] }
+serde_json = { version = "1.0.157", optional = true, features = ["raw_value"] }
 
 # Pure-Rust libm (#1663, ADR 0066 audit #7): FEEL float transcendentals
 # (`log`, `exp`, `**`, decimal scaling) route through this instead of the
@@ -40,7 +40,9 @@ libm = "=0.2.16"
 # are feature-gated), but a dev-dependency is unconditional, so the test crate
 # can name `serde_json` regardless. This does NOT affect the dependency-free
 # default build of the library itself.
-serde_json = "1"
+serde_json = "1.0.157"
+# Equivalence proptest of the engine authorization kernel (#2703).
+proptest = "1"
 
 [features]
 serde = ["dep:serde", "dep:serde_json"]
@@ -68,6 +70,10 @@ name = "feel_diff"
 test = true
 
 # On-actor snapshot-clone profile (issue #50); needs serde for Engine::snapshot().
+[[example]]
+name = "create_depth_probe"
+required-features = ["serde"]
+
 [[example]]
 name = "snapshot_clone"
 required-features = ["serde"]
@@ -105,4 +111,15 @@ required-features = ["serde"]
 
 [[example]]
 name = "determinism_replay"
+required-features = ["serde"]
+
+# Cross-release event replay (ADR 0074 section 1, #4334): HEAD applies the
+# previous release's recorded events and compares with its live state.
+[[example]]
+name = "event_replay_check"
+required-features = ["serde"]
+
+# #3075: large same-instance signal broadcast (10k subscribers) timing.
+[[example]]
+name = "signal_fanout_bench"
 required-features = ["serde"]

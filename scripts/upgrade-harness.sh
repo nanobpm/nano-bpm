@@ -24,6 +24,12 @@
 #                                                     # (empty: none can roll to HEAD)
 #   scripts/upgrade-harness.sh build-old OUTDIR [REF] # build REF's server into OUTDIR/bin
 #   scripts/upgrade-harness.sh run OUTDIR [REF]       # build-old + run the scenarios
+#   scripts/upgrade-harness.sh tls-ref                # newest rolling-upgradable v* tag
+#   scripts/upgrade-harness.sh tls-run OUTDIR [REF]   # build-old + /cluster TLS interop
+#                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
+#   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
+#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
+#                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -43,6 +49,8 @@
 set -euo pipefail
 # Command substitutions ($(cmd_build_old ...)) run with errexit OFF unless this
 # is set: without it a failed build could fall through and cache a stale binary.
+# shellcheck source=scripts/lib-require-bash.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-require-bash.sh"
 shopt -s inherit_errexit
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -91,12 +99,32 @@ check_straddle() {
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
+# Whether REF's capability list names FEATURE. A ref whose (successfully
+# listed) tree has no such path lacks it; a tree-listing or read error fails
+# closed rather than counting as "absent". Never `git show | grep -q` here: under
+# pipefail grep's early exit SIGPIPEs git show, so a MATCH read as "lacking"
+# and the harness picked a build that already ships the latch as the old
+# binary (#2691).
+ref_has_feature() {
+  local ref="$1" feature="$2" src listing
+  if ! listing="$(git -C "$ROOT" ls-tree --name-only "$ref" -- "$FEATURES_SRC")"; then
+    echo "::error::could not list $FEATURES_SRC at $ref" >&2
+    exit 1
+  fi
+  [ -n "$listing" ] || return 1
+  if ! src="$(git -C "$ROOT" show "$ref:$FEATURES_SRC")"; then
+    echo "::error::could not read $FEATURES_SRC at $ref" >&2
+    exit 1
+  fi
+  grep -qF "\"$feature\"" <<<"$src"
+}
+
 cmd_old_ref() {
   local feature="$1" tag
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$tag:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$tag" "$feature"; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
       local boundary rc=0
@@ -150,7 +178,7 @@ unreleased_old_ref() {
   git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
   for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
     git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$commit:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$commit" "$feature"; then
       version=$(ref_version "$commit") || return 1
       rc=0
       check_straddle "$version" >/dev/null || rc=$?
@@ -186,6 +214,13 @@ cmd_build_old() {
     echo "::error::no rolling-upgradable old release for '$FEATURE'" >&2
     return 1
   fi
+  build_ref "$out" "$tag"
+}
+
+# Builds REF's server into OUTDIR/bin/REF (reused when present) and prints its
+# path. No rolling-upgrade check: callers that mix it into a cluster check first.
+build_ref() {
+  local out="$1" tag="$2"
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
@@ -231,14 +266,120 @@ cmd_run() {
   fi
   echo "old release for '$FEATURE': $tag" >&2
   local old; old=$(cmd_build_old "$out" "$tag")
+  # The oversized scope teardown journals over half a gigabyte, too slow in a
+  # debug build: that scenario alone runs an optimized HEAD binary.
+  local opt=''
+  if [ "$FEATURE" = scope-teardown-stages-v1 ]; then
+    (cd "$ROOT/server" && cargo build --profile deploy-fast --bin "$BIN_NAME") >&2
+    opt=$(cd "$ROOT/server" && cargo_target_dir Cargo.toml cargo)
+    opt="$opt/deploy-fast/$BIN_NAME"
+  fi
   (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
-    NANO_UPGRADE_FEATURE="$FEATURE" \
+    NANO_UPGRADE_NEW_OPT_BIN="$opt" NANO_UPGRADE_FEATURE="$FEATURE" \
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The previous release for the /cluster TLS interop scenarios (#2742): the
+# newest v* release tag in HEAD's history that can roll onto HEAD. Unlike a
+# capability latch there is no feature to predate: the interop contract is
+# "the release operators run today links with this build". Prints nothing
+# (with a notice) when the newest release cannot roll onto HEAD.
+cmd_tls_ref() {
+  local tag boundary rc
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    rc=0
+    boundary=$(check_straddle "$tag") || rc=$?
+    case "$rc" in
+      0) echo "$tag" ;;
+      10) echo "::notice::newest release $tag -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); no rolling-upgradable release, skipping" >&2 ;;
+      *) return 1 ;;
+    esac
+    return 0
+  done
+  echo "::error::no release tag in HEAD's history" >&2
+  return 1
+}
+
+cmd_tls_run() {
+  local out="$1" tag="${2:-}"
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_tls_ref); fi
+  if [ -z "$tag" ]; then
+    echo "::notice::cluster TLS interop skipped: no release can roll to v$NEW_VERSION" >&2
+    return 0
+  fi
+  echo "old release for cluster TLS interop: $tag" >&2
+  local old; old=$(cmd_build_old "$out" "$tag")
+  (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
+    cargo test --test cluster_tls_interop_e2e -- --include-ignored --test-threads=1 --nocapture)
+}
+
+# The previous release for the downgrade-refusal scenario (#4005): the newest
+# v* release tag in HEAD's history whose `Event` enum lacks VARIANT (default
+# the enforcement-policy fence, #3958), so its decoder cannot read the record
+# this build writes. A downgrade is a single node restarted on another binary,
+# not a rolling mix, so the upgrade-boundary ledger does not apply.
+# `downgrade-run` is pinned to the fence: the scenario writes exactly that
+# record, so a lookup for any other variant would test a record never written.
+DOWNGRADE_VARIANT=EnforcementPolicyFenced
+# Prints `yes` when `pub enum Event` in REF's engine-core/src/event.rs
+# declares exactly VARIANT, else `no`. Only declarations inside that enum count
+# (a name in another enum, a comment or a match arm does not), and a source that
+# cannot be read, or holds no `Event` enum, is an error, never proof of absence.
+event_has_variant() {
+  local ref="$1" variant="$2" src names
+  if ! src=$(git -C "$ROOT" show "$ref:engine-core/src/event.rs" 2>/dev/null); then
+    echo "::error::cannot read engine-core/src/event.rs at $ref" >&2
+    return 1
+  fi
+  names=$(awk '
+    /^pub enum Event \{/ { inside = 1; found = 1; next }
+    inside && /^}/ { inside = 0; exit }
+    inside && /^    [A-Z][A-Za-z0-9_]*([ ({,]|$)/ {
+      name = $0; sub(/^    /, "", name); sub(/[ ({,].*/, "", name); print name
+    }
+    END { if (!found) exit 2 }
+  ' <<<"$src") || { echo "::error::no 'pub enum Event' in engine-core/src/event.rs at $ref" >&2; return 1; }
+  if grep -qxF "$variant" <<<"$names"; then echo yes; else echo no; fi
+}
+cmd_downgrade_ref() {
+  local variant="${1:-$DOWNGRADE_VARIANT}" tag
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  local has
+  has=$(event_has_variant HEAD "$variant") || return 1
+  if [ "$has" != yes ]; then
+    echo "::error::HEAD's Event enum has no '$variant' variant" >&2
+    return 1
+  fi
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    has=$(event_has_variant "$tag" "$variant") || return 1
+    if [ "$has" = no ]; then
+      echo "$tag"
+      return 0
+    fi
+  done
+  echo "::error::no release in HEAD's history predates '$variant'" >&2
+  return 1
+}
+
+cmd_downgrade_run() {
+  local out="$1" tag="${2:-}"
+  [ -n "$tag" ] || tag=$(cmd_downgrade_ref "$DOWNGRADE_VARIANT")
+  echo "previous release for downgrade refusal ($DOWNGRADE_VARIANT): $tag" >&2
+  local old; old=$(build_ref "$out" "$tag")
+  (cd "$ROOT/server" && NANO_DOWNGRADE_OLD_BIN="$old" NANO_DOWNGRADE_OLD_TAG="$tag" \
+    cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
+}
+
 case "${1:-}" in
+  downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
+  downgrade-run) shift; cmd_downgrade_run "$@" ;;
+  tls-ref) cmd_tls_ref ;;
+  tls-run) shift; cmd_tls_run "$@" ;;
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,42p' "$0"; exit 2 ;;
+  *) sed -n '2,48p' "$0"; exit 2 ;;
 esac

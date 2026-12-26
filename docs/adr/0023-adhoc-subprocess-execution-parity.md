@@ -152,7 +152,10 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   tool. Cancel propagation tears the body down across the tool boundary, and the
   read-model element-instance tree nests container → inner instance → subProcess
   tool → its body's leaves (issue #872, the deferred remainder of #631).
-- **Deferred**: boundary events on tools, compensation inside ad-hoc.
+- **Boundary events on tools** (#632): armed on tool activation; an interrupting
+  boundary releases the tool (no output) and its path continues through the
+  boundary's inner flows; a non-interrupting one spawns its targets as tools.
+- **Deferred**: compensation inside ad-hoc.
 
 ## Phased plan
 

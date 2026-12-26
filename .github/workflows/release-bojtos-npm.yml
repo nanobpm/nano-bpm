@@ -36,8 +36,30 @@ permissions:
   contents: read
 
 jobs:
+  # Release security gate (#2673): open Dependabot (runtime, high+), secret
+  # scanning and code scanning alerts. Enforce mode (#2682): findings block
+  # the publish; see RELEASE.md "Security gate". Code scanning does not analyse
+  # tags, so the gate checks main at the tagged commit (assert-release-ref
+  # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
+  # if a publishing job stops needing it.
+  security-gate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: enforce
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
+    needs: security-gate
     name: Publish engine-wasm
     runs-on: ubuntu-24.04
     permissions:
@@ -46,14 +68,14 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
         with:
           tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'

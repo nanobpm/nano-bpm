@@ -155,6 +155,35 @@ pub fn swrr_pick(weights: &[u128], current: &mut [i128]) -> Option<usize> {
     Some(b)
 }
 
+/// Where a create placed on one partition must be sent (#2690): the node that
+/// can actually commit on that partition. Pure kernel (no `Engine`, no I/O).
+///
+/// Under Raft a partition commits only through its *current leader*, which after
+/// a restart or a failover can be a different node from its static owner. A
+/// create routed to the static owner of a partition it no longer leads is
+/// committed on some OTHER partition the owner leads, or refused with a
+/// retryable 503 when it leads none, so that partition can receive no creates
+/// through placement until leadership returns to its owner.
+///
+/// - `leader` is this node (`self_node`): `None`, create locally.
+/// - `leader` is another node: send it there.
+/// - `leader` unknown (mid-election), or an id that is not a node id: fall back to
+///   `static_owner` (`None` = this node owns it, create locally).
+pub fn create_target(
+    static_owner: Option<u32>,
+    leader: Option<u64>,
+    self_node: u64,
+) -> Option<u32> {
+    match leader {
+        Some(l) if l == self_node => None,
+        Some(l) => match u32::try_from(l) {
+            Ok(node) => Some(node),
+            Err(_) => static_owner,
+        },
+        None => static_owner,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +277,25 @@ mod tests {
     fn swrr_none_when_all_shedding() {
         let mut cur = [0i128; 3];
         assert_eq!(swrr_pick(&[0, 0, 0], &mut cur), None);
+    }
+
+    #[test]
+    fn create_target_follows_the_current_leader_not_the_static_owner() {
+        // #2690: node 2 is the entry node; partition 1 is statically owned by
+        // node 1 but, after node 1 restarted, node 0 still leads it. Routing to
+        // the static owner (node 1, which leads nothing) can never commit on
+        // partition 1; the create must go to node 0.
+        assert_eq!(create_target(Some(1), Some(0), 2), Some(0));
+        // The entry node itself leads a partition it does not own: create locally.
+        assert_eq!(create_target(Some(1), Some(2), 2), None);
+        // An owned partition led elsewhere is forwarded to its leader.
+        assert_eq!(create_target(None, Some(0), 2), Some(0));
+        // Leader unknown (mid-election): fall back to the static owner.
+        assert_eq!(create_target(Some(1), None, 2), Some(1));
+        assert_eq!(create_target(None, None, 2), None);
+        // Leader matches the owner: unchanged.
+        assert_eq!(create_target(Some(1), Some(1), 2), Some(1));
+        // A leader id outside the node-id range never panics.
+        assert_eq!(create_target(Some(1), Some(u64::MAX), 2), Some(1));
     }
 }

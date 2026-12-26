@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use super::{
     AggregateMetricsDto, ClusterHealthDto, ClusterMetricsDto, NodeDto, NodeHealthDto,
-    NodeMetricsDto, PartitionDto, TopologyDto,
+    NodeMetricsDto, ObserverReplicaDto, PartitionDto, TopologyDto,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,6 +52,15 @@ struct WireBroker {
     port: i32,
     #[serde(default)]
     partitions: Vec<WirePartition>,
+    /// `nanoObserver` (ADR 0072, #3591): a non-voting observer broker.
+    #[serde(default)]
+    nano_observer: Option<bool>,
+}
+
+impl WireBroker {
+    fn is_observer(&self) -> bool {
+        self.nano_observer == Some(true)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -60,6 +69,9 @@ struct WirePartition {
     partition_id: u64,
     #[serde(default)]
     role: String,
+    /// `nanoReplicationLag`: an observer's lag, reported by the leader.
+    #[serde(default)]
+    nano_replication_lag: Option<u64>,
 }
 
 /// A broker host is unroutable-as-advertised when the node reports itself; the
@@ -116,6 +128,10 @@ fn topology_dto_from_wire(wire: &WireTopology, node_urls: &[(u32, String)]) -> T
             node_id: *id,
             address: url.clone(),
             is_self: false,
+            is_observer: wire
+                .brokers
+                .iter()
+                .any(|b| b.node_id == *id && b.is_observer()),
         })
         .collect();
 
@@ -132,8 +148,17 @@ fn topology_dto_from_wire(wire: &WireTopology, node_urls: &[(u32, String)]) -> T
         .map(|pid| {
             let mut replicas: Vec<u32> = Vec::new();
             let mut leader: Option<u32> = None;
+            let mut observers: Vec<ObserverReplicaDto> = Vec::new();
             for b in &wire.brokers {
                 if let Some(part) = b.partitions.iter().find(|p| p.partition_id == pid) {
+                    // An observer is a learner, never a replica or a leader.
+                    if b.is_observer() {
+                        observers.push(ObserverReplicaDto {
+                            node_id: b.node_id,
+                            replication_lag: part.nano_replication_lag,
+                        });
+                        continue;
+                    }
                     replicas.push(b.node_id);
                     if part.role.eq_ignore_ascii_case("leader") {
                         leader = Some(b.node_id);
@@ -150,6 +175,7 @@ fn topology_dto_from_wire(wire: &WireTopology, node_urls: &[(u32, String)]) -> T
                 // No visible leader among the reachable brokers => a failover /
                 // recovery is in progress for this partition.
                 recovering: leader.is_none(),
+                observers,
             }
         })
         .collect();
@@ -270,6 +296,7 @@ impl RemoteCluster {
                         node_id: i as u32,
                         address: u.clone(),
                         is_self: false,
+                        is_observer: false,
                     })
                     .collect(),
                 partitions: Vec::new(),
@@ -418,11 +445,26 @@ pub fn router(cluster: Arc<RemoteCluster>) -> Router {
 
 /// Entry point for standalone-console mode. Binds `PORT` and serves the router;
 /// never starts the engine, journal, or Raft. Returns when the server stops.
-pub async fn run(peers: Vec<String>) {
+/// `gate`: the security gate, built from the same `[security]` config (file
+/// or environment) as the gateway's (#2706), so every configured provider
+/// applies. `login`: the console login routes, when configured.
+pub async fn run(
+    peers: Vec<String>,
+    gate: Arc<dyn nano_server_net::security::gate::RequestGate>,
+    login: Option<Arc<nano_server_net::security::console_login::ConsoleLogin>>,
+) {
     let cluster = Arc::new(RemoteCluster::new(peers));
     let peer_list = cluster.seeds.join(", ");
+    let mut app = router(cluster);
+    if let Some(login) = &login {
+        app = app.merge(nano_server_net::security::console_login::router(
+            Arc::clone(login),
+        ));
+    } else {
+        app = app.merge(nano_server_net::security::console_login::disabled_router());
+    }
     // Same local-operator boundary as the gateway console (issue #2299).
-    let app = crate::local_operator::apply_console_access_policy(router(cluster));
+    let app = crate::local_operator::apply_console_access_policy(app);
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -442,34 +484,13 @@ pub async fn run(peers: Vec<String>) {
             std::process::exit(2);
         }
     };
-    // Non-loopback exposure needs NANOBPM_API_TOKEN, and remote peers must
-    // present it (issue #2299) — the same layer as the gateway.
-    let token = match nano_server_net::remote_auth::resolve_api_token(
-        listen_ip,
-        std::env::var(nano_server_net::remote_auth::API_TOKEN_ENV)
-            .ok()
-            .as_deref(),
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-    };
-    let app = nano_server_net::remote_auth::apply_remote_auth(
-        app,
-        nano_server_net::remote_auth::RemoteAuth {
-            token: token.map(Arc::from),
-            cluster_secret: None,
-            exempt: crate::local_operator::is_webhook_ingress_path,
-            allowed_origins: Vec::new(),
-            allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
-                std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
-        },
-    );
+    let mut app = nano_server_net::security::gate::apply_gate(app, gate);
+    if let Some(login) = login {
+        app = nano_server_net::security::console_login::apply_login_redirect(app, login, false);
+    }
+    // One caching policy for every console response (issue #3423), outermost so
+    // responses rejected by the access policy, gate or login redirect carry it.
+    let app = crate::cache_policy::apply_cache_policy(app);
     let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -577,6 +598,30 @@ mod tests {
 
         let p2 = dto.partitions.iter().find(|p| p.partition_id == 2).unwrap();
         assert_eq!(p2.leader, Some(1));
+    }
+
+    #[test]
+    fn observer_broker_is_a_learner_not_a_replica() {
+        // #3591: an observer broker lists every partition as a follower; the
+        // console must show it as an observer with its lag, never as a replica.
+        let w = wire(
+            r#"{"brokers":[
+                 {"nodeId":0,"host":"0.0.0.0","port":8080,
+                  "partitions":[{"partitionId":1,"role":"leader"}]},
+                 {"nodeId":1,"host":"10.0.0.11","port":8080,"nanoObserver":true,
+                  "partitions":[{"partitionId":1,"role":"follower","nanoReplicationLag":7}]}],
+                "partitionsCount":1,"replicationFactor":1,"gatewayVersion":"1.0"}"#,
+        );
+        let urls = node_urls_from_topology(&w, "http://s:8080");
+        let dto = topology_dto_from_wire(&w, &urls);
+        assert!(!dto.nodes[0].is_observer);
+        assert!(dto.nodes[1].is_observer);
+        let p1 = &dto.partitions[0];
+        assert_eq!(p1.replicas, vec![0]);
+        assert_eq!(p1.leader, Some(0));
+        assert_eq!(p1.observers.len(), 1);
+        assert_eq!(p1.observers[0].node_id, 1);
+        assert_eq!(p1.observers[0].replication_lag, Some(7));
     }
 
     #[test]

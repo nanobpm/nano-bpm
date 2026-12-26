@@ -1,0 +1,28 @@
+<!-- verdict: reject | category: InvalidAttributeValue -->
+<!-- zeebe-cells: validation:IntermediateThrowEventValidator:a-compensation-intermediate-throwing-event-waitforcompletion-attribute-must-be-true-or-not-present -->
+<!-- oracle: Zeebe's IntermediateThrowEventValidator rejects a compensation intermediate throw whose waitForCompletion is not true ("A compensation intermediate throwing event waitForCompletion attribute must be true or not present"); Nano used to accept it and wait anyway (#2710). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+                  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+                  xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
+  <bpmn:process id="reject_compensation_throw_wait_for_completion_false" isExecutable="true">
+    <bpmn:startEvent id="s"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:intermediateThrowEvent id="compensate">
+      <bpmn:incoming>f0</bpmn:incoming>
+      <bpmn:outgoing>f1</bpmn:outgoing>
+      <bpmn:compensateEventDefinition waitForCompletion="false" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="e"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="compensate" />
+    <bpmn:sequenceFlow id="f1" sourceRef="compensate" targetRef="e" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d">
+    <bpmndi:BPMNPlane id="pl" bpmnElement="reject_compensation_throw_wait_for_completion_false">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="compensate_di" bpmnElement="compensate"><dc:Bounds x="200" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="300" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="136" y="118" /><di:waypoint x="200" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="236" y="118" /><di:waypoint x="300" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

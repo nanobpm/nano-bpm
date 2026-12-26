@@ -160,8 +160,8 @@ export function App() {
             </h1>
             <p className="sub">
               nanobpm is the load-bearing runtime for agent systems — a from-scratch process
-              orchestration engine in a single Rust binary. Pick a flow below: two Nano Agent Graph
-              Engine flows (an adversarial branch review, and publishing a video), or an Urban app's
+              orchestration engine in a single Rust binary. Pick a flow below: Nano Agent Graph
+              Engine flows, or an Urban app's
               PR review loop. Each runs live on the WebAssembly build of the very same engine — no
               server, no mocks in the runtime. Agents and people are scripted.
             </p>

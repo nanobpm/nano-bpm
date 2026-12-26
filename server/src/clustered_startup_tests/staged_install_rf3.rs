@@ -127,7 +127,7 @@ async fn install(
     let mut last = Err((503, "never tried".to_string()));
     for _ in 0..200 {
         last = via
-            .install_through_partition_log(TARGET, events.to_vec(), stage)
+            .install_through_partition_log(TARGET, events.to_vec(), stage, None)
             .await;
         match &last {
             Err((503, _)) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
@@ -146,7 +146,7 @@ async fn unit_view(node: &ServerImpl) -> (Vec<Event>, u64, bool, bool) {
             let s = j.state();
             let has = |id: &str| s.process_versions.values().any(|d| d.definition.id == id);
             (
-                s.staged_deployment_install.clone(),
+                s.staged_deployment_install.iter().cloned().collect(),
                 s.staged_deployment_install_unit,
                 has(CALLER),
                 has(CALLEE),
@@ -541,6 +541,7 @@ async fn rf3_mid_stage_restart_recovers_staging_and_finishes_the_unit() {
         .apply_command(nanobpmn_engine_core::Command::InstallDeployment {
             events: batch2,
             stage: InstallStage::Commit { unit: UNIT, seq: 1 },
+            fragment: None,
         })
         .expect("the recovered engine finishes the unit");
     let s = engine.snapshot().state;
@@ -606,9 +607,12 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let mut journal = Journal::in_memory_partition(0);
-    journal.restore_engine_from_snapshot(engine.snapshot());
+    journal
+        .restore_engine_from_snapshot(engine.snapshot())
+        .expect("restore");
     let restarted = build_server_in_memory(vec![journal], topology);
     restarted.peers.fail_node(1).await;
     assert!(!restarted.peers.all_peers_support(F).await, "precondition");
@@ -632,7 +636,7 @@ async fn fill_staged_bytes(nodes: [&ServerImpl; 3], bytes: u64) -> u64 {
                 let mut snap = j.engine().snapshot();
                 let before = snap.state.staged_deployment_install_bytes;
                 snap.state.staged_deployment_install_bytes = bytes;
-                j.restore_engine_from_snapshot(snap);
+                j.restore_engine_from_snapshot(snap).expect("restore");
                 before
             })
             .await;
@@ -843,5 +847,61 @@ async fn rf3_staging_waits_for_the_cluster_version_transition() {
         );
     }
     assert_byte_identical(nodes).await;
+    shutdown(nodes, handles).await;
+}
+
+/// #2423: a marker-published unit (`MarkedBegin` … `MarkedCommit`) commits
+/// on a real RF=3 cluster through the commit-outcome proof (its own
+/// `DeploymentInstallCommitted` marker; the engine tests pin that the commit
+/// re-emits nothing), the whole unit is published on every replica, and every replica of every
+/// partition ends byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_a_marked_unit_publishes_through_the_commit_marker() {
+    let (n0, n1, n2, handles) = boot(None).await;
+    let nodes = [&n0, &n1, &n2];
+    assert!(n0.deployment_install_commit_marker_enabled().await);
+    let (batch1, batch2) = unit_batches(&n0).await;
+
+    install(&n0, &batch1, InstallStage::MarkedBegin { unit: UNIT })
+        .await
+        .expect("MarkedBegin commits");
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        assert_eq!(
+            unit_view(n).await,
+            (batch1.clone(), UNIT, false, false),
+            "node {}: staged, nothing published",
+            node_id(n)
+        );
+    }
+    install(
+        &n0,
+        &batch2,
+        InstallStage::MarkedCommit { unit: UNIT, seq: 1 },
+    )
+    .await
+    .expect("MarkedCommit commits");
+    assert_byte_identical(nodes).await;
+    for n in nodes {
+        assert_eq!(unit_view(n).await, (Vec::new(), 0, true, true));
+    }
+    shutdown(nodes, handles).await;
+}
+
+/// #2423 mixed versions: while a member does not advertise
+/// `deployment-install-commit-marker-v1`, staged units are proposed in the
+/// legacy (re-emitting) family, which that member applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_the_commit_marker_waits_for_every_member() {
+    use nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as F;
+    let (n0, n1, n2, handles) = boot_with(None, Node2Binary::Withholding(&[F])).await;
+    let nodes = [&n0, &n1, &n2];
+    for n in nodes {
+        assert!(
+            !n.deployment_install_commit_marker_enabled().await,
+            "node {}: the marker is off below the boundary",
+            node_id(n)
+        );
+    }
     shutdown(nodes, handles).await;
 }

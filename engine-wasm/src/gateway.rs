@@ -35,6 +35,9 @@ use serde::Serialize;
 
 use super::{json_to_value, TestEngine};
 
+mod documents;
+use documents::DocumentOp;
+
 /// One served operation. The variant is the dispatch key; the spec identity
 /// (method, path, operationId, success status) lives in [`ROUTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,46 @@ pub(crate) enum Op {
     SearchIncidents,
     SearchAgentInstances,
     SearchAgentInstanceHistory,
+    /// An identity operation (#2702), served by [`TestEngine::identity_op`].
+    Identity(IdentityOp),
+    /// A `/documents` operation (#3200), served by `TestEngine::document_op`
+    /// (it answers its own status and media type).
+    Document(DocumentOp),
+}
+
+/// The identity operations the in-browser engine serves (#2702): the
+/// management subset the conformance suite drives. The server serves every
+/// identity operation through the same `nanobpmn_search::identity` core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityOp {
+    CreateUser,
+    SearchUsers,
+    GetUser,
+    UpdateUser,
+    DeleteUser,
+    CreateGroup,
+    SearchGroups,
+    GetGroup,
+    AssignUserToGroup,
+    UnassignUserFromGroup,
+    SearchUsersForGroup,
+    SearchRolesForGroup,
+    CreateRole,
+    SearchRoles,
+    GetRole,
+    DeleteRole,
+    AssignRoleToGroup,
+    CreateTenant,
+    SearchTenants,
+    GetTenant,
+    AssignUserToTenant,
+    CreateMappingRule,
+    SearchMappingRule,
+    GetMappingRule,
+    CreateAuthorization,
+    SearchAuthorizations,
+    GetAuthorization,
+    DeleteAuthorization,
 }
 
 /// A route: the spec operation an [`Op`] serves.
@@ -122,6 +165,270 @@ const fn route(
 
 /// The served operations. Checked against `spec/*.yaml` by the drift guard.
 pub(crate) const ROUTES: &[Route] = &[
+    route(
+        "POST",
+        "/users",
+        "createUser",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateUser),
+    ),
+    route(
+        "POST",
+        "/users/search",
+        "searchUsers",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchUsers),
+    ),
+    route(
+        "GET",
+        "/users/{username}",
+        "getUser",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetUser),
+    ),
+    route(
+        "PUT",
+        "/users/{username}",
+        "updateUser",
+        200,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::UpdateUser),
+    ),
+    route(
+        "DELETE",
+        "/users/{username}",
+        "deleteUser",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteUser),
+    ),
+    route(
+        "POST",
+        "/groups",
+        "createGroup",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateGroup),
+    ),
+    route(
+        "POST",
+        "/groups/search",
+        "searchGroups",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchGroups),
+    ),
+    route(
+        "GET",
+        "/groups/{groupId}",
+        "getGroup",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetGroup),
+    ),
+    route(
+        "PUT",
+        "/groups/{groupId}/users/{username}",
+        "assignUserToGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignUserToGroup),
+    ),
+    route(
+        "DELETE",
+        "/groups/{groupId}/users/{username}",
+        "unassignUserFromGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::UnassignUserFromGroup),
+    ),
+    route(
+        "POST",
+        "/groups/{groupId}/users/search",
+        "searchUsersForGroup",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchUsersForGroup),
+    ),
+    route(
+        "POST",
+        "/groups/{groupId}/roles/search",
+        "searchRolesForGroup",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchRolesForGroup),
+    ),
+    route(
+        "POST",
+        "/roles",
+        "createRole",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateRole),
+    ),
+    route(
+        "POST",
+        "/roles/search",
+        "searchRoles",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchRoles),
+    ),
+    route(
+        "GET",
+        "/roles/{roleId}",
+        "getRole",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetRole),
+    ),
+    route(
+        "DELETE",
+        "/roles/{roleId}",
+        "deleteRole",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteRole),
+    ),
+    route(
+        "PUT",
+        "/roles/{roleId}/groups/{groupId}",
+        "assignRoleToGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignRoleToGroup),
+    ),
+    route(
+        "POST",
+        "/tenants",
+        "createTenant",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateTenant),
+    ),
+    route(
+        "POST",
+        "/tenants/search",
+        "searchTenants",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchTenants),
+    ),
+    route(
+        "GET",
+        "/tenants/{tenantId}",
+        "getTenant",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetTenant),
+    ),
+    route(
+        "PUT",
+        "/tenants/{tenantId}/users/{username}",
+        "assignUserToTenant",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignUserToTenant),
+    ),
+    route(
+        "POST",
+        "/mapping-rules",
+        "createMappingRule",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateMappingRule),
+    ),
+    route(
+        "POST",
+        "/mapping-rules/search",
+        "searchMappingRule",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchMappingRule),
+    ),
+    route(
+        "GET",
+        "/mapping-rules/{mappingRuleId}",
+        "getMappingRule",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetMappingRule),
+    ),
+    route(
+        "POST",
+        "/authorizations",
+        "createAuthorization",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateAuthorization),
+    ),
+    route(
+        "POST",
+        "/authorizations/search",
+        "searchAuthorizations",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchAuthorizations),
+    ),
+    route(
+        "GET",
+        "/authorizations/{authorizationKey}",
+        "getAuthorization",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetAuthorization),
+    ),
+    route(
+        "DELETE",
+        "/authorizations/{authorizationKey}",
+        "deleteAuthorization",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteAuthorization),
+    ),
+    route(
+        "POST",
+        "/documents",
+        "createDocument",
+        201,
+        BodyKind::Multipart,
+        Op::Document(DocumentOp::Create),
+    ),
+    route(
+        "POST",
+        "/documents/batch",
+        "createDocuments",
+        201,
+        BodyKind::Multipart,
+        Op::Document(DocumentOp::CreateBatch),
+    ),
+    route(
+        "GET",
+        "/documents/{documentId}",
+        "getDocument",
+        200,
+        BodyKind::None,
+        Op::Document(DocumentOp::Get),
+    ),
+    route(
+        "DELETE",
+        "/documents/{documentId}",
+        "deleteDocument",
+        204,
+        BodyKind::None,
+        Op::Document(DocumentOp::Delete),
+    ),
+    route(
+        "POST",
+        "/documents/{documentId}/links",
+        "createDocumentLink",
+        201,
+        BodyKind::RequiredJson,
+        Op::Document(DocumentOp::CreateLink),
+    ),
     route(
         "POST",
         "/deployments",
@@ -324,6 +631,41 @@ pub(crate) struct HttpResponse {
     pub body: String,
 }
 
+/// A successful answer: status, media type (`None`: no body) and body.
+pub(crate) struct Reply {
+    status: u16,
+    /// A download's `Content-Disposition` (the native `content_response`).
+    content_disposition: Option<String>,
+    content_type: Option<String>,
+    body: String,
+}
+
+impl Reply {
+    fn into_response(self) -> HttpResponse {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = self.content_type {
+            headers.insert("content-type".to_string(), ct);
+        }
+        if let Some(cd) = self.content_disposition {
+            headers.insert("content-disposition".to_string(), cd);
+        }
+        HttpResponse {
+            status: self.status,
+            headers,
+            body: self.body,
+        }
+    }
+
+    fn json(status: u16, body: String) -> Self {
+        Reply {
+            status,
+            content_disposition: None,
+            content_type: Some("application/json".to_string()),
+            body,
+        }
+    }
+}
+
 /// A rejection, rendered as an RFC 9457 ProblemDetail.
 #[derive(Debug)]
 pub(crate) struct Problem {
@@ -419,24 +761,29 @@ struct Target<'a> {
     query: Result<BTreeMap<String, String>, Problem>,
 }
 
-/// Decode one `application/x-www-form-urlencoded` component: `+` is a space
-/// and `%XX` a byte; a malformed escape or non-UTF-8 result is a 400.
-fn form_decode(raw: &str) -> Result<String, Problem> {
+/// Why a percent-decode failed.
+enum DecodeError {
+    BadEscape,
+    NotUtf8,
+}
+
+/// Decodes the `%XX` escapes of `raw`, and `+` as a space when
+/// `plus_is_space` (form encoding; a path keeps a literal `+`). The one
+/// percent-decoder of both the query and the path captures.
+fn percent_decode_with(raw: &str, plus_is_space: bool) -> Result<String, DecodeError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             b'%' => {
                 let byte = bytes
                     .get(i + 1..i + 3)
                     .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                     .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
-                    .ok_or_else(|| {
-                        Problem::bad_request(format!("invalid percent-escape in query: {raw:?}"))
-                    })?;
+                    .ok_or(DecodeError::BadEscape)?;
                 out.push(byte);
                 i += 2;
             }
@@ -444,8 +791,20 @@ fn form_decode(raw: &str) -> Result<String, Problem> {
         }
         i += 1;
     }
-    String::from_utf8(out)
-        .map_err(|_| Problem::bad_request(format!("query component is not UTF-8: {raw:?}")))
+    String::from_utf8(out).map_err(|_| DecodeError::NotUtf8)
+}
+
+/// Decode one `application/x-www-form-urlencoded` component: `+` is a space
+/// and `%XX` a byte; a malformed escape or non-UTF-8 result is a 400.
+fn form_decode(raw: &str) -> Result<String, Problem> {
+    percent_decode_with(raw, true).map_err(|e| match e {
+        DecodeError::BadEscape => {
+            Problem::bad_request(format!("invalid percent-escape in query: {raw:?}"))
+        }
+        DecodeError::NotUtf8 => {
+            Problem::bad_request(format!("query component is not UTF-8: {raw:?}"))
+        }
+    })
 }
 
 fn split_target(raw: &str) -> Target<'_> {
@@ -481,12 +840,21 @@ fn match_template(template: &str, path: &str) -> Option<Vec<String>> {
             if ps.is_empty() {
                 return None;
             }
-            params.push((*ps).to_string());
+            params.push(percent_decode(ps));
         } else if ts != ps {
             return None;
         }
     }
     Some(params)
+}
+
+/// A path segment with its `%XX` escapes decoded, as the server's router
+/// decodes captures (so `/users/alice%40example.com` finds `alice@example.com`
+/// on both transports). A literal `+` stays a `+` (paths are not form
+/// encoded); a malformed escape, or one decoding to invalid UTF-8, leaves the
+/// segment as sent.
+fn percent_decode(segment: &str) -> String {
+    percent_decode_with(segment, false).unwrap_or_else(|_| segment.to_string())
 }
 
 /// Resolve `(method, path)` to a route. A path served under a different method
@@ -756,6 +1124,15 @@ fn source_failure(e: impl std::fmt::Display) -> Problem {
     Problem::of(ProblemKind::Unavailable, e.to_string())
 }
 
+/// A two-phase search's failure: an invalid page cursor is the client's 400;
+/// anything else is the read source failing.
+fn search_failure<E: std::fmt::Display>(e: nanobpmn_search::SearchError<E>) -> Problem {
+    match e {
+        nanobpmn_search::SearchError::InvalidCursor(c) => Problem::bad_request(c.detail()),
+        other => source_failure(other),
+    }
+}
+
 impl TestEngine {
     /// The JS-free body of `handle()` (host-testable). `headers_json` is a JSON
     /// object of header name → value (empty ⇒ none). Never fails: every
@@ -767,6 +1144,15 @@ impl TestEngine {
         headers_json: &str,
         body: &str,
     ) -> HttpResponse {
+        // A signed document link (#3200) lives outside the `/v2` API, as on
+        // the native gateway, and carries its own credential.
+        if method.eq_ignore_ascii_case("GET") {
+            let path = target.split_once('?').map_or(target, |(p, _)| p);
+            if let Some(token) = path.strip_prefix(nanobpmn_document_store::LINK_PREFIX) {
+                // Decoded as the native `Path<String>` capture decodes it.
+                return self.document_link(&percent_decode(token)).into_response();
+            }
+        }
         let t = split_target(target);
         let instance = format!("/v2{}", t.path);
         // First of all, as the native gateway's error-parity guard: Camunda's
@@ -810,25 +1196,25 @@ impl TestEngine {
             // Before ANY dispatch: a mutation with an unsupported media type
             // must not execute (native answers 415 from its body extractor).
             media_type(route.body, &headers, body)?;
-            self.dispatch(route.op, &params, &query, &headers, body)
-                .map(|b| (route.status, b))
-                .map_err(|p| one_of_required(p, method, t.path, body))
+            match route.op {
+                Op::Document(op) => self.document_op(op, &params, &query, &headers, body),
+                op => self
+                    .dispatch(op, &params, &query, &headers, body)
+                    .map(|b| match b {
+                        Some(b) => Reply::json(route.status, b),
+                        None => Reply {
+                            status: route.status,
+                            content_disposition: None,
+                            content_type: None,
+                            body: String::new(),
+                        },
+                    }),
+            }
+            .map_err(|p| one_of_required(p, method, t.path, body))
         });
         let mut headers = BTreeMap::new();
         match outcome {
-            Ok((status, Some(b))) => {
-                headers.insert("content-type".to_string(), "application/json".to_string());
-                HttpResponse {
-                    status,
-                    headers,
-                    body: b,
-                }
-            }
-            Ok((status, None)) => HttpResponse {
-                status,
-                headers,
-                body: String::new(),
-            },
+            Ok(reply) => reply.into_response(),
             Err(p) => {
                 headers.insert(
                     "content-type".to_string(),
@@ -879,6 +1265,11 @@ impl TestEngine {
                 b.tenant_id.clone(),
             ),
         };
+        reject_foreign_tenant(
+            &self.engine.state().identity,
+            tenant_id.as_deref(),
+            "Evaluate Decision",
+        )?;
         let events = self.exec(Command::EvaluateDecision {
             decision,
             variables: variables(vars),
@@ -965,11 +1356,6 @@ impl TestEngine {
                 let job_key = path_key("jobKey", param(0))?;
                 let req = body::<models::JobFailRequest>(raw)?;
                 let req = req.as_ref();
-                if req.is_some_and(|r| !variables(r.variables.as_ref()).is_empty()) {
-                    return Err(Problem::invalid(
-                        "failJob: failure `variables` are not supported by the in-browser engine",
-                    ));
-                }
                 let lease = match req {
                     Some(r) => lease_token(
                         present(r.job_lease_token.as_ref()),
@@ -989,6 +1375,9 @@ impl TestEngine {
                         .and_then(|r| r.retry_back_off)
                         .and_then(|b| u64::try_from(b).ok())
                         .unwrap_or(0),
+                    variables: req
+                        .map(|r| variables(r.variables.as_ref()))
+                        .unwrap_or_default(),
                 })?;
                 Ok(None)
             }
@@ -1020,6 +1409,11 @@ impl TestEngine {
             }
             Op::BroadcastSignal => {
                 let req = required_body::<models::SignalBroadcastRequest>(raw)?;
+                reject_foreign_tenant(
+                    &self.engine.state().identity,
+                    req.tenant_id.as_deref(),
+                    "Broadcast Signal",
+                )?;
                 let events = self.exec(Command::BroadcastSignal {
                     signal_key: None,
                     signal_name: req.signal_name.clone(),
@@ -1128,10 +1522,10 @@ impl TestEngine {
             ),
             Op::SearchUserTasks => {
                 let q = search::<models::UserTaskSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::user_task::search_user_tasks(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::user_task::search_user_tasks(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchProcessInstances => {
                 let q = search::<models::ProcessInstanceSearchQuery>(raw)?;
@@ -1139,7 +1533,8 @@ impl TestEngine {
                     &nanobpmn_search::process_instance::search_process_instances(
                         &self.read_model,
                         q.as_ref(),
-                    ),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
                 )
             }
             Op::SearchVariables => {
@@ -1153,26 +1548,37 @@ impl TestEngine {
                     }
                 };
                 let q = search::<models::VariableSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::variable::search_variables(
-                    &self.read_model,
-                    truncate,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::variable::search_variables(
+                        &self.read_model,
+                        truncate,
+                        q.as_ref(),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchIncidents => {
                 let q = search::<models::IncidentSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::incident::search_incidents(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::incident::search_incidents(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchAgentInstances => {
                 let q = search::<models::AgentInstanceSearchQuery>(raw)?;
-                let result = nanobpmn_search::agent::search_agent_instances(q.as_ref(), || {
-                    self.read_model.try_agent_instances()
-                })
-                .map_err(source_failure)?;
-                ok_json(&result)
+                let result = self
+                    .read_model
+                    .with_agent_search_snapshot(|snapshot| {
+                        Ok(nanobpmn_search::agent::search_agent_instance_page(
+                            q.as_ref(),
+                            |pushdown| snapshot.summaries(pushdown),
+                            |keys| snapshot.by_keys(keys),
+                        ))
+                    })
+                    .map_err(source_failure)?
+                    .map_err(search_failure)?;
+                // Project after the snapshot is released (#3657).
+                ok_json(&result.into_result().map_err(source_failure)?)
             }
             Op::SearchAgentInstanceHistory => {
                 let key = path_key("agentInstanceKey", param(0))?;
@@ -1182,11 +1588,199 @@ impl TestEngine {
                     q.as_ref(),
                     |agent, statuses| self.read_model.try_agent_history_of(agent, statuses),
                 )
-                .map_err(source_failure)?;
+                .map_err(search_failure)?;
                 ok_json(&result)
+            }
+            Op::Identity(op) => self.identity_op(op, params, raw),
+            // Answered by `document_op` in `handle_request`, which owns the
+            // status and media type; never routed here.
+            Op::Document(_) => Err(Problem::internal(
+                "documents operations are answered by document_op",
+            )),
+        }
+    }
+
+    /// An identity operation (#2702): the request → command and state →
+    /// response mapping is `nanobpmn_search::identity`, shared with the
+    /// server; writes are engine `Identity` commands.
+    fn identity_op(&mut self, op: IdentityOp, params: &[String], raw: &str) -> Handled {
+        use nanobpmn_engine_core::identity::{EntityType as E, MembershipTarget as T};
+        use nanobpmn_search::identity::{commands, results, search as find};
+        use IdentityOp as I;
+        let param = |i: usize| params.get(i).map(String::as_str).unwrap_or_default();
+        let shared = |p: nanobpmn_search::identity::IdentityProblem| Problem::of(p.kind, p.detail);
+        let state = || &self.engine.state().identity;
+        match op {
+            I::CreateUser => {
+                let req = required_body::<models::UserRequest>(raw)?;
+                commands::create_password(&req).map_err(shared)?;
+                let cmd = commands::create_user(&req, no_password_store());
+                let events = self.identity_exec(cmd)?;
+                ok_json(
+                    &results::committed_user(&events)
+                        .map(results::user_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::UpdateUser => {
+                let req = required_body::<models::UserUpdateRequest>(raw)?;
+                let password_hash = commands::new_password(&req).map(|_| no_password_store());
+                let cmd = commands::update_user(param(0), &req, password_hash);
+                let events = self.identity_exec(cmd)?;
+                ok_json(
+                    &results::committed_user(&events)
+                        .map(results::user_update_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetUser => ok_json(&results::get_user(state(), param(0)).map_err(shared)?),
+            I::DeleteUser => self.identity_unit(commands::delete_user(param(0))),
+            I::SearchUsers => {
+                let q = search::<models::UserSearchQueryRequest>(raw)?;
+                ok_json(&find::search_users(state(), q.as_ref()).map_err(shared)?)
+            }
+            I::CreateGroup => {
+                let req = required_body::<models::GroupCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_group(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::group_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetGroup => ok_json(&results::get_group(state(), param(0)).map_err(shared)?),
+            I::SearchGroups => {
+                let q = search::<models::GroupSearchQueryRequest>(raw)?;
+                ok_json(&find::search_groups(state(), q.as_ref()).map_err(shared)?)
+            }
+            I::AssignUserToGroup | I::UnassignUserFromGroup => {
+                self.identity_unit(commands::membership(
+                    op == I::AssignUserToGroup,
+                    T::Group,
+                    param(0),
+                    E::User,
+                    param(1),
+                ))
+            }
+            I::SearchUsersForGroup => {
+                let q = search::<models::GroupUserSearchQueryRequest>(raw)?;
+                ok_json(
+                    &find::search_users_for_group(state(), param(0), q.as_ref()).map_err(shared)?,
+                )
+            }
+            I::SearchRolesForGroup => {
+                let q = search::<models::RoleSearchQueryRequest>(raw)?;
+                ok_json(
+                    &find::search_roles_for_group(state(), param(0), q.as_ref()).map_err(shared)?,
+                )
+            }
+            I::CreateRole => {
+                let req = required_body::<models::RoleCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_role(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::role_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetRole => ok_json(&results::get_role(state(), param(0)).map_err(shared)?),
+            I::DeleteRole => self.identity_unit(commands::delete_role(param(0))),
+            I::SearchRoles => {
+                let q = search::<models::RoleSearchQueryRequest>(raw)?;
+                ok_json(&find::search_roles(state(), q.as_ref()).map_err(shared)?)
+            }
+            I::AssignRoleToGroup => self.identity_unit(commands::membership(
+                true,
+                T::Role,
+                param(0),
+                E::Group,
+                param(1),
+            )),
+            I::CreateTenant => {
+                let req = required_body::<models::TenantCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_tenant(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::tenant_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetTenant => ok_json(&results::get_tenant(state(), param(0)).map_err(shared)?),
+            I::SearchTenants => {
+                let q = search::<models::TenantSearchQueryRequest>(raw)?;
+                ok_json(&find::search_tenants(state(), q.as_ref()).map_err(shared)?)
+            }
+            I::AssignUserToTenant => self.identity_unit(commands::membership(
+                true,
+                T::Tenant,
+                param(0),
+                E::User,
+                param(1),
+            )),
+            I::CreateMappingRule => {
+                let req = required_body::<models::MappingRuleCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_mapping_rule(&req))?;
+                ok_json(
+                    &results::committed_mapping_rule(&events)
+                        .map(results::mapping_rule_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetMappingRule => {
+                ok_json(&results::get_mapping_rule(state(), param(0)).map_err(shared)?)
+            }
+            I::SearchMappingRule => {
+                let q = search::<models::MappingRuleSearchQueryRequest>(raw)?;
+                ok_json(&find::search_mapping_rules(state(), q.as_ref()).map_err(shared)?)
+            }
+            I::CreateAuthorization => {
+                let req = required_body::<models::AuthorizationRequest>(raw)?;
+                let cmd = commands::create_authorization(&req).map_err(shared)?;
+                let events = self.identity_exec(cmd)?;
+                ok_json(&results::committed_authorization_key(&events).map_err(shared)?)
+            }
+            I::GetAuthorization => {
+                ok_json(&results::get_authorization(state(), param(0)).map_err(shared)?)
+            }
+            I::DeleteAuthorization => {
+                let cmd = commands::delete_authorization(param(0)).map_err(shared)?;
+                self.identity_unit(cmd)
+            }
+            I::SearchAuthorizations => {
+                let q = search::<models::AuthorizationSearchQuery>(raw)?;
+                ok_json(&find::search_authorizations(state(), q.as_ref()).map_err(shared)?)
             }
         }
     }
+
+    /// Applies an identity command. No engine user authenticates in the
+    /// browser (`local_users_enabled: false`, as on the server).
+    fn identity_exec(
+        &mut self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<Vec<Event>, Problem> {
+        self.exec(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: true,
+        })
+    }
+
+    /// An identity write answering `204 No Content`.
+    fn identity_unit(
+        &mut self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Handled {
+        self.identity_exec(command)?;
+        Ok(None)
+    }
+}
+
+/// The in-browser engine's stored password: nothing authenticates against
+/// an engine user in the browser and the engine has no argon2, so the password
+/// is discarded rather than kept (the stored hash is empty).
+fn no_password_store() -> String {
+    String::new()
 }
 
 /// The request headers (a JSON object of name → string value; empty ⇒ none).
@@ -1503,12 +2097,33 @@ pub(crate) fn is_generic_resource(filename: &str, content: &str) -> bool {
     matches!(classify_part(filename, content), PartKind::Generic)
 }
 
+/// The shared multi-tenancy gate (#3207): a `400` when `tenant_id` names a
+/// non-default tenant while multi-tenancy is disabled — engine-core's rule and
+/// wording, shared with the native gateway.
+fn reject_foreign_tenant(
+    identity: &nanobpmn_engine_core::identity::IdentityState,
+    tenant_id: Option<&str>,
+    operation: &str,
+) -> Result<(), Problem> {
+    match nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection(
+        identity, tenant_id, operation,
+    ) {
+        Some(detail) => Err(Problem::invalid(detail)),
+        None => Ok(()),
+    }
+}
+
 impl TestEngine {
     /// `POST /deployments` (multipart) → `DeploymentResult`. Every resource is
     /// registered by ONE `DeployBundle` command, so co-deployed resources share
     /// one deployment key (#1193), as on the gateway.
     fn create_deployment(&mut self, headers: &BTreeMap<String, String>, raw: &str) -> Handled {
         let Upload { parts, tenant_id } = multipart(headers, raw)?;
+        reject_foreign_tenant(
+            &self.engine.state().identity,
+            Some(&tenant_id),
+            "Deploy Resources",
+        )?;
         let mut bundle = DeploymentBundle::default();
         // (resource name, deployed id) for the response.
         let mut processes: Vec<(String, String)> = Vec::new();
@@ -1564,7 +2179,7 @@ impl TestEngine {
         let deployment_key = events
             .iter()
             .find_map(|e| match e {
-                Event::DeploymentCreated { deployment_key } => Some(*deployment_key),
+                Event::DeploymentCreated { deployment_key, .. } => Some(*deployment_key),
                 _ => None,
             })
             .ok_or_else(|| Problem::internal("createDeployment: no deployment was recorded"))?;

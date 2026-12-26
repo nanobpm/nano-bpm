@@ -1,0 +1,680 @@
+//! Read-model consistency digests (ADR 0074 section 4, #4332).
+//!
+//! A standby is `ready` only when its history equals the source's at one
+//! journal position both sides name. Per table, the digest is the row count
+//! plus a hash of every row's values, timestamps included, so a history with
+//! the right rows but a shifted `end_date_ms` fails the check.
+//!
+//! Two plans decide what is hashed ([`DigestPlan`]):
+//!
+//! * **Full** (same schema version on both sides): every column of every
+//!   history table. A column the read model repairs on every open
+//!   ([`UNGATED_REPAIRS`]) is hashed as its repaired value, so a faithful copy
+//!   this release has not opened yet still matches.
+//! * **Normalized** (different schema versions): only the tables and columns
+//!   both schemas define, minus the columns a migration between the two
+//!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
+//!   that migration and the older side did not, so those values cannot be
+//!   compared; every other value is still compared exactly. What the plan
+//!   leaves out is carried into the result ([`NotCompared`]), so agreement is
+//!   [`HistoryComparison::PartialMatch`], never a full match. The base copy
+//!   itself is checked with the full digest at the copy position, before the
+//!   standby migrates it (#4397), so the left-out values are verified there.
+//!
+//! Storage bookkeeping is never hashed: the `meta` table (schema version,
+//! fingerprint, backfill flags, cursors), SQLite's own tables, migration
+//! scratch tables and derived lookup tables ([`is_bookkeeping_table`]).
+//!
+//! **Bounded memory, no stall.** Rows stream through one prepared statement
+//! and fold into an order-independent sum of row hashes, so nothing is sorted
+//! or buffered whatever the table size. [`digest_file`] reads through its own
+//! read-only connection inside one read transaction: in WAL mode that is a
+//! consistent snapshot which never blocks the writer or other readers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use nanobpmn_engine_core::digest::{ConsistencyHasher, DIGEST_FORMAT};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+/// Where a migration's change lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeScope {
+    /// One column's values are rewritten or backfilled.
+    Column(&'static str, &'static str),
+    /// Rows of the table are added or removed (a backfill from the engine
+    /// snapshot or the journal): the whole table is incomparable.
+    Table(&'static str),
+    /// Rows may change in any table (a reconcile that deletes across tables).
+    AllTables,
+}
+
+/// A data migration's declared effect: running the read-model migration
+/// gated on `stored_version < version` changes `scope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationChange {
+    pub version: i64,
+    pub scope: ChangeScope,
+}
+
+const fn col(version: i64, table: &'static str, column: &'static str) -> MigrationChange {
+    MigrationChange {
+        version,
+        scope: ChangeScope::Column(table, column),
+    }
+}
+
+const fn table(version: i64, table: &'static str) -> MigrationChange {
+    MigrationChange {
+        version,
+        scope: ChangeScope::Table(table),
+    }
+}
+
+/// Every data change the read-model migration makes, by the schema version
+/// that gates it. A purely additive column (added by the reconcile with its
+/// schema default and not rewritten) needs no entry: the normalized plan only
+/// compares columns both sides define.
+///
+/// **Keep in sync with `ensure_schema`'s version-gated blocks**: the test
+/// `every_gated_migration_declares_its_changes` fails when a gate has no
+/// entry here, or an entry names a table or column the schema lacks.
+pub const MIGRATION_CHANGES: &[MigrationChange] = &[
+    // Flags an engine-state backfill of the waits armed before the upgrade.
+    table(9, "event_waits"),
+    col(12, "jobs", "last_event_identity_ms"),
+    col(13, "jobs", "last_event_position"),
+    col(14, "jobs", "created_at_ms"),
+    // Flags an engine-state backfill and re-keys legacy start correlations.
+    table(15, "message_start_subscriptions"),
+    col(15, "correlated_message_subscriptions", "subscription_key"),
+    col(16, "message_start_subscriptions", "last_event_position"),
+    col(21, "message_subscriptions", "last_event_position"),
+    col(22, "variables", "key"),
+    // Backfills decision versions and flags the retained-definition backfill.
+    table(29, "decision_requirements_versions"),
+    table(29, "decision_definition_versions"),
+    table(29, "process_definitions"),
+    table(29, "retained_definition_xml"),
+    // Reconciles the engine's deletions across every history table.
+    MigrationChange {
+        version: 30,
+        scope: ChangeScope::AllTables,
+    },
+    col(34, "user_tasks", "completion_date_ms"),
+    col(37, "definition_elements", "element_type"),
+    col(37, "element_instances", "element_type"),
+    col(38, "paced_message_correlations", "business_id"),
+    col(38, "paced_message_correlations", "business_id_captured"),
+    col(40, "decision_instances", "event_position"),
+    // Flags a taken-flow backfill from the surviving journal.
+    table(41, "sequence_flows_taken"),
+    table(41, "sequence_flow_ids_taken"),
+    // Enriches FAIL entries and flags the archived-owner backfill.
+    table(42, "audit_logs"),
+    col(45, "process_instances", "end_date_ms"),
+    col(53, "decision_instances", "decision_instance_key"),
+    col(54, "process_definitions", "is_latest"),
+];
+
+/// A column the read model repairs on every open, whatever the stored schema
+/// version (`normalize_legacy_created_timestamps` in `store.rs`). A build
+/// before the saturating insert stored a `u64` instant past `i64::MAX` as a
+/// wrapped negative value; the repair saturates it to `i64::MAX`, and lifts
+/// the value to `floor`'s repaired value where one is named.
+///
+/// The repair is a pure function of the row, and its SQL is built only here:
+/// the store's `UPDATE` writes [`Self::repaired_sql`] and the digest hashes
+/// it, so an unrepaired copy digests exactly as it would after an open (#4402).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UngatedRepair {
+    pub table: &'static str,
+    pub column: &'static str,
+    /// A column of the same table the value is never below.
+    pub floor: Option<&'static str>,
+}
+
+impl UngatedRepair {
+    /// The declared repair of `table.column`, if any.
+    fn of(table: &str, column: &str) -> Option<&'static Self> {
+        UNGATED_REPAIRS
+            .iter()
+            .find(|r| r.table == table && r.column == column)
+    }
+
+    /// The floor's repaired value, when the table has the floor column.
+    fn floor_sql(&self, has_column: impl Fn(&str) -> bool) -> Option<String> {
+        self.floor
+            .filter(|f| has_column(f))
+            .map(|f| format!("CASE WHEN {f} < 0 THEN {} ELSE {f} END", i64::MAX))
+    }
+
+    /// SQL for the repaired value. NULL (an open task) stays NULL.
+    ///
+    /// The floor is applied to the *saturated* value, so the repair is a
+    /// fixed point after one pass: a saturated `i64::MAX` below a floor
+    /// stored as a larger `REAL` is lifted in the same pass, not the next
+    /// open (#4411 review).
+    ///
+    /// `has_column` must answer for the stored table, not a digest
+    /// projection: the floor applies whether or not it is hashed.
+    pub(crate) fn repaired_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
+        let saturated = format!(
+            "CASE WHEN {c} < 0 THEN {m} ELSE {c} END",
+            c = self.column,
+            m = i64::MAX
+        );
+        match self.floor_sql(has_column) {
+            Some(f) => format!("CASE WHEN ({saturated}) < ({f}) THEN ({f}) ELSE ({saturated}) END"),
+            None => saturated,
+        }
+    }
+
+    /// SQL predicate selecting the rows whose value the repair changes.
+    pub(crate) fn needs_repair_sql(&self, has_column: impl Fn(&str) -> bool) -> String {
+        let c = self.column;
+        let saturated = format!("CASE WHEN {c} < 0 THEN {} ELSE {c} END", i64::MAX);
+        let lift = self
+            .floor_sql(has_column)
+            .map(|f| format!(" OR ({saturated}) < ({f})"))
+            .unwrap_or_default();
+        format!("{c} < 0{lift}")
+    }
+}
+
+/// Every [`UngatedRepair`]. A same-version digest hashes the repaired values,
+/// so these columns are fully compared. A cross-version plan leaves them out:
+/// the other release's digest may not apply the same repairs.
+pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
+    UngatedRepair {
+        table: "incidents",
+        column: "created_at_ms",
+        floor: None,
+    },
+    UngatedRepair {
+        table: "user_tasks",
+        column: "created_at_ms",
+        floor: None,
+    },
+    // A terminal update stores `MAX(created_at_ms, completed_at)`, so a row
+    // with a wrapped creation keeps a small completion instant that is below
+    // the repaired creation; replay yields completion >= creation.
+    UngatedRepair {
+        table: "user_tasks",
+        column: "completion_date_ms",
+        floor: Some("created_at_ms"),
+    },
+];
+
+/// The name prefix of derived query-layer objects (declared indexes and
+/// lookup tables). They are applied at every open, outside `SCHEMA` and its
+/// version, and rebuilt from the history tables, which the digest covers.
+pub const DERIVED_PREFIX: &str = "qx_";
+
+/// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
+/// tables, migration scratch tables and derived lookup tables
+/// ([`DERIVED_PREFIX`]): two releases at one schema version may differ in
+/// those (#4422).
+pub fn is_bookkeeping_table(name: &str) -> bool {
+    name == "meta"
+        || name == "reseed_business_ids"
+        || name.starts_with("sqlite_")
+        || name.starts_with("__")
+        || name.starts_with(DERIVED_PREFIX)
+}
+
+/// One side's schema: its version and the columns of each history table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaInfo {
+    pub version: i64,
+    pub tables: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Reads the schema version and the history tables' columns.
+pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
+    let version = meta_value(conn, "schema_version")?.unwrap_or(0);
+    let mut tables = BTreeMap::new();
+    let names: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for name in names {
+        if is_bookkeeping_table(&name) {
+            continue;
+        }
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let cols = stmt
+            .query_map([&name], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+        tables.insert(name, cols);
+    }
+    Ok(SchemaInfo { version, tables })
+}
+
+fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .optional()
+}
+
+/// Something one or both schemas define that a plan does not compare.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotCompared {
+    /// No row of the table is compared, not even the row count.
+    Table(String),
+    /// The `(table, column)` values are not compared.
+    Column(String, String),
+}
+
+impl std::fmt::Display for NotCompared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Table(t) => write!(f, "{t}"),
+            Self::Column(t, c) => write!(f, "{t}.{c}"),
+        }
+    }
+}
+
+/// The tables and columns a digest hashes. Both peers derive the same plan
+/// from the two [`SchemaInfo`]s, so their digests are comparable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestPlan {
+    pub tables: BTreeMap<String, BTreeSet<String>>,
+    /// `(table, column)` pairs hashed as `CAST(column AS TEXT)`: only in a
+    /// cross-version plan, for the lease columns whose storage type the
+    /// shape migration changed from INTEGER to TEXT ([`TEXT_SHAPED_COLUMNS`]).
+    pub as_text: BTreeSet<(String, String)>,
+    /// What either schema defines and this plan leaves out: tables and
+    /// columns a migration changes, and those only one side has.
+    pub not_compared: BTreeSet<NotCompared>,
+}
+
+/// Columns the schema-shape migration re-types to TEXT while preserving
+/// their values (`read-model/src/store.rs`, `lease_affinity`). A
+/// cross-version plan compares them by their text form.
+pub const TEXT_SHAPED_COLUMNS: &[&str] = &["lease_token", "job_lease"];
+
+/// Tables that hold one logical table between them: background archival
+/// (`archive_cold_jobs`) moves unchanged rows from the first to the second
+/// without advancing the exported position, so they are digested as one.
+pub const MERGED_TABLES: &[(&str, &str)] = &[("jobs", "jobs_cold")];
+
+impl DigestPlan {
+    /// Every column of every history table (same schema version).
+    pub fn full(schema: &SchemaInfo) -> Self {
+        Self {
+            tables: schema.tables.clone(),
+            as_text: BTreeSet::new(),
+            not_compared: BTreeSet::new(),
+        }
+    }
+
+    /// The plan two peers compare: full when their versions match, otherwise
+    /// the normalized projection. Symmetric in its arguments.
+    ///
+    /// `None` when a migration between the two versions may change rows in
+    /// any table ([`ChangeScope::AllTables`]), or when both sides claim the
+    /// same version but their shapes differ (an incomplete copy): no
+    /// projection is comparable, and a check must fail rather than pass on
+    /// a narrowed plan.
+    pub fn between(a: &SchemaInfo, b: &SchemaInfo) -> Option<Self> {
+        if a.version == b.version {
+            return (a.tables == b.tables).then(|| Self::full(a));
+        }
+        let (low, high) = (a.version.min(b.version), a.version.max(b.version));
+        let changes: Vec<&ChangeScope> = MIGRATION_CHANGES
+            .iter()
+            .filter(|c| c.version > low && c.version <= high)
+            .map(|c| &c.scope)
+            .collect();
+        if changes.contains(&&ChangeScope::AllTables) {
+            return None;
+        }
+        let no_columns = BTreeSet::new();
+        let mut tables = BTreeMap::new();
+        let mut as_text = BTreeSet::new();
+        let mut not_compared = BTreeSet::new();
+        let names: BTreeSet<&String> = a.tables.keys().chain(b.tables.keys()).collect();
+        for name in names {
+            let cols_a = a.tables.get(name).unwrap_or(&no_columns);
+            let cols_b = b.tables.get(name).unwrap_or(&no_columns);
+            let table_changed = changes
+                .iter()
+                .any(|s| matches!(s, ChangeScope::Table(t) if *t == name));
+            let (cols, left_out): (BTreeSet<String>, BTreeSet<String>) =
+                cols_a.union(cols_b).cloned().partition(|c| {
+                    !table_changed
+                        && cols_a.contains(c)
+                        && cols_b.contains(c)
+                        && UngatedRepair::of(name, c).is_none()
+                        && !changes.iter().any(|s| {
+                            matches!(s, ChangeScope::Column(t, cc) if *t == name && *cc == c.as_str())
+                        })
+                });
+            if cols.is_empty() {
+                not_compared.insert(NotCompared::Table(name.clone()));
+                continue;
+            }
+            not_compared.extend(
+                left_out
+                    .into_iter()
+                    .map(|c| NotCompared::Column(name.clone(), c)),
+            );
+            for c in &cols {
+                if TEXT_SHAPED_COLUMNS.contains(&c.as_str()) {
+                    as_text.insert((name.clone(), c.clone()));
+                }
+            }
+            tables.insert(name.clone(), cols);
+        }
+        // A part's rows are compared under its whole, even when only one
+        // side has the part: only the whole's omissions apply to them.
+        for (whole, part) in MERGED_TABLES {
+            if tables.contains_key(*whole) {
+                not_compared.retain(|n| match n {
+                    NotCompared::Table(t) | NotCompared::Column(t, _) => t != part,
+                });
+            }
+        }
+        Some(Self {
+            tables,
+            as_text,
+            not_compared,
+        })
+    }
+}
+
+/// One table's digest: its row count and the hash of its rows' values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDigest {
+    pub table: String,
+    pub rows: u64,
+    pub digest: u128,
+}
+
+/// A read model's digest at one journal position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryDigest {
+    /// `meta.exported_position` in the snapshot the digest read: the journal
+    /// position the history reflects. Compare digests only at equal positions.
+    pub exported_position: i64,
+    pub tables: Vec<TableDigest>,
+    /// What the plan left out ([`DigestPlan::not_compared`]).
+    pub not_compared: BTreeSet<NotCompared>,
+}
+
+/// The outcome of comparing two history digests. Agreement on a narrowed
+/// plan is its own variant naming what was left out, so a caller cannot take
+/// it for a full pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum HistoryComparison {
+    /// Everything both histories hold was compared, and it is equal.
+    FullMatch,
+    /// Everything compared is equal, but `not_compared` was not checked.
+    PartialMatch { not_compared: BTreeSet<NotCompared> },
+    /// `tables` differ; `not_compared` was not checked.
+    Mismatch {
+        tables: Vec<String>,
+        not_compared: BTreeSet<NotCompared>,
+    },
+}
+
+impl HistoryDigest {
+    /// Compares two digests taken at the same position.
+    pub fn compare(&self, other: &HistoryDigest) -> HistoryComparison {
+        let tables = self.mismatches(other);
+        let not_compared: BTreeSet<NotCompared> = self
+            .not_compared
+            .union(&other.not_compared)
+            .cloned()
+            .collect();
+        if !tables.is_empty() {
+            HistoryComparison::Mismatch {
+                tables,
+                not_compared,
+            }
+        } else if not_compared.is_empty() {
+            HistoryComparison::FullMatch
+        } else {
+            HistoryComparison::PartialMatch { not_compared }
+        }
+    }
+
+    /// The tables whose count or values differ from `other` (or exist on one
+    /// side only). Private: an empty list says nothing about what the plan
+    /// left out, so callers go through [`Self::compare`].
+    fn mismatches(&self, other: &HistoryDigest) -> Vec<String> {
+        let ours: BTreeMap<&str, &TableDigest> =
+            self.tables.iter().map(|t| (t.table.as_str(), t)).collect();
+        let theirs: BTreeMap<&str, &TableDigest> =
+            other.tables.iter().map(|t| (t.table.as_str(), t)).collect();
+        let names: BTreeSet<&str> = ours.keys().chain(theirs.keys()).copied().collect();
+        names
+            .into_iter()
+            .filter(|n| ours.get(n) != theirs.get(n))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn hash_value(h: &mut ConsistencyHasher, v: ValueRef<'_>) {
+    match v {
+        ValueRef::Null => h.update(&[0]),
+        ValueRef::Integer(i) => {
+            h.update(&[1]);
+            h.update(&i.to_le_bytes());
+        }
+        ValueRef::Real(f) => {
+            h.update(&[2]);
+            h.update(&f.to_bits().to_le_bytes());
+        }
+        ValueRef::Text(t) => {
+            h.update(&[3]);
+            h.update_field(t);
+        }
+        ValueRef::Blob(b) => {
+            h.update(&[4]);
+            h.update_field(b);
+        }
+    }
+}
+
+/// Digests one table over `columns`, streaming its rows.
+/// `sources` are the physical tables folded into the logical table `name`
+/// (see [`MERGED_TABLES`]); the sum is order-independent, so a row hashes
+/// the same whichever of them holds it.
+fn digest_table(
+    conn: &Connection,
+    name: &str,
+    sources: &[&str],
+    columns: &BTreeSet<String>,
+    as_text: &BTreeSet<(String, String)>,
+) -> rusqlite::Result<TableDigest> {
+    let width = columns.len();
+    let mut count: u64 = 0;
+    let mut sum: u128 = 0;
+    for source in sources {
+        // The repair's floor is a column of the stored table, whether or
+        // not this plan hashes it.
+        let stored: BTreeSet<String> = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(source)))?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            names.collect::<rusqlite::Result<_>>()?
+        };
+        let select = columns
+            .iter()
+            .map(|c| {
+                if as_text.contains(&(name.to_string(), c.clone())) {
+                    format!("CAST({} AS TEXT)", quote(c))
+                } else if let Some(repair) = UngatedRepair::of(name, c) {
+                    repair.repaired_sql(|f| stored.contains(f))
+                } else {
+                    quote(c)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(source)))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut h = ConsistencyHasher::new();
+            for i in 0..width {
+                hash_value(&mut h, row.get_ref(i)?);
+            }
+            // Re-hash the row hash so the order-independent sum mixes well.
+            let mut mixed = ConsistencyHasher::new();
+            mixed.update(&h.finish().to_le_bytes());
+            sum = sum.wrapping_add(mixed.finish());
+            count = count.saturating_add(1);
+        }
+    }
+    let mut table_hash = ConsistencyHasher::new();
+    table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
+    table_hash.update_field(name.as_bytes());
+    for c in columns {
+        table_hash.update_field(c.as_bytes());
+    }
+    table_hash.update(&count.to_le_bytes());
+    table_hash.update(&sum.to_le_bytes());
+    Ok(TableDigest {
+        table: name.to_string(),
+        rows: count,
+        digest: table_hash.finish(),
+    })
+}
+
+/// Digests the history on `conn` under `plan`, inside one read transaction
+/// so every table and the position come from the same snapshot.
+///
+/// `conn` should be a connection of its own (see [`digest_file`]): the
+/// transaction holds a read snapshot for the digest's duration, which in WAL
+/// mode never blocks writers, but a shared connection would serialise its
+/// other users behind the scan.
+pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = digest_in_txn(conn, plan);
+    let end = conn.execute_batch("COMMIT");
+    let out = result?;
+    end?;
+    Ok(out)
+}
+
+/// Digests the history on `conn` under `plan` inside a read transaction the
+/// caller already holds (a pinned snapshot, as a base copy holds at its
+/// barrier), so the digest describes exactly that snapshot.
+pub fn digest_in_snapshot(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    digest_in_txn(conn, plan)
+}
+
+fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
+    let mut tables = Vec::with_capacity(plan.tables.len());
+    for (name, cols) in &plan.tables {
+        // A part table is always digested under its whole when the whole is
+        // planned; resolved per connection, so a peer that predates the part
+        // (a pre-cold-storage source) still compares the logical table.
+        if MERGED_TABLES
+            .iter()
+            .any(|(whole, part)| *part == name && plan.tables.contains_key(*whole))
+        {
+            continue;
+        }
+        let mut sources: Vec<&str> = vec![name.as_str()];
+        for (whole, part) in MERGED_TABLES {
+            if *whole == name && table_has_columns(conn, name, part, cols, &plan.not_compared)? {
+                sources.push(part);
+            }
+        }
+        tables.push(digest_table(conn, name, &sources, cols, &plan.as_text)?);
+    }
+    Ok(HistoryDigest {
+        exported_position,
+        tables,
+        not_compared: plan.not_compared.clone(),
+    })
+}
+
+/// Whether `table` (a part of the logical table `whole`) exists on `conn`,
+/// with exactly the planned columns of `whole`. Absent is `false` (a peer
+/// that predates the part). Present but missing a planned column is an
+/// error, because silently skipping the part would drop its rows from the
+/// logical table on this peer only. Present with a column the whole's
+/// projection neither hashes nor names in `not_compared` is an error too:
+/// that column's values would go unchecked while the result read as a match.
+fn table_has_columns(
+    conn: &Connection,
+    whole: &str,
+    table: &str,
+    cols: &BTreeSet<String>,
+    not_compared: &BTreeSet<NotCompared>,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let present = stmt
+        .query_map([table], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    if present.is_empty() {
+        return Ok(false);
+    }
+    let missing: Vec<&str> = cols
+        .iter()
+        .filter(|c| !present.contains(*c))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "{table} exists but lacks planned columns {missing:?}; \
+             its rows cannot be merged into the logical table"
+        )));
+    }
+    let uncovered: Vec<&str> = present
+        .iter()
+        .filter(|c| {
+            !cols.contains(*c)
+                && !not_compared.contains(&NotCompared::Column(whole.to_string(), (*c).clone()))
+        })
+        .map(String::as_str)
+        .collect();
+    if uncovered.is_empty() {
+        Ok(true)
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(format!(
+            "{table} has columns {uncovered:?} that the {whole} projection \
+             neither compares nor names as left out; its rows cannot be merged"
+        )))
+    }
+}
+
+/// Opens `path` read-only on a connection of its own.
+pub fn open_for_digest(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// Digests the read-model file at `path` under `plan` through a read-only
+/// connection of its own, without stalling the store's readers or writer.
+pub fn digest_file(path: &Path, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+    digest(&open_for_digest(path)?, plan)
+}
+
+#[cfg(test)]
+#[path = "digest/tests.rs"]
+mod tests;

@@ -61,6 +61,16 @@ export interface PagesContext {
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/**
+ * The single 502 path for an engine call that failed. The error (which may carry
+ * engine internals or a stack) is logged server-side only; the client gets a
+ * fixed message, so no engine/stack detail crosses the HTTP boundary.
+ */
+const engineFailure = (action: string, e: unknown): Response => {
+  console.error(`[app-pages] engine ${action} failed:`, e);
+  return json({ error: "engine request failed" }, 502);
+};
+
 /** A SQL identifier guard — a table name must be a bare identifier *and* a known
  * table (checked against `schema()`), so `/app/data/:table` can never inject SQL. */
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -256,7 +266,7 @@ export function createPagesHandler(ctx: PagesContext): (req: Request) => Promise
         const res = await ctx.nano.createProcessInstance({ processDefinitionId: process, variables });
         return json({ processInstanceKey: res.processInstanceKey ?? null });
       } catch (e) {
-        return json({ error: String((e as Error)?.message ?? e) }, 502);
+        return engineFailure("start", e);
       }
     }
 
@@ -277,7 +287,7 @@ export function createPagesHandler(ctx: PagesContext): (req: Request) => Promise
         await ctx.nano.cancelProcessInstance({ processInstanceKey: key });
         return json({ ok: true });
       } catch (e) {
-        return json({ error: String((e as Error)?.message ?? e) }, 502);
+        return engineFailure("cancel", e);
       }
     }
 
@@ -311,7 +321,7 @@ export function createPagesHandler(ctx: PagesContext): (req: Request) => Promise
         await ctx.nano.publishMessage({ name, correlationKey, variables });
         return json({ ok: true });
       } catch (e) {
-        return json({ error: String((e as Error)?.message ?? e) }, 502);
+        return engineFailure("message", e);
       }
     }
 

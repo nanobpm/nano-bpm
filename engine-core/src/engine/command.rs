@@ -6,11 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::distribution_guard;
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
-    install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_dispatch, start_message_guard, step_guard,
-    Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, exporting_phase,
+    fanout, fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
+    migration, opens_start_chain, publication_decision, resource_deletion, start_admission,
+    start_dispatch, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
+    RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -60,6 +62,7 @@ impl Engine {
         now: u64,
         operation_reference: Option<i64>,
     ) -> Result<Vec<crate::Record>, EngineError> {
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, None)?;
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
@@ -79,12 +82,58 @@ impl Engine {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<Vec<crate::Record>, EngineError> {
+        self.apply_command_records_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            None,
+        )
+    }
+
+    /// [`Engine::apply_command`] for a command carrying its authenticated
+    /// caller (#2700): the caller is recorded once, as the lead
+    /// [`Event::CallerAttributed`] record, exactly as
+    /// [`Engine::apply_command_records_attributed_at`] records it.
+    pub fn apply_command_attributed(
+        &mut self,
+        command: Command,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<Vec<Event>, EngineError> {
+        let kind = command.kind();
+        self.authorize_command(&command, caller, self.now)?;
+        let events = self.apply_command_at(command, self.now)?;
+        Ok(attribute_caller(events, kind, caller))
+    }
+
+    /// [`apply_command_records_stamped_at`](Self::apply_command_records_stamped_at)
+    /// for a command carrying its authenticated caller (#2700). The caller is
+    /// recorded ONCE, as the command's lead record
+    /// ([`Event::CallerAttributed`]), ahead of the records the command
+    /// produced — never on the follow-up records. A command without a caller,
+    /// or one that produced no record (an eventless success restating an
+    /// earlier write), records nothing, so its output is exactly the
+    /// unattributed one.
+    pub fn apply_command_records_attributed_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        terminal_deadlines: &BTreeMap<Key, u64>,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<Vec<crate::Record>, EngineError> {
+        let kind = command.kind();
+        // #2828: the per-command authorization check, before any planning,
+        // so a refused command changes nothing.
+        self.authorize_command(&command, caller, now)?;
         let stamps = if terminal_deadlines.is_empty() {
             None
         } else {
             Some(terminal_deadlines)
         };
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, stamps)?;
+        let events = attribute_caller(events, kind, caller);
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
 
@@ -99,7 +148,8 @@ impl Engine {
         // `IncidentResolved` of a `ResolveIncident` or `JobCanceled` of a
         // `CancelInstance`). Cleared on every exit so neither a reference nor
         // a deadline stamp can ever leak into a later command.
-        self.operation_reference = operation_reference;
+        self.operation_reference =
+            self.effective_operation_reference(&command, operation_reference);
         let result =
             self.plan_command_at(command, now, terminal_deadlines)
                 .map(|(mut log, queue)| {
@@ -107,6 +157,9 @@ impl Engine {
                     self.finish_drained_command(&mut log);
                     log
                 });
+        if result.is_err() {
+            self.discard_rejected_command_state();
+        }
         self.clear_command_scratch();
         result
     }
@@ -119,9 +172,20 @@ impl Engine {
     /// acknowledging it — the debug/normal-apply parity contract.
     pub(super) fn finish_drained_command(&mut self, log: &mut Vec<Event>) {
         self.cascade_cancel_children(log, 0);
+        // #3209: a draining deletion whose last instance this command ended
+        // finalizes here, in the same batch (Zeebe `finalizeDeletionIfDraining`).
+        if self.inline_drain_finalize && !self.defer_gate_follow_ons {
+            self.finalize_drained_deletions(log);
+        }
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
+        // #3597: a single node fences the policy in the batch that first
+        // makes the partition depend on it (or the next one after an
+        // upgrade), so its journal never holds an unfenced policy record.
+        if self.enforcement_policy_fence_inline {
+            self.emit_enforcement_policy_fence(log);
+        }
         // #2404: record the start-dispatch-ack latch on any command applied
         // under an enabling envelope, not only on a start dispatch.
         self.start_dispatch_ack_active(log);
@@ -131,6 +195,10 @@ impl Engine {
         // the backlog scan the latch would otherwise end.
         if !self.defer_gate_follow_ons {
             self.emit_remote_buffered_delivery_activation(log);
+            // #4222: likewise the ad-hoc container outputs latch.
+            self.emit_adhoc_container_outputs_activation(log);
+            // #4237: likewise the generic capability activation latch.
+            self.emit_capability_activation(log);
         }
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the
@@ -139,11 +207,67 @@ impl Engine {
         self.state.assert_children_index_covers_instances();
         #[cfg(test)]
         self.state.assert_buffered_message_id_index_consistent();
+        #[cfg(test)]
+        self.state.assert_armed_timer_index_consistent();
+        #[cfg(test)]
+        self.state.assert_scope_teardown_announced_consistent();
+        #[cfg(test)]
+        self.state.assert_element_resource_index_consistent();
+    }
+
+    /// Emits the `ResourceDeleted` of every deletion draining here whose
+    /// definition has no live instance left (#3209): the gather for the
+    /// [`resource_deletion::finalize_step`] kernel, over the resident state.
+    fn finalize_drained_deletions(&mut self, log: &mut Vec<Event>) {
+        // Only a command that ended or moved an instance can drain one.
+        if self.state.draining_resource_deletions.is_empty()
+            || !log.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::ProcessInstanceCompleted { .. }
+                        | Event::ProcessInstanceTerminated { .. }
+                        | Event::ProcessInstanceMigrated { .. }
+                )
+            })
+        {
+            return;
+        }
+        let draining: Vec<(Key, resource_deletion::DrainingDeletion)> = self
+            .state
+            .draining_resource_deletions
+            .iter()
+            .map(|(k, d)| (*k, *d))
+            .collect();
+        for (resource_key, d) in draining {
+            let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+            let live = self.state.live_instances_of_definition(resource_key);
+            if resource_deletion::finalize_step(tombstoned, true, live)
+                == resource_deletion::FinalizeStep::Finalize
+            {
+                self.emit(
+                    log,
+                    Event::ResourceDeleted {
+                        resource_key,
+                        kind: d.kind,
+                        delete_history: d.delete_history,
+                    },
+                );
+            }
+        }
     }
 
     /// Drops every per-command scratch field on every exit (success, rejection
     /// or a finished debug run), so neither a reference nor a deadline stamp
     /// nor a candidate queue can leak into a later command (#1874).
+    /// State a REJECTED command must not leave behind, shared by every error
+    /// path (production apply and the debugger) so they cannot drift: the
+    /// conditional index may have been built or absorbed during the failed
+    /// plan, so it is dropped rather than carried into a later
+    /// `ContinueFanout` (#3102).
+    pub(super) fn discard_rejected_command_state(&mut self) {
+        self.conditional_index = None;
+    }
+
     pub(super) fn clear_command_scratch(&mut self) {
         self.operation_reference = None;
         self.terminal_deadline_stamps.clear();
@@ -151,6 +275,7 @@ impl Engine {
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
+        self.announced_terminating.clear();
     }
 
     /// Translates `command` into the initial `(log, queue)` the fixpoint loop
@@ -169,6 +294,15 @@ impl Engine {
         now: u64,
         terminal_deadlines: Option<&BTreeMap<Key, u64>>,
     ) -> Result<(Vec<Event>, VecDeque<Step>), EngineError> {
+        // A value nested past the stored-depth bound would be journaled and
+        // then fail to decode on replay: refuse it before anything runs
+        // (#2390). Only under the replicated `Bounded` stamp: a legacy entry
+        // applies exactly as the release that wrote it did.
+        if self.input_bounds.audit_bounds() && command.payload_value_too_deep() {
+            return Err(EngineError::ValueTooDeep {
+                max: crate::model::MAX_STORED_VALUE_DEPTH,
+            });
+        }
         self.terminal_deadline_stamps.clear();
         if let Some(stamps) = terminal_deadlines {
             self.terminal_deadline_stamps
@@ -189,11 +323,7 @@ impl Engine {
         // entries and kept out of leader-local lease operations — each a
         // replica/recovery divergence surface. Deriving from the replicated
         // command + replicated state removes that whole class.
-        let seed = command
-            .seed_fingerprint()
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.peek_next_key();
-        self.feel_env = crate::feel::EvalEnv::new(now, seed);
+        self.feel_env = self.replicated_feel_env(&command, now);
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
@@ -202,6 +332,119 @@ impl Engine {
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
+    }
+
+    /// Resolves a conditional evaluation (#932) to the root conditional starts
+    /// it mints, per definition: `(definition key, process id, start ids)`.
+    /// The single resolution both planning and authorization use, so they
+    /// evaluate the same conditions in the same order under the same FEEL
+    /// environment and can never select different starts (#3409 review).
+    pub(super) fn resolve_conditional_starts(
+        &self,
+        variables: &BTreeMap<String, Value>,
+        process_definition_key: Option<Key>,
+    ) -> Result<Vec<(Key, String, Vec<ElementId>)>, EngineError> {
+        // The candidate definitions: the exact version named by key, or
+        // the latest version of every deployed process id. Ordered by
+        // process id (then start element id below) so key minting is
+        // deterministic and replay stays in lock-step.
+        let mut candidates: Vec<(Key, ProcessDefinition)> = match process_definition_key {
+            Some(key) => {
+                let p =
+                    self.state
+                        .process_by_key(key)
+                        .ok_or_else(|| EngineError::ProcessNotFound {
+                            process_id: key.to_string(),
+                        })?;
+                if !definition_suspension::creation_allowed(
+                    self.state.suspended_process_definitions.contains(&p.key),
+                ) {
+                    return Err(EngineError::ProcessDefinitionSuspended {
+                        process_id: p.definition.id.clone(),
+                        process_definition_key: p.key,
+                    });
+                }
+                if self.state.creation_blocked_by_deletion(&p.key) {
+                    return Err(self.creation_refusal(p.key));
+                }
+                vec![(p.key, p.definition.clone())]
+            }
+            None => self
+                .state
+                .processes
+                .values()
+                .filter(|p| has_conditional_start(&p.definition))
+                // A suspended definition starts no instance (#2177).
+                .filter(|p| {
+                    definition_suspension::creation_allowed(
+                        self.state.suspended_process_definitions.contains(&p.key),
+                    )
+                })
+                // #3209: a draining deletion is irrevocable, so its
+                // definition is skipped, not refused: refusing would
+                // block unrelated starts for the whole drain.
+                .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
+                .map(|p| (p.key, p.definition.clone()))
+                .collect(),
+        };
+        // A definition fenced by an in-flight deletion (#2279) whose
+        // condition holds must not be silently skipped: if the
+        // deletion is later rejected and the fence released, that
+        // start would be lost. Refuse the whole evaluation retryably,
+        // before minting anything, exactly as the scoped form does.
+        for (definition_key, definition) in &candidates {
+            if self.state.creation_blocked_by_deletion(definition_key)
+                && conditional_start_matches(definition, variables)
+            {
+                return Err(self.creation_refusal(*definition_key));
+            }
+        }
+        // Every fenced candidate passed the pre-check, so none of its
+        // conditions held. Drop them rather than evaluate them a
+        // second time, so the start loop can never mint on a fenced
+        // definition whatever the condition reads (#2279 review).
+        candidates
+            .retain(|(definition_key, _)| !self.state.creation_blocked_by_deletion(definition_key));
+        candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        let mut planned = Vec::new();
+        for (definition_key, definition) in candidates {
+            let mut starts: Vec<(&ElementId, &String)> = definition
+                .elements
+                .values()
+                .filter(|e| e.parent.is_none())
+                .filter_map(|e| match &e.kind {
+                    ElementKind::ConditionalStartEvent { condition } => Some((&e.id, condition)),
+                    _ => None,
+                })
+                .collect();
+            starts.sort_by(|a, b| a.0.cmp(b.0));
+            // A condition that errors or is non-boolean is simply not
+            // satisfied. Every start is evaluated (no short-circuit), so
+            // draw consumption matches what is minted.
+            let mut matched = Vec::new();
+            for (start_id, condition) in starts {
+                if conditional_start_holds(condition, variables) {
+                    matched.push(start_id.clone());
+                }
+            }
+            planned.push((definition_key, definition.id.clone(), matched));
+        }
+        Ok(planned)
+    }
+
+    /// The replicated FEEL environment `command` is planned under at `now`
+    /// (#1642): the single derivation shared by planning and by the
+    /// pre-planning authorization check (#2828 review), so a condition the
+    /// check evaluates (`now()`, `today()`, …) sees exactly the clock and
+    /// seed planning will see.
+    pub(super) fn replicated_feel_env(&self, command: &Command, now: u64) -> crate::feel::EvalEnv {
+        let seed = command
+            .seed_fingerprint()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.peek_next_key();
+        let mut env = crate::feel::EvalEnv::new(now, seed);
+        env.bounds = self.input_bounds;
+        env
     }
 
     pub(super) fn plan_command_inner(
@@ -216,14 +459,31 @@ impl Engine {
         self.torn_down_scopes.clear();
         self.esp_start_payloads.clear();
         self.boundary_payloads.clear();
+        self.preapplied_signal_outputs.clear();
+        self.committed_signal_outputs.clear();
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
+        self.pending_signal_delivery = None;
+        // The conditional index is an over-approximation of the open
+        // subscriptions per instance (keys are minted monotonically and an
+        // instance key never changes; settled/removed entries are filtered by
+        // the caller's state re-check), so it stays valid across a
+        // broadcast's `ContinueFanout` chain. Keeping it there makes a
+        // small-budget broadcast build it once instead of once per
+        // continuation, which was O(recipients x subscriptions) (#3102). Any
+        // other command drops it, bounding the stale entries to one chain.
+        if !matches!(command, Command::ContinueFanout { .. }) {
+            self.conditional_index = None;
+        }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
+        self.deferred_drain_memo = (0, 0);
+        self.deferred_drain_drops = 0;
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
+        self.drain_watch.reset();
         // A staged install `Commit` re-emits its whole unit into ONE atomic
         // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
         // no install command may append unbudgeted follow-on events: the
@@ -280,6 +540,15 @@ impl Engine {
                 }
             },
             _ => {}
+        }
+        // #2578: an instance under a chunked cancel is terminating; commands
+        // against its jobs, user tasks and scopes are rejected.
+        if let Some(rejection) = self.pending_cancel_rejection(&command) {
+            return Err(rejection);
+        }
+        // #3464: ordinary work inside a deferred boundary's scope is frozen.
+        if let Some(rejection) = self.deferred_boundary_rejection(&command) {
+            return Err(rejection);
         }
         let mut log: Vec<Event> = Vec::new();
         let mut queue: VecDeque<Step> = VecDeque::new();
@@ -398,6 +667,50 @@ impl Engine {
                 );
             }
 
+            Command::Identity {
+                command,
+                local_users_enabled,
+                stamp_revisions,
+            } => {
+                // Keys are minted from a local counter and committed only on
+                // acceptance, so a rejected command leaves the key space
+                // exactly as replay (which folds events, never rejections)
+                // rebuilds it.
+                let partition = self.partition_id;
+                let mut next = self.next_local;
+                let decided =
+                    self.state
+                        .identity
+                        .decide(&command, local_users_enabled, &mut || {
+                            next = next.saturating_add(1);
+                            crate::state::compose_key(partition, next)
+                        });
+                match decided {
+                    Ok(records) => {
+                        self.next_local = next;
+                        for record in records {
+                            // #2803: stamp partition 0's next revision when
+                            // the proposer decided every replica stamps (the
+                            // flag rides the command, so all replicas emit
+                            // the same events); the emit folds it, so each
+                            // record gets its own.
+                            let revision = if stamp_revisions {
+                                self.state.identity.next_revision()
+                            } else {
+                                0
+                            };
+                            self.emit(&mut log, Event::IdentityChanged { record, revision });
+                        }
+                    }
+                    Err(r) => {
+                        return Err(EngineError::IdentityRejected {
+                            kind: r.kind,
+                            message: r.message,
+                        })
+                    }
+                }
+            }
+
             Command::CreateClusterVariable {
                 tenant_id,
                 name,
@@ -405,19 +718,30 @@ impl Engine {
                 kind,
                 metadata,
                 distributed,
+                revision,
             } => {
                 // Zeebe `ClusterVariableCreateProcessor`: a duplicate is
                 // rejected on the authoritative partition; a distributed copy
-                // upserts the already-validated record.
-                if !distributed
-                    && self
-                        .state
-                        .cluster_variables
-                        .get(tenant_id.as_deref(), &name)
-                        .is_some()
-                {
-                    return Err(EngineError::ClusterVariableAlreadyExists { tenant_id, name });
-                }
+                // upserts the already-validated record — unless it is stale
+                // (#3606: not newer than the last revision applied here, a
+                // tombstone included), when it is a no-op.
+                // #3733: an unmarked entry runs the previous release's
+                // semantics (legacy record, last-writer-wins copy).
+                let ordered = !self.legacy_config_distribution;
+                let state = &self.state.cluster_variables;
+                let stored = state.revisions.get(tenant_id.as_deref(), &name);
+                let revision = if distributed {
+                    if ordered && !distribution_guard::accept_copy(revision, stored) {
+                        return Ok((log, queue));
+                    }
+                    revision
+                } else {
+                    if state.get(tenant_id.as_deref(), &name).is_some() {
+                        return Err(EngineError::ClusterVariableAlreadyExists { tenant_id, name });
+                    }
+                    authoritative_revision(state.revision)
+                };
+                let (revision, distributed) = config_record_stamp(ordered, revision, distributed);
                 self.emit(
                     &mut log,
                     Event::ClusterVariableCreated {
@@ -426,6 +750,8 @@ impl Engine {
                         value,
                         kind,
                         metadata,
+                        revision,
+                        distributed,
                     },
                 );
             }
@@ -442,14 +768,16 @@ impl Engine {
                 // response from the proposal's own events then never re-reads
                 // live state, where a concurrent delete/recreate could swap
                 // the kind under it (PR #1670 review).
-                let Some(existing) = self
-                    .state
-                    .cluster_variables
-                    .get(tenant_id.as_deref(), &name)
-                else {
+                let state = &self.state.cluster_variables;
+                let Some(existing) = state.get(tenant_id.as_deref(), &name) else {
                     return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
                 };
                 let kind = existing.kind;
+                let (revision, distributed) = config_record_stamp(
+                    !self.legacy_config_distribution,
+                    authoritative_revision(state.revision),
+                    false,
+                );
                 self.emit(
                     &mut log,
                     Event::ClusterVariableUpdated {
@@ -458,6 +786,8 @@ impl Engine {
                         value,
                         metadata,
                         kind,
+                        revision,
+                        distributed,
                     },
                 );
             }
@@ -466,18 +796,195 @@ impl Engine {
                 tenant_id,
                 name,
                 distributed,
+                revision,
             } => {
-                let exists = self
-                    .state
-                    .cluster_variables
-                    .get(tenant_id.as_deref(), &name)
-                    .is_some();
-                if exists {
-                    self.emit(&mut log, Event::ClusterVariableDeleted { tenant_id, name });
+                let ordered = !self.legacy_config_distribution;
+                let state = &self.state.cluster_variables;
+                let exists = state.get(tenant_id.as_deref(), &name).is_some();
+                let stored = state.revisions.get(tenant_id.as_deref(), &name);
+                if !ordered {
+                    // #3733: the previous release's delete (no tombstone;
+                    // an absent copy is an idempotent no-op).
+                    if exists {
+                        self.emit(
+                            &mut log,
+                            Event::ClusterVariableDeleted {
+                                tenant_id,
+                                name,
+                                revision: 0,
+                                distributed: false,
+                            },
+                        );
+                    } else if !distributed {
+                        return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                    }
                 } else if !distributed {
-                    return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                    if !exists {
+                        return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                    }
+                    let revision = authoritative_revision(state.revision);
+                    self.emit(
+                        &mut log,
+                        Event::ClusterVariableDeleted {
+                            tenant_id,
+                            name,
+                            revision,
+                            distributed,
+                        },
+                    );
+                } else if distribution_guard::accept_copy(revision, stored)
+                    && (exists || revision != distribution_guard::LEGACY_REVISION)
+                {
+                    // A revisioned copy records its tombstone even when the
+                    // variable is already absent here (#3606), so a stale
+                    // create/update delivered after it stays rejected. A
+                    // legacy copy of an absent variable stays a no-op.
+                    self.emit(
+                        &mut log,
+                        Event::ClusterVariableDeleted {
+                            tenant_id,
+                            name,
+                            revision,
+                            distributed,
+                        },
+                    );
                 }
-                // else: an idempotent fan-out copy, already absent here.
+            }
+
+            Command::CreateGlobalTaskListener {
+                listener,
+                distributed,
+                revision,
+            } => {
+                // Zeebe `GlobalListenerCreateProcessor`: a duplicate id is
+                // rejected on the authoritative partition; a distributed copy
+                // upserts the already-validated record unless it is stale
+                // (#3606).
+                let ordered = !self.legacy_config_distribution;
+                let state = &self.state.global_task_listeners;
+                let revision = if distributed {
+                    if ordered
+                        && !distribution_guard::accept_copy(
+                            revision,
+                            state.revision_of(&listener.id),
+                        )
+                    {
+                        return Ok((log, queue));
+                    }
+                    revision
+                } else {
+                    if state.get(&listener.id).is_some() {
+                        return Err(EngineError::GlobalTaskListenerAlreadyExists {
+                            id: listener.id,
+                        });
+                    }
+                    authoritative_revision(state.revision)
+                };
+                let (revision, distributed) = config_record_stamp(ordered, revision, distributed);
+                self.emit(
+                    &mut log,
+                    Event::GlobalTaskListenerCreated {
+                        listener,
+                        revision,
+                        distributed,
+                    },
+                );
+            }
+
+            Command::UpdateGlobalTaskListener { mut listener } => {
+                // The source is fixed at creation; captured in the committing
+                // turn so the event carries the complete post-update record.
+                let state = &self.state.global_task_listeners;
+                let Some(existing) = state.get(&listener.id) else {
+                    return Err(EngineError::GlobalTaskListenerNotFound { id: listener.id });
+                };
+                listener.source = existing.source;
+                let (revision, distributed) = config_record_stamp(
+                    !self.legacy_config_distribution,
+                    authoritative_revision(state.revision),
+                    false,
+                );
+                self.emit(
+                    &mut log,
+                    Event::GlobalTaskListenerUpdated {
+                        listener,
+                        revision,
+                        distributed,
+                    },
+                );
+            }
+
+            Command::DeleteGlobalTaskListener {
+                id,
+                distributed,
+                revision,
+            } => {
+                let ordered = !self.legacy_config_distribution;
+                let state = &self.state.global_task_listeners;
+                let exists = state.get(&id).is_some();
+                if !ordered {
+                    // #3733: the previous release's delete.
+                    if exists {
+                        self.emit(
+                            &mut log,
+                            Event::GlobalTaskListenerDeleted {
+                                id,
+                                revision: 0,
+                                distributed: false,
+                            },
+                        );
+                    } else if !distributed {
+                        return Err(EngineError::GlobalTaskListenerNotFound { id });
+                    }
+                } else if !distributed {
+                    if !exists {
+                        return Err(EngineError::GlobalTaskListenerNotFound { id });
+                    }
+                    let revision = authoritative_revision(state.revision);
+                    self.emit(
+                        &mut log,
+                        Event::GlobalTaskListenerDeleted {
+                            id,
+                            revision,
+                            distributed,
+                        },
+                    );
+                } else if distribution_guard::accept_copy(revision, state.revision_of(&id))
+                    && (exists || revision != distribution_guard::LEGACY_REVISION)
+                {
+                    // Tombstone even when already absent (#3606).
+                    self.emit(
+                        &mut log,
+                        Event::GlobalTaskListenerDeleted {
+                            id,
+                            revision,
+                            distributed,
+                        },
+                    );
+                }
+            }
+
+            Command::AcknowledgeDistribution { target, revision } => {
+                let pending = match &target {
+                    crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => self
+                        .state
+                        .cluster_variables
+                        .pending
+                        .get(tenant_id.as_deref(), name),
+                    crate::event::DistributionTarget::GlobalTaskListener { id } => self
+                        .state
+                        .global_task_listeners
+                        .pending
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0),
+                };
+                if pending != 0 && distribution_guard::ack_clears(pending, revision) {
+                    self.emit(
+                        &mut log,
+                        Event::DistributionAcknowledged { target, revision },
+                    );
+                }
             }
 
             Command::EvaluateDecision {
@@ -562,12 +1069,8 @@ impl Engine {
                 }
                 // A definition fenced by an in-flight deletion admits no new
                 // instance on this partition (#2279): retryable.
-                if resource_deletion::creation_fenced(
-                    self.state.deletion_fenced_resources.contains(&resolved_key),
-                ) {
-                    return Err(EngineError::ResourceDeletionInProgress {
-                        resource_key: resolved_key,
-                    });
+                if self.state.creation_blocked_by_deletion(&resolved_key) {
+                    return Err(self.creation_refusal(resolved_key));
                 }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
@@ -958,6 +1461,8 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -978,6 +1483,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: Some(assignee),
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1012,6 +1518,8 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1032,6 +1540,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: None,
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1084,6 +1593,8 @@ impl Engine {
                         }),
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1151,6 +1662,8 @@ impl Engine {
                         update: None,
                         variables,
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1170,6 +1683,7 @@ impl Engine {
                         Event::UserTaskCompleted {
                             user_task_key,
                             instance_key,
+                            completed_at: self.now,
                         },
                     );
                     if !variables.is_empty() {
@@ -1204,6 +1718,8 @@ impl Engine {
                 fetch_variables,
                 with_lease,
             } => {
+                // #2578: one activation batch is bounded by the fan-out cap.
+                let max_jobs = fanout_budget::truncate(max_jobs, self.fanout_cap);
                 let keys = self.select_activatable_job_keys(&job_type, max_jobs, now, with_lease);
                 self.apply_activation_plan(
                     &mut log,
@@ -1221,13 +1737,15 @@ impl Engine {
                 );
             }
             Command::ActivateJobsByKey {
-                job_keys,
+                mut job_keys,
                 worker,
                 timeout,
                 now,
                 fetch_variables,
                 with_lease,
             } => {
+                // #2578: a planned batch is bounded by the fan-out cap too.
+                job_keys.truncate(self.activation_keys_within_cap(&job_keys).len());
                 self.apply_activation_plan(
                     &mut log,
                     ActivationPlan {
@@ -1264,7 +1782,7 @@ impl Engine {
                 // `pending_timer_fires`). A boundary timer whose activity an
                 // earlier fire interrupted is disarmed by then and skipped
                 // (Zeebe rejects that second TRIGGER).
-                let mut due: Vec<Key> = self
+                let due: Vec<(u64, Key)> = self
                     .state
                     .timers
                     .values()
@@ -1273,44 +1791,81 @@ impl Engine {
                             && t.due_at <= now
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
-                            && !self.instance_is_suspended(t.instance_key)
+                            && !self.element_is_halted(t.instance_key, t.element_instance_key)
                             // Held by the host (#2104): stays armed, retried
                             // on a later tick.
                             && !holds.contains(&t.instance_key)
                     })
-                    .map(|t| t.key)
+                    .map(|t| (t.due_at, t.key))
                     .collect();
-                due.sort_unstable();
                 // Process-level start timers fire after the in-instance timers
                 // (deterministic by key), each creating a new instance.
-                let mut due_starts: Vec<Key> = self
-                    .state
-                    .start_timers
-                    .values()
-                    .filter(|t| t.due_at.is_some_and(|d| d <= now))
-                    .map(|t| t.timer_key)
+                // Under disk-pressure start shedding (#2277) a due start
+                // timer is held: it stays armed and fires on the first tick
+                // after pressure clears.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::Timer,
+                );
+                let due_starts: Vec<(u64, Key)> = if start_decision
+                    == start_admission::StartDecision::Start
+                {
+                    self.state
+                        .start_timers
+                        .values()
+                        .filter_map(|t| t.due_at.filter(|d| *d <= now).map(|d| (d, t.timer_key)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // Expiry candidates, each read at most the fan-out cap deep
+                // (the deadline indexes, #2204), oldest deadline first.
+                // Messages reserved by an in-flight remote delivery (#1949)
+                // are skipped by the collector itself (#2578).
+                let cap = fanout_budget::tick_budget(self.fanout_cap);
+                let expired = self.state.expired_buffered_messages_by_deadline(now, cap);
+                let expired_starts = self.state.expired_deferred_starts(now, cap);
+                // Rotation: the source holding the oldest due item takes the
+                // indivisible remainder (#2662 review). Starvation is ruled
+                // out by the kernel clamping the budget to >= one per source.
+                let rotate = fanout_budget::oldest_source([
+                    due.iter().map(|&(at, _)| at).min(),
+                    due_starts.iter().map(|&(at, _)| at).min(),
+                    expired.first().map(|&(at, _)| at),
+                    self.state.oldest_expired_deferred_start_deadline(now),
+                ]);
+                // #2662: the four sources share ONE fan-out budget per tick
+                // (not a full cap each), split by the pure kernel so no
+                // source starves another; each takes its oldest due items
+                // first and the rest stays due for a later tick.
+                let grant = fanout_budget::share_tick_budget(
+                    [
+                        due.len(),
+                        due_starts.len(),
+                        expired.len(),
+                        expired_starts.len(),
+                    ],
+                    self.fanout_cap,
+                    rotate,
+                );
+                let due = fanout::earliest_first_within(due, grant[0]);
+                let due_starts = fanout::earliest_first_within(due_starts, grant[1]);
+                let mut expired: Vec<Key> = expired
+                    .into_iter()
+                    .take(grant[2])
+                    .map(|(_, key)| key)
                     .collect();
-                due_starts.sort_unstable();
+                expired.sort_unstable();
+                let expired_starts = if grant[3] < expired_starts.len() {
+                    self.state.expired_deferred_starts(now, grant[3])
+                } else {
+                    expired_starts
+                };
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
                 // deterministic by message key.
                 // Read from the deadline index (#2204): O(expired × log n),
                 // not a scan of the whole buffer per sweep.
-                let mut expired: Vec<Key> = self.state.expired_buffered_messages(now);
-                // A message reserved by an in-flight remote delivery (#1949)
-                // outlives its deadline until the ack settles it: the instance
-                // may already have consumed it, and the re-drive of a lost
-                // delivery needs its variables. It expires on the first sweep
-                // after the settlement.
-                if !expired.is_empty() {
-                    let reserved: BTreeSet<Key> = self
-                        .state
-                        .message_subscriptions
-                        .values()
-                        .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
-                        .collect();
-                    expired.retain(|k| !reserved.contains(k));
-                }
                 for message_key in expired {
                     self.emit(
                         &mut log,
@@ -1324,8 +1879,6 @@ impl Engine {
                 // while the lock's holder is still running: otherwise every
                 // TTL publish against a long-lived holder would stay queued
                 // (heap and snapshot growth) until the lock is released.
-                // Read from the deadline index (#2204).
-                let expired_starts = self.state.expired_deferred_starts(now);
                 for (process_id, correlation_key, message_key) in expired_starts {
                     self.emit(
                         &mut log,
@@ -1351,6 +1904,7 @@ impl Engine {
                 retries,
                 error_message,
                 retry_back_off,
+                variables,
             } => {
                 // Idempotent replay (#1181): the same fence re-asserting the
                 // outcome it already recorded is a no-op success on any replica.
@@ -1409,6 +1963,22 @@ impl Engine {
                 let retry_backoff_until = (retries > 0 && retry_back_off > 0)
                     .then(|| self.now.saturating_add(retry_back_off));
 
+                // Camunda `JobFailRequest.variables` (#2614): instantiated at
+                // the LOCAL scope of the job's element instance, before the
+                // failure is recorded (Zeebe's JobFailProcessor order).
+                // A task without a registered variable scope gets one first
+                // (`local_element_variable_events` registers it), so the write
+                // never collapses into — and overwrites — the enclosing scope.
+                if !variables.is_empty() {
+                    for event in self.local_element_variable_events(
+                        instance_key,
+                        element_instance_key,
+                        variables,
+                        &[],
+                    ) {
+                        self.emit(&mut log, event);
+                    }
+                }
                 self.record_settlement(
                     &mut log,
                     job_key,
@@ -1788,6 +2358,9 @@ impl Engine {
                         // subscription; re-driving `Complete` would advance the
                         // token past the wait (skipping the message). Instead
                         // re-open its subscription so the token keeps waiting.
+                        // A receive task is NOT special-cased here (#2751
+                        // review): its incidents carry a phase descriptor
+                        // (activation body / completion), dispatched below.
                         if matches!(
                             self.element_kind(instance_key, &element_id),
                             Some(ElementKind::MessageIntermediateCatchEvent { .. })
@@ -2513,6 +3086,7 @@ impl Engine {
                 time_to_live,
                 message_id,
                 deadline,
+                synchronous_correlation: _,
             } => {
                 check_business_id(business_id.as_deref())?;
                 // Only the partition owning `hash(correlation_key)` buffers (and
@@ -2715,7 +3289,9 @@ impl Engine {
                         // subscription stays `Open` for a future message but this
                         // one does not re-correlate on resume. Drop-on-suspend is
                         // the documented suspension semantics for messages.
-                        if self.instance_is_suspended(instance_key) {
+                        if self.element_is_halted(instance_key, element_instance_key)
+                            || self.subscription_frozen(instance_key, element_instance_key)
+                        {
                             continue;
                         }
                         // The instance lives on this partition: correlate and
@@ -2770,7 +3346,15 @@ impl Engine {
                 // for the same publish (Zeebe parity, issue #1156).
                 // Deterministic by process-definition key.
                 // The message's variables seed the new instance.
-                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription {
+                // Under disk-pressure start shedding (#2277) a message start
+                // is dropped; the publish still correlates and buffers.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::Message,
+                );
+                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription
+                    || start_decision != start_admission::StartDecision::Start
+                {
                     Vec::new()
                 } else {
                     self.state
@@ -2803,7 +3387,22 @@ impl Engine {
                         .state
                         .message_start_locks
                         .get(&process_id)
-                        .is_some_and(|m| m.contains_key(&correlation_key));
+                        .is_some_and(|m| m.contains_key(&correlation_key))
+                        // #3645 (r4979433946): a pending drain reserves the
+                        // queue, so a publication never overtakes the older
+                        // deferred starts still behind its dead prefix.
+                        // r4980592719: only while the queue still holds
+                        // entries — expiry may empty it between chunks,
+                        // leaving a stale drain that reserves nothing.
+                        || (self
+                            .state
+                            .deferred_start_drain_pending(&process_id, &correlation_key)
+                            && self
+                                .state
+                                .message_start_deferred
+                                .get(&process_id)
+                                .and_then(|m| m.get(&correlation_key))
+                                .is_some_and(|q| !q.is_empty()));
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,
@@ -2932,165 +3531,36 @@ impl Engine {
 
                 // Correlate to every matching open subscription, deterministic by
                 // subscription key. Signals are not buffered: with no match the
-                // signal is simply dropped.
-                let mut matched: Vec<Key> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.state == state::MessageSubscriptionState::Open
-                            && s.signal_name == signal_name
-                    })
-                    .map(|s| s.key)
-                    .collect();
-                matched.sort_unstable();
-                // Gateway-owned subscriptions (#2004): one broadcast may match
-                // several catches of ONE waiting event-based gateway. The first
-                // (lowest subscription key) wins; the others stay open and are
-                // deleted by the gateway's trigger, never recorded as correlated.
-                let mut claimed_gateways: BTreeSet<(Key, Key)> = BTreeSet::new();
-
-                for subscription_key in matched {
-                    // An earlier boundary correlation in this batch may have
-                    // interrupted an activity that cancelled this subscription;
-                    // re-check it is still open.
-                    let subscription = match self.state.signal_subscriptions.get(&subscription_key)
-                    {
-                        Some(s) if s.state == state::MessageSubscriptionState::Open => s,
-                        _ => continue,
-                    };
-                    let instance_key = subscription.instance_key;
-                    let element_instance_key = subscription.element_instance_key;
-                    let element_id = subscription.element_id.clone();
-                    let kind = subscription.kind.clone();
-                    if self
-                        .event_gateway_trigger_target(
-                            instance_key,
-                            element_instance_key,
-                            &element_id,
-                        )
-                        .is_some()
-                        && !claimed_gateways.insert((instance_key, element_instance_key))
-                    {
-                        continue;
-                    }
-                    self.advance_signal_correlated_token(
-                        &mut log,
-                        &mut queue,
-                        subscription_key,
-                        signal_key,
-                        instance_key,
-                        element_instance_key,
-                        element_id,
-                        kind,
-                        &variables,
-                    );
-                }
+                // signal is simply dropped. #2578: at most the fan-out cap per
+                // command; the rest is delivered by `ContinueFanout` chunks to
+                // the subscriptions that exist now (snapshot semantics).
+                self.broadcast_signal_chunk(
+                    &mut log,
+                    &mut queue,
+                    signal_key,
+                    &signal_name,
+                    &variables,
+                    None,
+                    None,
+                );
             }
 
             Command::EvaluateConditionalStartEvents {
                 variables,
                 process_definition_key,
             } => {
-                // The candidate definitions: the exact version named by key, or
-                // the latest version of every deployed process id. Ordered by
-                // process id (then start element id below) so key minting is
-                // deterministic and replay stays in lock-step.
-                let mut candidates: Vec<(Key, ProcessDefinition)> = match process_definition_key {
-                    Some(key) => {
-                        let p = self.state.process_by_key(key).ok_or_else(|| {
-                            EngineError::ProcessNotFound {
-                                process_id: key.to_string(),
-                            }
-                        })?;
-                        if !definition_suspension::creation_allowed(
-                            self.state.suspended_process_definitions.contains(&p.key),
-                        ) {
-                            return Err(EngineError::ProcessDefinitionSuspended {
-                                process_id: p.definition.id.clone(),
-                                process_definition_key: p.key,
-                            });
-                        }
-                        if resource_deletion::creation_fenced(
-                            self.state.deletion_fenced_resources.contains(&p.key),
-                        ) {
-                            return Err(EngineError::ResourceDeletionInProgress {
-                                resource_key: p.key,
-                            });
-                        }
-                        vec![(p.key, p.definition.clone())]
-                    }
-                    None => self
-                        .state
-                        .processes
-                        .values()
-                        .filter(|p| has_conditional_start(&p.definition))
-                        // A suspended definition starts no instance (#2177).
-                        .filter(|p| {
-                            definition_suspension::creation_allowed(
-                                self.state.suspended_process_definitions.contains(&p.key),
-                            )
-                        })
-                        .map(|p| (p.key, p.definition.clone()))
-                        .collect(),
-                };
-                // A definition fenced by an in-flight deletion (#2279) whose
-                // condition holds must not be silently skipped: if the
-                // deletion is later rejected and the fence released, that
-                // start would be lost. Refuse the whole evaluation retryably,
-                // before minting anything, exactly as the scoped form does.
-                for (definition_key, definition) in &candidates {
-                    if resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
-                    ) && definition.elements.values().any(|e| {
-                        e.parent.is_none()
-                            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
-                                if conditional_start_holds(condition, &variables))
-                    }) {
-                        return Err(EngineError::ResourceDeletionInProgress {
-                            resource_key: *definition_key,
-                        });
-                    }
-                }
-                // Every fenced candidate passed the pre-check, so none of its
-                // conditions held. Drop them rather than evaluate them a
-                // second time, so the start loop can never mint on a fenced
-                // definition whatever the condition reads (#2279 review).
-                candidates.retain(|(definition_key, _)| {
-                    !resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
-                    )
-                });
-                candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
-                for (definition_key, definition) in candidates {
-                    let mut starts: Vec<(&ElementId, &String)> = definition
-                        .elements
-                        .values()
-                        .filter(|e| e.parent.is_none())
-                        .filter_map(|e| match &e.kind {
-                            ElementKind::ConditionalStartEvent { condition } => {
-                                Some((&e.id, condition))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    starts.sort_by(|a, b| a.0.cmp(b.0));
-                    for (start_id, condition) in starts {
-                        // A condition that errors or is non-boolean is simply
-                        // not satisfied — the same wait-until reading the
-                        // conditional catch event applies.
-                        if !conditional_start_holds(condition, &variables) {
-                            continue;
-                        }
+                // One resolution, shared with authorization (#3409 review):
+                // the starts authorized are exactly the starts minted, even
+                // when conditions consume replicated `random number()` draws.
+                let planned =
+                    self.resolve_conditional_starts(&variables, process_definition_key)?;
+                for (definition_key, definition_id, start_ids) in planned {
+                    for start_id in start_ids {
                         self.start_instance(
                             &mut log,
                             &mut queue,
-                            definition.id.clone(),
-                            start_id.clone(),
+                            definition_id.clone(),
+                            start_id,
                             variables.clone(),
                             Vec::new(),
                             None,
@@ -3115,6 +3585,7 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered open whose
                 // `delivery_key` this partition already recorded is acknowledged
@@ -3148,6 +3619,7 @@ impl Engine {
                             correlation_key,
                             kind,
                             start_message_key,
+                            process_id,
                         },
                     );
                 }
@@ -3208,7 +3680,7 @@ impl Engine {
                                 // ack, then needs the resume handshake the
                                 // earlier resume could not complete (it found
                                 // the delivery still awaiting this ack).
-                                if deferred && !self.instance_is_suspended(instance_key) {
+                                if deferred && !self.instance_is_halted(instance_key) {
                                     self.emit_subscription_resuming(&mut log, subscription_key);
                                 }
                             }
@@ -3245,8 +3717,10 @@ impl Engine {
                     .is_some_and(|s| {
                         s.state == state::MessageSubscriptionState::Opening
                             && !s.correlated_message_keys.contains(&message_key)
+                            && !self.scope_teardown_halts(instance_key, s.element_instance_key)
                     })
-                    && !self.instance_is_suspended(instance_key);
+                    && !self.instance_is_halted(instance_key)
+                    && !self.subscription_frozen(instance_key, element_instance_key);
                 if advance {
                     // The continuation metadata the canonical (message-partition)
                     // record forwards can be stale: a migration re-points the
@@ -3577,272 +4051,124 @@ impl Engine {
                 instance_key,
                 terminate_suspended,
             } => {
-                // An ACTIVE instance can be cancelled; a SUSPENDED one only when
-                // the command opts in (Camunda parity: "only ACTIVE and
-                // SUSPENDED root instances can be cancelled", #1863 — gated on
-                // a cluster capability so pre-upgrade replicas, which reject it,
-                // never diverge). An unknown key, or one that has already
-                // completed/terminated/is terminating, is rejected so the caller
-                // gets a clean 404.
-                match self.state.instances.get(&instance_key) {
-                    Some(instance)
-                        if instance.state == ProcessInstanceState::Active
-                            || (terminate_suspended
-                                && instance.state == ProcessInstanceState::Suspended) => {}
-                    _ => return Err(EngineError::InstanceNotFound { instance_key }),
-                }
+                // #2578: chunked past the fan-out cap (see `fanout.rs`).
+                self.cancel_instance(&mut log, instance_key, terminate_suspended)?;
+            }
 
-                // Discard every token: cancel the instance's in-play jobs, armed
-                // timers and open message subscriptions. Collected and ordered by
-                // key first so the event sequence is deterministic.
-                let mut jobs: Vec<&state::Job> = self
-                    .state
-                    .jobs
-                    .values()
-                    .filter(|j| {
-                        j.instance_key == instance_key
-                            && matches!(
-                                j.state,
-                                state::JobState::Created
-                                    | state::JobState::Activated
-                                    | state::JobState::Failed
-                            )
-                    })
-                    .collect();
-                jobs.sort_unstable_by_key(|j| j.key);
-                let job_cancels: Vec<Event> = jobs
-                    .iter()
-                    .map(|j| Event::JobCanceled {
-                        job_key: j.key,
-                        instance_key,
-                        canceled_at: self.now,
-                        deadline: None, // stamped centrally in `emit` (#1440)
-                    })
-                    .collect();
+            Command::ContinueFanout { key } => {
+                self.continue_fanout(&mut log, &mut queue, key);
+            }
 
-                let mut timers: Vec<&state::Timer> = self
-                    .state
-                    .timers
-                    .values()
-                    .filter(|t| {
-                        t.instance_key == instance_key && t.state == state::TimerState::Created
-                    })
-                    .collect();
-                timers.sort_unstable_by_key(|t| t.key);
-                let timer_cancels: Vec<Event> = timers
-                    .iter()
-                    .map(|t| Event::TimerCanceled {
-                        timer_key: t.key,
-                        instance_key,
-                        element_instance_key: t.element_instance_key,
-                        element_id: t.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut subs: Vec<&state::MessageSubscription> = self
-                    .state
-                    .message_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && matches!(
-                                s.state,
-                                state::MessageSubscriptionState::Open
-                                    | state::MessageSubscriptionState::Opening
-                            )
-                    })
-                    .collect();
-                subs.sort_unstable_by_key(|s| s.key);
-                let sub_cancels: Vec<Event> = subs
-                    .iter()
-                    .map(|s| Self::disarm_subscription_event(s))
-                    .collect();
-
-                let mut sig_subs: Vec<&state::SignalSubscription> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                sig_subs.sort_unstable_by_key(|s| s.key);
-                let sig_sub_cancels: Vec<Event> = sig_subs
-                    .iter()
-                    .map(|s| Event::SignalSubscriptionCanceled {
-                        subscription_key: s.key,
-                        instance_key,
-                        element_instance_key: s.element_instance_key,
-                        element_id: s.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut cond_subs: Vec<&state::ConditionalSubscription> = self
-                    .state
-                    .conditional_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                cond_subs.sort_unstable_by_key(|s| s.key);
-                let cond_sub_cancels: Vec<Event> = cond_subs
-                    .iter()
-                    .map(|s| Event::ConditionalSubscriptionCanceled {
-                        subscription_key: s.key,
-                        instance_key,
-                        element_instance_key: s.element_instance_key,
-                        element_id: s.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut user_tasks: Vec<&state::UserTask> = self
-                    .state
-                    .user_tasks
-                    .values()
-                    .filter(|t| {
-                        t.instance_key == instance_key && t.state == state::UserTaskState::Created
-                    })
-                    .collect();
-                user_tasks.sort_unstable_by_key(|t| t.key);
-                // Split user tasks into those that must run a `canceling` listener
-                // chain before cancellation (deferred) and those cancelled at once
-                // (ADR 0037 §6). A task already deferring another transition is
-                // cancelled immediately (its in-flight listener job is cancelled
-                // with the other jobs above). Owned tuples so we can call
-                // `task_listeners_of` (which borrows `self`) after this.
-                let user_task_infos: Vec<(Key, Key, ElementId, bool)> = user_tasks
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.key,
-                            t.element_instance_key,
-                            t.element_id.clone(),
-                            t.pending.is_none(),
-                        )
-                    })
-                    .collect();
-                let mut immediate_user_task_cancels: Vec<Event> = Vec::new();
-                let mut canceling_starts: Vec<(Key, Key, ElementId, crate::model::TaskListener)> =
-                    Vec::new();
-                for (key, element_instance_key, element_id, no_pending) in user_task_infos {
-                    let canceling = if no_pending {
-                        self.task_listeners_of(
-                            instance_key,
-                            &element_id,
-                            crate::model::TaskListenerEventType::Canceling,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(first) = canceling.first().cloned() {
-                        canceling_starts.push((key, element_instance_key, element_id, first));
-                    } else {
-                        immediate_user_task_cancels.push(Event::UserTaskCanceled {
-                            user_task_key: key,
-                            instance_key,
-                        });
-                    }
-                }
-
-                for event in job_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in timer_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in sig_sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in cond_sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in immediate_user_task_cancels {
-                    self.emit(&mut log, event);
-                }
-                // Terminating the instance terminates every element carrying an
-                // open incident, and Zeebe resolves those incidents with their
-                // element (`JobWorkerElementIncidentTest#
-                // shouldResolveIncidentIfTaskIsTerminated`) — none may linger on
-                // a terminated instance.
-                let mut open_incidents: Vec<&state::Incident> = self
-                    .state
-                    .incidents
-                    .values()
-                    .filter(|i| {
-                        i.instance_key == instance_key && i.state == state::IncidentState::Active
-                    })
-                    .collect();
-                open_incidents.sort_unstable_by_key(|i| i.key);
-                let incident_resolutions: Vec<Event> = open_incidents
-                    .into_iter()
-                    .map(|i| Event::IncidentResolved {
-                        incident_key: i.key,
-                        instance_key,
-                        job_key: i.job_key,
-                        resolved_at: self.now,
-                        operation_reference: None,
-                    })
-                    .collect();
-                for event in incident_resolutions {
-                    self.emit(&mut log, event);
-                }
-                if canceling_starts.is_empty() {
-                    // No canceling listeners: terminate synchronously, exactly as
-                    // the pre-task-listener engine did (byte-identical).
-                    self.emit(&mut log, Event::ProcessInstanceTerminated { instance_key });
-                } else {
-                    // Defer termination: run each user task's canceling chain; the
-                    // last one to drain emits `ProcessInstanceTerminated`.
-                    self.emit(&mut log, Event::ProcessInstanceTerminating { instance_key });
-                    for (key, element_instance_key, element_id, first) in canceling_starts {
-                        let pending = state::PendingUserTaskTransition {
-                            event_type: crate::model::TaskListenerEventType::Canceling,
-                            assignee: None,
-                            update: None,
-                            variables: std::collections::BTreeMap::new(),
-                            corrections: crate::model::UserTaskCorrections::default(),
-                        };
-                        for event in self.start_task_listener_chain(
-                            key,
-                            instance_key,
-                            element_instance_key,
-                            &element_id,
-                            crate::model::TaskListenerEventType::Canceling,
-                            pending,
-                            &first,
-                            None,
-                        ) {
-                            self.emit(&mut log, event);
-                        }
-                    }
-                }
+            Command::FenceEnforcementPolicy => {
+                self.emit_enforcement_policy_fence(&mut log);
             }
 
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
                 delete_history,
+                drain,
                 ..
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
-                // unless the tombstone is already present.
+                // unless the tombstone is already present. Gather: the
+                // tombstone, a drain already under way and the definition's
+                // live instances resident here (#3209).
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-                if resource_deletion::distributed_step(tombstoned)
-                    == resource_deletion::DeletionStep::Delete
+                let draining = self
+                    .state
+                    .draining_resource_deletions
+                    .contains_key(&resource_key);
+                // An unstamped (pre-#3209) copy never reads it: it deletes.
+                let live = if !drain
+                    || tombstoned
+                    || draining
+                    || kind != resource_deletion::DeletedResourceKind::Process
                 {
+                    0
+                } else {
+                    self.state.live_instances_of_definition(resource_key)
+                };
+                // Decide: the pure kernel.
+                match resource_deletion::distributed_step(tombstoned, draining, kind, live, drain) {
+                    resource_deletion::DeletionStep::Delete => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeleted {
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
+                    }
+                    resource_deletion::DeletionStep::Drain => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionDraining {
+                                partition: self.partition_id,
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
+                    }
+                    // Not yet finalized here: the deployment partition's
+                    // outbox keeps the copy owed until it is (#3209).
+                    resource_deletion::DeletionStep::StillDraining => {
+                        return Err(EngineError::ResourceDeletionDraining { resource_key });
+                    }
+                    resource_deletion::DeletionStep::AlreadyDeleted
+                    | resource_deletion::DeletionStep::RejectLiveInstances
+                    | resource_deletion::DeletionStep::NotFound => {}
+                }
+            }
+
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
+                // Gather (#3273) and decide through the pure kernel: the
+                // deferral completes only once every partition finalized.
+                if self.state.deferred_history_cleanup_step(resource_key)
+                    == resource_deletion::DeferredCleanupStep::Complete
+                {
+                    self.emit(
+                        &mut log,
+                        Event::HistoryCleanupDeferral {
+                            partition: self.partition_id,
+                            resource_key,
+                            pending: false,
+                            operation_reference: None,
+                        },
+                    );
+                }
+            }
+
+            Command::FinalizeResourceDeletion { resource_key } => {
+                // Gather (#3209): the tombstone, the drain and, only while
+                // draining, the live instances of the definition at this log
+                // position (a cold witness is paged in by the storage layer).
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let draining = self
+                    .state
+                    .draining_resource_deletions
+                    .get(&resource_key)
+                    .copied();
+                let live =
+                    if resource_deletion::finalize_consults_live(tombstoned, draining.is_some()) {
+                        self.state.live_instances_of_definition(resource_key)
+                    } else {
+                        0
+                    };
+                // Decide: the pure kernel.
+                if let (resource_deletion::FinalizeStep::Finalize, Some(d)) = (
+                    resource_deletion::finalize_step(tombstoned, draining.is_some(), live),
+                    draining,
+                ) {
                     self.emit(
                         &mut log,
                         Event::ResourceDeleted {
                             resource_key,
-                            kind,
-                            delete_history,
+                            kind: d.kind,
+                            delete_history: d.delete_history,
                         },
                     );
                 }
@@ -3852,6 +4178,7 @@ impl Engine {
                 resource_key,
                 release,
                 attempt,
+                drain,
             } => {
                 // Gather (#2279, #2447): the tombstone, the held fence and its
                 // attempt, the released high-water mark and the live instances
@@ -3861,7 +4188,21 @@ impl Engine {
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 if release {
-                    if !tombstoned && resource_deletion::release_emits(held, released, attempt) {
+                    // Decide: the pure kernel (#2432). The tombstone wins: a
+                    // release ordered after the deciding entry releases
+                    // nothing, whatever its proposer saw locally.
+                    let step = resource_deletion::release_step(
+                        self.partition_id,
+                        tombstoned,
+                        held,
+                        released,
+                        attempt,
+                    );
+                    if matches!(
+                        step,
+                        resource_deletion::ReleaseStep::Release
+                            | resource_deletion::ReleaseStep::ReleaseAndQueue
+                    ) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
@@ -3875,7 +4216,7 @@ impl Engine {
                         // attempt's logged abort: the releases it owes every
                         // other partition are queued in the same command, so
                         // they are durable the moment the abort is (#2447).
-                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                        if step == resource_deletion::ReleaseStep::ReleaseAndQueue {
                             let mut target = 1;
                             while target < self.num_partitions {
                                 self.emit(
@@ -3886,6 +4227,7 @@ impl Engine {
                                         target,
                                         through: attempt,
                                         tombstone: false,
+                                        drain: false,
                                     },
                                 );
                                 target += 1;
@@ -3893,9 +4235,19 @@ impl Engine {
                         }
                     }
                 } else {
-                    let live = self.state.live_instances_of_definition(resource_key);
+                    // Only an unstamped (pre-#3209) fence reads the live
+                    // count: a stamped one drains them instead.
+                    let live = if resource_deletion::fence_consults_live(
+                        tombstoned, held, released, attempt, drain,
+                    ) {
+                        self.state.live_instances_of_definition(resource_key)
+                    } else {
+                        0
+                    };
                     // Decide: the pure kernel.
-                    match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
+                    match resource_deletion::fence_step(
+                        tombstoned, held, released, attempt, live, drain,
+                    ) {
                         resource_deletion::FenceStep::RejectLiveInstances => {
                             return Err(EngineError::ResourceHasLiveInstances {
                                 resource_key,
@@ -3920,7 +4272,10 @@ impl Engine {
                 }
             }
 
-            Command::BeginResourceDeletion { resource_key } => {
+            Command::BeginResourceDeletion {
+                resource_key,
+                drain,
+            } => {
                 // Gather (#2447): as for a fence, on the deployment partition.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
                 // An unknown key opens no attempt (#2447 review): its abort
@@ -3930,12 +4285,31 @@ impl Engine {
                 if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
                     return Err(EngineError::ResourceNotFound { resource_key });
                 }
+                // A deletion already decided and draining here (#3209) opens
+                // no new attempt: it completes once its instances end.
+                if !tombstoned
+                    && self
+                        .state
+                        .draining_resource_deletions
+                        .contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionDraining { resource_key });
+                }
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 let attempt = resource_deletion::next_attempt(held, released);
-                let live = self.state.live_instances_of_definition(resource_key);
+                // Only an unstamped (pre-#3209) begin reads the live count.
+                let live = if resource_deletion::fence_consults_live(
+                    tombstoned, held, released, attempt, drain,
+                ) {
+                    self.state.live_instances_of_definition(resource_key)
+                } else {
+                    0
+                };
                 // Decide: the pure kernel. A fresh attempt is never stale.
-                match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
+                match resource_deletion::fence_step(
+                    tombstoned, held, released, attempt, live, drain,
+                ) {
                     resource_deletion::FenceStep::RejectLiveInstances => {
                         return Err(EngineError::ResourceHasLiveInstances {
                             resource_key,
@@ -4009,6 +4383,7 @@ impl Engine {
                 distributed: None,
                 delete_history,
                 attempt,
+                drain,
             } => {
                 // An attempt aborted on this (the deployment) partition
                 // refuses its deciding entry (#2447): the other partitions'
@@ -4021,6 +4396,14 @@ impl Engine {
                 {
                     return Err(EngineError::ResourceDeletionInProgress { resource_key });
                 }
+                // Already decided and draining here (#3209): not decided twice.
+                if self
+                    .state
+                    .draining_resource_deletions
+                    .contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionDraining { resource_key });
+                }
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
                 let kind = self.state.deployed_resource_kind(resource_key);
@@ -4031,16 +4414,49 @@ impl Engine {
                     _ => 0,
                 };
                 // Decide: the pure kernel.
-                match (resource_deletion::deletion_step(kind, live), kind) {
-                    (resource_deletion::DeletionStep::Delete, Some(kind)) => {
-                        self.emit(
-                            &mut log,
-                            Event::ResourceDeleted {
-                                resource_key,
-                                kind,
-                                delete_history,
-                            },
-                        );
+                let step = resource_deletion::deletion_step(kind, live, drain);
+                match (step, kind) {
+                    (
+                        resource_deletion::DeletionStep::Delete
+                        | resource_deletion::DeletionStep::Drain,
+                        Some(kind),
+                    ) => {
+                        if step == resource_deletion::DeletionStep::Drain {
+                            // #3209 (Camunda 8.10): accepted while instances
+                            // run; finalized here once the last one ends.
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeletionDraining {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    kind,
+                                    delete_history,
+                                },
+                            );
+                        } else {
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeleted {
+                                    resource_key,
+                                    kind,
+                                    delete_history,
+                                },
+                            );
+                        }
+                        // #3273: a drain-stamped `deleteHistory` deletion
+                        // defers its history cleanup until every partition
+                        // has finalized the drain, durably with the decision.
+                        if resource_deletion::defers_history_cleanup(kind, delete_history, drain) {
+                            self.emit(
+                                &mut log,
+                                Event::HistoryCleanupDeferral {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    pending: true,
+                                    operation_reference: self.operation_reference,
+                                },
+                            );
+                        }
                         // The deletion copies every other partition is owed
                         // are queued with the decision itself (#2447), so a
                         // crash before the fan-out never strands a fence.
@@ -4055,6 +4471,7 @@ impl Engine {
                                         target,
                                         through: attempt,
                                         tombstone: true,
+                                        drain,
                                     },
                                 );
                                 target += 1;
@@ -4105,26 +4522,63 @@ impl Engine {
                 }
             }
 
-            Command::InstallDeployment { events, stage } => {
+            Command::InstallDeployment {
+                events,
+                stage,
+                fragment,
+            } => {
                 // Every carried deployment record, unconditionally (#2284): the
                 // emitted events depend on the command and the log-derived
                 // staging buffer alone, so every replica journals the same
                 // records whatever definitions it already holds.
                 let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
-                // Gather (the staging buffer and its unit), then decide: the
-                // pure kernel. A batch of a unit other than the staged one
-                // stages and publishes nothing (#2387).
-                let step = install_stage::install_step(
+                // Gather (the staging buffer, its unit and publication mode),
+                // then decide: the pure kernel. A batch of a unit other than
+                // the staged one stages and publishes nothing (#2387).
+                // A record fragment (#2420): its last slice reassembles,
+                // with the pending ones, into ONE deployment record. The
+                // pending slices are dropped when this batch discards the
+                // buffer (a `Begin` of another unit).
+                let shape = install_stage::InstallFragment::shape(fragment.as_ref());
+                let pending = !self.state.staged_deployment_install_fragment.is_empty();
+                let has_staged = !self.state.staged_deployment_install.is_empty()
+                    || self.state.staged_deployment_install_unit != 0;
+                let completed: Option<Event> = match &fragment {
+                    Some(f) if f.last => {
+                        let mut whole = if has_staged
+                            && self.state.staged_deployment_install_unit == stage.unit()
+                        {
+                            self.state.staged_deployment_install_fragment.clone()
+                        } else {
+                            String::new()
+                        };
+                        whole.push_str(&f.bytes);
+                        crate::event::decode_install_fragment_record(&whole)
+                    }
+                    _ => None,
+                };
+                let step = install_stage::install_step_fragmented(
                     stage,
-                    !self.state.staged_deployment_install.is_empty()
-                        || self.state.staged_deployment_install_unit != 0,
+                    has_staged,
                     self.state.staged_deployment_install_unit,
                     self.state.staged_deployment_install_seq,
+                    self.state.staged_deployment_install_marked,
+                    install_stage::FragmentInput {
+                        shape,
+                        carries_records: !carried.is_empty(),
+                        pending,
+                        valid: shape != install_stage::FragmentShape::Last || completed.is_some(),
+                    },
                 );
-                // The unit's `Commit` re-emits every staged record into ONE
-                // atomic journal frame, so refuse a staged batch that would
-                // grow the unit past what that frame can carry (#2387).
-                if step.stage_carried || step.publish_staged {
+                // A LEGACY unit's `Commit` re-emits every staged record into
+                // ONE atomic journal frame, so refuse a staged batch that
+                // would grow the unit past what that frame can carry (#2387).
+                // A marker-published unit (#2423) commits through a
+                // fixed-size `DeploymentInstallCommitted`, so it is unbounded
+                // here.
+                if install_stage::staged_bound_applies(stage)
+                    && (step.stage_carried || step.publish_staged)
+                {
                     let staged_bytes = if step.publish_staged
                         || matches!(stage, install_stage::InstallStage::Continue { .. })
                     {
@@ -4147,25 +4601,59 @@ impl Engine {
                 if step.discard_staged {
                     self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
                 }
-                if step.stage_carried {
+                if step.stage_carried && shape == install_stage::FragmentShape::Partial {
+                    if let Some(f) = fragment {
+                        self.emit(
+                            &mut log,
+                            Event::DeploymentInstallFragmentStaged {
+                                unit: stage.unit(),
+                                seq: stage.seq(),
+                                bytes: f.bytes,
+                                identity: f.identity,
+                                model_capabilities: f.model_capabilities,
+                                revision: f.revision,
+                            },
+                        );
+                    }
+                } else if step.stage_carried {
+                    // A record completed from fragments (#2420) is staged
+                    // like a carried one.
+                    let carried = match completed {
+                        Some(record) => vec![record],
+                        None => carried,
+                    };
                     // A staged unit publishes only on its commit batch (#2387),
                     // so a create between batches never sees part of it. Every
                     // accepted staged batch emits (even empty) so the buffer
-                    // takes its unit id and advances its position.
+                    // takes its unit id, position and publication mode.
                     self.emit(
                         &mut log,
                         Event::DeploymentInstallStaged {
                             records: carried,
                             unit: stage.unit(),
                             seq: stage.seq(),
+                            marked: stage.is_marked(),
                         },
                     );
                 } else if step.publish_carried {
                     if step.publish_staged {
-                        let staged = self.state.staged_deployment_install.clone();
-                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
-                        for event in staged {
-                            self.emit(&mut log, event);
+                        if stage.is_marked() {
+                            // #2423: one small durable marker publishes the
+                            // staged records wherever they are applied
+                            // (engine, replay, read model).
+                            self.emit(
+                                &mut log,
+                                Event::DeploymentInstallCommitted {
+                                    unit: stage.unit(),
+                                    seq: stage.seq(),
+                                },
+                            );
+                        } else {
+                            let staged = self.state.staged_deployment_install.clone();
+                            self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                            for event in staged {
+                                self.emit(&mut log, event);
+                            }
                         }
                     }
                     for event in carried {
@@ -4258,14 +4746,11 @@ impl Engine {
                 // A migration lands a live instance on the target exactly like a
                 // create does, so a target fenced by an in-flight deletion
                 // refuses it retryably (#2279).
-                if resource_deletion::creation_fenced(
-                    self.state
-                        .deletion_fenced_resources
-                        .contains(&target_process_definition_key),
-                ) {
-                    return Err(EngineError::ResourceDeletionInProgress {
-                        resource_key: target_process_definition_key,
-                    });
+                if self
+                    .state
+                    .creation_blocked_by_deletion(&target_process_definition_key)
+                {
+                    return Err(self.creation_refusal(target_process_definition_key));
                 }
 
                 // The instance's current definition is the source of truth for its
@@ -4834,6 +5319,46 @@ impl Engine {
                     }
                 }
 
+                // 5b. An interrupting timer boundary deferred behind a resting
+                //     user task's `canceling` listeners (#3464) resumes by id
+                //     on the target definition once the last chain drains: its
+                //     mapped boundary must still be an interrupting timer boundary
+                //     attached to the interrupted element's mapped target, or
+                //     the resumption would take a flow the target lacks.
+                for deferral in self
+                    .state
+                    .user_tasks
+                    .values()
+                    .filter(|t| t.instance_key == instance_key)
+                    .filter_map(|t| t.pending.as_ref()?.interrupting_boundary.as_ref())
+                {
+                    let target_element = mapped
+                        .get(&deferral.element_id)
+                        .unwrap_or(&deferral.element_id);
+                    let target_boundary = mapped
+                        .get(&deferral.boundary_element_id)
+                        .unwrap_or(&deferral.boundary_element_id);
+                    let attached = target.definition.element(target_boundary).is_some_and(|e| {
+                        e.kind.attached_to() == Some(target_element.as_str())
+                            && matches!(
+                                e.kind,
+                                ElementKind::TimerBoundaryEvent {
+                                    interrupting: true,
+                                    ..
+                                }
+                            )
+                    });
+                    if !attached {
+                        return Err(EngineError::MigrationCatchEventDetached {
+                            instance_key,
+                            element_id: deferral.element_id.clone(),
+                            target_element_id: target_element.clone(),
+                            catch_event_id: deferral.boundary_element_id.clone(),
+                            target_catch_event_id: target_boundary.clone(),
+                        });
+                    }
+                }
+
                 // 6. All preconditions hold: emit the migration fact. The applier
                 //    rewrites the instance's process id and re-points every active
                 //    element instance and its attached runtime.
@@ -5035,6 +5560,26 @@ impl Engine {
                     }
                     start_dispatch::ReceiveGate::Proceed => {}
                 }
+                // Disk-pressure start shedding (#2277): the sender already
+                // admitted this start, so it is refused retryably (nothing
+                // recorded) and re-driven until this partition has room. A
+                // duplicate above is still answered, so shedding never
+                // re-opens an exactly-once delivery. Only a dispatch the
+                // sender retains as pending (keyed AND ack-protocol, the same
+                // `retains_pending` predicate the sender's apply uses) has a
+                // durable re-drive; any other (unkeyed, or keyed but legacy
+                // non-ack) dispatch would be lost on a sender restart, so the
+                // kernel admits it rather than lose it (r4835722751).
+                let trigger = if !start_dispatch::retains_pending(delivery_key != 0, ack_protocol) {
+                    start_admission::StartTrigger::DispatchedUnkeyed
+                } else {
+                    start_admission::StartTrigger::Dispatched
+                };
+                if start_admission::decide(self.start_admission_shed, trigger)
+                    == start_admission::StartDecision::RejectRetryable
+                {
+                    return Err(EngineError::StartAdmissionShed { delivery_key });
+                }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
                 // the sender checked when it dispatched, but a suspension
@@ -5100,7 +5645,7 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
-                        target_fenced: self.state.deletion_fenced_resources.contains(&target_key),
+                        target_fenced: self.state.creation_blocked_by_deletion(&target_key),
                     },
                 );
                 // A start held back by an in-flight deletion (#2279): reject
@@ -5585,6 +6130,18 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
+            Command::SetExportingPhase { phase, revision } => {
+                // Idempotent (#3276): a repeat of the current phase is a no-op.
+                // A stale revision is ignored (#3427).
+                if exporting_phase::applies(
+                    self.state.exporting_phase,
+                    self.state.exporting_revision,
+                    phase,
+                    revision,
+                ) {
+                    self.emit(&mut log, Event::ExportingPhaseSet { phase, revision });
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {
                 // One-way (#2387): the latch is recorded once; a repeat is a
                 // no-op, so a re-proposal after a lost ack is harmless.
@@ -5692,6 +6249,31 @@ impl Engine {
                             scope,
                             esp_element_id,
                             true,
+                        );
+                    }
+                    if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                    continue;
+                }
+                if let Step::InterruptViaBoundary {
+                    instance_key,
+                    element_instance_key,
+                    ref element_id,
+                    ref boundary_element_id,
+                } = step
+                {
+                    let emitted_from = log.len();
+                    if !self.step_targets_dead_scope(&step) {
+                        let element_id = element_id.clone();
+                        let boundary_element_id = boundary_element_id.clone();
+                        self.take_interrupting_boundary(
+                            log,
+                            &mut queue,
+                            instance_key,
+                            element_instance_key,
+                            &element_id,
+                            boundary_element_id,
                         );
                     }
                     if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
@@ -5838,7 +6420,12 @@ impl Engine {
             }
             // Quiescent: fire the next due timer of a `TriggerTimers` batch, if
             // any, and drain it to completion before the one after (#1712).
-            if !self.pending_timer_fires.is_empty() {
+            //
+            // The same guard covers a byte-bounded signal chunk (#2584): its
+            // recipients are also drained one at a time, so an earlier
+            // recipient's drain may have ended an instance whose children hold
+            // a later recipient's subscription.
+            if !self.pending_timer_fires.is_empty() || self.signal_delivery_pending() {
                 // An earlier fire may have ended an instance (a top-level
                 // terminate end, an interrupted call activity's child): tear its
                 // call-activity descendants down NOW, transitively, so a later
@@ -5854,11 +6441,32 @@ impl Engine {
                     }
                 }
             }
+            // Quiescent with a byte-bounded broadcast chunk pending (#2584):
+            // measure what the command has emitted, then admit the next
+            // recipient (drained to completion before the one after) or
+            // record the continuation.
+            if self.signal_delivery_pending() {
+                let delivered_from = log.len();
+                // Everything before this point is at a fixpoint (the cascade
+                // above swept the previous recipient's window): later sweeps
+                // need only consider what this recipient touches, as for a
+                // timer fire, so a large broadcast never rescans the log.
+                self.sweep_from = delivered_from;
+                self.drain_watch.new_window();
+                self.deliver_next_signal_recipient(log, &mut queue);
+                if log.len() > delivered_from {
+                    if let Drive::Pause = driver.after_step(&log[delivered_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                }
+                continue;
+            }
             if let Some(fire) = self.pending_timer_fires.pop_front() {
                 let fired_from = log.len();
                 // Everything before this point is at a fixpoint: later sweeps
                 // need only consider instances this fire touches.
                 self.sweep_from = fired_from;
+                self.drain_watch.new_window();
                 match fire {
                     PendingTimerFire::Timer(key) => self.fire_due_timer(log, &mut queue, key),
                     PendingTimerFire::Start(key) => self.fire_start_timer(log, &mut queue, key),
@@ -5871,6 +6479,7 @@ impl Engine {
                 continue;
             }
             self.debug_assert_join_bookkeeping_coherent(log);
+            self.drain_watch.settle();
             return None;
         }
     }
@@ -5932,13 +6541,44 @@ impl Engine {
             let Some(instance) = self.state.instances.get(instance_key) else {
                 continue;
             };
-            if instance.state != ProcessInstanceState::Active {
+            // A descendant halted by a chunked cancel (#2661) stays `Active`
+            // until its chunk tears it down; completing its drained scopes would
+            // recreate end-listener jobs a chunk just canceled.
+            if instance.state != ProcessInstanceState::Active
+                || self.cancel_is_pending(*instance_key)
+            {
                 continue;
             }
             let Some(process) = self.state.definition_for(instance) else {
                 continue;
             };
-            for (eik, element_id) in &instance.active {
+            // #3075: past a fixpoint boundary (a broadcast recipient, a timer
+            // fire) only the element instances this window drained or
+            // re-armed can newly be drained; visit those, with the live child
+            // counts, instead of every active sub-process times every scope.
+            let targeted = self.drain_watch.bounded() && self.drain_watch.tracks(*instance_key);
+            let candidates: Vec<Key> = if targeted {
+                self.drain_watch.candidates_of(*instance_key)
+            } else {
+                instance.active.keys().copied().collect()
+            };
+            let has_children: Vec<bool> = {
+                let children = self
+                    .drain_watch
+                    .children_of(*instance_key, &instance.scopes);
+                candidates
+                    .iter()
+                    .map(|eik| children.has_child(*eik))
+                    .collect()
+            };
+            #[cfg(debug_assertions)]
+            let first_drained = drained.len();
+            for (eik, has_child) in candidates.iter().zip(has_children) {
+                #[cfg(test)]
+                super::drain_watch::note_drain_sweep_visit();
+                let Some(element_id) = instance.active.get(eik) else {
+                    continue;
+                };
                 let is_subprocess = process
                     .definition
                     .element(element_id)
@@ -5946,7 +6586,6 @@ impl Engine {
                 if !is_subprocess {
                     continue;
                 }
-                let has_child = instance.scopes.values().any(|parent| parent == eik);
                 // A sub-process parked on an open incident (an input-mapping failure
                 // raised during activation, before its start event ran) has no inner
                 // token either, but it is NOT drained: it never entered its body.
@@ -5960,7 +6599,14 @@ impl Engine {
                         .get(k)
                         .is_some_and(|i| i.element_instance_key == *eik)
                 });
-                if !has_child && !parked_on_incident && self.active_job_on(*eik).is_none() {
+                // A scope frozen by a deferred interrupting boundary (#3464)
+                // must not complete or propagate outputs while its `canceling`
+                // listeners run, e.g. after a nested incident is resolved.
+                if !has_child
+                    && !parked_on_incident
+                    && self.active_job_on(*eik).is_none()
+                    && !self.in_deferred_boundary_scope(instance.key, *eik)
+                {
                     // A sub-process resting in COMPLETING while its `end`
                     // execution-listener chain runs (ADR 0037) has also drained its
                     // children, but carries a parked listener job on its own
@@ -5971,7 +6617,46 @@ impl Engine {
                     drained.push((instance.key, *eik, element_id.clone()));
                 }
             }
+            // The watch is an accelerator, never a second source of truth:
+            // every debug build (the whole engine suite) pins the targeted
+            // sweep to the full scan.
+            #[cfg(debug_assertions)]
+            if targeted {
+                let mut full: Vec<Key> = Vec::new();
+                for (eik, element_id) in &instance.active {
+                    let drained_here = process
+                        .definition
+                        .element(element_id)
+                        .is_some_and(|e| e.kind.owns_token_scope())
+                        && !instance.scopes.values().any(|parent| parent == eik)
+                        && !instance.incidents.iter().any(|k| {
+                            self.state
+                                .incidents
+                                .get(k)
+                                .is_some_and(|i| i.element_instance_key == *eik)
+                        })
+                        && self.active_job_on(*eik).is_none()
+                        && !self.in_deferred_boundary_scope(instance.key, *eik);
+                    if drained_here {
+                        full.push(*eik);
+                    }
+                }
+                // A sub-process a pending scope teardown halts (#3559) is
+                // dropped below on both paths; its chunks drained it in an
+                // earlier window the watch no longer replays (#3698).
+                let halted = |eik: &Key| self.scope_teardown_halts(instance.key, *eik);
+                full.retain(|eik| !halted(eik));
+                let got: Vec<Key> = drained[first_drained..]
+                    .iter()
+                    .map(|d| d.1)
+                    .filter(|eik| !halted(eik))
+                    .collect();
+                debug_assert_eq!(got, full, "#3075: targeted drain sweep diverged");
+            }
         }
+        // #3559: a scope halted by a pending teardown is torn down by its
+        // chunks and then its trigger; it must not complete in between.
+        drained.retain(|(instance_key, eik, _)| !self.scope_teardown_halts(*instance_key, *eik));
         drained.sort();
 
         let mut followups = Vec::new();
@@ -6340,6 +7025,11 @@ impl Engine {
                 element_instance_key,
                 ..
             }
+            | Step::InterruptViaBoundary {
+                instance_key,
+                element_instance_key,
+                ..
+            }
             | Step::ResumeSeededActivation {
                 instance_key,
                 element_instance_key,
@@ -6391,6 +7081,11 @@ impl Engine {
                 container_key,
                 ..
             }
+            | Step::ReleaseAdHocTool {
+                instance_key,
+                container_key,
+                ..
+            }
             | Step::CompleteAdHoc {
                 instance_key,
                 container_key,
@@ -6431,8 +7126,20 @@ impl Engine {
             } => (*instance_key, None, Some(*body_key), None),
             // A cross-instance `CompleteCallActivity` targets the still-live
             // parent, and its handler already tolerates a vanished call-activity
-            // token — only the instance-terminal check applies.
-            Step::CompleteCallActivity { instance_key, .. } => (*instance_key, None, None, None),
+            // token — only the instance-terminal check applies, plus the
+            // deferral freeze (#3464): a child finishing while its call
+            // activity sits in a deferred boundary's scope must not record the
+            // completion or propagate child variables into the frozen subtree.
+            Step::CompleteCallActivity {
+                instance_key,
+                element_instance_key,
+                ..
+            } => {
+                if self.in_deferred_boundary_scope(*instance_key, *element_instance_key) {
+                    return true;
+                }
+                (*instance_key, None, None, None)
+            }
             // Task-keyed: resolve the owning instance through the user task, and
             // reject the step unless the task is still `Created`. `UserTaskCanceled`
             // deliberately *retains* the record (state → `Canceled`, `pending`
@@ -6468,9 +7175,15 @@ impl Engine {
         // terminate / interrupting boundary leaves it live until then, so a still-
         // queued sibling activation must be rejected here rather than recreate a
         // token inside the dead scope and wedge the drain).
+        // A scope inside an interrupting boundary's deferral (#3464) is frozen
+        // as well: the element is already interrupted, only its `canceling`
+        // chains may still run, and a new activation there (an intermediate
+        // catch's terminate end, say) could tear down a chain and discard the
+        // boundary's saved continuation.
         let scope = match scope {
             Some(scope) if scope != 0 => target(
                 self.torn_down_scopes.contains(&scope)
+                    || self.in_deferred_boundary_scope(instance_key, scope)
                     || (!instance.active.contains_key(&scope)
                         && !instance.multi_instances.contains_key(&scope)
                         && !instance.adhoc_instances.contains_key(&scope)),
@@ -6478,8 +7191,24 @@ impl Engine {
             _ => Target::Unchecked,
         };
         // A completion/re-drive target whose element instance teardown removed.
+        // An element (an execution-listener advance, a re-drive) inside a
+        // deferred boundary's scope is frozen too (#3464): only `canceling`
+        // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
+        // A `canceling` listener job re-mint (an incident on its `type` /
+        // `retries` expression, resolved) IS the deferral's chain advancing, so
+        // it is exempt from the freeze; the element must still be active.
+        let canceling_remint = matches!(
+            step,
+            Step::MintTaskListenerJob {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                ..
+            }
+        );
         let element_instance = match eik {
-            Some(eik) => target(!instance.active.contains_key(&eik)),
+            Some(eik) => target(
+                !instance.active.contains_key(&eik)
+                    || (!canceling_remint && self.in_deferred_boundary_scope(instance_key, eik)),
+            ),
             None => Target::Unchecked,
         };
         // A multi-instance body / ad-hoc container owner teardown removed: its
@@ -6490,6 +7219,7 @@ impl Engine {
         let owner = match owner {
             Some(owner) => target(
                 self.torn_down_scopes.contains(&owner)
+                    || self.in_deferred_boundary_scope(instance_key, owner)
                     || !instance.multi_instances.contains_key(&owner)
                         && !instance.adhoc_instances.contains_key(&owner),
             ),
@@ -6723,7 +7453,7 @@ impl Engine {
                 let instance_key = task.instance_key;
                 let element_instance_key = task.element_instance_key;
                 let element_id = task.element_id.clone();
-                let listeners = self.task_listeners_of(instance_key, &element_id, event_type);
+                let listeners = self.in_flight_task_listeners(user_task_key, event_type);
                 match listeners.get(index).cloned() {
                     Some(listener) => (
                         vec![self.mint_task_listener_job(
@@ -6980,6 +7710,10 @@ impl Engine {
                 debug_assert!(false, "TriggerEventSubProcess is dispatched by run_with");
                 (Vec::new(), Vec::new())
             }
+            Step::InterruptViaBoundary { .. } => {
+                debug_assert!(false, "InterruptViaBoundary is dispatched by run_with");
+                (Vec::new(), Vec::new())
+            }
             Step::ActivateMiChild {
                 instance_key,
                 element_id,
@@ -7008,7 +7742,15 @@ impl Engine {
                 container_key,
                 element_id,
                 variables,
-            } => self.activate_adhoc_tool(instance_key, container_key, element_id, variables),
+            } => self.activate_adhoc_tool(instance_key, container_key, element_id, variables, &[]),
+            Step::ReleaseAdHocTool {
+                instance_key,
+                container_key,
+                child_key,
+            } => (
+                self.release_adhoc_tool(instance_key, container_key, child_key),
+                Vec::new(),
+            ),
             Step::CompleteAdHoc {
                 instance_key,
                 container_key,
@@ -7119,6 +7861,22 @@ impl Engine {
     }
 
     pub(super) fn emit(&mut self, log: &mut Vec<Event>, event: Event) {
+        // A scope teardown chunked across commands journals the
+        // `ElementTerminating` of each container it halts up front, parent
+        // first (#3559 review). Every termination site (a chunk, the
+        // trigger, a cancel or terminate end reaching the halted scope)
+        // routes through here, so the duplicate is dropped at this one
+        // choke point rather than at each site.
+        if let Event::ElementTerminating {
+            instance_key,
+            element_instance_key,
+            ..
+        } = &event
+        {
+            if self.terminating_announced(*instance_key, *element_instance_key) {
+                return;
+            }
+        }
         // Terminal-deadline stamping (#1440) is centralized HERE — the engine's
         // single event choke point — so every emission site (completion, scope
         // teardown, instance discard, boundary cascade, …) stamps the job's
@@ -7131,7 +7889,55 @@ impl Engine {
         // (soft) activation is unreplicated by design (ADR 0002), so an
         // UNSTAMPED soft job records NO deadline — never read the replica-local
         // soft lock here, or replicas diverge.
-        let event = match event {
+        let delivery_key = if Self::needs_delivery_key(&event) {
+            self.mint_key()
+        } else {
+            0
+        };
+        let event = self.normalize_emission(event, delivery_key);
+        // #4064: output mappings can read cluster variables, and a write is
+        // not halted by signal output staging, so any change invalidates
+        // every retained staging plan (a cold engine would rebuild it).
+        if matches!(
+            event,
+            Event::ClusterVariableCreated { .. }
+                | Event::ClusterVariableUpdated { .. }
+                | Event::ClusterVariableDeleted { .. }
+        ) {
+            self.signal_output_plan_cache.clear();
+        }
+        // #3606: a recipient's first revisioned copy is preceded by a
+        // variant a pre-#3606 reader cannot decode, so its journal replay
+        // fails closed instead of dropping revisions and tombstones.
+        if distribution_guard::needs_journal_fence(
+            config_copy_revision_of(&event),
+            self.state.config_distribution_required(),
+        ) {
+            let partition = self.partition_id;
+            self.emit_normalized(log, Event::ConfigDistributionActivated { partition });
+        }
+        self.emit_normalized(log, event);
+    }
+
+    /// Whether [`Self::emit`] mints a delivery key for `event` (#1497): a
+    /// routable `MessageSubscriptionClosing` not yet carrying one.
+    pub(super) fn needs_delivery_key(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::MessageSubscriptionClosing {
+                delivery_key: 0,
+                ..
+            }
+        )
+    }
+
+    /// The record [`Self::emit`] journals for `event` — terminal deadlines,
+    /// audit references and the delivery key (`delivery_key`, minted by the
+    /// caller when [`Self::needs_delivery_key`]) applied. The single
+    /// normalisation shared by `emit` and the byte-sizing of a teardown
+    /// before it runs (#3589), so the two cannot drift.
+    pub(super) fn normalize_emission(&self, event: Event, delivery_key: Key) -> Event {
+        match event {
             Event::JobCompleted {
                 job_key,
                 instance_key,
@@ -7219,10 +8025,16 @@ impl Engine {
                 element_id,
                 message_name,
                 correlation_key,
-                delivery_key: self.mint_key(),
+                delivery_key,
             },
             other => other,
-        };
+        }
+    }
+
+    /// [`Self::emit`] for an already-normalised record: applies it and runs
+    /// its side effects (agent-history settlement, agent cleanup, lock
+    /// release).
+    fn emit_normalized(&mut self, log: &mut Vec<Event>, event: Event) {
         let resolution = match &event {
             Event::JobCompleted {
                 job_key,
@@ -7255,6 +8067,22 @@ impl Engine {
         {
             self.cleanup_agent_instances(log, *instance_key);
         }
+        // #3611: the variable records a staged-output commit applies (its
+        // own generation only), decoded once for the effects below.
+        let committed = match &event {
+            Event::SignalOutputCommitted {
+                subscription_key,
+                signal_key,
+                ..
+            } => self
+                .state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .filter(|s| s.signal_key == *signal_key)
+                .and_then(|s| state::staged_output::decode(&s.tokens))
+                .map(|records| (*subscription_key, records)),
+            _ => None,
+        };
         if self.track_dirty_vars {
             match &event {
                 Event::ProcessInstanceCreated { instance_key, .. }
@@ -7268,6 +8096,17 @@ impl Engine {
                 // cannot resurrect it on recovery. Ordering is deliberate — this
                 // wins over any dirty mark from the same command's earlier
                 // `VariablesUpdated` (e.g. job-output merge then completion).
+                // #3611: a commit applies its staged root writes here.
+                Event::SignalOutputCommitted { instance_key, .. }
+                    if committed.as_ref().is_some_and(|(_, records)| {
+                        records
+                            .iter()
+                            .any(|r| matches!(r, Event::VariablesUpdated { .. }))
+                    }) =>
+                {
+                    self.dirty_vars.insert(*instance_key);
+                    self.forgotten_vars.remove(instance_key);
+                }
                 Event::ProcessInstanceCompleted { instance_key }
                 | Event::ProcessInstanceTerminated { instance_key } => {
                     self.dirty_vars.remove(instance_key);
@@ -7276,14 +8115,68 @@ impl Engine {
                 _ => {}
             }
         }
+        if let Some((subscription_key, records)) = committed {
+            self.committed_signal_outputs
+                .insert(subscription_key, records);
+        }
         let ended = event.terminal_instance_key();
+        self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));
+        let verify_spill_index = self.spill_index_test_baseline();
+        let scope_watch = self.scope_watch_before(&event);
+        self.stranded_before_apply(&event);
         state::apply(&mut self.state, &event);
+        if let Some(before) = scope_watch {
+            self.scope_watch_after(before);
+        }
+        self.spill_index
+            .note_event(&event, self.state.instances.len());
+        if verify_spill_index {
+            self.refresh_spill_index();
+        }
+        self.stranded_after_apply(&event);
         log.push(event);
         if let Some(instance_key) = ended {
             self.release_message_start_lock_of(log, instance_key);
         }
         if let Some((instance_key, job_key, lease, commit)) = resolution {
             self.settle_job_history(log, instance_key, job_key, &lease, commit);
+        }
+    }
+
+    /// Marks the element instance an incident resolution or a job settlement
+    /// acts on as a drain candidate (#3562). The drain sweep skips a
+    /// sub-process parked on an incident or hosting a job, so lifting either
+    /// can make it newly drained without any scope change the watch observes.
+    fn note_drain_candidate(&mut self, event: &Event, settled_job: Option<Key>) {
+        // A resumed instance was skipped by every sweep while suspended, so
+        // anything drained meanwhile was never swept: fall back to the full
+        // scan for it in this window.
+        if let Event::ProcessInstanceResumed { instance_key } = event {
+            self.drain_watch.untrack(*instance_key);
+            return;
+        }
+        let target = match (event, settled_job) {
+            (
+                Event::IncidentResolved {
+                    incident_key,
+                    instance_key,
+                    ..
+                },
+                _,
+            ) => self
+                .state
+                .incidents
+                .get(incident_key)
+                .map(|i| (*instance_key, i.element_instance_key)),
+            (_, Some(job_key)) => self
+                .state
+                .jobs
+                .get(&job_key)
+                .map(|j| (j.instance_key, j.element_instance_key)),
+            _ => None,
+        };
+        if let Some((instance_key, element_instance_key)) = target {
+            self.drain_watch.note(instance_key, element_instance_key);
         }
     }
 
@@ -7314,7 +8207,12 @@ impl Engine {
             let instance_key = job.instance_key;
             // A suspended instance makes no progress: none of its jobs activate
             // until it is resumed (Camunda parity).
-            if self.instance_is_suspended(instance_key) {
+            if self.element_is_halted(instance_key, job.element_instance_key) {
+                continue;
+            }
+            // Interrupted work under a deferred boundary is never leased
+            // (#3464); the same rule as selection.
+            if self.job_frozen_by_deferred_boundary(job) {
                 continue;
             }
             // Consuming replicated keys makes issuance deterministic. Replay
@@ -7483,6 +8381,104 @@ pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
 /// that errors or is non-boolean is simply not satisfied — the same
 /// wait-until reading the conditional catch event applies. The single
 /// evaluation site for both the fence pre-check (#2279) and the start loop.
+/// Whether `definition` has a root conditional start event whose condition
+/// holds for `variables` — a definition the evaluation would start.
+pub(super) fn conditional_start_matches(
+    definition: &ProcessDefinition,
+    variables: &BTreeMap<String, Value>,
+) -> bool {
+    definition.elements.values().any(|e| {
+        e.parent.is_none()
+            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
+                if conditional_start_holds(condition, variables))
+    })
+}
+
 fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
     matches!(crate::feel::eval_bool(condition, variables), Ok(true))
+}
+
+/// Prepends the command's caller attribution (#2700) to its output: the one
+/// place the lead record is built, shared by every attributed apply path.
+/// No caller, or no output, leaves `events` untouched.
+pub(crate) fn attribute_caller(
+    events: Vec<Event>,
+    command_kind: &str,
+    caller: Option<&crate::CallerClaims>,
+) -> Vec<Event> {
+    match caller {
+        Some(caller) if !events.is_empty() => {
+            let mut out = Vec::with_capacity(events.len() + 1);
+            out.push(Event::CallerAttributed {
+                command: command_kind.to_string(),
+                caller: caller.clone(),
+                records: u64::try_from(events.len()).unwrap_or(u64::MAX),
+            });
+            out.extend(events);
+            out
+        }
+        _ => events,
+    }
+}
+
+/// The distribution revision a recipient-side configuration COPY journals
+/// (#3606); `0` for an authoritative write, a legacy (unrevisioned) copy or
+/// any other record. Only copies are journal-fenced here: partition 0's
+/// authoritative writes keep the previous release's event shape (its journal
+/// is fenced by `DistributionAcknowledged`), while a recipient partition
+/// never journals an acknowledgement and so needs its own fence.
+fn config_copy_revision_of(event: &Event) -> u64 {
+    match event {
+        Event::ClusterVariableCreated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::ClusterVariableUpdated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::ClusterVariableDeleted {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerCreated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerUpdated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerDeleted {
+            revision,
+            distributed: true,
+            ..
+        } => *revision,
+        _ => 0,
+    }
+}
+
+/// The `(revision, distributed)` a configuration lifecycle record journals
+/// (#3733): as decided under the ordered-distribution semantics, or — for an
+/// unmarked entry — the previous release's record (`0`, `false`: no
+/// revision, no pending distribution, and no `distributed` field), so an
+/// entry an older leader wrote journals the same bytes on every replica.
+fn config_record_stamp(ordered: bool, revision: u64, distributed: bool) -> (u64, bool) {
+    if ordered {
+        (revision, distributed)
+    } else {
+        (0, false)
+    }
+}
+
+/// The revision an authoritative partition-0 write is stamped with (#3606):
+/// the next after `last`, saturating at `u64::MAX` (unreachable in practice;
+/// a saturated write then reuses the top revision rather than failing).
+fn authoritative_revision(last: u64) -> u64 {
+    distribution_guard::next_revision(last).unwrap_or(u64::MAX)
 }

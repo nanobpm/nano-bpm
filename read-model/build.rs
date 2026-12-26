@@ -146,7 +146,7 @@ const MINIMAL_FEATURED: [&str; 11] = [
 
 /// The musl/printf shim `sqlite-wasm-rs` compiles alongside the amalgamation to
 /// provide the libc surface `wasm32-unknown-unknown` lacks. Mirrors the
-/// `C_SOURCE` list in `sqlite-wasm-rs` 0.5.x's `build.rs` (paths relative to
+/// `C_SOURCE` list in `sqlite-wasm-rs` 0.6.x's `build.rs` (paths relative to
 /// `<src>/shim/musl/`). Compiling the identical shim is what keeps our trimmed
 /// archive drop-in-compatible with the crate's Rust bindings and `MemoryVFS`.
 const MUSL_SHIM_SOURCES: [&str; 36] = [
@@ -244,6 +244,8 @@ fn compile_minimal_wsqlite3(out_dir: &Path) {
         .include(&shim)
         .include(shim.join("musl/arch/generic"))
         .include(shim.join("musl/include"))
+        // 0.6.x also puts the amalgamation directory on the include path.
+        .include(src.join("sqlite3"))
         .file(&printf_c)
         .file(&sqlite3_c)
         .files(&musl_sources)

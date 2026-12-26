@@ -2174,3 +2174,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// On-disk Raft format compatibility pin (#111): the serialized forms this
+/// store persists (`vote.json`, `state.json`, and every log entry in a
+/// segment) are written by one openraft version and must load under the next.
+/// Each golden below is the exact byte form written by the openraft 0.9.24
+/// build; the test decodes it and re-encodes it, so an openraft upgrade that
+/// changes any of these shapes fails here instead of bricking a node that
+/// reopens its data directory.
+#[cfg(test)]
+mod format_compat_tests {
+    use openraft::{Entry, StoredMembership, Vote};
+
+    use super::*;
+
+    /// Decodes `golden` as `T`, re-encodes it, and asserts the bytes are
+    /// unchanged (the format is stable both ways for what this build writes).
+    fn assert_round_trip<T>(golden: &str)
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+    {
+        let decoded: T = serde_json::from_str(golden)
+            .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert_eq!(encoded, golden, "on-disk form drifted");
+    }
+
+    const VOTE_COMMITTED: &str = r#"{"leader_id":{"term":3,"node_id":2},"committed":true}"#;
+    const VOTE_UNCOMMITTED: &str = r#"{"leader_id":{"term":4,"node_id":1},"committed":false}"#;
+    const STATE: &str = r#"{"last_purged":{"leader_id":{"term":2,"node_id":1},"index":41},"committed":{"leader_id":{"term":3,"node_id":2},"index":77}}"#;
+    const STATE_EMPTY: &str = r#"{"last_purged":null,"committed":null}"#;
+    const ENTRY_BLANK: &str =
+        r#"{"log_id":{"leader_id":{"term":3,"node_id":2},"index":5},"payload":"Blank"}"#;
+    const ENTRY_NORMAL: &str = r#"{"log_id":{"leader_id":{"term":3,"node_id":2},"index":6},"payload":{"Normal":{"items":[]}}}"#;
+    const ENTRY_MEMBERSHIP: &str = r#"{"log_id":{"leader_id":{"term":3,"node_id":2},"index":7},"payload":{"Membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}}}"#;
+    const STORED_MEMBERSHIP: &str = r#"{"log_id":{"leader_id":{"term":3,"node_id":2},"index":7},"membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}}"#;
+
+    #[test]
+    fn vote_json_is_stable() {
+        assert_round_trip::<Vote<NodeId>>(VOTE_COMMITTED);
+        assert_round_trip::<Vote<NodeId>>(VOTE_UNCOMMITTED);
+    }
+
+    #[test]
+    fn state_json_is_stable() {
+        assert_round_trip::<PersistedState>(STATE);
+        assert_round_trip::<PersistedState>(STATE_EMPTY);
+    }
+
+    #[test]
+    fn log_entry_json_is_stable() {
+        assert_round_trip::<Entry<RaftConfig>>(ENTRY_BLANK);
+        assert_round_trip::<Entry<RaftConfig>>(ENTRY_NORMAL);
+        assert_round_trip::<Entry<RaftConfig>>(ENTRY_MEMBERSHIP);
+    }
+
+    #[test]
+    fn stored_membership_json_is_stable() {
+        assert_round_trip::<StoredMembership<NodeId, openraft::BasicNode>>(STORED_MEMBERSHIP);
+    }
+}

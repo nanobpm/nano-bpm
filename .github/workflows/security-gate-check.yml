@@ -1,0 +1,64 @@
+# Manual run of the release security gate (#2673), publishing nothing.
+#
+# Runs .github/workflows/security-gate.yml exactly as the release workflows
+# call it, against a branch (default main), so the gate's configuration — the
+# nanobpm-release App token, its alert permissions, code scanning coverage —
+# can be verified without cutting a release. See docs/release.md.
+
+name: Security gate (manual check)
+
+on:
+  # A PR that changes the gate runs it too (report mode, against main), so a
+  # broken gate shows up before a release depends on it.
+  pull_request:
+    paths:
+      - .github/workflows/security-gate.yml
+      - .github/workflows/security-gate-check.yml
+      - scripts/security-gate.mjs
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch whose alerts are checked (code scanning does not analyse tags).
+        required: false
+        default: refs/heads/main
+        type: string
+      mode:
+        description: report (warn only) or enforce (fail on findings).
+        required: false
+        default: report
+        type: choice
+        options: [report, enforce]
+
+permissions:
+  contents: read
+
+jobs:
+  # The gate waits for code scanning to analyse `sha`, so check the branch's
+  # own head, not the commit the run was dispatched from.
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${REF}" --jq .sha)" >> "$GITHUB_OUTPUT"
+
+  security-gate:
+    needs: resolve
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: ${{ inputs.mode || 'report' }}
+      ref: ${{ inputs.ref || 'refs/heads/main' }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

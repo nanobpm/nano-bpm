@@ -19,6 +19,9 @@ export {
   SubmissionTimeoutError,
   type AwaitOptions,
   type CreateInstanceRequest,
+  type CreateInstanceRestFields,
+  CREATE_INSTANCE_REST_FIELDS,
+  createInstanceFrame,
   type CreateInstanceResult,
 } from './falconClient.js';
 

@@ -36,6 +36,12 @@
 /// Header carrying the sender's cluster-wide partition count.
 pub const CLUSTER_PARTITIONS_HEADER: &str = "x-nano-cluster-partitions";
 
+/// Header carrying the sender's observer node ids (`NANOBPMN_OBSERVERS`,
+/// ADR 0072), canonical comma-separated ascending ids; absent or empty means
+/// no observers. Every member must agree: placement round-robins over the
+/// voting nodes only, so a disagreement would route partitions differently.
+pub const CLUSTER_OBSERVERS_HEADER: &str = "x-nano-cluster-observers";
+
 /// Header carrying the sender's supported replicated-command features
 /// (comma-separated tokens).
 pub const CLUSTER_FEATURES_HEADER: &str = "x-nano-cluster-features";
@@ -51,6 +57,51 @@ pub const FEATURE_REPLICATED_LENIENT_COMPLETION: &str = "replicated-lenient-comp
 /// entries are not decodable by an older binary, so a gateway emits them only
 /// when every voter and learner advertises this (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
+
+/// Replicated global user-task listener commands and events (#3277). Like
+/// cluster variables, those Raft entries (and a snapshot holding the
+/// registry) are not decodable by an older binary, so a gateway emits them
+/// only when every voter and learner advertises this.
+pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
+
+/// Ordered, durable configuration distribution (#3606): partition 0 stamps
+/// every cluster-variable / global-listener write with a revision and
+/// records it pending until `AcknowledgeDistribution`; other partitions
+/// apply a revisioned copy only when it is newer (tombstones included). A
+/// peer predating it cannot decode the acknowledgement and would apply the
+/// copies last-writer-wins, so its replica would diverge; a gateway writes
+/// configuration only when every voter and learner advertises this.
+pub const FEATURE_CONFIG_DISTRIBUTION: &str = "config-distribution-v1";
+
+/// Replicated exporting control (#3276): this binary decodes and applies
+/// `Command::SetExportingPhase` / `Event::ExportingPhaseSet` and serves the
+/// intra-cluster `ExportingPhase` frame. A gateway pauses or resumes exporting
+/// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
+pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
+
+/// Revision-fenced exporting control (#3427): this binary honours the
+/// `revision` of `Command::SetExportingPhase` (ignores a stale one, records a
+/// newer one even when the phase is unchanged). A binary with only
+/// [`FEATURE_EXPORTING_CONTROL`] discards the revision and would apply the
+/// command differently, so a revision-bearing request is admitted, and a
+/// revision-bearing entry ships, only while every peer advertises this.
+pub const FEATURE_EXPORTING_REVISION: &str = "exporting-revision-v1";
+
+/// Safe soft pause (#3430): this binary installs the soft-pause compaction
+/// hold atomically with the cursor read and restores the exporting phase on a
+/// compacted-gap reseed and a snapshot adoption. An older binary applies
+/// `ExportingPhase::SoftPaused` without those guarantees, so a soft-pause
+/// request is admitted, and a soft-pause entry ships, only while every peer
+/// advertises this.
+pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
+
+/// Per-replica exporting status (#3740): this binary answers the
+/// intra-cluster `ExportingReplicaPhase` frame with its own applied exporting
+/// phase of a partition it hosts. An older binary decodes no such frame, so
+/// `GET /v2/exporting` aggregates over every replica only while every peer
+/// advertises this, and otherwise fails closed (503): a replica it cannot
+/// check makes the status unknowable.
+pub const FEATURE_EXPORTING_REPLICA_STATUS: &str = "exporting-replica-status-v1";
 
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
@@ -119,6 +170,15 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK: &str = "message-correlation-ack-v1";
 /// while every member advertises this, and an entry carrying it never ships
 /// to a peer that does not.
 pub const FEATURE_EVENT_GATEWAY_RUNTIME: &str = "event-gateway-runtime-v1";
+/// Interrupting timer boundaries run `canceling` task listeners (#3464): this
+/// binary defers an interrupting timer boundary that fires on resting user
+/// tasks (the task itself, or ones nested in a sub-process / multi-instance
+/// body) behind their `canceling` listener chains, and records the
+/// `BoundaryCancelingListenersActivated` latch. A pre-#3464 binary interrupts
+/// synchronously, so the leader enables the new behaviour — in the entry, for
+/// every replica — only while every member advertises this, and an entry
+/// carrying it never ships to a peer that does not.
+pub const FEATURE_BOUNDARY_CANCELING_LISTENERS: &str = "boundary-canceling-listeners-v1";
 /// Resolved consumption metadata on ack-paced acknowledgements (#2037): the
 /// ack carries the element the delivery was actually consumed at (after a
 /// migration between reservation and consumption). A v1 binary would drop the
@@ -140,12 +200,202 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK_V2: &str = "message-correlation-ack-v2
 /// both ship unreleased together, so no binary advertises this without it.
 pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 
+/// The budget-audit input bounds (#2390): this binary refuses a command value
+/// nested past the stored depth, refuses a FEEL result or dotted IO target
+/// that deep, bounds FEEL source and clock text and charges `sort`/`median`
+/// comparisons. A previous release does none of that, so replicas would reach
+/// different results for the same command. The Raft leader marks an entry
+/// `stored_value_bounds` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry with the
+/// previous release's limits), and a marked entry never ships to a peer that
+/// does not advertise it.
+pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
+
+/// The #2608 DMN evaluation limits: one step and source budget shared by
+/// every FEEL expression of a decision evaluation, with the hit-policy
+/// priority work charged to it. v0.18.0 advertises
+/// [`FEATURE_STORED_VALUE_BOUNDS`] but evaluates decisions without these
+/// limits, so the Raft leader marks an entry `stored_value_bounds_v2` only
+/// while every member advertises this, every replica applies the entry under
+/// its marks, and a v2-marked entry never ships to a peer that does not
+/// advertise it.
+pub const FEATURE_STORED_VALUE_BOUNDS_V2: &str = "stored-value-bounds-v2";
+
+/// Per-command fan-out bounds (#2578): this binary caps every per-command
+/// fan-out (timer catch-up, job activation and expiry, message expiry) and
+/// chunks a signal broadcast or an instance cancel through journaled
+/// continuations. A previous release runs them unbounded, so replicas would
+/// reach different results for the same command. The Raft leader marks an
+/// entry `fanout_bounds` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry unbounded),
+/// and a marked entry never ships to a peer that does not advertise it.
+pub const FEATURE_FANOUT_BOUNDS: &str = "fanout-bounds-v1";
+/// Caller attribution (#2700): this binary applies an entry's `caller` by
+/// journaling the command's `CallerAttributed` lead record. A previous
+/// release ignores the unknown member and journals no such record, so its
+/// Raft entry digest chain would diverge from an upgraded replica's. The Raft
+/// leader replicates a caller only while every group member advertises this,
+/// an attributed entry never ships to a peer that does not advertise it, and
+/// it carries a cluster version a previous release refuses on log reload.
+pub const FEATURE_CALLER_ATTRIBUTION: &str = "caller-attribution-v1";
+/// Ad-hoc tool boundaries (#632): an interrupting boundary on an ad-hoc tool
+/// takes over the tool's execution path (the tool leaves the container's
+/// active set and the agent is re-driven), leaf tools arm their own
+/// boundaries, and a tool's boundaries disarm on completion. A previous
+/// release keeps the dead tool in the active set, so replicas would reach
+/// different results for the same command. The Raft leader marks an entry
+/// `adhoc_tool_boundaries` only while every member advertises this, every
+/// replica applies the entry under its mark, a marked entry never ships to a
+/// peer that does not advertise it, and it carries `CLUSTER_VERSION` 8, which
+/// a previous release refuses on log reload.
+pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
+/// Fan-out emitted-bytes bounds (#2584): this binary sizes each signal
+/// broadcast chunk by the journal bytes its recipients emit, so a large
+/// payload broadcast to many catches spans several journal frames instead of
+/// overflowing one. A previous release chunks by count only, so replicas
+/// would journal different chunks for the same command. The Raft leader
+/// marks an entry `fanout_byte_bounds` only while every member advertises
+/// this, every replica applies the entry under its mark (an unmarked entry
+/// unbounded in bytes), a marked entry never ships to a peer that does not
+/// advertise it, and it carries `CLUSTER_VERSION` 9, which a previous
+/// release refuses on log reload.
+pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
+/// Fan-out teardown continuations (#3049, #3558): a byte-bounded
+/// `BroadcastSignal` chunk tears an interrupting recipient's oversized
+/// call-activity descendants down through chunked-cancel continuations before
+/// delivering it, where a previous release tears them down inline in the
+/// chunk, so replicas would journal different chunks for the same command.
+/// The Raft leader marks an entry `fanout_teardown_continuations` only while
+/// every member advertises this, every replica applies the entry under its
+/// mark (an unmarked entry tears down inline, as before), a marked entry
+/// never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 15 (`nano_server_raft::raft::CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`),
+/// which a previous release refuses on log reload.
+pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
+/// Staged scope-teardown announcements (#3698): a same-instance scope
+/// teardown journals its containers' `ElementTerminating` announcements
+/// within the fan-out byte budget, across commands, where a previous release
+/// journals them all in the starting command, so replicas would journal
+/// different commands. The Raft leader marks an entry
+/// `scope_teardown_stages` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry announces
+/// every container at once, as before), a marked entry never ships to a peer
+/// that does not advertise it, and it carries `CLUSTER_VERSION` 20
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`), which
+/// a previous release refuses on log reload. A partition that staged a
+/// teardown also requires it of every peer (its snapshot and journal carry
+/// announcement-stage records an older reader would misread).
+pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
+/// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
+/// stages an oversized recipient's output-mapping writes across commands as
+/// `SignalOutputStaged` / `SignalOutputCommitted` /
+/// `SignalOutputStagingCleared` records, which a previous release cannot
+/// decode (it would reject them as `UnknownVariant` and fail closed). The
+/// Raft leader marks an entry `signal_output_staging` only while every
+/// member advertises this, every replica applies the entry under its mark
+/// (an unmarked entry delivers the recipient whole, as before), a marked
+/// entry never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 21
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING`), which a
+/// previous release refuses on log reload. A partition that ever staged an
+/// output also requires it of every peer (its journal and snapshot carry the
+/// records and the staging buffer).
+pub const FEATURE_SIGNAL_OUTPUT_STAGING: &str = "signal-output-staging-v1";
+/// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
+/// script-task tool (a definition shape a previous release cannot decode), and
+/// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
+/// `AD_HOC_SUB_PROCESS_INNER_INSTANCE`) where a previous release routed it to
+/// the container's flow scope, so replicas would reach different variable
+/// state for the same `CompleteJob`. The Raft leader marks an entry
+/// `adhoc_script_tools` only while every member advertises this, every
+/// replica applies the entry under its mark, an unmarked entry carrying a
+/// script tool is refused before it is logged, a marked entry (or a snapshot
+/// of a partition that ever deployed a script tool) never ships to a peer
+/// that does not advertise it, and a marked entry carries `CLUSTER_VERSION`
+/// 11, which a previous release refuses on log reload.
+pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
+/// Reused definition on an identical redeployment (#3080): when every
+/// process a deployment submits is a duplicate of its latest version, this
+/// binary names the first reused definition on the `DeploymentCreated` record
+/// (`reused_process_definition_key`). A previous release journals the record
+/// without it, so replicas would journal different events for the same
+/// command and their entry digest chains would diverge. The Raft leader marks
+/// an entry `deployment_reused_definition` only while every member advertises
+/// this, every replica applies the entry under its mark, a marked entry never
+/// ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
+/// Ad-hoc container output mappings (#4222): an ad-hoc sub-process applies its
+/// own `zeebe:output` mappings when it completes (after propagating its
+/// `outputCollection`, as Camunda does), where a previous release drops them,
+/// so replicas would reach different variable state for the same
+/// `CompleteJob`. The Raft leader marks an entry `adhoc_container_outputs`
+/// only while every member advertises this, every replica applies the entry
+/// under its mark (an unmarked entry completes the container as before), a
+/// marked entry never ships to a peer that does not advertise it, and it
+/// carries `CLUSTER_VERSION` 22
+/// (`nano_server_raft::raft::CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_ADHOC_CONTAINER_OUTPUTS: &str = "adhoc-container-outputs-v1";
+/// The generic one-way capability activation latch (#4237): this binary
+/// decodes an entry's `activate_capabilities` list, journals the partition's
+/// `CapabilitiesActivated` record, and from then on applies every entry under
+/// each activated capability whatever a later entry's envelope says, so a
+/// member that restarts or is unreachable no longer switches a fully upgraded
+/// cluster back to the previous release's behaviour. The Raft leader
+/// activates a capability only while every member advertises it AND this, an
+/// activating entry never ships to a peer that does not advertise both, and
+/// it carries `CLUSTER_VERSION` 23
+/// (`nano_server_raft::raft::CLUSTER_VERSION_CAPABILITY_ACTIVATION`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_CAPABILITY_ACTIVATION_LATCH: &str = "capability-activation-latch-v1";
+/// Disk-pressure start admission (#2277): this binary honours an entry's
+/// `start_admission_shed` stamp, withholding the engine-internal starts
+/// (message starts, timer starts, routed start dispatches) of a command the
+/// leader proposed under disk pressure. A previous release ignores the stamp
+/// and would start them, so replicas would diverge: the Raft leader stamps an
+/// entry only while every member advertises this, and a stamped entry never
+/// ships to a peer that does not advertise it.
+pub const FEATURE_START_ADMISSION_SHED: &str = "start-admission-shed-v1";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
 /// while every peer advertises this (ADR 0066 rolling-upgrade gate), and an
 /// entry carrying it never ships to a peer that does not.
 pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-history-deletion-v1";
+
+/// Decision-instance deletion forwarding (#2478): this binary decodes the
+/// intra-cluster `DeleteDecisionInstance` frame, so a gateway whose local
+/// replica of the owning partition is not the Raft leader forwards a
+/// decision-instance deletion to the leader only while that leader
+/// advertises this (ADR 0066); otherwise it answers 503.
+pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
+    "decision-instance-deletion-forward-v1";
+
+/// Instance-less create forwarding (#3680): this binary decodes the
+/// intra-cluster `ForwardInstanceLessCreate` frame, so a gateway that leads
+/// no partition (an observer, ADR 0072, or a voter leading nothing) forwards
+/// a decision evaluation or conditional start evaluation to a partition
+/// leader only while that leader advertises this (ADR 0066); otherwise it
+/// answers a retryable 503.
+pub const FEATURE_INSTANCE_LESS_CREATE_FORWARD: &str = "instance-less-create-forward-v1";
+
+/// Forwarded evaluation dedupe (#3692): this binary honours the
+/// `forwardId` / `recoverOnly` fields of `ForwardInstanceLessCreate`, so a
+/// gateway whose forwarded evaluation timed out or lost its link after the
+/// send recovers the committed outcome from this leader instead of
+/// reporting an unknown outcome. A gateway only sends a recovery to a leader
+/// advertising this; an older leader would apply it again.
+pub const FEATURE_INSTANCE_LESS_CREATE_DEDUPE: &str = "instance-less-create-dedupe-v1";
+
+/// Fenced by-key decision-evaluation resolution (#3140 review): on a
+/// by-key `DeleteDecisionInstance` miss this binary proves its owned
+/// partitions are applied through a leader-confirmed Raft position and its
+/// read model is projected before answering 404. A gateway discovering the
+/// holders of a rowless key asks a peer only while it advertises this; an
+/// older peer's unfenced 404 could hide committed history, so it is a 503.
+pub const FEATURE_FENCED_DECISION_KEY_RESOLUTION: &str = "fenced-decision-key-resolution-v1";
 
 /// Process-definition suspension forwarding (#2179): this binary decodes the
 /// intra-cluster `SetProcessDefinitionSuspension` frame, so a gateway that does
@@ -178,6 +428,21 @@ pub const FEATURE_RESOURCE_DELETION: &str = "resource-deletion-v1";
 /// keeps the previous (unstaged, `Publish`-only) format, and an entry
 /// carrying a staged batch never ships to a peer that does not advertise it.
 pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v1";
+/// The durable deployment-install commit marker (#2423): this binary decodes
+/// and applies the marker-published staged stages (`MarkedBegin`,
+/// `MarkedContinue`, `MarkedCommit`; entry version 4, partition-install frame
+/// version 3) and `Event::DeploymentInstallCommitted`. The reconciler
+/// proposes a staged unit in that family only while every member advertises
+/// this (else the legacy re-emitting family, bounded by one atomic journal
+/// frame), and an entry carrying one never ships to a peer that does not.
+pub const FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER: &str = "deployment-install-commit-marker-v1";
+/// Record fragmentation of staged deployment installs (#2420): this binary
+/// decodes and applies an `InstallDeployment` batch carrying an
+/// `InstallFragment` (entry version 5, partition-install frame version 4)
+/// and `Event::DeploymentInstallFragmentStaged`. The reconciler fragments a
+/// near-limit record only while every member advertises this, and an entry
+/// carrying a fragment never ships to a peer that does not.
+pub const FEATURE_DEPLOYMENT_INSTALL_FRAGMENT: &str = "deployment-install-fragment-v1";
 /// The cross-partition start fence of resource deletion (#2279): this binary
 /// decodes and applies `Command::FenceResourceDeletion` /
 /// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
@@ -197,6 +462,28 @@ pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 /// does not.
 pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
 
+/// Draining resource deletion (#3209, Camunda 8.10): this binary accepts a
+/// deletion of a process definition with running instances, applies the
+/// `Event::ResourceDeletionDraining` record and the
+/// `Command::FinalizeResourceDeletion` command, and answers a re-delivered
+/// copy of a deletion still draining with a refusal. An older binary rejects
+/// the deletion instead (409) and decodes neither, so a gateway deletes a
+/// resource only while every peer advertises this, and an entry carrying a
+/// deletion or finalize never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_DRAIN: &str = "resource-deletion-drain-v1";
+
+/// Deferred `deleteHistory` cleanup of a draining deletion (#3273, #3407):
+/// this binary decodes and applies `Event::HistoryCleanupDeferral` and
+/// `Command::CompleteDeferredHistoryCleanup`, so a `deleteHistory` deletion
+/// of a process definition with running instances drains (Camunda 8.10)
+/// and its history batch runs once every partition finalized the drain. An
+/// older binary decodes neither, so a gateway drain-stamps a `deleteHistory`
+/// deletion only while every peer advertises this (otherwise it keeps the
+/// legacy 409 for live instances), and an entry carrying such a deletion or
+/// completion never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY: &str =
+    "resource-deletion-deferred-history-v1";
+
 /// Cluster-wide history listing for `deleteHistory` (#2281): this binary
 /// answers `ListDefinitionInstances { ended: true }` with every ended instance
 /// of the definitions across its live read model and terminal archive, failing
@@ -214,11 +501,238 @@ pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing
 /// listing) fails the collection closed during a rolling upgrade.
 pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v2-fenced";
 
+/// Cluster-wide decision history listing for `deleteHistory` of a decision
+/// requirements definition (#2478 review): this binary answers
+/// `ListDecisionRequirementsEvaluations` with every evaluation key of the DRD
+/// its read model holds (live store and terminal archive), behind the
+/// owned-partition Raft fence, failing rather than answering a partial list.
+/// Evaluations run on any node, so a DRD `deleteHistory` batch is refused
+/// (503) while any peer does not advertise this.
+pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
+    "decision-requirements-history-listing-v1";
+
+/// REST parity owner reads (#3206 review): this binary answers
+/// `GetByKey { kind: ProcessInstanceElementStatistics }` with the per-element
+/// statistics of a process instance it owns, and `ListDecisionEvaluations`
+/// with every decision evaluation key its read model holds (live store and
+/// terminal archive) whose decision instances match a `DecisionInstanceFilter`,
+/// behind the owned-partition Raft fence. An older binary decodes neither, so
+/// a gateway forwards the statistics read, and collects a filtered
+/// `DELETE_DECISION_INSTANCE` batch, only while the peer advertises this;
+/// otherwise it fails closed rather than answering empty or partial.
+pub const FEATURE_REST_PARITY_READS: &str = "rest-parity-reads-v1";
+
+/// All-owners instance fact collection (#3282): this binary answers
+/// `CollectInstanceFacts` with the facts its owned shards hold for a
+/// statistics endpoint or a filter-based process-instance batch selection,
+/// behind the owned-partition Raft fence. An older binary cannot decode the
+/// frame, so a gateway serving such a request in a multi-owner cluster fails
+/// closed while any peer does not advertise this, rather than answering from
+/// its own shards only.
+pub const FEATURE_CLUSTER_INSTANCE_COLLECTION: &str = "cluster-instance-collection-v1";
+
+/// Failure variables on `FailJob` (#2614): this binary decodes and applies
+/// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
+/// frame. An older binary ignores the field, so its replica would diverge and
+/// a forward to it would acknowledge the failure without the write. A gateway
+/// accepts a variables-bearing failure only while every peer advertises this,
+/// an entry carrying one never ships to a peer that does not, and a forward
+/// carrying one is never sent to a peer that does not.
+pub const FEATURE_FAIL_JOB_VARIABLES: &str = "fail-job-variables-v1";
+
+/// Engine-level identity (#2701, ADR 0071): this binary decodes
+/// `Command::Identity` and `Event::IdentityChanged`. An older binary cannot
+/// deserialize either, so an identity command is refused until every peer
+/// advertises this, an entry or install carrying identity never ships to a
+/// peer that does not, and once identity is used (initialized) a peer
+/// without it can no longer join.
+pub const FEATURE_IDENTITY: &str = "identity-v1";
+
+/// The replicated authorization enforcement policy (#2827, ADR 0071 rule 4):
+/// this binary decodes `IdentityCommand::SetEnforcementPolicy` and
+/// `IdentityRecord::EnforcementPolicySet`. A previous identity-capable
+/// release cannot, so the policy command is refused until every peer
+/// advertises this, an entry or install carrying the policy never ships to a
+/// peer that does not, and such an entry carries a cluster version a
+/// previous release refuses on log reload (roll forward only).
+///
+/// `-v2` (#2828): this binary also ENFORCES the policy per command. v0.21–
+/// v0.23 decode the policy but run no per-command check, so enabling
+/// enforcement while one of them is a peer would let it apply an
+/// unauthorized command its upgraded peers refuse, diverging their journals.
+/// Every gate keyed on this constant (the policy command's readiness, the
+/// outbound entry/install gate, peer admission once the policy is latched)
+/// therefore excludes them.
+///
+/// `-v3` (#3455): this binary also reads policy-bearing entries stamped
+/// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` and snapshots written at
+/// snapshot format 11. v0.24.1 advertises `-v2` but refuses both, so the
+/// gates exclude it too.
+///
+/// #3597: this binary also still WRITES the v0.24.1 stamp and snapshot
+/// format until the partition's downgrade fence is applied, so it advertises `-v2`
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) as well: an enforcing
+/// v0.24.1 cluster rolls onto it without losing quorum. Policy content
+/// requires only `-v2`; `-v3` guards the #3455 stamp, and the one-way fence
+/// (the replicated `FenceEnforcementPolicy`, snapshot format 12 and, once a
+/// partition is fenced, peer admission) is keyed on
+/// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE`]. It never advertises
+/// `-v1` ([`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]): a v0.21–v0.24.0
+/// leader requiring it would accept the policy it does not enforce.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v3";
+
+/// The #3597 enforcement-policy downgrade fence: this binary decodes and
+/// applies the replicated `FenceEnforcementPolicy` command and its
+/// `EnforcementPolicyFenced` event. The #3455 release advertises `-v3`
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY`]) but decodes neither, so `-v3`
+/// alone guards only the stamp and snapshot format: every fence gate (the
+/// leader's emission, the entry's replication requirement and peer
+/// admission once a partition is fenced) is keyed on this token instead. It
+/// implies `-v3` ([`parse_features`]).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE: &str = "authz-enforcement-policy-fence-v1";
+
+/// The #2828 enforcement-policy token: the peer enforces the policy per
+/// command and reads the pre-#3455 policy stamp and snapshot format. What a
+/// v0.24.1 peer advertises and its leader's gates require; this build
+/// advertises it too (#3597) and requires it of a peer for policy content
+/// until the partition is fenced. `-v3` implies it: [`parse_features`] adds
+/// it for a peer advertising only `-v3` (a #3455 release).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
+
+/// The guarded enforcement-policy command (#4091): this binary decodes and
+/// applies `IdentityCommand::SetEnforcementPolicyGuarded`, which checks for a
+/// reachable administrator on the state it applies to. An older binary
+/// cannot deserialize the variant, so the guarded command is refused until
+/// every peer advertises this, and an entry carrying it never ships to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD: &str = "authz-enforcement-policy-guard-v1";
+
+/// Caller retention under enforcement (#3519): a leader on this binary never
+/// strips a command's caller claims while the enforcement policy is in force
+/// on its partition. An older leader may strip them, which makes the engine
+/// skip the check, so a gateway leaves engine-checked commands to the engine
+/// only once every peer advertises this, and from then on refuses links to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_CALLER_RETENTION: &str = "authz-caller-retention-v1";
+
+/// The pre-#2828 enforcement-policy token (decode only, no per-command
+/// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
+/// require. Neither advertised nor required by this build.
+pub const RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE: &str = "authz-enforcement-policy-v1";
+
+/// Identity revisions (#2803): this binary decodes and folds partition 0's
+/// identity revision on `Event::IdentityChanged`, `Command::Identity`'s
+/// `stamp_revisions` and a synced state's revisions. An older
+/// identity-capable binary drops them, so its replica (and digest chain)
+/// would diverge: identity commands stamp revisions only while every peer
+/// advertises this, and an entry or install carrying them never ships to a
+/// peer that does not.
+pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
+/// Remote leader-quorum probe (#2863, #2925 review): this binary answers the
+/// intra-cluster `ConfirmLeaderQuorum` frame. A follower's `getStatus` counts
+/// a partition healthy only when its leader confirms a live majority through
+/// this probe; a leader that does not advertise it is never probed, so the
+/// follower fails closed (reports that partition as unconfirmed).
+pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Follower read index (#3529): this binary answers the intra-cluster
+/// `RaftReadIndex` frame with a leader-confirmed read index while it leads
+/// the partition. A router owner that is a Raft follower of its partition
+/// (leadership moved by a failover) proves it is caught up through this
+/// read index before it lists `deleteHistory` history; a leader that does
+/// not advertise it is never asked, so the follower fails closed (503).
+pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Confirmed leadership hand-off (#3479 review): this binary, as the
+/// returning owner, sends the intra-cluster `HandoffReserved` frame once it
+/// has durably reserved the hand-off promotion epoch, and, as the incumbent,
+/// transfers the vote only after receiving it. An incumbent declines a
+/// hand-off to a requester that does not advertise this (safety over
+/// availability: the vote is never moved on an unconfirmed reservation).
+pub const FEATURE_HANDOFF_RESERVATION: &str = "handoff-reservation-v1";
+/// Sliced deployment installs (#3166): this binary reassembles the
+/// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
+/// too large for one cluster WebSocket frame (the identity whole-state
+/// sync). An oversized install is sliced only to a peer advertising this;
+/// to any other it fails closed (the sender retries), never truncated.
+pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transfer-v1";
+
+/// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
+/// deployed process definition (deploy commands, `ProcessDeployed` install
+/// records, snapshots). A previous release cannot deserialize the variant,
+/// so a receive-task deployment is refused until every peer advertises this,
+/// an entry or install carrying one never ships to a peer that does not,
+/// such an entry carries `CLUSTER_VERSION` 9 (refused by a previous release
+/// on log reload), and once a partition has applied or staged one a peer
+/// without it can no longer join.
+pub const FEATURE_RECEIVE_TASK: &str =
+    nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
+
+/// Paged collection frames (#3374): this binary answers a
+/// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
+/// `ListDecisionEvaluations` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::CollectionPage`], so an owner's
+/// answer never exceeds the peer WebSocket message limit. An older binary
+/// ignores `page` and answers the whole key array in one message, so a
+/// gateway pages only peers advertising this.
+pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
+
+/// Cluster-wide usage metrics (#3278): this binary answers the intra-cluster
+/// `QueryUsageMetrics` frame with the usage-ledger totals of the partitions it
+/// owns. An older binary decodes no such frame, so a gateway serves
+/// `getUsageMetrics` only while every peer advertises this; otherwise it fails
+/// closed (500 — the Camunda `getUsageMetrics` contract defines no 503) rather
+/// than reporting a partial count. It also gates journalling
+/// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
+/// every member advertises this, so a mixed-version group keeps byte-identical
+/// event digests (the assignment's usage is then reported incomplete).
+pub const FEATURE_USAGE_METRICS: &str = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
+
+/// Paged instance-fact collection (#3411): this binary answers a
+/// `CollectInstanceFacts` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::FactPage`]. A binary advertising
+/// only [`FEATURE_PAGED_COLLECTION`] predates it and answers the whole fact
+/// array, so a gateway pages only peers advertising this.
+pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
+
+/// Synchronous message-correlation authorization (#3454): this binary
+/// decodes `CorrelateMessage::synchronous_correlation` and the
+/// `PublishMessage` frame's `synchronousCorrelation`, and authorizes such a
+/// correlation against the process of what it matches
+/// (`UPDATE_PROCESS_INSTANCE` / `CREATE_PROCESS_INSTANCE`) instead of
+/// `MESSAGE:CREATE`. An older binary ignores the flag and would authorize the
+/// same entry as a publication, diverging under an enforcing policy, so an
+/// entry or frame carrying it never ships to a peer that does not advertise
+/// this, and the gateway sets it only while every peer does.
+pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
+
+/// Canonical message-subscription process id (#3595): this binary records
+/// `OpenMessageSubscription::process_id` on the canonical subscription and
+/// authorizes a synchronous correlation matching it against that process. An
+/// older binary drops the field, so its replica of the message partition
+/// would fail closed to a wildcard grant where an upgraded one accepts a
+/// process-scoped grant and diverge: the routing host carries the id only
+/// while every peer advertises this, and an entry carrying it never ships to
+/// a peer that does not.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
+
+/// Replicated subscription-process-id envelope bit (#3927): this binary
+/// decodes `ReplicatedCommand::subscription_process_id` and arms the engine's
+/// routed-opening emission from it, never from local knowledge. A leader sets
+/// the bit only while every member advertises this, so a binary that would
+/// drop the field on decode (and re-encode its log without it) never receives
+/// it, and every replica keeps the committed entry byte-identical.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
+    FEATURE_GLOBAL_LISTENERS,
+    FEATURE_CONFIG_DISTRIBUTION,
+    FEATURE_EXPORTING_CONTROL,
+    FEATURE_EXPORTING_REVISION,
+    FEATURE_EXPORTING_SOFT_PAUSE,
+    FEATURE_EXPORTING_REPLICA_STATUS,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -229,16 +743,61 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_ACK,
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+    FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
+    FEATURE_FENCED_DECISION_KEY_RESOLUTION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
+    FEATURE_BOUNDARY_CANCELING_LISTENERS,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
+    FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
+    FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+    FEATURE_RESOURCE_DELETION_DRAIN,
+    FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
+    FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
+    FEATURE_REST_PARITY_READS,
+    FEATURE_CLUSTER_INSTANCE_COLLECTION,
     FEATURE_START_DISPATCH_ACK,
+    FEATURE_STORED_VALUE_BOUNDS,
+    FEATURE_STORED_VALUE_BOUNDS_V2,
+    FEATURE_FAIL_JOB_VARIABLES,
+    FEATURE_FANOUT_BOUNDS,
+    FEATURE_START_ADMISSION_SHED,
+    FEATURE_IDENTITY,
+    FEATURE_CALLER_ATTRIBUTION,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+    FEATURE_AUTHZ_CALLER_RETENTION,
+    FEATURE_IDENTITY_REVISION,
+    FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_LEADER_QUORUM_PROBE,
+    FEATURE_INSTALL_DEPLOYMENT_TRANSFER,
+    FEATURE_ADHOC_SCRIPT_TOOLS,
+    FEATURE_RECEIVE_TASK,
+    FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+    FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_CAPABILITY_ACTIVATION_LATCH,
+    FEATURE_PAGED_COLLECTION,
+    FEATURE_PAGED_INSTANCE_FACTS,
+    FEATURE_INSTANCE_LESS_CREATE_FORWARD,
+    FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+    FEATURE_SCOPE_TEARDOWN_STAGES,
+    FEATURE_SIGNAL_OUTPUT_STAGING,
+    FEATURE_RAFT_READ_INDEX,
+    FEATURE_USAGE_METRICS,
+    FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+    FEATURE_HANDOFF_RESERVATION,
+    FEATURE_MESSAGE_CORRELATION_AUTHZ,
+    FEATURE_SUBSCRIPTION_PROCESS_ID,
+    FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
@@ -353,16 +912,38 @@ fn straddled_boundary(local_version: &str, peer_version: &str) -> Option<&'stati
     })
 }
 
-/// Parses a [`CLUSTER_FEATURES_HEADER`] value into its feature tokens. An
-/// absent header (a pre-#1661 binary) supports nothing.
+/// Features a token implies (#3597): a peer advertising the left one
+/// supports the right one too, even when an older binary did not advertise
+/// it (the #3455 release advertises only `-v3`). Applied in order, so a
+/// chain (fence ⇒ `-v3` ⇒ `-v2`) closes transitively.
+const IMPLIED_FEATURES: &[(&str, &str)] = &[
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    ),
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+    ),
+];
+
+/// Parses a [`CLUSTER_FEATURES_HEADER`] value into its feature tokens, plus
+/// every token they imply ([`IMPLIED_FEATURES`]). An absent header (a
+/// pre-#1661 binary) supports nothing.
 pub fn parse_features(header: Option<&str>) -> Vec<String> {
-    header
+    let mut features: Vec<String> = header
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|f| !f.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    for (token, implied) in IMPLIED_FEATURES {
+        if features.iter().any(|f| f == token) && !features.iter().any(|f| f == implied) {
+            features.push((*implied).to_string());
+        }
+    }
+    features
 }
 
 /// Why a cluster join was refused.
@@ -372,6 +953,11 @@ pub enum JoinRejection {
     PartitionMismatch { local: u64, remote: u64 },
     /// The peer's partition header is not a positive integer.
     MalformedPartitions(String),
+    /// The peer runs with a different `NANOBPMN_OBSERVERS` set (ADR 0072).
+    /// Both lists are canonical (ascending node ids, `""` for none).
+    ObserverMismatch { local: String, remote: String },
+    /// The peer's observers header is not a comma-separated list of node ids.
+    MalformedObservers(String),
     /// The cluster's replicated state already depends on a feature the peer's
     /// binary does not advertise (an incompatible, older binary).
     MissingFeature(&'static str),
@@ -402,6 +988,14 @@ impl std::fmt::Display for JoinRejection {
             ),
             JoinRejection::MalformedPartitions(raw) => {
                 write!(f, "malformed {CLUSTER_PARTITIONS_HEADER} header {raw:?}")
+            }
+            JoinRejection::ObserverMismatch { local, remote } => write!(
+                f,
+                "cluster observer set mismatch: this node runs NANOBPMN_OBSERVERS={local:?}, \
+                 the peer runs {remote:?}; every member must use the same value"
+            ),
+            JoinRejection::MalformedObservers(raw) => {
+                write!(f, "malformed {CLUSTER_OBSERVERS_HEADER} header {raw:?}")
             }
             JoinRejection::MissingFeature(feature) => write!(
                 f,
@@ -488,9 +1082,175 @@ pub fn check_join(
     Ok(())
 }
 
+/// Canonical form of an observers header: ascending, de-duplicated ids.
+fn canonical_observers(raw: &str) -> Option<Vec<u32>> {
+    let mut ids = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        ids.push(tok.parse::<u32>().ok()?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+/// Decides whether a peer presenting the observers header `remote` may join a
+/// node whose canonical observer list is `local` (ADR 0072). A missing header
+/// is a peer without observer support (pre-#3577) or one configured with none:
+/// it is read as the empty set, so it joins an observer-less cluster (rolling
+/// upgrade) and is refused by one that has observers — such a peer would place
+/// partitions on the observers.
+pub fn check_observers(local: &str, remote: Option<&str>) -> Result<(), JoinRejection> {
+    let local_ids = canonical_observers(local).unwrap_or_default();
+    let raw = remote.unwrap_or_default();
+    let remote_ids = canonical_observers(raw)
+        .ok_or_else(|| JoinRejection::MalformedObservers(raw.to_string()))?;
+    if local_ids != remote_ids {
+        let show = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        return Err(JoinRejection::ObserverMismatch {
+            local: show(&local_ids),
+            remote: show(&remote_ids),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_sets_must_agree() {
+        assert_eq!(check_observers("", None), Ok(()));
+        assert_eq!(check_observers("", Some("")), Ok(()));
+        assert_eq!(check_observers("1,3", Some("3, 1")), Ok(()));
+        assert_eq!(
+            check_observers("3", None),
+            Err(JoinRejection::ObserverMismatch {
+                local: "3".into(),
+                remote: String::new()
+            }),
+            "a peer without the header would place partitions on the observer"
+        );
+        assert!(matches!(
+            check_observers("", Some("2")),
+            Err(JoinRejection::ObserverMismatch { .. })
+        ));
+        assert_eq!(
+            check_observers("", Some("x")),
+            Err(JoinRejection::MalformedObservers("x".into()))
+        );
+        let msg = check_observers("1", Some("2")).unwrap_err().to_string();
+        assert!(msg.contains("NANOBPMN_OBSERVERS"), "{msg}");
+    }
+
+    /// #2750: every model-shape capability the engine can require is
+    /// advertised, so a deployment this binary admits never waits on itself.
+    #[test]
+    fn every_model_capability_is_advertised() {
+        for cap in nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES {
+            assert!(
+                LOCAL_CLUSTER_FEATURES.contains(cap),
+                "{cap} is not advertised"
+            );
+        }
+    }
+
+    /// #2828 review: enforcing the policy is a distinct capability from
+    /// decoding it. Released binaries advertise only the `-v1` token and run
+    /// no per-command check, so the token every enforcement gate requires
+    /// must differ from it; this binary still advertises `-v1` so an older
+    /// leader that requires it admits this one during a rolling upgrade.
+    #[test]
+    fn enforcement_gate_excludes_decode_only_releases() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "a pre-#2828 peer would pass the enforcement gate"
+        );
+        assert_eq!(
+            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "authz-enforcement-policy-v1"
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+    }
+
+    /// #3455: v0.24.1 advertises `-v2` but cannot read the policy stamp and
+    /// snapshot format 12, so the transition gates require `-v3`. #3597:
+    /// this binary advertises `-v2` again (it writes the v0.24.1 stamp and
+    /// format until the transition), so an enforcing v0.24.1 cluster admits
+    /// it mid-roll; it never advertises `-v1`, which a non-enforcing leader
+    /// would take as leave to accept the policy.
+    #[test]
+    fn enforcement_tokens_advertise_the_rolling_transition() {
+        assert_eq!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            "authz-enforcement-policy-v2"
+        );
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE
+        );
+        let advertised = parse_features(Some(&local_features_header()));
+        for token in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert!(LOCAL_CLUSTER_FEATURES.contains(&token), "{token}");
+            assert!(advertised.iter().any(|f| f == token), "{token}");
+        }
+        assert!(!LOCAL_CLUSTER_FEATURES.contains(&RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
+    }
+
+    /// #3597: `-v3` implies `-v2`, so a #3455 peer (which advertises only
+    /// `-v3`) passes a `-v2` gate; `-v2` alone (v0.24.1) does not pass a
+    /// `-v3` gate.
+    #[test]
+    fn the_v3_policy_token_implies_v2() {
+        let v3_only = parse_features(Some("a,authz-enforcement-policy-v3"));
+        assert!(
+            v3_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
+        );
+        let v2_only = parse_features(Some("authz-enforcement-policy-v2"));
+        assert!(
+            !v2_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+        );
+        assert_eq!(
+            parse_features(Some(
+                "authz-enforcement-policy-v3,authz-enforcement-policy-v2"
+            ))
+            .len(),
+            2
+        );
+    }
+
+    /// #3597 review: the fence token is distinct from `-v3` (a #3455 peer
+    /// advertises `-v3` but cannot decode the fence) and implies the whole
+    /// chain, so a fence-capable peer passes every older policy gate.
+    #[test]
+    fn the_fence_token_is_distinct_and_implies_v3_and_v2() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        let fence_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        for token in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert!(fence_only.iter().any(|f| f == token), "{token}");
+        }
+        let v3_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(
+            !v3_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE),
+            "a #3455 peer must not pass a fence gate"
+        );
+    }
 
     /// #2471: a withholding header is the local one minus exactly the named
     /// features, so a modelled previous release keeps every older capability.
@@ -765,5 +1525,57 @@ mod peer_publish_buffering_tests {
     fn peer_publish_buffering_is_distinct_and_advertised() {
         assert_ne!(FEATURE_PEER_PUBLISH_BUFFERING, FEATURE_MESSAGE_BUFFERING);
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_PEER_PUBLISH_BUFFERING));
+    }
+}
+
+#[cfg(test)]
+mod advertised_features_tests {
+    use super::*;
+
+    /// #2925 review: a `FEATURE_*` capability declared but missing from
+    /// [`LOCAL_CLUSTER_FEATURES`] is never advertised, so same-version peers
+    /// treat each other as lacking it (`leader-quorum-probe-v1` made every
+    /// follower's `/v2/status` 503). Guard the class: every `pub const
+    /// FEATURE_*` declared in this module must be advertised.
+    #[test]
+    fn every_declared_feature_is_advertised() {
+        let src = include_str!("cluster_join.rs");
+        let mut declared = 0usize;
+        let list_start = src
+            .find("\npub const LOCAL_CLUSTER_FEATURES")
+            .expect("LOCAL_CLUSTER_FEATURES declaration");
+        let list = &src[list_start..];
+        let list = &list[..list.find("];").expect("LOCAL_CLUSTER_FEATURES end")];
+        let advertised: Vec<&str> = list
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().trim_end_matches(','))
+            .collect();
+        // Scan whole declarations (up to the terminating `;`), not lines:
+        // rustfmt wraps a long one so its value sits on the next line.
+        let mut rest = src;
+        // Anchor at a line start so this test's own string literal is skipped.
+        while let Some(at) = rest.find("\npub const FEATURE_") {
+            let decl_start = &rest[at..];
+            let end = decl_start
+                .find(';')
+                .expect("FEATURE_ declaration without `;`");
+            let decl = &decl_start[..end];
+            rest = &decl_start[end..];
+            // Match by const name, not literal: a value may be derived from
+            // another crate's const (e.g. FEATURE_RECEIVE_TASK).
+            let name = decl["\npub const ".len()..]
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            declared += 1;
+            assert!(
+                advertised.contains(&name),
+                "feature {name} is declared but not in LOCAL_CLUSTER_FEATURES"
+            );
+        }
+        assert!(declared > 0, "no FEATURE_ consts found; scanner is broken");
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_LEADER_QUORUM_PROBE));
     }
 }

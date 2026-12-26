@@ -128,6 +128,35 @@ const OP_TO_JS_METHOD: &[(&str, &[&str])] = &[
         "searchAgentInstanceHistory",
         &["searchAgentInstanceHistory"],
     ),
+    // #2702: identity management, served by the facade's REST gateway only.
+    ("createUser", &["handle"]),
+    ("getUser", &["handle"]),
+    ("updateUser", &["handle"]),
+    ("deleteUser", &["handle"]),
+    ("searchUsers", &["handle"]),
+    ("createGroup", &["handle"]),
+    ("getGroup", &["handle"]),
+    ("searchGroups", &["handle"]),
+    ("assignUserToGroup", &["handle"]),
+    ("unassignUserFromGroup", &["handle"]),
+    ("searchUsersForGroup", &["handle"]),
+    ("searchRolesForGroup", &["handle"]),
+    ("createRole", &["handle"]),
+    ("getRole", &["handle"]),
+    ("deleteRole", &["handle"]),
+    ("searchRoles", &["handle"]),
+    ("assignRoleToGroup", &["handle"]),
+    ("createTenant", &["handle"]),
+    ("getTenant", &["handle"]),
+    ("searchTenants", &["handle"]),
+    ("assignUserToTenant", &["handle"]),
+    ("createMappingRule", &["handle"]),
+    ("getMappingRule", &["handle"]),
+    ("searchMappingRule", &["handle"]),
+    ("createAuthorization", &["handle"]),
+    ("getAuthorization", &["handle"]),
+    ("searchAuthorizations", &["handle"]),
+    ("deleteAuthorization", &["handle"]),
 ];
 
 /// The `TestEngine` method a step drives: its `"js"` override, which must be
@@ -275,6 +304,68 @@ fn spec_operations() -> BTreeMap<String, (Method, String)> {
     ops
 }
 
+/// The spec path of a step's operation with its path parameters filled.
+fn fill_path(template: &str, step: &Step, vars: &BTreeMap<String, String>) -> String {
+    let mut path = template.to_string();
+    for (name, value) in &step.params {
+        let value = substitute(&J::String(value.clone()), vars);
+        path = path.replace(
+            &format!("{{{name}}}"),
+            value.as_str().expect("param is a string"),
+        );
+    }
+    assert!(
+        !path.contains('{'),
+        "step `{}`: unfilled path parameter in {path}",
+        step.id
+    );
+    path
+}
+
+/// [`spec_operations`], read once (the `handle()` adapter resolves every
+/// step's route through it).
+fn spec_operations_cached() -> &'static BTreeMap<String, (Method, String)> {
+    static OPS: std::sync::OnceLock<BTreeMap<String, (Method, String)>> =
+        std::sync::OnceLock::new();
+    OPS.get_or_init(spec_operations)
+}
+
+/// A step the facade serves only through its REST gateway, `handle()` (the
+/// identity operations, #2702): the same spec-shaped request the server gets.
+fn wasm_handle(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
+    let (method, template) = spec_operations_cached()
+        .get(&step.op)
+        .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
+        .clone();
+    let path = fill_path(&template, step, vars);
+    let body = step
+        .body
+        .as_ref()
+        .map(|b| substitute(b, vars).to_string())
+        .unwrap_or_default();
+    let res: J = serde_json::from_str(&eng.handle(
+        method.as_str(),
+        &path,
+        r#"{"content-type":"application/json"}"#,
+        &body,
+    ))
+    .expect("handle() answers JSON");
+    let status = res["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+    let text = res["body"].as_str().unwrap_or_default();
+    let json: J = if text.is_empty() {
+        J::Null
+    } else {
+        serde_json::from_str(text).unwrap_or_else(|_| J::String(text.to_string()))
+    };
+    match status {
+        Some(s) if (200..300).contains(&s) => Outcome::Accepted(json),
+        _ => Outcome::Rejected {
+            status,
+            title: json["title"].as_str().map(str::to_string),
+        },
+    }
+}
+
 // ---------------------------------------------------------------- outcomes --
 
 /// One surface's answer to a step.
@@ -341,7 +432,7 @@ fn served_router(server: &ServerImpl) -> axum::Router {
         ServerImpl,
         ServerImpl,
         (),
-        (),
+        crate::RestCaller,
     >(server.clone()))
 }
 
@@ -353,6 +444,21 @@ struct ServerSide {
 
 impl ServerSide {
     async fn send(&self, method: Method, path: &str, content_type: &str, body: Body) -> Outcome {
+        self.send_op(None, method, path, content_type, body).await
+    }
+
+    /// Sends a request; for a spec operation, the success body must also
+    /// satisfy the operation's response contract (the server validates it on
+    /// the wire, `response_contract.rs`), so a scenario cannot pass on a
+    /// response the real gateway would turn into a 500.
+    async fn send_op(
+        &self,
+        operation_id: Option<&str>,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Body,
+    ) -> Outcome {
         let app = served_router(&self.server);
         let res = app
             .oneshot(
@@ -376,6 +482,17 @@ impl ServerSide {
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| J::String(String::from_utf8_lossy(&bytes).into()))
         };
+        if let Some(op) = operation_id
+            && status.is_success()
+            && crate::response_contract::is_implemented(op)
+        {
+            let violations =
+                crate::response_contract::validate_operation(op, status.as_u16(), &json);
+            assert!(
+                violations.is_empty(),
+                "{op} answered {status} outside its response contract: {violations:?}"
+            );
+        }
         if status.is_success() {
             Outcome::Accepted(json)
         } else {
@@ -448,24 +565,13 @@ impl ServerSide {
             .get(&step.op)
             .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
             .clone();
-        let mut path = template;
-        for (name, value) in &step.params {
-            let value = substitute(&J::String(value.clone()), vars);
-            path = path.replace(
-                &format!("{{{name}}}"),
-                value.as_str().expect("param is a string"),
-            );
-        }
-        assert!(
-            !path.contains('{'),
-            "step `{}`: unfilled path parameter in {path}",
-            step.id
-        );
+        let path = fill_path(&template, step, vars);
         let body = match &step.body {
             Some(b) => Body::from(substitute(b, vars).to_string()),
             None => Body::empty(),
         };
-        self.send(method, &path, "application/json", body).await
+        self.send_op(Some(&step.op), method, &path, "application/json", body)
+            .await
     }
 }
 
@@ -505,6 +611,9 @@ fn list_json(v: &J) -> String {
 /// ([`host_rejection`]); a bare-string one (a malformed positional argument)
 /// carries neither.
 fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
+    if js_method(step) == "handle" {
+        return wasm_handle(eng, step, vars);
+    }
     let body = step
         .body
         .as_ref()
@@ -1251,7 +1360,22 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
         ct: Option<&str>,
         body: &str,
     ) -> Res {
-        let app = served_router(server);
+        // The documents API (#2905) answers through the production
+        // document-link route and body limit, behind the STRICT
+        // response-contract guard: every answer must match its spec schema.
+        let app = if path.starts_with("/v2/documents") {
+            served_router(server)
+                .route(
+                    &format!("{}{{token}}", crate::documents::LINK_PREFIX),
+                    axum::routing::get(crate::documents::link_handler),
+                )
+                .layer(axum::middleware::from_fn(crate::response_contract::guard))
+                .layer(axum::middleware::from_fn(
+                    crate::documents::body_limit_layer,
+                ))
+        } else {
+            served_router(server)
+        };
         let mut req = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).expect("method"))
             .uri(path)
@@ -1295,6 +1419,12 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
         let v: J = serde_json::from_str(&r.body).expect("search json");
         v["page"]["totalItems"].as_u64().expect("totalItems")
     };
+    let document_ops = document_spec_operations();
+    assert!(
+        !document_ops.is_empty(),
+        "spec/documents.yaml declares no operations"
+    );
+    let mut documents_covered: BTreeSet<(String, u16)> = BTreeSet::new();
 
     for f in raw["fixtures"].as_array().expect("fixtures array") {
         let name = s(&f["name"]);
@@ -1323,7 +1453,12 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
                 &s(&st["body"]),
             )
             .await;
-            assert_eq!(r.status, 200, "{name}: native setup step {i}: {}", r.body);
+            assert_eq!(
+                u64::from(r.status),
+                st["status"].as_u64().unwrap_or(200),
+                "{name}: native setup step {i}: {}",
+                r.body
+            );
         }
         let n = native(&server, &method, &path, ct, &body).await;
 
@@ -1344,12 +1479,67 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
                 st["contentType"].as_str(),
                 &s(&st["body"]),
             );
-            assert_eq!(r.status, 200, "{name}: wasm setup step {i}: {}", r.body);
+            assert_eq!(
+                u64::from(r.status),
+                st["status"].as_u64().unwrap_or(200),
+                "{name}: wasm setup step {i}: {}",
+                r.body
+            );
         }
         let w = wasm(&mut eng, &method, &path, ct, &body);
 
         assert_eq!(n.status, status, "{name}: native status, body {}", n.body);
         assert_eq!(w.status, status, "{name}: wasm status, body {}", w.body);
+        if let Some(want) = f.get("responseContentType") {
+            let want = want.as_str().unwrap_or_default();
+            assert_eq!(n.content_type, want, "{name}: native content type");
+            assert_eq!(w.content_type, want, "{name}: wasm content type");
+        }
+        for (pointer, value) in f["expect"].as_object().into_iter().flatten() {
+            for (side, r) in [("native", &n), ("wasm", &w)] {
+                let v: J = serde_json::from_str(&r.body)
+                    .unwrap_or_else(|e| panic!("{name}: {side} json body: {e}: {}", r.body));
+                assert_eq!(
+                    v.pointer(pointer),
+                    Some(value),
+                    "{name}: {side} {pointer} in {}",
+                    r.body
+                );
+            }
+        }
+        if path.starts_with("/v2/documents") {
+            let (op_id, declared) = document_operation(&document_ops, &method, &path)
+                .unwrap_or_else(|| {
+                    panic!("{name}: {method} {path} is not a spec/documents.yaml operation")
+                });
+            assert!(
+                declared.contains(&status),
+                "{name}: status {status} is not declared by spec operation {op_id} ({declared:?})"
+            );
+            // Validate the body against the spec schema directly, independently
+            // of the guard's `NANOBPM_RESPONSE_VALIDATION` mode (which may be
+            // off or lenient), so a pass always proves schema conformance.
+            if n.content_type.contains("json") {
+                assert!(
+                    crate::response_contract::is_implemented(op_id),
+                    "{name}: operation {op_id} has no response contract to validate against"
+                );
+                for (side, r) in [("native", &n), ("wasm", &w)] {
+                    let v: J = serde_json::from_str(&r.body)
+                        .unwrap_or_else(|e| panic!("{name}: {side} json body: {e}: {}", r.body));
+                    let violations =
+                        crate::response_contract::validate_operation(op_id, status, &v);
+                    assert!(
+                        violations.is_empty(),
+                        "{name}: {side} response violates spec schema for {op_id} {status}: \
+                         {violations:?}"
+                    );
+                }
+            }
+            if (200..300).contains(&status) {
+                documents_covered.insert((op_id.clone(), status));
+            }
+        }
 
         if status >= 400 {
             // Every wasm rejection is an RFC 9457 ProblemDetail.
@@ -1436,4 +1626,250 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
         assert_eq!(count(&nc), after, "{name}: native instances after");
         assert_eq!(count(&wc), after, "{name}: wasm instances after");
     }
+    for (id, declared) in document_ops.values() {
+        let success = declared
+            .iter()
+            .copied()
+            .find(|c| (200..300).contains(c))
+            .expect("operation has a 2xx response");
+        assert!(
+            documents_covered.contains(&(id.clone(), success)),
+            "spec operation {id} has no fixture answering its success status {success}"
+        );
+    }
+}
+
+/// #2914: the native-only `authFixtures` of `conformance/rest-parity.json`.
+/// The engine-wasm `handle()` driver has no auth gate, so these run only
+/// here: the production [`crate::security_gate::SecurityGate`] (static API
+/// token, a remote peer) in front of the same error-parity router, exactly as
+/// `main` layers it. Every 401/403 must be an RFC 9457
+/// `application/problem+json` document, a 401 must keep its
+/// `WWW-Authenticate` challenge, and a rejected request executes nothing.
+#[tokio::test]
+async fn rest_parity_auth_fixtures_reject_with_problem_json() {
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+
+    use axum::extract::ConnectInfo;
+    use nano_server_net::PeerAddr;
+    use nano_server_net::security::WatchedFileFactory;
+    use nano_server_net::security::loopback::LoopbackProvider;
+
+    use crate::security_gate::{GateInputs, SecurityGate};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let bpmn = resource("conformance-service.bpmn");
+    let raw: J = serde_json::from_str(&resource("rest-parity.json")).expect("fixtures");
+    let fixtures = raw["authFixtures"].as_array().expect("authFixtures array");
+    assert!(
+        fixtures.iter().any(|f| f["status"] == 401) && fixtures.iter().any(|f| f["status"] == 403),
+        "the auth corpus must cover both 401 and 403"
+    );
+    let deploy_body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{bpmn}\r\n--b--\r\n"
+    );
+    let remote: IpAddr = [203, 0, 113, 7].into();
+
+    for f in fixtures {
+        let name = s(&f["name"]);
+        let path = s(&f["path"]);
+        let status = u16::try_from(f["status"].as_u64().expect("status")).expect("u16");
+
+        let mut toml = String::new();
+        if let Some(grants) = f["grants"].as_array() {
+            toml.push_str("[security.authorizations]\nenabled = true\n");
+            for g in grants {
+                let perms: Vec<String> = g["permissions"]
+                    .as_array()
+                    .expect("permissions")
+                    .iter()
+                    .map(|p| format!("\"{}\"", s(p)))
+                    .collect();
+                toml.push_str(&format!(
+                    "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"{}\"\nresource-ids = [\"*\"]\npermissions = [{}]\n",
+                    s(&g["resourceType"]),
+                    perms.join(", ")
+                ));
+            }
+        }
+        let gate = SecurityGate::build(
+            &crate::config_file::parse(&toml).expect("security config"),
+            &WatchedFileFactory::default(),
+            GateInputs {
+                api_token_env: Some(TOKEN.to_string()),
+                loopback: LoopbackProvider::default(),
+                exempt: |_| false,
+                cluster_secrets: None,
+                cluster_header: "x-nano-cluster-secret",
+            },
+        )
+        .expect("security gate");
+
+        let server = ServerImpl::default();
+        // The ungated router seeds and counts, so only the request under test
+        // crosses the gate.
+        let open = |method: Method, path: &str, ct: &str, body: String| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", ct)
+                .body(Body::from(body))
+                .expect("request");
+            served_router(&server).oneshot(req)
+        };
+        let d = open(
+            Method::POST,
+            "/v2/deployments",
+            "multipart/form-data; boundary=b",
+            deploy_body.clone(),
+        )
+        .await
+        .expect("deploy");
+        assert_eq!(d.status(), 200, "{name}: setup deploy");
+
+        let gated = nano_server_net::security::gate::apply_gate(
+            served_router(&server).layer(axum::middleware::from_fn(
+                crate::security_gate::scope_rest_caller,
+            )),
+            Arc::new(gate),
+        );
+        let mut req = Request::builder()
+            .method(Method::from_bytes(s(&f["method"]).as_bytes()).expect("method"))
+            .uri(&path)
+            .header("host", "localhost");
+        if let Some(ct) = f["contentType"].as_str() {
+            req = req.header("content-type", ct);
+        }
+        match f["credential"].as_str() {
+            Some("valid") => req = req.header("authorization", format!("Bearer {TOKEN}")),
+            Some("invalid") => req = req.header("authorization", "Bearer wrong-token"),
+            None => {}
+            Some(other) => panic!("{name}: unknown credential {other:?}"),
+        }
+        let mut req = req.body(Body::from(s(&f["body"]))).expect("request");
+        req.extensions_mut()
+            .insert(ConnectInfo(PeerAddr(SocketAddr::new(remote, 40000))));
+        let res = gated.oneshot(req).await.expect("response");
+
+        assert_eq!(res.status().as_u16(), status, "{name}: status");
+        let www: Vec<String> = res
+            .headers()
+            .get_all("www-authenticate")
+            .iter()
+            .map(|v| v.to_str().expect("ascii").to_string())
+            .collect();
+        let expected_www: Vec<String> = f["wwwAuthenticate"]
+            .as_array()
+            .expect("wwwAuthenticate")
+            .iter()
+            .map(s)
+            .collect();
+        assert_eq!(www, expected_www, "{name}: WWW-Authenticate");
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        if status >= 400 {
+            assert_eq!(
+                content_type, "application/problem+json",
+                "{name}: rejection content type, body {body}"
+            );
+            let p: J = serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("{name}: problem body: {e}: {body}"));
+            assert_eq!(p["type"], "about:blank", "{name}");
+            assert_eq!(p["status"].as_u64(), Some(u64::from(status)), "{name}");
+            assert_eq!(p["title"], f["title"], "{name}: title");
+            assert!(
+                p["detail"].as_str().is_some_and(|d| !d.is_empty()),
+                "{name}: detail: {body}"
+            );
+            assert_eq!(p["instance"].as_str(), Some(path.as_str()), "{name}");
+        }
+
+        // The search reads the asynchronously projected read model: wait
+        // until every committed write (including any unintended one on a
+        // rejected request) is projected before counting.
+        server
+            .await_read_model_projection(std::time::Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: read-model projection: {e:?}"));
+        let c = open(
+            Method::POST,
+            "/v2/process-instances/search",
+            "application/json",
+            r#"{"filter":{}}"#.to_string(),
+        )
+        .await
+        .expect("count");
+        let bytes = axum::body::to_bytes(c.into_body(), usize::MAX)
+            .await
+            .expect("count body");
+        let v: J = serde_json::from_slice(&bytes).expect("count json");
+        assert_eq!(
+            v["page"]["totalItems"], f["instancesAfter"],
+            "{name}: instances after"
+        );
+    }
+}
+
+/// Every `(operationId, declared statuses)` of the vendored c8run
+/// `spec/documents.yaml`, keyed by `(METHOD, /v2 path template)`.
+fn document_spec_operations() -> BTreeMap<(String, String), (String, BTreeSet<u16>)> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/documents.yaml");
+    let src = std::fs::read_to_string(path).expect("read spec/documents.yaml");
+    let doc: serde_yaml::Value = serde_yaml::from_str(&src).expect("parse spec/documents.yaml");
+    let mut ops = BTreeMap::new();
+    for (p, item) in doc["paths"].as_mapping().expect("documents paths") {
+        let p = format!("/v2{}", p.as_str().expect("path key"));
+        for (m, op) in item.as_mapping().expect("path item") {
+            let statuses = op["responses"]
+                .as_mapping()
+                .expect("responses")
+                .keys()
+                .filter_map(|k| match k {
+                    serde_yaml::Value::String(s) => s.parse::<u16>().ok(),
+                    serde_yaml::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+                    _ => None,
+                })
+                .collect();
+            let id = op["operationId"].as_str().expect("operationId").to_string();
+            ops.insert(
+                (m.as_str().expect("method").to_ascii_uppercase(), p.clone()),
+                (id, statuses),
+            );
+        }
+    }
+    ops
+}
+
+/// The spec operation a concrete `/v2/documents…` request resolves to: the
+/// template whose literal segments match, preferring the most literal one
+/// (`/documents/batch` over `/documents/{documentId}`).
+fn document_operation<'a>(
+    ops: &'a BTreeMap<(String, String), (String, BTreeSet<u16>)>,
+    method: &str,
+    path: &str,
+) -> Option<&'a (String, BTreeSet<u16>)> {
+    let path = path.split('?').next().unwrap_or_default();
+    let segs: Vec<&str> = path.split('/').collect();
+    ops.iter()
+        .filter(|((m, t), _)| {
+            let ts: Vec<&str> = t.split('/').collect();
+            m == method
+                && ts.len() == segs.len()
+                && ts
+                    .iter()
+                    .zip(&segs)
+                    .all(|(t, s)| t.starts_with('{') || t == s)
+        })
+        .max_by_key(|((_, t), _)| t.split('/').filter(|s| !s.starts_with('{')).count())
+        .map(|(_, v)| v)
 }

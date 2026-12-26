@@ -110,10 +110,27 @@ Migration is **phased**, each phase behavior-preserving and independently mergea
   knot (see Open questions); the 14 generated `impl apis::* for ServerImpl` blocks stay in the
   binary (`server/src/console_api.rs`). Shared leaves `nano-server-net` and `nano-version-stamp`
   were split out to remove the last binary↔console couplings.
-- **Phase 4 — test relocation (optional).** `clustered_startup_tests` +
-  `subscription_placement_tests` (~9,800 lines, 29% of `main.rs`) drive `pub(crate)` internals
-  via `build_server_in_memory`; once `ServerImpl` lives in a library crate they can move to
-  that crate's `tests/` directory.
+- **Phase 4 — test relocation (resolved: same crate, separate files).** The original plan
+  was to move `clustered_startup_tests` + `subscription_placement_tests` (~9,800 lines, 29% of
+  `main.rs`), which drive `pub(crate)` internals via `build_server_in_memory`, into a library
+  crate's `tests/` directory once `ServerImpl` lived in one. Phase 3 took option (b) instead, so
+  `ServerImpl` stays in the binary crate, which has no `[lib]` target. The August 2026 analysis
+  (#1051) measured what the suites consume: `clustered_startup_tests` alone references ~166
+  production symbols, ~120 of them private `ServerImpl` methods (`*_impl`, `*_core`,
+  `raft_bootstrap`, `leader_durable_recovery_tick`, …). An external `tests/` crate would have
+  to `pub`-promote essentially the whole request-handling and clustering surface. The options
+  were: (1) a `[lib]` target plus wide `pub` promotion, (2) the same behind a `test-hooks`
+  feature, (3) a real `nano-server-core` library extraction first, (4) keep the tests in the
+  binary crate. Phase 4 is resolved as **(4), with the tests in separate files**: every inline
+  `#[cfg(test)]` module over ~100 lines in `main.rs` moved verbatim to a sibling file
+  (`#[cfg(test)] mod x;` + `server/src/x.rs`), with no production-visibility changes — the two
+  big suites in #1051 (slice A), the remaining ~20 in #2868 (slice B). This shrinks `main.rs`
+  (~52k → ~41k lines after slice B) for navigation and review, but does **not** save
+  recompile time: the test files are still part of the binary crate. That saving waits for
+  option 3, a real library-crate extraction, which is not scheduled. The guard
+  `server/src/inline_test_module_guard.rs` fails the server test job when `main.rs` gains an
+  inline `#[cfg(test)]` module longer than 100 lines; small pure-function suites may stay
+  inline.
 
 End state takes the always-compiled binary from ~103k to ~55k lines; with console extracted
 (on for CI and dev builds) the hot edit loop drops to ~20k.

@@ -9,7 +9,7 @@
 // never disagree with what a maker actually drew.
 
 /// <reference path="./moddle-shims.d.ts" />
-import BpmnModdle from "bpmn-moddle";
+import { BpmnModdle } from "bpmn-moddle";
 import { DmnModdle } from "dmn-moddle";
 import zeebe from "zeebe-bpmn-moddle/resources/zeebe.json" with { type: "json" };
 import { readFieldDataBinding, type FormFieldDataBinding } from "./form-data-binding.ts";

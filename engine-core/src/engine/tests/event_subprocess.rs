@@ -288,6 +288,7 @@ fn def_with_flow_into_esp() -> crate::model::ProcessDefinition {
         .unwrap()
         .outgoing
         .push(crate::model::SequenceFlow {
+            id: None,
             to: "esp".into(),
             condition: None,
             is_default: false,
@@ -516,6 +517,7 @@ fn fire(engine: &mut Engine, inst: Key, t: T, due: u64) -> Vec<Event> {
     match t {
         T::Message => engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "m".into(),
                 correlation_key: "7".into(),
                 variables: vars(&[("payload", Value::Int(42))]),
@@ -1391,6 +1393,7 @@ fn esp_output_satisfying_a_sibling_condition_fires_before_the_host_drains() {
     // host's own token rests on `holdwork`.
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: BTreeMap::new(),
@@ -1486,6 +1489,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses() {
     // non-interrupting run of the ESP inside the created scope.
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: BTreeMap::new(),
@@ -1569,6 +1573,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
         .unwrap();
     assert_eq!(armed(&engine, inst), 1);
     let _ = engine.apply_command(Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "7".into(),
         variables: BTreeMap::new(),
@@ -1585,6 +1590,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
     );
     engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "99".into(),
             variables: BTreeMap::new(),
@@ -1900,6 +1906,7 @@ fn container_start_listener_defers_the_start_without_losing_its_payload() {
         log.extend(
             engine
                 .apply_command(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: "7".into(),
                     variables: vars(&[("payload", Value::Int(42))]),
@@ -1940,6 +1947,7 @@ fn start_event_activation_expressions_see_the_local_payload() {
     let (inst, _) = start_xml(&mut engine, &esp_payload_xml(false, false, "", listener));
     let events = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "7".into(),
             variables: vars(&[
@@ -1980,6 +1988,7 @@ fn held_esp_payloads_are_dropped_when_the_container_finishes_or_the_instance_end
         for n in 0..3 {
             engine
                 .apply_command(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: "7".into(),
                     variables: vars(&[("payload", Value::Int(n))]),
@@ -2709,6 +2718,10 @@ fn migration_keeps_an_armed_trigger_when_a_sibling_hosts_consumed_counterpart_mo
         .get_mut(&fired_key)
         .expect("the timer exists")
         .state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
+    // ... and the per-instance live index (#2821).
+    engine.state.rebuild_element_resource_index();
     assert_eq!(
         armed(&engine, inst),
         2,
@@ -2829,6 +2842,9 @@ fn two_host_inner_move(
             .expect("host timer armed");
         engine.state.timers.get_mut(&key).expect("timer").state =
             crate::state::TimerState::Triggered;
+        engine.state.rebuild_armed_timer_index();
+        // ... and the per-instance live index (#2821).
+        engine.state.rebuild_element_resource_index();
     }
     let target_key = deploy_for_migration(&mut engine, model(inner_id, inner_parent));
     let mut mappings: Vec<(ElementId, ElementId)> = vec![
@@ -2966,6 +2982,10 @@ fn migration_resolves_destination_by_the_unchanged_target_parent_id() {
             t.state = crate::state::TimerState::Triggered;
         }
     }
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
+    // ... and the per-instance live index (#2821).
+    engine.state.rebuild_element_resource_index();
     assert_eq!(armed(&engine, inst), 0);
     let target_key = deploy_for_migration(&mut engine, model(Some("subB")));
     engine
@@ -3042,6 +3062,10 @@ fn migration_does_not_rearm_a_consumed_timer_moved_between_live_siblings() {
             t.state = crate::state::TimerState::Triggered;
         }
     }
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
+    // ... and the per-instance live index (#2821).
+    engine.state.rebuild_element_resource_index();
     assert_eq!(armed(&engine, inst), 0);
     let target_key = deploy_for_migration(&mut engine, model("subB"));
     engine
@@ -3145,6 +3169,10 @@ fn migration_bounds_destination_search_to_the_mapped_common_ancestor_instance() 
         .map(|t| t.key)
         .expect("host 0 timer armed");
     engine.state.timers.get_mut(&key).expect("timer").state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
+    // ... and the per-instance live index (#2821).
+    engine.state.rebuild_element_resource_index();
     // Host 1 completes `subA` and enters its `subB` (host 0 never does).
     let b_w_job = engine
         .activate_jobs("aw", "test-worker", 10, 60_000, 0)
@@ -3241,6 +3269,10 @@ fn migration_cyclic_containment_in_unused_target_scope_does_not_hang() {
         .map(|t| t.key)
         .expect("esp timer armed");
     engine.state.timers.get_mut(&key).expect("timer").state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
+    // ... and the per-instance live index (#2821).
+    engine.state.rebuild_element_resource_index();
     // Target: the ESP moves under `sub`, whose containment is CYCLIC
     // (`sub` inside `sub`). `sub` is never entered, so no live scope maps to
     // it. This must terminate (not hang) and re-arm nothing.

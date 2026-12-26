@@ -5,7 +5,7 @@
 //
 //   node website/scripts/update-nano-coder-docs.mjs
 //
-// Uses GITHUB_TOKEN when set. If the latest release has no docs/, the snapshot
+// Uses no GitHub API (web redirect + codeload, #3035). If the latest release has no docs/, the snapshot
 // is removed (a stale snapshot would publish docs for an older release).
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -1,0 +1,9 @@
+---
+import Site from '../../layouts/Site.astro';
+import {blogPosts, blogPostHtml} from '../../../presentation.mjs';
+export function getStaticPaths() {
+  return blogPosts().map(post => ({ params: {slug: post.slug}, props: blogPostHtml(post) }));
+}
+const {title,body} = Astro.props;
+---
+<Site title={title}><Fragment set:html={body} /></Site>

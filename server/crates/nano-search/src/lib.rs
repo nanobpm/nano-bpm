@@ -18,9 +18,11 @@
 //! gateway's sharded read model and the WASM engine's single store share it.
 
 pub mod agent;
+pub mod audit_log;
 pub mod convert;
 pub mod decision;
 pub mod get;
+pub mod identity;
 pub mod incident;
 pub mod job;
 pub mod process_instance;
@@ -41,6 +43,8 @@ pub enum SearchError<E> {
     Store(E),
     /// A stored projection column could not be decoded into the REST model.
     Projection(serde_json::Error),
+    /// The request's page cursor is not one this search issued (HTTP 400).
+    InvalidCursor(query::InvalidCursor),
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for SearchError<E> {
@@ -48,6 +52,7 @@ impl<E: std::fmt::Display> std::fmt::Display for SearchError<E> {
         match self {
             SearchError::Store(e) => write!(f, "read-model query failed: {e}"),
             SearchError::Projection(e) => write!(f, "invalid projected read-model JSON: {e}"),
+            SearchError::InvalidCursor(e) => write!(f, "{e}"),
         }
     }
 }

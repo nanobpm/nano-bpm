@@ -120,6 +120,34 @@
     nano:
       $ref: '#/components/schemas/NanoEngineInfo'
 
+# Observer replication lag (#3591, ADR 0072). An observer broker lists every
+# partition as a `follower` (never `leader`; observers are openraft learners
+# and the upstream role enum has no `learner`). `nanoReplicationLag` is the
+# observer's lag in Raft log entries behind the partition leader, reported only
+# when the answering gateway leads that partition (openraft keeps replication
+# progress on the leader). `nanoObserver` marks the observer broker itself.
+# Both optional and absent on stock Camunda.
+- file: cluster.yaml
+  target: components.schemas.Partition.properties
+  merge:
+    nanoReplicationLag:
+      description: |
+        nanobpmn only. Replication lag of an observer replica, in Raft log
+        entries behind the partition leader. Present only on observer
+        partitions whose leader is the answering gateway.
+      type: integer
+      format: int64
+      minimum: 0
+- file: cluster.yaml
+  target: components.schemas.BrokerInfo.properties
+  merge:
+    nanoObserver:
+      description: |
+        nanobpmn only. `true` on a non-voting observer broker (ADR 0072): it
+        replicates every partition as a learner and never owns, leads or votes.
+        Absent on voting brokers and on stock Camunda.
+      type: boolean
+
 # --- job lease token rename (#1283): legacy-name deprecation window --------
 #
 # Camunda 8.10 renamed the job lease token at the API boundary to `jobLeaseToken`
@@ -129,20 +157,10 @@
 # pre-rename names (notably c8ctl-plugin-nano on the running fleets), these
 # overlays re-add the OLD names as OPTIONAL, deprecated aliases for a transition
 # window. The server accepts either name on requests (both supplied and differing
-# => 400) and emits both on responses so old clients keep receiving their token.
+# => 400). The activateJobs `leaseToken` response alias was retired in #3230
+# (c8ctl-plugin-nano reads `jobLeaseToken` first); `jobLease` on agent-instance
+# history is still emitted.
 # Remove these overlays once every deployed worker has moved to jobLeaseToken.
-- file: jobs.yaml
-  target: components.schemas.ActivatedJobResult.properties
-  merge:
-    leaseToken:
-      type: string
-      nullable: true
-      deprecated: true
-      description: >
-        Deprecated legacy alias for `jobLeaseToken` (the pre-8.10 name). Emitted
-        alongside `jobLeaseToken` during the rename transition window so workers
-        that still read `leaseToken` keep functioning. Read `jobLeaseToken`
-        instead.
 - file: jobs.yaml
   target: components.schemas.JobCompletionRequest.properties
   merge:
@@ -440,3 +458,508 @@
 
       Populated when `deleteHistory` is `true` and the resource is a process definition or a
       decision requirements definition. It is `null` otherwise.
+
+# --- identity: upstream runtime 409 responses (#2702) ----------------------
+#
+# Camunda returns 409 here at runtime (GatewayErrorMapper); its published spec
+# omits it. GatewayErrorMapper maps every ALREADY_EXISTS and INVALID_STATE
+# rejection to 409 CONFLICT whatever the operation declares, and these identity
+# operations can produce one (a duplicate permission or claim, a protected
+# default role, an existing tenant membership). Without the status the
+# generated response mapping would turn the rejection into a 500
+# (docs/camunda-compatibility.md, *Identity REST deviations*).
+- file: authorizations.yaml
+  target: paths./authorizations.post.responses
+  merge:
+    "409":
+      description: An authorization for this owner and resource already holds one of the permissions.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.put.responses
+  merge:
+    "409":
+      description: An authorization for this owner and resource already holds one of the permissions.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.delete.responses
+  merge:
+    "409":
+      description: The authorization belongs to a default role and cannot be deleted.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}.put.responses
+  merge:
+    "409":
+      description: The role is a default role and cannot be modified.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}.delete.responses
+  merge:
+    "409":
+      description: The role is a default role and cannot be deleted.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: mapping-rules.yaml
+  target: paths./mapping-rules/{mappingRuleId}.put.responses
+  merge:
+    "409":
+      description: Another mapping rule already uses this claim.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/users/{username}.put.responses
+  merge:
+    "409":
+      description: The user is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/clients/{clientId}.put.responses
+  merge:
+    "409":
+      description: The client is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/groups/{groupId}.put.responses
+  merge:
+    "409":
+      description: The group is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/roles/{roleId}.put.responses
+  merge:
+    "409":
+      description: The role is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/mapping-rules/{mappingRuleId}.put.responses
+  merge:
+    "409":
+      description: The mapping rule is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+
+# --- getUsageMetrics: ledger granularity and coverage (#3278) --------------
+#
+# nano answers getUsageMetrics from a per-partition usage ledger aggregated into
+# 1-minute buckets (bounded memory): a window selects every bucket whose start
+# lies in the inclusive [startTime, endTime], so its edges are effectively
+# rounded to the minute. The ledger also records where its coverage starts:
+# history from before it (written by a pre-#3278 release, carried only by an
+# older snapshot, or an assignment journalled without a timestamp during a
+# rolling upgrade) cannot be counted. A window that reaches into that history
+# is still answered (200, not a failure) but flagged `incomplete`, with
+# `coverageStartTime`. Both are OPTIONAL additions: their absence is stock
+# Camunda.
+- file: system.yaml
+  target: components.schemas.UsageMetricsResponse.properties
+  merge:
+    incomplete:
+      type: boolean
+      description: |
+        nano extension. True when the requested window starts before the
+        usage ledger's coverage (see `coverageStartTime`), so the counts may
+        omit usage from before it. Counts are aggregated per 1-minute bucket:
+        a window selects every minute bucket whose start lies within the
+        inclusive [startTime, endTime].
+    coverageStartTime:
+      type: string
+      format: date-time
+      description: |
+        nano extension. The earliest instant from which every node's usage
+        ledger is known to be complete, when the response is `incomplete`.
+        Absent when the coverage start is unknown on some partition.
+
+# --- getExportingStatus: leader-confirmed limitation (#3740) ----------------
+#
+# nanobpmn currently reads each partition's leader phase after a read barrier;
+# follower replicas are not yet consulted. Document that limitation here rather
+# than as a direct edit to the byte-identical vendored spec/.
+- file: exporting.yaml
+  target: paths./exporting.get
+  merge:
+    description: |
+      Returns the exporting status of the physical tenant, aggregated over every replica of
+      every one of its partitions.
+
+      Because pause and resume are applied to all replicas, the status is only a single phase
+      if every replica reports that phase; otherwise it is `MIXED`, which means a pause or
+      resume is still in flight or was only partially applied. Backup tooling should treat
+      only `PAUSED` and `SOFT_PAUSED` as confirmation that exporting is paused.
+
+      Current limitation: the status is currently leader-confirmed (quorum-committed): each
+      partition's leader phase is read after a read barrier, and follower replicas are not
+      yet consulted, so `MIXED` from a lagging follower is not reported. Every-replica
+      aggregation is tracked in https://github.com/nanobpm/nano-bpm/issues/3740.
+
+# --- identity: every rejection kind maps to its Camunda status (#2832) ----
+#
+# GatewayErrorMapper maps NOT_FOUND to 404, INVALID_ARGUMENT to 400,
+# ALREADY_EXISTS / INVALID_STATE to 409 and FORBIDDEN to 403 whatever the
+# operation declares. These identity writes can return those kinds (a
+# validator rejection or the authorization gate) but upstream omits the
+# status, so the generated mapping would answer 500. The table-driven guard
+# identity_rejections_answer_camunda_status (server/src/identity_api.rs)
+# fails when an identity write lacks one.
+- file: users.yaml
+  target: paths./users.post.responses
+  merge:
+    "404":
+      description: A referenced entity was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: users.yaml
+  target: paths./users/{username}.put.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: users.yaml
+  target: paths./users/{username}.delete.responses
+  merge:
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups.post.responses
+  merge:
+    "404":
+      description: A referenced entity was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups/{groupId}.put.responses
+  merge:
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups/{groupId}.delete.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups/{groupId}/clients/{clientId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups/{groupId}/mapping-rules/{mappingRuleId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: groups.yaml
+  target: paths./groups/{groupId}/users/{username}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles.post.responses
+  merge:
+    "404":
+      description: A referenced entity was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}.put.responses
+  merge:
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+- file: roles.yaml
+  target: paths./roles/{roleId}.delete.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+- file: roles.yaml
+  target: paths./roles/{roleId}/clients/{clientId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}/groups/{groupId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}/mapping-rules/{mappingRuleId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}/users/{username}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}.put.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/clients/{clientId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/groups/{groupId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/mapping-rules/{mappingRuleId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/roles/{roleId}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/users/{username}.delete.responses
+  merge:
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: mapping-rules.yaml
+  target: paths./mapping-rules/{mappingRuleId}.delete.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "409":
+      description: The request conflicts with the current identity state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.put.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.delete.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+
+# --- identity reads: every rejection kind they can return (#4362) ---------
+#
+# Upstream declares only 200 on the tenant member searches, so the generated
+# mapping had no variant for a missing tenant or a bad query and answered 501.
+# Declare what the group and role member searches declare. getAuthorization
+# refuses a malformed key with INVALID_ARGUMENT, which upstream omits.
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.get.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/users/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/clients/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/groups/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/roles/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/mapping-rules/search.post.responses
+  merge:
+    "400":
+      $ref: 'common-responses.yaml#/components/responses/InvalidData'
+    "401":
+      $ref: 'common-responses.yaml#/components/responses/Unauthorized'
+    "403":
+      $ref: 'common-responses.yaml#/components/responses/Forbidden'
+    "404":
+      description: The tenant with the given ID was not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+    "500":
+      $ref: 'common-responses.yaml#/components/responses/InternalServerError'

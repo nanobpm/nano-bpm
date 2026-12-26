@@ -173,7 +173,10 @@ pub(crate) fn migration_flow_scope(def: &ProcessDefinition, id: &str) -> Option<
     }
 }
 
-fn boundary_interrupting(kind: &ElementKind) -> Option<bool> {
+/// The pre-#632 boundary classification, kept verbatim for entries applied
+/// below `CLUSTER_VERSION` 8: an escalation boundary counts as interrupting
+/// whatever its `cancelActivity` flag.
+fn legacy_boundary_interrupting(kind: &ElementKind) -> Option<bool> {
     match kind {
         ElementKind::TimerBoundaryEvent { interrupting, .. }
         | ElementKind::MessageBoundaryEvent { interrupting, .. }
@@ -697,6 +700,10 @@ impl Engine {
             | ElementKind::MessageIntermediateCatchEvent {
                 message_name,
                 correlation_key,
+            }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
             } => Some(TriggerFingerprint::Message(
                 self.resolve_event_name(vars, message_name)?,
                 self.resolve_correlation_value(vars, correlation_key)?,
@@ -864,12 +871,12 @@ impl Engine {
             // child (duplicating a non-interrupting side path, or interrupting
             // one child instead of the loop). Skip boundary reconciliation for
             // a child — its other migration work above (flow scope, kept
-            // call-activity child) still runs.
-            if self.multi_instance_of(instance_key, &source_id).is_some()
-                && !self.is_multi_instance_body_structural(instance_key, eik)
-            {
-                continue;
-            }
+            // call-activity child) still runs. A child's OWN wait (a
+            // multi-instance receive task's per-item message subscription,
+            // #2751 review) is still reconciled below, against the child's
+            // local view (its `inputElement`); only boundary work is skipped.
+            let mi_child = self.multi_instance_of(instance_key, &source_id).is_some()
+                && !self.is_multi_instance_body_structural(instance_key, eik);
             let scope = self.scope_of(instance_key, eik);
             // Boundaries evaluate against the enclosing scope (as at activation);
             // an intermediate catch evaluates against its own element-instance
@@ -892,6 +899,9 @@ impl Engine {
                 )
                 .collect();
             for armed in armed_by_host.remove(&eik).unwrap_or_default() {
+                if mi_child && armed.interrupting.is_some() {
+                    continue;
+                }
                 let vars = if armed.interrupting.is_some() {
                     &boundary_vars
                 } else {
@@ -916,7 +926,12 @@ impl Engine {
                 };
                 covered.push(target_catch.id.clone());
                 let target_interrupting = match armed.interrupting {
-                    Some(_) => boundary_interrupting(&target_catch.kind),
+                    // Pre-#632 (below `CLUSTER_VERSION` 8) an escalation
+                    // boundary classified as interrupting whatever its flag.
+                    Some(_) if !self.adhoc_tool_boundaries => {
+                        legacy_boundary_interrupting(&target_catch.kind)
+                    }
+                    Some(_) => target_catch.kind.boundary_interrupting(),
                     None => None,
                 };
                 let unchanged = self
@@ -974,7 +989,7 @@ impl Engine {
             // duplicate them. A host completing (end listeners / completion
             // incident) has already had its boundaries cancelled, so arming
             // here would leave triggers outliving the host.
-            if not_armable.contains(&eik) {
+            if mi_child || not_armable.contains(&eik) {
                 continue;
             }
             // An event-based gateway's target catch events with no mapped
@@ -1579,6 +1594,31 @@ impl Engine {
                 })
                 .map(|inc| inc.element_instance_key),
         );
+        // An interrupting timer boundary deferred behind `canceling` task
+        // listeners (#3464) disarmed its element and everything nested in it:
+        // a trigger the migration newly adds there must stay unarmed too, or
+        // it could fire mid-chain and interrupt synchronously, discarding the
+        // deferred boundary's resumption.
+        for task in self.state.user_tasks.values() {
+            let Some(deferral) = task
+                .pending
+                .as_ref()
+                .and_then(|p| p.interrupting_boundary.as_ref())
+            else {
+                continue;
+            };
+            for &host in hosts.keys() {
+                if host == deferral.element_instance_key
+                    || self.is_ancestor_element_instance(
+                        task.instance_key,
+                        deferral.element_instance_key,
+                        host,
+                    )
+                {
+                    blocked.insert(host);
+                }
+            }
+        }
         blocked
     }
 }
@@ -1739,6 +1779,11 @@ pub(crate) fn plan_compensation_migration(
             target_element_id: target_activity.clone(),
             target_handler: target_handler.clone(),
             target_boundary_id: target_boundary.id.clone(),
+            multi_instance_body: Some(sub.multi_instance_body.unwrap_or_else(|| {
+                source_def
+                    .element(&sub.element_id)
+                    .is_some_and(|e| e.multi_instance.is_some())
+            })),
         });
         let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
         let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
@@ -1789,6 +1834,7 @@ pub(crate) fn plan_compensation_migration(
                 target_element_id: target.clone(),
                 target_handler: sub.handler.clone(),
                 target_boundary_id: String::new(),
+                multi_instance_body: sub.multi_instance_body,
             });
         }
     }

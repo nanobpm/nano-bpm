@@ -254,6 +254,32 @@ pub const METHOD_NOT_ALLOWED_TITLE: &str = "Method Not Allowed";
 /// missing required property: `No x provided.`).
 pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";
 
+/// The RFC 9457 media type every gateway problem response carries — the
+/// single source shared by the server's error layer and the auth gate (#2907).
+pub const PROBLEM_JSON: &str = "application/problem+json";
+
+/// The Camunda `title` for an error status (the gRPC status name Zeebe maps
+/// to, or Spring's reason phrase for the HTTP-layer errors). Shared by the
+/// server's error layer and the auth gate so the two cannot drift (#2907).
+pub fn title_for_status(status: u16) -> &'static str {
+    match status {
+        400 | 422 => INVALID_ARGUMENT_TITLE,
+        401 => "UNAUTHORIZED",
+        403 => "FORBIDDEN",
+        404 => "NOT_FOUND",
+        405 => METHOD_NOT_ALLOWED_TITLE,
+        406 => "Not Acceptable",
+        409 => "INVALID_STATE",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "RESOURCE_EXHAUSTED",
+        500 => "INTERNAL",
+        502 | 503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ => "INTERNAL",
+    }
+}
+
 /// The Camunda `title` for a raw request-decoding diagnostic: a missing
 /// required property is a validation failure ([`INVALID_ARGUMENT_TITLE`]);
 /// every other decode failure is unreadable input ([`BAD_REQUEST_TITLE`]).

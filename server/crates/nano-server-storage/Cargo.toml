@@ -6,6 +6,7 @@ publish = false
 description = "Storage layer of the nanobpm gateway server (ADR 0064 Phase 1): metrics, memory/allocator, SQLite space accounting, variable stores, cold spill, segmented journal log, read-model facade, remote export sink."
 
 [dependencies]
+nano-tls = { path = "../nano-tls", features = ["reqwest"] }
 # `secret_eq`: the single shared-secret comparison (issue #2302), used by the
 # exporter `/ingest` check.
 nano-server-net = { path = "../nano-server-net" }
@@ -14,9 +15,9 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # module is the server-side facade over it and consumes the `native` backend.
 nanobpmn-read-model = { path = "../../../read-model", features = ["native"] }
 prometheus = { version = "0.13", default-features = false }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "backup"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["sync", "rt", "time"] }
 tracing = "0.1"
 anyhow = "1.0.102"
@@ -29,11 +30,13 @@ crc32fast = "1"
 # Replica divergence chain digest (ADR 0066 slice 5, #1664): a stable,
 # versioned hash pinned in the server (already in the tree via other deps).
 sha2 = "0.10"
+# zstd framing of history archive objects for the S3-compatible target (#2270).
+zstd = "0.13"
 # Async HTTP client for `remote_sink`'s remote read-model export sink. rustls
 # matches the gateway bin's reqwest build (feature unification makes the union
 # in the full workspace build; declared here so this crate is correct when
 # built standalone — `Client::new()` panics with no TLS backend compiled in).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 
 # jemalloc as the global allocator (see `memory.rs`): returns freed memory to
 # the OS on a decay schedule and exposes the portable `mallctl` purge knob.
@@ -69,6 +72,9 @@ test-hooks = ["nanobpmn-engine-core/test-hooks"]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
 # warning (unused code, deprecations, future-incompat lints, etc.).
 warnings = "deny"
+# `cfg(kani)` gates the bounded-model-checking harnesses (AGENTS.md "Write
+# Provable Code"); declare it so rustc's check-cfg does not warn.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 # Project policy (epic #1357): no panicking unwrap/expect in production code.

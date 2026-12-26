@@ -9,7 +9,8 @@ declare module "bpmn-moddle" {
     warnings?: unknown[];
     elementsById?: Record<string, unknown>;
   }
-  export default class BpmnModdle {
+  // bpmn-moddle >= 10 has a named export only (`export { SimpleBpmnModdle as BpmnModdle }`).
+  export class BpmnModdle {
     constructor(packages?: Record<string, unknown>);
     fromXML(xml: string, typeName?: string): Promise<ParseResult>;
   }

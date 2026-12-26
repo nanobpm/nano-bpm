@@ -222,7 +222,7 @@ c8ctl nano supervisor stop            # stop the daemon and all its workers
 
 > **macOS + a remote engine over SSH (Local Network Privacy).** If you run the
 > fleet on a Mac over SSH against an engine on your **LAN** (e.g.
-> `merlin.local:8080`, `192.168.x.x`), workers may show `running` but sit idle —
+> `engine-host.local:8080`, `192.168.x.x`), workers may show `running` but sit idle —
 > `listening on 0 job type(s)`, agentic `disconnected`, logs spinning on
 > `activateJobs failed: fetch failed` / `reconcile skipped — fetch failed`. On
 > **macOS 15 Sequoia / 26 Tahoe** the supervisor's session-independent
@@ -236,9 +236,9 @@ c8ctl nano supervisor stop            # stop the daemon and all its workers
 >   Privacy & Security → Local Network**, enable the **Node.js** runtime entry
 >   (it may appear as *“Node.js Foundation”* / *“App Background Activity”*), then
 >   `c8ctl nano supervisor stop && c8ctl nano supervisor start`.
-> - **Route over Tailscale** — traffic over the `utun` interface is not treated
->   as “local network”, so point the engine at the tailnet address (e.g.
->   `NANO_REST_URL=http://<host>.<tailnet>.ts.net:8080`).
+> - **Route over a VPN or overlay network** — traffic over a VPN tunnel
+>   interface is not treated as “local network”, so point the engine at its
+>   overlay address (e.g. `NANO_REST_URL=http://engine.example.com:8080`).
 > - **Run in the SSH session** (`c8ctl nano supervisor uninstall`) — inherits the
 >   Terminal grant, but then pin a `tmux`/SSH session so it does not die on
 >   logout.
@@ -275,6 +275,7 @@ The most common settings:
 | `NANOBPMN_WORKSPACE_DIR=<dir>` | Where the console stores your projects and workers (default `./nanobpm-workspace`; projects live under `<workspace>/projects/` by default, unless `NANOBPMN_PROJECTS_DIR` moves them). Survives deletion of the engine data dir. |
 | `NANOBPMN_PROJECTS_DIR=<dir>` | Advanced: override the projects root directly (default `<workspace>/projects`). |
 | `NANOBPM_MCP_ENABLED=false` | Turn off the MCP gateway (`/mcp/cluster`, `/mcp/processes`; on by default — see [Use the MCP gateway](#use-the-mcp-gateway)). |
+| `NANOBPM_DOCUMENT_STORE=local` | Keep `/v2/documents` uploads on disk instead of in memory (the default) — see [Store documents](#store-documents). |
 | `DEBUG_REST=1` | Log every REST request/response (method, URI, status, latency). Leave off in production. |
 
 The clustering and tuning variables are covered in
@@ -573,6 +574,58 @@ are not served — Nano has no physical tenants.
 }
 ```
 
+## Store documents
+
+The Camunda `/v2/documents` API — upload (`POST /v2/documents`, `POST
+/v2/documents/batch`), download (`GET /v2/documents/{id}`), delete and links
+(`POST /v2/documents/{id}/links`) — is what the Camunda connectors runtime and
+the document commands of the Camunda SDKs use for file inputs and outputs.
+
+| Variable | Effect |
+|---|---|
+| `NANOBPM_DOCUMENT_STORE` | `in-memory` (default, store id `in-memory`; lost on restart) or `local` (store id `local`). |
+| `NANOBPM_DOCUMENT_STORE_PATH=<dir>` | Directory of the `local` store (required for it). Point every node of a cluster at the same shared directory so any node can serve any document. |
+| `NANOBPM_DOCUMENT_MAX_SIZE_BYTES=<n>` | Largest accepted document (default 10 MiB); a batch carries at most 16 files. |
+| `NANOBPM_DOCUMENT_LINK_SECRET=<secret>` | Key that signs document links. Defaults to a random per-process key, so links die on restart and only work on the node that made them; set it (the same on every node) to avoid both. When set it must be at least 32 randomly generated characters (e.g. `openssl rand -hex 32`); a shorter value fails startup. |
+| `NANOBPM_DOCUMENT_LINK_BASE_URL=<url>` | External base URL that document links are advertised on, as `http(s)://host[:port][/path]` (no userinfo, query or fragment; a trailing `/` is dropped). Set it when the server sits behind a TLS-terminating proxy or is reached under another host name; an invalid value fails startup. By default links use the request's own scheme and host. |
+
+Every document gets a SHA-256 `contentHash`; a download or link request that
+passes `contentHash` must match it. A document whose `metadata.expiresAt` has
+passed is no longer served and is removed by a background sweep. A link is a
+time-limited, signed URL (`/document-links/<token>`, default lifetime one hour,
+never longer than the document's own expiry) that downloads the document
+**without** an API credential — treat it like a cloud store's presigned URL.
+
+## Serve the API over TLS
+
+By default the public port (REST, Falcon, MCP, console) is plain HTTP, so
+worker tokens cross the network in the clear. To encrypt it, give the server a
+certificate and key:
+
+```sh
+NANOBPMN_TLS_CERT=/etc/nanobpm/server.pem \
+NANOBPMN_TLS_KEY=/etc/nanobpm/server.key \
+nanobpm-gateway-rest-server
+```
+
+or, in the security config file:
+
+```toml
+[server.tls]
+cert = "/etc/nanobpm/server.pem"
+key = "/etc/nanobpm/server.key"
+# client-ca = "/etc/nanobpm/clients-ca.pem"   # verify client certificates
+# client-auth = "required"                    # optional (default) | required
+```
+
+Clients then use `https://host:8080` and Falcon workers `wss://host:8080/falcon`
+on the same port. The key exchange follows `NANOBPMN_TLS_PQ` (hybrid
+post-quantum by default). Replace the certificate files in place to rotate them:
+the server picks them up within a few seconds, with no restart. A certificate
+without its key refuses to start. Plaintext is still accepted from loopback
+only, so local workers on `http://127.0.0.1` keep working. See
+[TLS and post-quantum key exchange](README.md#tls-and-post-quantum-key-exchange).
+
 ## Deploy processes and run instances
 
 These are the everyday operations against the v2 REST API (all also available over
@@ -696,6 +749,31 @@ cross-partition message delivery, `message-correlation-ack-v1`) stays off
 while any member still runs an older binary. Once every member advertises the
 capability, the leader turns it on and each partition records a **latch** in
 its journal.
+
+Identity follows the same rule, but fails closed while the cluster is mixed
+(`identity-revision-v1`, #2805). Until every member advertises it, an older
+member has no revision guard, so a delayed identity copy could bring back a
+user, group, role, tenant, mapping rule, authorization or membership you
+deleted. While any member lacks the capability:
+
+- identity deletes (and membership removals) are refused with HTTP 503,
+  naming the members that still need upgrading; retry after the upgrade;
+- without Raft, the background identity sync is paused for every member
+  (an unstamped copy that arrives late could overwrite a newer change), and
+  the startup seed never carries identity state; members converge once every
+  member is upgraded and the next identity change is made.
+
+Creates and updates still work during the upgrade.
+
+Sequence-flow ids (#3241) are recorded on a deployment only while every member
+runs v0.24.0 or later (#4128). A release before v0.24.0 does not know them, so a
+process deployed while such a member is present is stored without them, and its
+taken flows carry no flow id, as on the older release. A process deployed
+after every member is upgraded records them. Redeploying an unchanged process
+that has ids while such a member is present, or while any member is
+unreachable, creates a new version without ids: every release applies the same
+rule to that entry, so the replicas stay identical. This is not a latch: it records
+nothing, and the cluster can still admit an older member.
 
 Latches are **one-way**:
 

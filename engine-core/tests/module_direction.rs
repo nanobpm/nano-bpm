@@ -6,20 +6,21 @@
 //! `model` from importing `engine`, or `event` from importing `state::apply`
 //! again. The layering is therefore held by a checked-in table plus this test,
 //! exactly like the repo's other structural guards (golden serde-drift,
-//! `console/scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
+//! `scripts/merge-gates.test.mjs`):
 //! the table below is the **single source of truth**, and CI fails on any edge
 //! that does not respect it.
 //!
 //! ## The table (mirrors `docs/engine-architecture-analysis.md` §3)
 //!
 //! ```text
-//! L0  model  xml  json  read_query  temporal      ← zero internal deps
+//! L0  model  xml  json  read_query  temporal  caller  ← zero internal deps
 //! L1  feel → model         dmn → feel, model, xml
 //! L2  state → model        (state::apply additionally → event)
 //! L3  event → model, state::types
 //! L4  command · agent · lease → L0..L3
 //! L5  validate → model      bpmn → model, xml, validate
 //! L6  engine → L0..L5       ffi → engine, bpmn, json   problem → engine
+//! L7  digest → engine, state
 //! ```
 //!
 //! A `use crate::<module>` import from a module at level *Ls* to one at level
@@ -65,14 +66,18 @@ use std::path::{Path, PathBuf};
 /// follows `use crate::` (e.g. a crate-root re-export like `crate::Engine`) is
 /// not a module edge and is ignored.
 const MODULES: &[&str] = &[
+    "shared_map",
     "model",
     "xml",
     "json",
     "read_query",
     "temporal",
+    "caller",
     "feel",
     "dmn",
     "cluster_vars",
+    "global_listeners",
+    "identity",
     "state",
     "event",
     "command",
@@ -80,22 +85,32 @@ const MODULES: &[&str] = &[
     "lease",
     "validate",
     "bpmn",
+    "model_capability",
     "engine",
     "ffi",
     "problem",
+    "digest",
 ];
 
 /// The layer of each module (the allowed-edges table's spine). `None` is
 /// returned for a non-module, which the caller never looks up.
 fn module_level(module: &str) -> Option<u32> {
     Some(match module {
-        "model" | "xml" | "json" | "read_query" | "temporal" => 0,
-        "feel" | "dmn" | "cluster_vars" => 1,
+        // The persistent collection backing `State` (#3220): a leaf with no
+        // crate dependencies.
+        "shared_map" => 0,
+        "model" | "xml" | "json" | "read_query" | "temporal" | "caller" => 0,
+        "feel" | "dmn" | "cluster_vars" | "global_listeners" | "identity" => 1,
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,
-        "validate" | "bpmn" => 5,
+        // model_capability classifies definitions carried by events,
+        // commands and retained state (#2750).
+        "validate" | "bpmn" | "model_capability" => 5,
         "engine" | "ffi" | "problem" => 6,
+        // Consistency digests read the engine's snapshot from outside
+        // (#4332); nothing in the crate may depend on them.
+        "digest" => 7,
         _ => return None,
     })
 }
@@ -1335,6 +1350,7 @@ fn guard_rejects_backward_and_forbidden_edges() {
         ("agent", None, "lease", None),   // L4 -> L4
         ("command", None, "agent", None), // L4 -> L4
         ("validate", None, "bpmn", None), // L5 -> L5
+        ("engine", None, "digest", None), // L6 -> L7
         // the cycle we broke must stay broken:
         ("state", Some("types"), "event", None), // only apply may import event
         ("state", None, "event", None),          // bare state may not import event
@@ -1358,7 +1374,8 @@ fn guard_accepts_known_good_edges() {
     let cases: &[(&str, Option<&str>, &str, Option<&str>)] = &[
         ("engine", None, "model", None),
         ("engine", None, "state", None),
-        ("bpmn", None, "agent", None), // L5 -> L4
+        ("bpmn", None, "agent", None),    // L5 -> L4
+        ("digest", None, "engine", None), // L7 -> L6
         ("feel", None, "model", None),
         ("dmn", None, "feel", None),             // permitted intra-level
         ("bpmn", None, "validate", None),        // permitted intra-level

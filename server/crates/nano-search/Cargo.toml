@@ -16,7 +16,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 nanobpmn-read-model = { path = "../../../read-model", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 serde = "1"
-serde_json = "1"
+serde_json = "1.0.157"
 validator = "0.20"
 
 [features]
@@ -32,3 +32,10 @@ warnings = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# #2704: cost of the in-query read-authorization filter (`ReadScope`) for a
+# restricted and an unrestricted caller. `harness = false`: a plain `main`
+# printing per-iteration timings (`cargo bench -p nanobpmn-search`).
+[[bench]]
+name = "read_scope_filter"
+harness = false

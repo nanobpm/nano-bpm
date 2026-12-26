@@ -1746,6 +1746,15 @@ fn adhoc_inner_sequence_flow_chains_to_the_follow_up_tool() {
         "toolA's outgoing inner flow to toolB must be taken (issue #1154), \
          got {chain_events:?}"
     );
+    // #3241: the inner flow's BPMN id rides on the event.
+    assert!(
+        chain_events.iter().any(|e| matches!(
+            e,
+            Event::SequenceFlowTaken { from, flow_id: Some(id), .. }
+                if from == "toolA" && id == "chain"
+        )),
+        "the taken inner flow must carry its id, got {chain_events:?}"
+    );
 
     // The agent job must NOT re-emit while the chain is still running: the
     // container is a single active path (now at toolB), not drained.
@@ -5199,5 +5208,4151 @@ fn a_local_variable_write_before_the_release_keeps_the_retained_output() {
     assert!(
         !replica.state.pending_call_releases.contains_key(&call_eik),
         "the release-specific marker consumes it"
+    );
+}
+
+/// #2390: an ad-hoc `outputElement` is appended one level down, inside the
+/// container's `outputCollection`, so a tool result at the stored-depth limit
+/// raises an incident instead of composing an unreadable collection; one level
+/// shallower is accepted.
+#[test]
+fn adhoc_output_element_is_bounded_by_the_composed_collection_depth() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="Host">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=[result][1]" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="toolA">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="tool" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Host" />
+          <bpmn:sequenceFlow id="f2" sourceRef="Host" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    for (extra, expect_incident) in [(0usize, true), (1, false)] {
+        let mut deep = Value::Int(1);
+        for _ in (1 + extra)..crate::model::MAX_STORED_VALUE_DEPTH {
+            deep = Value::List(vec![deep]);
+        }
+        let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with("p", vars(&[])))
+            .unwrap();
+        let agents = engine.activate_jobs("agent-worker", "W", 10, 1_000, 0);
+        assert_eq!(agents.len(), 1);
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agents[0].key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("toolA")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let tools = engine.activate_jobs("tool", "W", 10, 1_000, 0);
+        assert_eq!(tools.len(), 1);
+        engine
+            .apply_command(Command::complete_job_with(
+                tools[0].key,
+                BTreeMap::from([("result".to_string(), deep)]),
+            ))
+            .unwrap();
+        let active = engine.active_incidents();
+        if expect_incident {
+            assert_eq!(active.len(), 1, "{active:?}");
+            assert!(
+                active[0].reason.contains("maximum stored depth"),
+                "{:?}",
+                active[0].reason
+            );
+        } else {
+            assert!(active.is_empty(), "{active:?}");
+        }
+    }
+}
+
+/// Issue #632: an ad-hoc tool with an attached boundary event. `interrupting`
+/// selects `cancelActivity`. The boundary routes to `fallback`, a service task
+/// inside the container (so the boundary path runs under the inner instance).
+fn adhoc_tool_with_message_boundary(interrupting: bool, tool_kind: &str) -> ProcessDefinition {
+    crate::bpmn::parse_bpmn(&adhoc_tool_with_message_boundary_xml(
+        interrupting,
+        tool_kind,
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+fn adhoc_tool_with_message_boundary_xml(interrupting: bool, tool_kind: &str) -> String {
+    let tool = match tool_kind {
+        "subprocess" => r#"<bpmn:subProcess id="review">
+              <bpmn:startEvent id="r_s" />
+              <bpmn:userTask id="ask"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>
+              <bpmn:endEvent id="r_e" />
+              <bpmn:sequenceFlow id="rf1" sourceRef="r_s" targetRef="ask" />
+              <bpmn:sequenceFlow id="rf2" sourceRef="ask" targetRef="r_e" />
+            </bpmn:subProcess>"#
+            .to_string(),
+        "user" => r#"<bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>"#
+            .to_string(),
+        "call" => r#"<bpmn:callActivity id="review">
+              <bpmn:extensionElements>
+                <zeebe:calledElement processId="tool-child" propagateAllChildVariables="false" />
+                <zeebe:ioMapping><zeebe:output source="=result" target="result" /></zeebe:ioMapping>
+              </bpmn:extensionElements>
+            </bpmn:callActivity>"#
+            .to_string(),
+        _ => r#"<bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>"#
+            .to_string(),
+    };
+    format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            {tool}
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="{interrupting}">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:process id="tool-child">
+          <bpmn:startEvent id="c_s" />
+          <bpmn:serviceTask id="c_work">
+            <bpmn:extensionElements><zeebe:taskDefinition type="child-type" /></bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="c_e" />
+          <bpmn:sequenceFlow id="cf1" sourceRef="c_s" targetRef="c_work" />
+          <bpmn:sequenceFlow id="cf2" sourceRef="c_work" targetRef="c_e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#
+    )
+}
+
+/// The `review` tool's own live work item, per host kind (#632): the user
+/// task of a `user` tool, or the called child instance of a `call` tool.
+fn tool_user_task(engine: &Engine) -> Option<&state::UserTask> {
+    engine
+        .state()
+        .user_tasks
+        .values()
+        .find(|t| t.element_id == "review")
+}
+
+fn tool_child_instance(engine: &Engine) -> Option<(u64, state::ProcessInstanceState)> {
+    engine
+        .state()
+        .instances
+        .values()
+        .find(|i| i.process_id == "tool-child")
+        .map(|i| (i.key, i.state))
+}
+
+/// Drive #632: activate `review`, fire the boundary, run `fallback`, then let
+/// the agent finish. Returns `(engine, inst, container)`.
+fn run_adhoc_tool_boundary(interrupting: bool, tool_kind: &str) -> (Engine, u64, u64, Vec<Event>) {
+    run_adhoc_tool_boundary_at(interrupting, tool_kind, true)
+}
+
+/// [`run_adhoc_tool_boundary`] with the #632 tool-boundary semantics on
+/// (`CLUSTER_VERSION` 8) or off (an entry below it).
+fn run_adhoc_tool_boundary_at(
+    interrupting: bool,
+    tool_kind: &str,
+    adhoc_tool_boundaries: bool,
+) -> (Engine, u64, u64, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
+    // Deploy every process (the `call` host's callee included).
+    for def in crate::bpmn::parse_bpmn(&adhoc_tool_with_message_boundary_xml(
+        interrupting,
+        tool_kind,
+    ))
+    .unwrap()
+    {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into()))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    (engine, inst, container, fired)
+}
+
+/// #632 rolling upgrade: below `CLUSTER_VERSION` 8 a leaf tool does not arm
+/// its own boundaries (the previous release never armed them), so the
+/// message finds no boundary subscription and the tool keeps running, on
+/// every tool host kind and for either interrupting flag.
+#[test]
+fn leaf_tool_boundaries_stay_unarmed_below_cluster_version_8() {
+    for kind in ["service", "user", "call"] {
+        for interrupting in [true, false] {
+            let (engine, inst, container, fired) =
+                run_adhoc_tool_boundary_at(interrupting, kind, false);
+            assert!(
+                !fired.iter().any(|e| matches!(
+                    e,
+                    Event::ElementActivated { element_id, .. } if element_id == "tmo"
+                )),
+                "[{kind}/{interrupting}] no boundary fires below version 8: {fired:?}"
+            );
+            let adhoc = engine
+                .instance(inst)
+                .unwrap()
+                .adhoc_instances
+                .get(&container)
+                .unwrap();
+            assert_eq!(adhoc.active.len(), 1, "[{kind}] the tool keeps running");
+            let (_, _, _, fired_v8) = run_adhoc_tool_boundary_at(interrupting, kind, true);
+            assert!(
+                fired_v8.iter().any(|e| matches!(
+                    e,
+                    Event::ElementActivated { element_id, .. } if element_id == "tmo"
+                )),
+                "[{kind}/{interrupting}] the boundary fires at version 8: {fired_v8:?}"
+            );
+        }
+    }
+}
+
+fn complete_fallback_job(engine: &mut Engine) {
+    let fb = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("the boundary flow activates the fallback task");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            fb.key,
+            vars(&[("result", Value::Str("fallback".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+}
+
+#[test]
+fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_container_complete() {
+    for kind in ["subprocess", "service", "user", "call"] {
+        let (mut engine, inst, container, fired) = run_adhoc_tool_boundary(true, kind);
+        match kind {
+            "user" => assert_eq!(
+                tool_user_task(&engine).map(|t| t.state),
+                Some(state::UserTaskState::Canceled),
+                "[user] the interrupted tool's own user task is cancelled"
+            ),
+            "call" => {
+                assert_eq!(
+                    tool_child_instance(&engine).map(|(_, s)| s),
+                    Some(state::ProcessInstanceState::Terminated),
+                    "[call] the interrupted tool's called child is terminated"
+                );
+                assert!(
+                    engine
+                        .activate_jobs("child-type", "W", 10, 1_000, 0)
+                        .is_empty(),
+                    "[call] no job of the terminated child stays activatable"
+                );
+            }
+            _ => {}
+        }
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[{kind}] the interrupting boundary fires and takes its flow, got {fired:?}"
+        );
+        // The interrupted tool appended nothing to the outputCollection.
+        assert!(
+            !fired.iter().any(|e| matches!(
+                e,
+                Event::AdHocToolCompleted {
+                    output: Some(_),
+                    ..
+                }
+            )),
+            "[{kind}] an interrupted tool contributes no output"
+        );
+        complete_fallback_job(&mut engine);
+        let adhoc = engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .get(&container)
+            .unwrap();
+        assert!(
+            adhoc.active.is_empty(),
+            "[{kind}] the interrupted tool and its boundary path drained the active set"
+        );
+        assert_eq!(
+            container_output_collection(&engine, inst, container, "results"),
+            Some(Value::List(vec![Value::Str("fallback".into())])),
+            "[{kind}] only the boundary path's output is collected"
+        );
+        // The agent is re-driven and can complete the container.
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job re-emitted after the boundary path drains");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    completion_condition_fulfilled: true,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert!(
+            engine.is_completed(inst),
+            "[{kind}] the container (and instance) completes"
+        );
+    }
+}
+
+#[test]
+fn non_interrupting_boundary_on_an_adhoc_tool_spawns_a_path_while_the_tool_continues() {
+    for kind in ["subprocess", "service", "user", "call"] {
+        let (mut engine, inst, container, fired) = run_adhoc_tool_boundary(false, kind);
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[{kind}] the non-interrupting boundary fires, got {fired:?}"
+        );
+        complete_fallback_job(&mut engine);
+        // The tool is still running; finish it.
+        if kind == "user" {
+            let ut = tool_user_task(&engine)
+                .filter(|t| t.state == state::UserTaskState::Created)
+                .map(|t| t.key)
+                .expect("[user] the tool's user task survives a non-interrupting boundary");
+            engine
+                .apply_command(Command::complete_user_task_with(
+                    ut,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                ))
+                .unwrap();
+        } else if kind == "call" {
+            let (child, st) = tool_child_instance(&engine).expect("[call] child spawned");
+            assert_eq!(
+                st,
+                state::ProcessInstanceState::Active,
+                "[call] the called child survives a non-interrupting boundary"
+            );
+            let j = engine
+                .activate_jobs("child-type", "W", 10, 1_000, 0)
+                .into_iter()
+                .next()
+                .expect("[call] the child's job is still live");
+            engine
+                .apply_command(Command::complete_job_with_result(
+                    j.key,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(engine.is_completed(child), "[call] the child completes");
+        } else if kind == "subprocess" {
+            let ut = engine
+                .state()
+                .user_tasks
+                .values()
+                .find(|t| t.element_id == "ask" && t.state == state::UserTaskState::Created)
+                .map(|t| t.key)
+                .expect("the tool body's user task survives a non-interrupting boundary");
+            engine
+                .apply_command(Command::complete_user_task_with(
+                    ut,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                ))
+                .unwrap();
+        } else {
+            let j = engine
+                .activate_jobs("review-type", "W", 10, 1_000, 0)
+                .into_iter()
+                .next()
+                .expect("the tool job survives a non-interrupting boundary");
+            engine
+                .apply_command(Command::complete_job_with_result(
+                    j.key,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                    Default::default(),
+                ))
+                .unwrap();
+        }
+        let adhoc = engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .get(&container)
+            .unwrap();
+        assert!(adhoc.active.is_empty(), "[{kind}] everything drained");
+        assert!(
+            engine.state().message_subscriptions.values().all(|m| {
+                m.element_id != "review" || m.state != state::MessageSubscriptionState::Open
+            }),
+            "[{kind}] completing the tool disarms its boundary subscription"
+        );
+        let results = container_output_collection(&engine, inst, container, "results");
+        match results {
+            Some(Value::List(v)) => assert!(
+                v.contains(&Value::Str("tool".into())),
+                "[{kind}] the tool's own output is collected, got {v:?}"
+            ),
+            other => panic!("[{kind}] expected an outputCollection, got {other:?}"),
+        }
+    }
+}
+
+/// #632 (triage red test): an interrupting TIMER boundary on an
+/// embedded-subProcess tool fires, releases the tool (no output), and — with
+/// no outgoing flow — completes the tool's execution path as a leaf, so the
+/// agent is re-driven and the container can complete instead of hanging.
+#[test]
+fn interrupting_timer_boundary_on_a_subprocess_tool_does_not_hang_the_container() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:subProcess id="review">
+              <bpmn:startEvent id="r_s" />
+              <bpmn:userTask id="ask"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>
+              <bpmn:endEvent id="r_e" />
+              <bpmn:sequenceFlow id="rf1" sourceRef="r_s" targetRef="ask" />
+              <bpmn:sequenceFlow id="rf2" sourceRef="ask" targetRef="r_e" />
+            </bpmn:subProcess>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine
+        .apply_command(Command::TriggerTimers { now: 1_000_000 })
+        .unwrap();
+    assert!(
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::AdHocToolCompleted { output: None, .. })),
+        "the interrupted tool leaves the active set with no output, got {fired:?}"
+    );
+    assert!(
+        engine
+            .state()
+            .user_tasks
+            .values()
+            .all(|t| t.element_id != "ask" || t.state != state::UserTaskState::Created),
+        "the tool body's user task is cancelled"
+    );
+    let adhoc = engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .get(&container)
+        .unwrap();
+    assert!(
+        adhoc.active.is_empty(),
+        "the container's active set drained"
+    );
+    assert_eq!(adhoc.iterations, 1, "the agent is re-driven");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job re-emitted");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                completion_condition_fulfilled: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert!(
+        engine.is_completed(inst),
+        "the container completes, no hang"
+    );
+}
+
+/// #632: an ERROR boundary attached to a service-task tool catches the tool's
+/// BPMN error (before the error escapes to the container) and routes its inner
+/// flow to a follow-up tool.
+#[test]
+fn error_boundary_on_a_service_tool_catches_the_tool_error() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="tool">
+              <bpmn:extensionElements><zeebe:taskDefinition type="tool-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="caught" attachedToRef="tool">
+              <bpmn:errorEventDefinition errorRef="E" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="recover">
+              <bpmn:extensionElements><zeebe:taskDefinition type="recover-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="caught" targetRef="recover" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:error id="E" errorCode="TOOL_ERR" />
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("tool")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let tool = engine
+        .activate_jobs("tool-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("tool job");
+    let events = engine
+        .apply_command(Command::throw_job_error(tool.key, "TOOL_ERR", "bad"))
+        .unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::SequenceFlowTaken { from, to, .. } if from == "caught" && to == "recover"
+        )),
+        "the tool's error boundary catches and routes to the follow-up, got {events:?}"
+    );
+    assert!(!engine.is_completed(inst));
+    assert!(engine.active_incidents().is_empty());
+    let recover = engine
+        .activate_jobs("recover-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("follow-up tool job");
+    engine
+        .apply_command(Command::complete_job(recover.key))
+        .unwrap();
+    let adhoc = engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .get(&container)
+        .unwrap();
+    assert!(adhoc.active.is_empty());
+    assert_eq!(
+        adhoc.iterations, 1,
+        "the agent is re-driven once the path drains"
+    );
+}
+
+/// #632 review: a `tool -> boundary` flow inside an ad-hoc container must be
+/// rejected at deploy (pre-pruning), not captured as an inner flow that would
+/// run the boundary's handler without its trigger firing.
+#[test]
+fn flow_into_a_boundary_on_an_adhoc_tool_is_rejected_at_deploy() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bad" sourceRef="review" targetRef="tmo" />
+            <bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="m">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let err = crate::bpmn::parse_bpmn(xml).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("tmo must not be the target of a sequenceFlow"),
+        "{err}"
+    );
+}
+
+/// #632 review: a tool boundary's arming expression (here the message
+/// correlation key) resolves against the ad-hoc container's local scope, not
+/// the process root — a container-local `cid` shadows the root `cid`.
+#[test]
+fn adhoc_tool_boundary_arms_against_container_local_variables() {
+    for kind in ["subprocess", "service"] {
+        let mut engine = Engine::new();
+        let def = adhoc_tool_with_message_boundary_local_cid(kind);
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[("cid", Value::Str("ROOT".into()))]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let fired = engine.correlate_message("tool-timeout", "LOCAL", BTreeMap::new(), 0);
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[{kind}] the boundary correlates on the container-local key, got {fired:?}"
+        );
+    }
+}
+
+fn adhoc_tool_with_message_boundary_local_cid(tool_kind: &str) -> ProcessDefinition {
+    let base = adhoc_tool_with_message_boundary_xml(true, tool_kind);
+    let xml = base.replace(
+        r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />"#,
+        r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />
+              <zeebe:ioMapping><zeebe:input source="=&quot;LOCAL&quot;" target="cid" /></zeebe:ioMapping>"#,
+    );
+    assert_ne!(xml, base);
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// #632 review: a tool boundary's outgoing-flow condition is evaluated in the
+/// container's local scope (the boundary runs in the tool's `#innerInstance`,
+/// which is not itself a variable scope and must be walked through, not fall
+/// back to root).
+#[test]
+fn adhoc_tool_boundary_flow_condition_sees_container_local_variables() {
+    // `with_payload`: a nonempty message payload registers the boundary's own
+    // scope; its parent must still be the container scope (#632 review).
+    for (interrupting, with_payload) in [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let base = adhoc_tool_with_message_boundary_xml(interrupting, "service");
+        let xml = base
+            .replace(
+                r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />"#,
+                r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />
+              <zeebe:ioMapping><zeebe:input source="=&quot;LOCAL&quot;" target="flag" /></zeebe:ioMapping>"#,
+            )
+            .replace(
+                r#"<bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />"#,
+                r#"<bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback"><bpmn:conditionExpression>=flag = "LOCAL"</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+            );
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployProcess(
+                crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[
+                    ("cid", Value::Str("C1".into())),
+                    ("flag", Value::Str("ROOT".into())),
+                ]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let payload = if with_payload {
+            vars(&[("unrelated", Value::Int(1))])
+        } else {
+            BTreeMap::new()
+        };
+        let fired = engine.correlate_message("tool-timeout", "C1", payload, 0);
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[interrupting={interrupting}, payload={with_payload}] the guarded flow sees the local flag, got {fired:?}"
+        );
+    }
+}
+
+/// #632 review: one signal interrupts two tools; `a`'s boundary continues
+/// into `fallback`, `b`'s boundary is a leaf. Both boundary completions run in
+/// the same command before `fallback` activates, so releasing `a` before
+/// `fallback` joins the active set would let `b`'s leaf see the container
+/// drained and re-emit the agent job early — and `fallback`'s completion would
+/// then emit a second one. Exactly one agent job may exist after the signal,
+/// and only once `fallback` completes.
+#[test]
+fn adhoc_broadcast_interrupting_tool_boundaries_count_queued_fallback() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="b">
+              <bpmn:extensionElements><zeebe:taskDefinition type="b-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="ba" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:boundaryEvent id="bb" attachedToRef="b">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="ba" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let agent_jobs = |events: &[Event]| {
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "agent-worker"),
+            )
+            .count()
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("a"), activate_element("b")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        agent_jobs(&fired),
+        0,
+        "the queued fallback is outstanding work: no agent job before it completes"
+    );
+    let fallback = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("fallback job");
+    let drained = engine
+        .apply_command(Command::complete_job(fallback.key))
+        .unwrap();
+    assert_eq!(
+        agent_jobs(&drained),
+        1,
+        "exactly one agent re-drive once drained"
+    );
+}
+
+/// #632 review: a definition deployed before tool boundaries were captured as
+/// inner flows keeps the boundary -> tool flow in the boundary's executable
+/// `outgoing` (snapshot restore / deployment replay preserve it). The boundary
+/// handler must still run through that legacy representation.
+#[test]
+fn adhoc_tool_boundary_legacy_outgoing_flow_still_runs_handler() {
+    for interrupting in [true, false] {
+        let mut def = adhoc_tool_with_message_boundary(interrupting, "subprocess");
+        let flow = {
+            let ad = def
+                .adhoc
+                .iter_mut()
+                .find(|d| d.container_id == "agent")
+                .expect("container catalog");
+            let i = ad
+                .inner_flows
+                .iter()
+                .position(|f| f.from == "tmo")
+                .expect("boundary inner flow");
+            ad.inner_flows.remove(i)
+        };
+        let tmo = def
+            .elements
+            .get_mut("tmo")
+            .expect("retained boundary element");
+        assert!(tmo.outgoing.is_empty());
+        tmo.outgoing.push(crate::model::SequenceFlow {
+            id: None,
+            to: flow.to.clone(),
+            condition: flow.condition.clone(),
+            is_default: false,
+        });
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[("cid", Value::Str("C1".into()))]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+        assert!(
+            engine
+                .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+                .iter()
+                .any(|j| j.element_id == "fallback"),
+            "[interrupting={interrupting}] the legacy boundary flow runs the handler"
+        );
+    }
+}
+
+/// Shared driver for the #632 round-4 boundary regressions: deploys `xml`,
+/// starts `p`, and has the agent activate `tools` in one turn.
+fn start_adhoc_turn(xml: &str, tools: &[&str]) -> (Engine, u64) {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("instance created");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: tools.iter().map(|t| activate_element(t)).collect(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    (engine, inst)
+}
+
+fn agent_job_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "agent-worker"))
+        .count()
+}
+
+/// #632 review: one signal fires both a non-interrupting boundary (`na`,
+/// continuing into `fallback`) and an interrupting leaf boundary (`ib`) on the
+/// same tool. Whichever path runs (the interrupting boundary takes precedence
+/// for one trigger), the agent is re-driven exactly once — never while a
+/// spawned fallback is outstanding.
+#[test]
+fn adhoc_mixed_tool_boundaries_count_queued_non_interrupting_fallback() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="a" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="nf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, _inst) = start_adhoc_turn(xml, &["a"]);
+    let fired = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    // Whichever boundary path runs, the turn re-drives the agent exactly once:
+    // never early (while a spawned fallback is outstanding) and never twice.
+    let mut total = agent_job_count(&fired);
+    if let Some(fallback) = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+    {
+        assert_eq!(
+            total, 0,
+            "no agent job while the fallback is outstanding: {fired:?}"
+        );
+        total += agent_job_count(
+            &engine
+                .apply_command(Command::complete_job(fallback.key))
+                .unwrap(),
+        );
+    }
+    assert_eq!(total, 1, "exactly one agent re-drive once the turn drains");
+}
+
+/// #632 review: an interrupting tool boundary whose completion is parked on an
+/// incident (here: a null completion condition) keeps the dead tool in the
+/// active set while its scope mapping is gone. A sibling then satisfies the
+/// condition with `cancelRemainingInstances=true`: the container's teardown
+/// must reach the parked boundary path — the boundary, its `#innerInstance`
+/// and its incident — instead of orphaning them.
+#[test]
+fn adhoc_cancel_remaining_tears_down_incident_parked_tool_boundary() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent" cancelRemainingInstances="true">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:completionCondition>=done</bpmn:completionCondition>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="b">
+              <bpmn:extensionElements><zeebe:taskDefinition type="b-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["a", "b"]);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        engine.active_incidents().len(),
+        1,
+        "the boundary completion parks on the null completion condition"
+    );
+    let b = engine
+        .activate_jobs("b-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("b job");
+    engine
+        .apply_command(Command::complete_job_with(
+            b.key,
+            vars(&[("done", Value::Bool(true))]),
+        ))
+        .unwrap();
+    assert!(
+        engine.active_incidents().is_empty(),
+        "the parked boundary's incident is resolved by the teardown: {:?}",
+        engine.active_incidents()
+    );
+    let leftover: Vec<String> = engine
+        .instance(inst)
+        .map(|i| i.active.values().map(|e| e.to_string()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftover.is_empty(),
+        "nothing of the parked boundary path survives the container: {leftover:?}"
+    );
+}
+
+/// #632 review (human): an interrupting tool boundary completes, then the
+/// container's evaluation (here: a null completion condition) raises an
+/// incident. Resolving it must leave the interrupted tool out of
+/// `adhoc.active`, re-activate no stale tool, and let the container complete.
+fn adhoc_boundary_incident_resolution_releases_interrupted_tool(tool: &str, done: bool) {
+    let tool_xml = match tool {
+        "subprocess" => {
+            r#"<bpmn:subProcess id="a">
+              <bpmn:startEvent id="as" />
+              <bpmn:serviceTask id="aw">
+                <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+              </bpmn:serviceTask>
+              <bpmn:endEvent id="ae" />
+              <bpmn:sequenceFlow id="af1" sourceRef="as" targetRef="aw" />
+              <bpmn:sequenceFlow id="af2" sourceRef="aw" targetRef="ae" />
+            </bpmn:subProcess>"#
+        }
+        _ => {
+            r#"<bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>"#
+        }
+    };
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:completionCondition>=done</bpmn:completionCondition>
+            {tool_xml}
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#
+    );
+    let (mut engine, inst) = start_adhoc_turn(&xml, &["a"]);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the container evaluation parks: {tool}");
+    let incident_key = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: inst,
+            variables: vars(&[("done", Value::Bool(done))]),
+            local: false,
+        })
+        .unwrap();
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(
+        !resolved
+            .iter()
+            .any(|e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "a-type")),
+        "no stale tool is re-activated ({tool}): {resolved:?}"
+    );
+    assert!(
+        engine.active_incidents().is_empty(),
+        "incident resolved ({tool})"
+    );
+    let stale: Vec<_> = engine
+        .instance(inst)
+        .map(|i| {
+            i.adhoc_instances
+                .values()
+                .flat_map(|a| a.active.iter().copied())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        stale.is_empty(),
+        "interrupted tool released ({tool}): {stale:?}"
+    );
+    if !done {
+        // The turn drained: the agent is re-driven exactly once, and answering
+        // it with completion lets the container complete.
+        assert_eq!(agent_job_count(&resolved), 1, "agent re-driven ({tool})");
+        engine
+            .apply_command(Command::SetVariables {
+                scope_key: inst,
+                variables: vars(&[("done", Value::Bool(true))]),
+                local: false,
+            })
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .next()
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job(agent.key))
+            .unwrap();
+    }
+    let leftover: Vec<String> = engine
+        .instance(inst)
+        .map(|i| i.active.values().map(|e| e.to_string()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftover.is_empty(),
+        "the container completes ({tool}, done={done}): {leftover:?}"
+    );
+}
+
+#[test]
+fn adhoc_boundary_incident_resolution_releases_interrupted_service_tool() {
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("service", true);
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("service", false);
+}
+
+#[test]
+fn adhoc_boundary_incident_resolution_releases_interrupted_subprocess_tool() {
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", true);
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", false);
+}
+
+/// #632 review: an interrupting LEAF boundary on an ad-hoc tool whose
+/// re-emitted agent job fails to resolve (here its retries expression yields
+/// a string) parks the container on an `AdHocAgentJob` incident. That
+/// incident comes AFTER the boundary path completed, so the dead tool must be
+/// released now: resolving it re-mints only the agent job, and a later turn
+/// must find the container drained and let it complete.
+#[test]
+fn interrupting_leaf_tool_boundary_releases_the_tool_when_the_agent_job_incidents() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" retries="=r" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="true">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(3))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    // Break the agent job's retries expression before the boundary fires.
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Str("bad".into()))]),
+        ))
+        .unwrap();
+    engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    let active = engine.active_incidents();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert!(
+        matches!(
+            active[0].redrive,
+            Some(state::IoMappingRedrive::AdHocAgentJob)
+        ),
+        "{active:?}"
+    );
+    let incident_key = active[0].key;
+    let adhoc_active = engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .get(&container)
+        .unwrap()
+        .active
+        .clone();
+    assert!(
+        adhoc_active.is_empty(),
+        "dead tool released: {adhoc_active:?}"
+    );
+
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Int(3))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job re-minted on resolution");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult::default(),
+        ))
+        .unwrap();
+    assert!(engine.is_completed(inst), "the drained container completes");
+}
+
+/// #632 review: a fired NON-interrupting boundary whose own completion is
+/// parked on a STEP_BUDGET_EXCEEDED incident still needs its tool's `#innerInstance` to route its
+/// handler. Completing the host tool meanwhile must not tear that inner
+/// instance down nor let the container drain (re-emitting the agent job while
+/// the boundary's path is still outstanding). Resolving the incident then
+/// runs the handler, and only once it drains is the agent re-driven. Covers a
+/// leaf host (`complete_adhoc_tool`) and a host that chains into a follow-up
+/// (`continue_adhoc_inner_flow`).
+fn adhoc_parked_non_interrupting_boundary_keeps_its_path(chained: bool) {
+    let chain = if chained {
+        r#"<bpmn:serviceTask id="next">
+              <bpmn:extensionElements><zeebe:taskDefinition type="next-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="nf" sourceRef="review" targetRef="next" />"#
+    } else {
+        ""
+    };
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            {chain}
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#
+    );
+    let (mut engine, inst) = start_adhoc_turn(&xml, &["review"]);
+    // A spent budget parks the boundary's activation (STEP_BUDGET_EXCEEDED).
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the boundary activation parks");
+    let incident_key = incidents[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    // The host tool completes while its boundary is parked.
+    let j = engine
+        .activate_jobs("review-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("the tool job survives a non-interrupting boundary");
+    let done = engine
+        .apply_command(Command::complete_job_with_result(
+            j.key,
+            vars(&[("result", Value::Str("tool".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(
+        agent_job_count(&done),
+        0,
+        "the agent is not re-driven while the boundary path is pending: {done:?}"
+    );
+    let inner_alive = engine.instance(inst).unwrap().active.values().any(|id| {
+        id.ends_with(crate::engine::ADHOC_INNER_INSTANCE_ID_POSTFIX) && id.starts_with("agent")
+    });
+    assert!(inner_alive, "the parked boundary's inner instance survives");
+    if chained {
+        let n = engine
+            .activate_jobs("next-type", "W", 10, 1_000, 0)
+            .into_iter()
+            .next()
+            .expect("the chain continues");
+        let out = engine
+            .apply_command(Command::complete_job_with_result(
+                n.key,
+                vars(&[("result", Value::Str("tool".into()))]),
+                Default::default(),
+            ))
+            .unwrap();
+        assert_eq!(agent_job_count(&out), 0, "still pending: {out:?}");
+    }
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(engine.active_incidents().is_empty(), "resolved");
+    assert_eq!(agent_job_count(&resolved), 0, "fallback outstanding");
+    let fb = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("resolving routes the boundary's handler");
+    let drained = engine
+        .apply_command(Command::complete_job_with_result(
+            fb.key,
+            vars(&[("result", Value::Str("fallback".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&drained), 1, "agent re-driven once drained");
+    let i = engine.instance(inst).unwrap();
+    assert!(
+        i.adhoc_instances.values().all(|a| a.active.is_empty()),
+        "every path drained"
+    );
+    let inners: Vec<_> = i
+        .active
+        .values()
+        .filter(|id| id.ends_with(crate::engine::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+        .collect();
+    assert!(inners.is_empty(), "no orphaned inner instance: {inners:?}");
+    let container = *i.adhoc_instances.keys().next().expect("container");
+    match container_output_collection(&engine, inst, container, "results") {
+        Some(Value::List(v)) => {
+            assert!(v.contains(&Value::Str("tool".into())), "host output: {v:?}");
+            assert!(
+                v.contains(&Value::Str("fallback".into())),
+                "handler output: {v:?}"
+            );
+        }
+        other => panic!("expected an outputCollection, got {other:?}"),
+    }
+}
+
+#[test]
+fn adhoc_parked_non_interrupting_boundary_keeps_its_leaf_host_path() {
+    adhoc_parked_non_interrupting_boundary_keeps_its_path(false);
+}
+
+#[test]
+fn adhoc_parked_non_interrupting_boundary_keeps_its_chained_host_path() {
+    adhoc_parked_non_interrupting_boundary_keeps_its_path(true);
+}
+
+/// #632 review: a parked non-interrupting boundary resumed AFTER its host
+/// completed, whose handler activation itself fails (an unresolvable job
+/// type), raises a container incident instead of `AdHocToolActivated`. That
+/// incident is outstanding work in the same batch: the agent must not be
+/// re-driven until the repaired handler drains, and then exactly once.
+#[test]
+fn adhoc_resumed_boundary_failed_handler_does_not_redrive_agent_early() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="=fbType" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incident_key = engine.active_incidents()[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    let j = engine
+        .activate_jobs("review-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("tool job");
+    let done = engine
+        .apply_command(Command::complete_job_with_result(
+            j.key,
+            vars(&[("result", Value::Str("tool".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&done), 0, "{done:?}");
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert_eq!(
+        agent_job_count(&resolved),
+        0,
+        "a failed handler activation is outstanding work: {resolved:?}"
+    );
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the handler activation parks");
+    let handler_incident = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: inst,
+            variables: vars(&[("fbType", Value::Str("fallback-type".into()))]),
+            local: false,
+        })
+        .unwrap();
+    let repaired = engine
+        .apply_command(Command::ResolveIncident {
+            incident_key: handler_incident,
+        })
+        .unwrap();
+    assert_eq!(agent_job_count(&repaired), 0, "{repaired:?}");
+    let fb = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("the repaired handler runs");
+    let drained = engine
+        .apply_command(Command::complete_job_with_result(
+            fb.key,
+            vars(&[("result", Value::Str("fallback".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&drained), 1, "agent re-driven exactly once");
+}
+
+/// #632 review: `cancelRemainingInstances` while a LIVE host tool's fired
+/// non-interrupting boundary is parked on an incident. The boundary is a
+/// sibling of the host under the tool's `#innerInstance`, so tearing down only
+/// the host's subtree would orphan the boundary and its incident, blocking
+/// process completion. The container's teardown must cancel it too.
+#[test]
+fn cancel_remaining_tears_down_a_live_hosts_parked_boundary_sibling() {
+    cancel_remaining_live_host_parked_sibling(true);
+}
+
+/// The live-host sibling sweep is #632 semantics: with `adhoc_tool_boundaries`
+/// off (a pre-version-8 entry) the teardown must emit exactly what a
+/// previous-release replica does — no boundary termination, no incident
+/// resolution — or upgraded and old replicas diverge (#632 review).
+#[test]
+fn cancel_remaining_live_host_sibling_sweep_is_gated_in_legacy_mode() {
+    cancel_remaining_live_host_parked_sibling(false);
+}
+
+fn cancel_remaining_live_host_parked_sibling(adhoc_tool_boundaries: bool) {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
+    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(engine.active_incidents().len(), 1, "the boundary parks");
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    let container = *engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .keys()
+        .next()
+        .expect("container");
+    engine
+        .apply_command(Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: container,
+            activate_elements: Vec::new(),
+            cancel_remaining: true,
+        })
+        .expect("cancel-remaining completes the container");
+    if !adhoc_tool_boundaries {
+        // Previous-release behaviour: the sibling is not swept.
+        assert_eq!(
+            engine.active_incidents().len(),
+            1,
+            "legacy: no sibling sweep"
+        );
+        return;
+    }
+    assert!(
+        engine.active_incidents().is_empty(),
+        "the parked boundary's incident is resolved by the teardown"
+    );
+    assert!(engine.is_completed(inst), "the instance completes");
+}
+
+/// #2881 (the #2871 reviewer's exact case): an interrupting boundary on an
+/// ad-hoc tool completes — either as a leaf boundary or after its handler path
+/// (`fallback`) drains — and only THEN the container's next agent-job creation
+/// raises an incident (its retries expression yields a string). Resolving it
+/// must leave the interrupted tool out of `adhoc.active`, re-activate no stale
+/// tool, and let the container drain and complete. Covers every tool host kind
+/// (leaf service/user/call and the subprocess body).
+fn agent_job_incident_after_tool_boundary_releases_the_tool(tool_kind: &str, with_path: bool) {
+    let label = format!("{tool_kind}, with_path={with_path}");
+    let mut xml = adhoc_tool_with_message_boundary_xml(true, tool_kind).replace(
+        r#"<zeebe:taskDefinition type="agent-worker" />"#,
+        r#"<zeebe:taskDefinition type="agent-worker" retries="=r" />"#,
+    );
+    assert!(
+        xml.contains(r#"retries="=r""#),
+        "[{label}] retries injected"
+    );
+    if !with_path {
+        xml = xml.replace(
+            r#"<bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />"#,
+            "",
+        );
+    }
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    for def in crate::bpmn::parse_bpmn(&xml).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(3))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    // Break the agent job's retries expression before the boundary fires.
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Str("bad".into()))]),
+        ))
+        .unwrap();
+    let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    assert!(
+        fired.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "tmo"
+        )),
+        "[{label}] the interrupting boundary fires: {fired:?}"
+    );
+    if with_path {
+        assert!(
+            engine.active_incidents().is_empty(),
+            "[{label}] no agent job (nor incident) while the handler is outstanding"
+        );
+        complete_fallback_job(&mut engine);
+    }
+    let active = engine.active_incidents();
+    assert_eq!(active.len(), 1, "[{label}] {active:?}");
+    assert!(
+        matches!(
+            active[0].redrive,
+            Some(state::IoMappingRedrive::AdHocAgentJob)
+        ),
+        "[{label}] the agent-job creation parks: {active:?}"
+    );
+    let incident_key = active[0].key;
+    let adhoc_active = |engine: &Engine| {
+        engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .get(&container)
+            .unwrap()
+            .active
+            .clone()
+    };
+    assert!(
+        adhoc_active(&engine).is_empty(),
+        "[{label}] interrupted tool released before resolution: {:?}",
+        adhoc_active(&engine)
+    );
+
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Int(3))]),
+        ))
+        .unwrap();
+    let resolved = engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    assert!(
+        !resolved.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "review"
+        )),
+        "[{label}] no stale tool is re-activated: {resolved:?}"
+    );
+    assert_eq!(
+        agent_job_count(&resolved),
+        1,
+        "[{label}] resolution re-mints exactly the agent job"
+    );
+    assert!(
+        engine.active_incidents().is_empty(),
+        "[{label}] incident resolved"
+    );
+    assert!(
+        adhoc_active(&engine).is_empty(),
+        "[{label}] interrupted tool stays released after resolution: {:?}",
+        adhoc_active(&engine)
+    );
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job re-minted on resolution");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                completion_condition_fulfilled: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert!(
+        engine.is_completed(inst),
+        "[{label}] the drained container (and instance) completes"
+    );
+}
+
+#[test]
+fn agent_job_incident_after_an_interrupting_tool_boundary_releases_the_tool() {
+    for kind in ["service", "subprocess", "user", "call"] {
+        for with_path in [false, true] {
+            agent_job_incident_after_tool_boundary_releases_the_tool(kind, with_path);
+        }
+    }
+}
+
+/// The AI Agent (ad-hoc, job-worker) shape of #2906: an inline-FEEL script-task
+/// tool and a job-based service-task tool, both reporting through
+/// `outputElement` the `toolCallResult` the agent seeds empty per tool call.
+fn ai_agent_tool_process(script_outputs: &str) -> ProcessDefinition {
+    ai_agent_tool_process_with(script_outputs, "")
+}
+
+/// [`ai_agent_tool_process`] with `job_io` placed in the service tool
+/// `JobTool`'s extension elements (e.g. a `<zeebe:ioMapping>`).
+fn ai_agent_tool_process_with(script_outputs: &str, job_io: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            <bpmn:scriptTask id="SuperfluxProduct">
+              <bpmn:extensionElements>
+                <zeebe:script expression="=3 * (inputA + inputB)" resultVariable="toolCallResult" />
+                <zeebe:ioMapping>
+                  <zeebe:input source="=toolCall.a" target="inputA" />
+                  <zeebe:input source="=toolCall.b" target="inputB" />
+                  {script_outputs}
+                </zeebe:ioMapping>
+              </bpmn:extensionElements>
+            </bpmn:scriptTask>
+            <bpmn:serviceTask id="JobTool">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="tool" />
+                {job_io}
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn tool_call(id: &str, a: i64, b: i64) -> Value {
+    Value::Map(BTreeMap::from([
+        ("id".to_string(), Value::Str(id.into())),
+        ("a".to_string(), Value::Int(a)),
+        ("b".to_string(), Value::Int(b)),
+    ]))
+}
+
+fn tool_result_entry(id: &str, content: Value) -> Value {
+    Value::Map(BTreeMap::from([
+        ("id".to_string(), Value::Str(id.into())),
+        ("content".to_string(), content),
+    ]))
+}
+
+/// Runs one agent turn activating `tool` with the AI Agent's per-call seed
+/// (`toolCall`, `toolCallResult: ""`), returning the instance key.
+fn start_ai_agent_turn(engine: &mut Engine, def: ProcessDefinition, tool: &str) -> Key {
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = create_instance_key(engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    tool,
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Str(String::new())),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    inst
+}
+
+/// #2906 defect 1: a script-task tool activated by the agent evaluates its
+/// inline FEEL script (Zeebe parity) instead of becoming a job, and its result
+/// reaches `outputElement` in the re-emitted agent job's `toolCallResults`.
+#[test]
+fn adhoc_script_task_tool_evaluates_inline_and_feeds_output_element() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "SuperfluxProduct");
+
+    assert!(
+        engine
+            .activate_jobs("SuperfluxProduct", "W", 10, 1_000, 0)
+            .is_empty(),
+        "a script-task tool must not become a job"
+    );
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("the agent job is re-emitted once the script tool completes");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+        "outputElement reads the script result"
+    );
+    assert_eq!(
+        io_var(&engine, inst, "toolCallResult"),
+        None,
+        "the result lands in the tool's inner scope that declares it, not the root"
+    );
+}
+
+/// A script-task tool whose result variable no scope declares propagates it to
+/// the root (Zeebe `mergeDocument`), like an ordinary script task.
+#[test]
+fn adhoc_script_task_tool_undeclared_result_propagates_to_root() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[("toolCall", tool_call("call-1", 1, 1))],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), Some(Value::Int(6)));
+}
+
+/// Review of #2911: two script-tool calls in ONE turn whose shared result
+/// variable no scope declares both propagate upward before either queued
+/// completion evaluates `outputElement`. Each call must still collect its OWN
+/// result (24 and 30), not the last propagated value twice.
+#[test]
+fn adhoc_script_task_tools_in_one_turn_each_collect_their_own_result() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![
+                    activate_element_with(
+                        "SuperfluxProduct",
+                        &[("toolCall", tool_call("call-1", 3, 5))],
+                    ),
+                    activate_element_with(
+                        "SuperfluxProduct",
+                        &[("toolCall", tool_call("call-2", 4, 6))],
+                    ),
+                ],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("the agent job is re-emitted once both script tools complete");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![
+            tool_result_entry("call-1", Value::Int(24)),
+            tool_result_entry("call-2", Value::Int(30)),
+        ])),
+        "each tool call collects its own result"
+    );
+    assert!(
+        io_var(&engine, inst, "toolCallResult").is_some(),
+        "the undeclared result still propagates upward"
+    );
+}
+
+/// A script-task tool with output mappings projects through them only.
+#[test]
+fn adhoc_script_task_tool_with_output_mapping_projects_the_result() {
+    let mut engine = Engine::new();
+    let def =
+        ai_agent_tool_process(r#"<zeebe:output source="=toolCallResult" target="product" />"#);
+    let inst = start_ai_agent_turn(&mut engine, def, "SuperfluxProduct");
+    assert_eq!(io_var(&engine, inst, "product"), Some(Value::Int(24)));
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), None);
+}
+
+/// #2906 defect 2: a job tool's completion variable lands in the scope that
+/// declares it — the tool's inner instance seeded by the agent — so
+/// `outputElement` reads it, instead of bypassing it to the process root.
+#[test]
+fn adhoc_job_tool_result_reaches_output_element_through_the_seeded_scope() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "JobTool");
+    let job = engine
+        .activate_jobs("tool", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("toolCallResult", Value::Int(24))]),
+        ))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job re-emitted");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), None);
+}
+
+/// Review of #2906: a seed holding the result name with an EQUAL value does not
+/// capture the script write (canonical `propagate_variables`, #1711), so the
+/// result keeps propagating and a stale root value is refreshed — the same
+/// outcome as the equivalent job completion.
+#[test]
+fn adhoc_script_task_tool_equal_seed_still_propagates_to_root() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("toolCallResult", Value::Int(0))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Int(24)),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        io_var(&engine, inst, "toolCallResult"),
+        Some(Value::Int(24))
+    );
+}
+
+/// Review of #2906: a captured script result is its own scoped variable write
+/// on the tool scope (not folded into the activation seed), so the read model —
+/// which projects `ScopedVariablesUpdated`, not `AdHocToolActivated` seeds —
+/// sees it, and replay reproduces it.
+#[test]
+fn adhoc_script_task_tool_captured_result_is_a_scoped_write() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    let events = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Str(String::new())),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let child = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AdHocToolActivated {
+                child_key,
+                local_variables,
+                ..
+            } => {
+                assert_eq!(
+                    local_variables.get("toolCallResult"),
+                    Some(&Value::Str(String::new())),
+                    "the activation carries only the seed"
+                );
+                Some(*child_key)
+            }
+            _ => None,
+        })
+        .expect("tool activated");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            Event::ScopedVariablesUpdated { scope_key, variables, .. }
+                if *scope_key == child
+                    && variables.get("toolCallResult") == Some(&Value::Int(24)))),
+        "the result is a scoped write on the tool scope: {events:#?}"
+    );
+}
+
+/// Review of #2906: a script-task tool keeps its attached boundary events in
+/// the deployed model (they arm like any other leaf tool's).
+#[test]
+fn adhoc_script_task_tool_keeps_its_boundary_events() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+            <bpmn:scriptTask id="Script">
+              <bpmn:extensionElements>
+                <zeebe:script expression="=1" resultVariable="r" />
+              </bpmn:extensionElements>
+            </bpmn:scriptTask>
+            <bpmn:boundaryEvent id="ScriptTimeout" attachedToRef="Script">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    assert!(
+        def.elements.contains_key("ScriptTimeout"),
+        "the script tool's boundary is preserved"
+    );
+}
+
+/// #2906 rolling-upgrade boundary: an entry NOT marked `adhoc-script-tools-v1`
+/// keeps the previous release's job-result routing (the container's flow
+/// scope, here the root) on every replica, so a mixed-version cluster applying
+/// the same `CompleteJob` reaches the same state; a marked entry routes into
+/// the tool's seeded scope.
+#[test]
+fn adhoc_job_tool_result_routing_follows_the_script_tools_mark() {
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "JobTool");
+        let job = engine
+            .activate_jobs("tool", "W", 10, 1_000, 0)
+            .pop()
+            .unwrap();
+        engine.set_adhoc_script_tools(marked);
+        engine
+            .apply_command(Command::complete_job_with(
+                job.key,
+                vars(&[("toolCallResult", Value::Int(24))]),
+            ))
+            .unwrap();
+        engine.set_adhoc_script_tools(true);
+        let expected_root = if marked { None } else { Some(Value::Int(24)) };
+        assert_eq!(
+            io_var(&engine, inst, "toolCallResult"),
+            expected_root,
+            "marked={marked}"
+        );
+        let agent = engine
+            .activate_jobs("agent", "W", 10, 1_000, 0)
+            .pop()
+            .expect("agent job re-emitted");
+        let expected_content = if marked {
+            Value::Int(24)
+        } else {
+            Value::Str(String::new())
+        };
+        assert_eq!(
+            agent.variables.get("toolCallResults"),
+            Some(&Value::List(vec![tool_result_entry(
+                "call-1",
+                expected_content
+            )])),
+            "marked={marked}"
+        );
+    }
+}
+
+/// #2906 review: `outputElement` reads the tool's output-mapping projection
+/// only under a marked `adhoc-script-tools-v1` entry. An unmarked entry keeps
+/// the previous release's order and scope (`outputElement` on the bare tool
+/// scope, mappings after), so mixed-version replicas applying the same
+/// unmarked `CompleteJob` collect the same entry.
+#[test]
+fn adhoc_output_element_projection_overlay_follows_the_script_tools_mark() {
+    let job_io = r#"<zeebe:ioMapping>
+                  <zeebe:output source="=toolCallResult * 2" target="toolCallResult" />
+                </zeebe:ioMapping>"#;
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        start_ai_agent_turn(
+            &mut engine,
+            ai_agent_tool_process_with("", job_io),
+            "JobTool",
+        );
+        let job = engine
+            .activate_jobs("tool", "W", 10, 1_000, 0)
+            .pop()
+            .unwrap();
+        engine.set_adhoc_script_tools(marked);
+        engine
+            .apply_command(Command::complete_job_with(
+                job.key,
+                vars(&[("toolCallResult", Value::Int(24))]),
+            ))
+            .unwrap();
+        engine.set_adhoc_script_tools(true);
+        let agent = engine
+            .activate_jobs("agent", "W", 10, 1_000, 0)
+            .pop()
+            .expect("agent job re-emitted");
+        let expected_content = if marked {
+            Value::Int(48)
+        } else {
+            // Legacy: the bare tool scope (the job's result), before any mapping.
+            Value::Int(24)
+        };
+        assert_eq!(
+            agent.variables.get("toolCallResults"),
+            Some(&Value::List(vec![tool_result_entry(
+                "call-1",
+                expected_content
+            )])),
+            "marked={marked}"
+        );
+    }
+}
+
+/// #2906 rolling-upgrade boundary: a definition carrying a script-task ad-hoc
+/// tool deploys only under a marked entry (a pre-#2906 member cannot decode
+/// it); every deploy command shape is refused atomically when unmarked, and a
+/// definition without one is unaffected.
+#[test]
+fn script_tool_deploy_requires_the_script_tools_mark() {
+    let script = ai_agent_tool_process("");
+    assert!(script.has_adhoc_script_tools());
+    let plain = phase_process("plain", "j");
+    assert!(!plain.has_adhoc_script_tools());
+    let commands = [
+        Command::DeployProcess(script.clone()),
+        Command::DeployResources(vec![plain.clone(), script.clone()]),
+        Command::DeployBundle(crate::command::DeploymentBundle {
+            processes: vec![plain.clone(), script.clone()],
+            ..Default::default()
+        }),
+    ];
+    for command in commands {
+        assert!(command.carries_adhoc_script_tools());
+        let mut engine = Engine::new();
+        engine.set_adhoc_script_tools(false);
+        let err = engine.apply_command(command.clone()).unwrap_err();
+        assert!(
+            matches!(err, EngineError::InvalidProcessModel { ref process_id, .. } if process_id == "p"),
+            "{err:?}"
+        );
+        assert!(
+            engine.state().processes.is_empty(),
+            "atomic: nothing installed"
+        );
+        assert!(!engine.adhoc_script_tools_required());
+        engine.set_adhoc_script_tools(true);
+        engine.apply_command(command).unwrap();
+        assert!(engine.adhoc_script_tools_required(), "the latch is set");
+        assert_eq!(
+            engine.state().snapshot_format_version(),
+            crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+        );
+    }
+    let plain_cmd = Command::DeployProcess(plain);
+    assert!(!plain_cmd.carries_adhoc_script_tools());
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    engine.apply_command(plain_cmd).unwrap();
+    assert!(!engine.adhoc_script_tools_required());
+    assert!(
+        engine.state().snapshot_format_version()
+            < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// Review of #2911: a seeded chain `head -> JobB`. `head` captures its result
+/// into its own (seeded) scope; the hand-off tears that scope down, so the
+/// follow-up must be seeded with the path-local variables or it loses them.
+fn ai_agent_seeded_chain_process(head: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            {head}
+            <bpmn:serviceTask id="JobB">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="toolB" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="inner" sourceRef="Head" targetRef="JobB" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn assert_seeded_chain_follow_up_sees_result(engine: &mut Engine) {
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    assert_eq!(
+        job_b.variables.get("toolCallResult"),
+        Some(&Value::Int(24)),
+        "the follow-up tool keeps the path-local result across the hand-off"
+    );
+    engine
+        .apply_command(Command::complete_job(job_b.key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the chain drains");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+}
+
+#[test]
+fn adhoc_seeded_job_tool_chain_preserves_result_across_handoff() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            BTreeMap::from([("toolCallResult".to_string(), Value::Int(24))]),
+        ))
+        .unwrap();
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+#[test]
+fn adhoc_seeded_script_tool_chain_preserves_result_across_handoff() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+             <zeebe:script expression="=3 * (toolCall.a + toolCall.b)" resultVariable="toolCallResult" />
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+/// Review of #2911 (adversarial): the hand-off carries only path-local
+/// variables, never the completing tool's own input-mapped locals — in Zeebe a
+/// task's input-mapped locals die with the task, so a follow-up must not see
+/// them (they would shadow the container's value).
+#[test]
+fn adhoc_chain_handoff_drops_the_completing_tools_input_mapped_locals() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping>
+               <zeebe:input source="=&quot;head-local&quot;" target="scratch" />
+               <zeebe:input source="=1" target="nested.deep" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    assert_eq!(
+        job_a.variables.get("scratch"),
+        Some(&Value::Str("head-local".into()))
+    );
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            BTreeMap::from([("toolCallResult".to_string(), Value::Int(24))]),
+        ))
+        .unwrap();
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    assert_eq!(
+        job_b.variables.get("scratch"),
+        None,
+        "Head's input local died with Head"
+    );
+    assert_eq!(
+        job_b.variables.get("nested"),
+        None,
+        "dotted input root died with Head"
+    );
+    assert_eq!(job_b.variables.get("toolCallResult"), Some(&Value::Int(24)));
+}
+
+fn complete_head_job(engine: &mut Engine, vars: &[(&str, Value)]) {
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            vars.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        ))
+        .unwrap();
+}
+
+fn job_b_variables(engine: &mut Engine) -> BTreeMap<String, Value> {
+    engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head")
+        .variables
+        .as_ref()
+        .clone()
+}
+
+/// Review of #2911: below the `adhoc-script-tools-v1` gate the hand-off seeds
+/// nothing, exactly as the previous release — the follow-up reads the result
+/// the completion wrote upward, never the stale seed.
+#[test]
+fn adhoc_unmarked_chain_handoff_carries_nothing() {
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    let vars = job_b_variables(&mut engine);
+    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(24)));
+}
+
+/// Review of #2911: a dotted input target overlapping a seeded object leaves
+/// the path seed intact — the follow-up keeps the call's correlation data.
+#[test]
+fn adhoc_chain_handoff_keeps_seed_beneath_dotted_input_mapping() {
+    // The leading-dot alias segments canonically (`resolve::io_target_segments`).
+    for target in ["toolCall.a", ".toolCall.a"] {
+        let mut engine = Engine::new();
+        let def = ai_agent_seeded_chain_process(&format!(
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:input source="=99" target="{target}" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#
+        ));
+        start_ai_agent_turn(&mut engine, def, "Head");
+        complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+        let vars = job_b_variables(&mut engine);
+        assert_eq!(
+            vars.get("toolCall"),
+            Some(&tool_call("call-1", 3, 5)),
+            "{target}"
+        );
+        assert_eq!(
+            vars.get("toolCallResult"),
+            Some(&Value::Int(24)),
+            "{target}"
+        );
+    }
+}
+
+/// Review of #2911: a service-only seeded chain (no script tool deployed)
+/// still records path seeds, so the activation latches the script-tools
+/// fence: the snapshot carries the current format and a replay re-latches.
+#[test]
+fn adhoc_seeded_service_only_activation_latches_the_fence() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    assert!(!def.has_adhoc_script_tools());
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    create_instance_key(&mut engine, "p");
+    let before = engine.state().snapshot_format_version();
+    assert!(before < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
+    assert!(!engine.adhoc_script_tools_required());
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    let events = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "Head",
+                    &[("toolCall", tool_call("call-1", 3, 5))],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let seeded: Vec<&Event> = events
+        .iter()
+        .filter(
+            |e| matches!(e, Event::AdHocToolActivated { path_seed, .. } if !path_seed.is_empty()),
+        )
+        .collect();
+    assert!(
+        !seeded.is_empty(),
+        "the marked activation records a path seed"
+    );
+    assert!(seeded.iter().all(|e| e.carries_adhoc_script_tools()));
+    assert!(engine.adhoc_script_tools_required(), "seeded state latches");
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+    );
+    // An empty seed (unmarked engine, legacy record) does not latch.
+    let empty = Event::AdHocToolActivated {
+        instance_key: 1,
+        container_key: 2,
+        child_key: 3,
+        local_variables: BTreeMap::new(),
+        path_seed: BTreeMap::new(),
+    };
+    assert!(!empty.carries_adhoc_script_tools());
+}
+
+/// Review of #2911: a tool with output mappings hands off the PROJECTED value
+/// for a seeded name; its raw (transformed or renamed) result and unmapped
+/// completion fields stay task-local and never reach the follow-up.
+#[test]
+fn adhoc_chain_handoff_applies_output_projection() {
+    for (head, raw) in [
+        (
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+                 <zeebe:taskDefinition type="toolA" />
+                 <zeebe:ioMapping><zeebe:output source="=r * 2" target="toolCallResult" /></zeebe:ioMapping>
+               </bpmn:extensionElements></bpmn:serviceTask>"#,
+            true,
+        ),
+        (
+            r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+                 <zeebe:script expression="=24" resultVariable="r" />
+                 <zeebe:ioMapping><zeebe:output source="=r * 2" target="toolCallResult" /></zeebe:ioMapping>
+               </bpmn:extensionElements></bpmn:scriptTask>"#,
+            false,
+        ),
+    ] {
+        let mut engine = Engine::new();
+        start_ai_agent_turn(&mut engine, ai_agent_seeded_chain_process(head), "Head");
+        if raw {
+            complete_head_job(
+                &mut engine,
+                &[
+                    ("r", Value::Int(24)),
+                    ("toolCallResult", Value::Int(1)),
+                    ("extra", Value::Int(7)),
+                ],
+            );
+        }
+        let vars = job_b_variables(&mut engine);
+        assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(48)), "{head}");
+        assert_eq!(vars.get("r"), None, "raw result stays task-local: {head}");
+        assert_eq!(vars.get("extra"), None, "unmapped field stays task-local");
+    }
+}
+
+/// Review of #2911: the same-name transform (`r := r * 2`) of a SEEDED name
+/// hands off the projection, not the raw result.
+#[test]
+fn adhoc_chain_handoff_same_name_transform_is_projected() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:output source="=toolCallResult * 2" target="toolCallResult" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    let vars = job_b_variables(&mut engine);
+    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(48)));
+}
+
+/// An AI-agent container whose only tool is `tools` (one or more tool/flow
+/// elements, verbatim), collecting `{id: toolCall.id, content: toolCallResult}`.
+fn ai_agent_process_with(tools: &str) -> ProcessDefinition {
+    ai_agent_process_with_container("", tools)
+}
+
+/// [`ai_agent_process_with`] with extra `adHocSubProcess` attributes and
+/// child elements (`container`: e.g. `cancelRemainingInstances="false"` and
+/// a `<bpmn:completionCondition>`), split at the first `>`.
+fn ai_agent_process_with_container(container: &str, tools: &str) -> ProcessDefinition {
+    let (attrs, children) = container.split_once('>').unwrap_or((container, ""));
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent" {attrs}>
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            {children}
+            {tools}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// Review of #2911 (dotted output seed leak): a dotted OUTPUT target applies
+/// only its own path onto the seed; an overlapping dotted INPUT (`toolCall.a`)
+/// is task-local and must not ride along in the projected root object.
+#[test]
+fn adhoc_chain_handoff_dotted_output_does_not_leak_dotted_input() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping>
+               <zeebe:input source="=99" target="toolCall.a" />
+               <zeebe:output source="=r" target="toolCall.result" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("r", Value::Int(7))]);
+    let vars = job_b_variables(&mut engine);
+    let Some(Value::Map(mut expected)) = Some(tool_call("call-1", 3, 5)) else {
+        unreachable!()
+    };
+    expected.insert("result".into(), Value::Int(7));
+    assert_eq!(vars.get("toolCall"), Some(&Value::Map(expected)));
+}
+
+/// Review of #2911 (input-mapped chain capture): an input-only binding (`r`,
+/// not seeded) never captures the completion result — it propagates to the
+/// root as before #2906, so the follow-up reads it. Job and script heads.
+#[test]
+fn adhoc_chain_input_only_binding_does_not_capture_the_result() {
+    for head in [
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:input source="=0" target="r" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+             <zeebe:script expression="=24" resultVariable="r" />
+             <zeebe:ioMapping><zeebe:input source="=0" target="r" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+    ] {
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployProcess(ai_agent_seeded_chain_process(head)))
+            .unwrap();
+        let inst = create_instance_with_vars(&mut engine, "p", vars(&[("r", Value::Int(10))]));
+        let agent = engine
+            .activate_jobs("agent", "W", 10, 1_000, 0)
+            .pop()
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element_with(
+                        "Head",
+                        &[("toolCall", tool_call("call-1", 3, 5))],
+                    )],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        if head.contains("serviceTask") {
+            complete_head_job(&mut engine, &[("r", Value::Int(24))]);
+        }
+        let b = job_b_variables(&mut engine);
+        assert_eq!(b.get("r"), Some(&Value::Int(24)), "{head}");
+        assert_eq!(io_var(&engine, inst, "r"), Some(Value::Int(24)), "{head}");
+    }
+}
+
+/// Review of #2911 (leaf-script outputElement before output mapping): a leaf
+/// script tool's `outputElement` reads its output-mapped value.
+#[test]
+fn adhoc_leaf_script_tool_output_element_reads_the_output_mapping() {
+    let mut engine = Engine::new();
+    let def = ai_agent_process_with(
+        r#"<bpmn:scriptTask id="Leaf"><bpmn:extensionElements>
+             <zeebe:script expression="=24" resultVariable="r" />
+             <zeebe:ioMapping><zeebe:output source="=r * 2" target="toolCallResult" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Leaf");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emitted");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(48)
+        )])),
+    );
+}
+
+/// Review of #2911 (spurious equal write): a script result equal to its seed
+/// still propagates upward but records no equal `ScopedVariablesUpdated` on
+/// the tool scope.
+#[test]
+fn adhoc_script_tool_equal_seed_emits_no_local_record() {
+    let mut engine = Engine::new();
+    let def = ai_agent_process_with(
+        r#"<bpmn:scriptTask id="Leaf"><bpmn:extensionElements>
+             <zeebe:script expression="=24" resultVariable="r" />
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+    );
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    let events = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "Leaf",
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("r", Value::Int(24)),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let child = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AdHocToolActivated { child_key, .. } => Some(*child_key),
+            _ => None,
+        })
+        .expect("tool activated");
+    let local: Vec<&Event> = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::ScopedVariablesUpdated { scope_key, variables, .. }
+                if *scope_key == child && variables.contains_key("r"))
+        })
+        .collect();
+    assert!(local.is_empty(), "no equal local record: {local:?}");
+    assert_eq!(io_var(&engine, inst, "r"), Some(Value::Int(24)));
+}
+
+/// Review of #2911 (stale boundary-handler seed): a non-interrupting boundary
+/// on a still-running seeded tool hands its handler the boundary payload for a
+/// seeded name, not the stale original seed.
+#[test]
+fn adhoc_non_interrupting_boundary_handler_sees_its_payload_over_the_seed() {
+    let mut engine = Engine::new();
+    let def = ai_agent_process_with(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:boundaryEvent id="nb" attachedToRef="Head" cancelActivity="false">
+             <bpmn:signalEventDefinition signalRef="Sig" />
+           </bpmn:boundaryEvent>
+           <bpmn:serviceTask id="JobB"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolB" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="JobB" />"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: vars(&[("toolCallResult", Value::Int(24))]),
+        })
+        .unwrap();
+    assert_eq!(
+        engine.activate_jobs("toolA", "W", 10, 1_000, 0).len(),
+        1,
+        "the host stays active"
+    );
+    let b = job_b_variables(&mut engine);
+    assert_eq!(b.get("toolCallResult"), Some(&Value::Int(24)));
+    assert_eq!(b.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
+}
+
+/// Review of #2911: a non-interrupting boundary fanning out to two unseeded
+/// script tools activates both INLINE before applying either's events. With
+/// root `r = 0`, the first returns `1` and the second `0`; the second's
+/// restoring write must not be suppressed against the stale committed `0`,
+/// so the root ends at `0` (the last write), not `1`.
+#[test]
+fn adhoc_boundary_fanout_script_writes_see_earlier_sibling_writes() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=r" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="false">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            <bpmn:scriptTask id="one"><bpmn:extensionElements>
+              <zeebe:script expression="=1" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:scriptTask id="zero"><bpmn:extensionElements>
+              <zeebe:script expression="=0" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:sequenceFlow id="b1" sourceRef="tmo" targetRef="one" />
+            <bpmn:sequenceFlow id="b2" sourceRef="tmo" targetRef="zero" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    engine.set_adhoc_script_tools(true);
+    for def in crate::bpmn::parse_bpmn(xml).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(0))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    assert!(
+        fired.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "zero"
+        )),
+        "the boundary fans out to both scripts: {fired:?}"
+    );
+    assert_eq!(
+        engine.instance(inst).unwrap().variables.get("r"),
+        Some(&Value::Int(0)),
+        "the second sibling's restoring write lands on the root"
+    );
+}
+
+/// Review of #2911: siblings activated inline by one boundary fan-out evaluate
+/// their scripts against the view WITH earlier siblings' buffered writes.
+/// Two `r + 1` scripts from root `r = 0` must give `2`, not `1`.
+#[test]
+fn adhoc_boundary_fanout_scripts_evaluate_against_earlier_sibling_writes() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=r" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="false">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            <bpmn:scriptTask id="one"><bpmn:extensionElements>
+              <zeebe:script expression="=r + 1" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:scriptTask id="zero"><bpmn:extensionElements>
+              <zeebe:script expression="=r + 1" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:sequenceFlow id="b1" sourceRef="tmo" targetRef="one" />
+            <bpmn:sequenceFlow id="b2" sourceRef="tmo" targetRef="zero" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    engine.set_adhoc_script_tools(true);
+    for def in crate::bpmn::parse_bpmn(xml).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(0))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    assert!(
+        fired.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "zero"
+        )),
+        "the boundary fans out to both scripts: {fired:?}"
+    );
+    assert_eq!(
+        engine.instance(inst).unwrap().variables.get("r"),
+        Some(&Value::Int(2)),
+        "the second sibling reads the first sibling's write"
+    );
+}
+
+/// Review of #2911: a LEAF tool's `outputElement` reads the same inner view a
+/// hand-off carries. Seeded `toolCall.a = 3`, an input mapping setting
+/// `toolCall.a = 99` and an output mapping targeting only `toolCall.result`:
+/// the collected `toolCall` keeps `a = 3` (the task-local `99` dies with the
+/// task) and gains the mapped `result`.
+#[test]
+fn adhoc_leaf_output_element_applies_only_mapped_output_paths() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults" outputElement="=toolCall" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="Leaf"><bpmn:extensionElements>
+              <zeebe:taskDefinition type="leaf" />
+              <zeebe:ioMapping>
+                <zeebe:input source="=99" target="toolCall.a" />
+                <zeebe:output source="=done" target="toolCall.result" />
+              </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(true);
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    start_ai_agent_turn(&mut engine, def, "Leaf");
+    let job = engine
+        .activate_jobs("leaf", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Leaf job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            BTreeMap::from([("done".to_string(), Value::Int(7))]),
+        ))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emitted");
+    let Some(Value::List(results)) = agent.variables.get("toolCallResults") else {
+        panic!("toolCallResults: {:?}", agent.variables);
+    };
+    let Some(Value::Map(collected)) = results.first() else {
+        panic!("collected entry: {results:?}");
+    };
+    assert_eq!(collected.get("a"), Some(&Value::Int(3)), "{collected:?}");
+    assert_eq!(
+        collected.get("result"),
+        Some(&Value::Int(7)),
+        "{collected:?}"
+    );
+}
+
+/// A single-container agent process whose `outputElement` is `=r`, with the
+/// given inner `tools` and extra top-level `processes` (#2911 review).
+fn leaf_r_processes(tools: &str, processes: &str) -> Vec<ProcessDefinition> {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="results" outputElement="=r" />
+            </bpmn:extensionElements>
+            {tools}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+        {processes}
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap()
+}
+
+/// Deploys `defs`, starts `p` and has the agent activate `tool` seeded with
+/// `r = ""`.
+fn start_seeded_r_turn(engine: &mut Engine, defs: Vec<ProcessDefinition>, tool: &str) {
+    engine.set_adhoc_script_tools(true);
+    for def in defs {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    create_instance_key(engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    tool,
+                    &[("r", Value::Str(String::new()))],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+}
+
+/// The `results` collection handed to the re-emitted agent job.
+fn collected_results(engine: &mut Engine) -> Vec<Value> {
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emitted");
+    match agent.variables.get("results") {
+        Some(Value::List(results)) => results.clone(),
+        other => panic!("results: {other:?}"),
+    }
+}
+
+/// Review of #2911: a leaf JOB tool with no output mappings collects what the
+/// hand-off would carry: seeded `r = ""`, input `r := 0` makes `r`
+/// task-local, so the job's `r = 24` dies with the task and `""` is collected.
+#[test]
+fn adhoc_leaf_job_without_outputs_collects_the_inner_seed_over_a_task_local() {
+    let mut engine = Engine::new();
+    let defs = leaf_r_processes(
+        r#"<bpmn:serviceTask id="Leaf"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="leaf" />
+             <zeebe:ioMapping><zeebe:input source="=0" target="r" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#,
+        "",
+    );
+    start_seeded_r_turn(&mut engine, defs, "Leaf");
+    let job = engine
+        .activate_jobs("leaf", "W", 10, 1_000, 0)
+        .pop()
+        .expect("leaf job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("r", Value::Int(24))]),
+        ))
+        .unwrap();
+    assert_eq!(
+        collected_results(&mut engine),
+        vec![Value::Str(String::new())]
+    );
+}
+
+/// Review of #2911: the SCRIPT leaf counterpart of the job case above.
+#[test]
+fn adhoc_leaf_script_without_outputs_collects_the_inner_seed_over_a_task_local() {
+    let mut engine = Engine::new();
+    let defs = leaf_r_processes(
+        r#"<bpmn:scriptTask id="Leaf"><bpmn:extensionElements>
+             <zeebe:script expression="=24" resultVariable="r" />
+             <zeebe:ioMapping><zeebe:input source="=0" target="r" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+        "",
+    );
+    start_seeded_r_turn(&mut engine, defs, "Leaf");
+    assert_eq!(
+        collected_results(&mut engine),
+        vec![Value::Str(String::new())]
+    );
+}
+
+/// Review of #2911: a seeded leaf CALL-ACTIVITY tool whose output mapping
+/// targets an unrelated `x` keeps the bridge's projected view: the child's
+/// `r = 24` is collected, not the stale `""` seed.
+#[test]
+fn adhoc_leaf_call_activity_keeps_the_bridge_view_with_unrelated_outputs() {
+    let mut engine = Engine::new();
+    let defs = leaf_r_processes(
+        r#"<bpmn:callActivity id="Leaf"><bpmn:extensionElements>
+             <zeebe:calledElement processId="child" propagateAllChildVariables="true" />
+             <zeebe:ioMapping><zeebe:output source="=1" target="x" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:callActivity>"#,
+        r#"<bpmn:process id="child">
+             <bpmn:startEvent id="cs" />
+             <bpmn:serviceTask id="cw"><bpmn:extensionElements>
+               <zeebe:taskDefinition type="child-work" /></bpmn:extensionElements></bpmn:serviceTask>
+             <bpmn:endEvent id="ce" />
+             <bpmn:sequenceFlow id="c1" sourceRef="cs" targetRef="cw" />
+             <bpmn:sequenceFlow id="c2" sourceRef="cw" targetRef="ce" />
+           </bpmn:process>"#,
+    );
+    start_seeded_r_turn(&mut engine, defs, "Leaf");
+    let job = engine
+        .activate_jobs("child-work", "W", 10, 1_000, 0)
+        .pop()
+        .expect("child job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("r", Value::Int(24))]),
+        ))
+        .unwrap();
+    assert_eq!(collected_results(&mut engine), vec![Value::Int(24)]);
+}
+
+/// Operator review of #2911 (Zeebe parity, camunda/camunda#55491): a tool with
+/// no output mappings completes via `mergeDocumentWithPropagationOfUnmodifiedVariable`.
+/// When the seeded root `toolCallResult` (`""` on the `#innerInstance`) is
+/// input-mapped to `24` and the result is the UNCHANGED `24`, the task scope
+/// does not consume it: it propagates to the inner instance, whose distinct
+/// seed `""` takes `24`. The follow-up and the leaf `outputElement` read `24`.
+const INPUT_MAPPED_24_JOB: &str = r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+     <zeebe:taskDefinition type="toolA" />
+     <zeebe:ioMapping><zeebe:input source="=24" target="toolCallResult" /></zeebe:ioMapping>
+   </bpmn:extensionElements></bpmn:serviceTask>"#;
+const INPUT_MAPPED_24_SCRIPT: &str = r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+     <zeebe:script expression="=24" resultVariable="toolCallResult" />
+     <zeebe:ioMapping><zeebe:input source="=24" target="toolCallResult" /></zeebe:ioMapping>
+   </bpmn:extensionElements></bpmn:scriptTask>"#;
+
+#[test]
+fn adhoc_job_unchanged_input_mapped_result_reaches_inner_seed() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(INPUT_MAPPED_24_JOB),
+        "Head",
+    );
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+#[test]
+fn adhoc_script_unchanged_input_mapped_result_reaches_inner_seed() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(INPUT_MAPPED_24_SCRIPT),
+        "Head",
+    );
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+fn ai_agent_seeded_leaf_process(head: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            {head}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn assert_leaf_output_element_reads_24(engine: &mut Engine) {
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the leaf completes");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+}
+
+#[test]
+fn adhoc_leaf_job_unchanged_input_mapped_result_feeds_output_element() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_leaf_process(INPUT_MAPPED_24_JOB),
+        "Head",
+    );
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    assert_leaf_output_element_reads_24(&mut engine);
+}
+
+#[test]
+fn adhoc_leaf_script_unchanged_input_mapped_result_feeds_output_element() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_leaf_process(INPUT_MAPPED_24_SCRIPT),
+        "Head",
+    );
+    assert_leaf_output_element_reads_24(&mut engine);
+}
+
+/// #3099: how a script-task tool is activated. Agent job completion, the
+/// external `ActivateAdHocActivities` command and a declarative
+/// `activeElementsCollection` all reach `activate_adhoc_tool`, but through
+/// different callers (and different pending-event buffers).
+#[derive(Clone, Copy, Debug)]
+enum ScriptToolPath {
+    AgentJob,
+    ExternalCommand,
+    Declarative,
+}
+
+/// An ad-hoc container whose script tool `Inc` reads and rewrites the same
+/// leaf `r` (`r := r + 1`). `agentic` selects a job-worker container; else a
+/// declarative one activating `tools`.
+fn script_tool_parity_process(agentic: bool) -> ProcessDefinition {
+    let head = if agentic {
+        r#"<zeebe:taskDefinition type="agent" />
+           <zeebe:adHoc outputCollection="results" outputElement="=r" />"#
+    } else {
+        r#"<zeebe:adHoc activeElementsCollection="=tools" outputCollection="results" outputElement="=r" />"#
+    };
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>{head}</bpmn:extensionElements>
+            <bpmn:scriptTask id="Inc">
+              <bpmn:extensionElements>
+                <zeebe:script expression="=r + 1" resultVariable="r" />
+              </bpmn:extensionElements>
+            </bpmn:scriptTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// Runs `calls` script-tool activations of `Inc` in ONE batch through `path`
+/// and returns the observable outcome: the last `outputCollection` written
+/// (the `outputElement` per call, in order) and the root value of `r`.
+fn run_script_tool_path(
+    path: ScriptToolPath,
+    seeds: &[Option<i64>],
+) -> (Option<Value>, Option<Value>) {
+    let calls = seeds.len();
+    let mut engine = Engine::new();
+    let agentic = !matches!(path, ScriptToolPath::Declarative);
+    engine
+        .apply_command(Command::DeployProcess(script_tool_parity_process(agentic)))
+        .unwrap();
+    let mut root = BTreeMap::from([("r".to_string(), Value::Int(0))]);
+    if !agentic {
+        root.insert(
+            "tools".to_string(),
+            Value::List(vec![Value::Str("Inc".into()); calls]),
+        );
+    }
+    let mut events = engine
+        .apply_command(Command::create_instance_with("p", root))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    let activations: Vec<_> = seeds
+        .iter()
+        .map(|seed| match seed {
+            Some(v) => activate_element_with("Inc", &[("r", Value::Int(*v))]),
+            None => activate_element("Inc"),
+        })
+        .collect();
+    match path {
+        ScriptToolPath::AgentJob => {
+            let agent = engine
+                .activate_jobs("agent", "W", 10, 1_000, 0)
+                .pop()
+                .unwrap();
+            events.extend(
+                engine
+                    .apply_command(Command::complete_job_with_result(
+                        agent.key,
+                        BTreeMap::new(),
+                        crate::model::AdHocJobResult {
+                            activate_elements: activations,
+                            ..Default::default()
+                        },
+                    ))
+                    .unwrap(),
+            );
+        }
+        ScriptToolPath::ExternalCommand => {
+            let agent = engine
+                .activate_jobs("agent", "W", 10, 1_000, 0)
+                .pop()
+                .unwrap();
+            events.extend(
+                engine
+                    .apply_command(Command::ActivateAdHocActivities {
+                        ad_hoc_instance_key: agent.element_instance_key,
+                        activate_elements: activations,
+                        cancel_remaining: false,
+                    })
+                    .unwrap(),
+            );
+        }
+        ScriptToolPath::Declarative => {}
+    }
+    let container = *engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .keys()
+        .next()
+        .unwrap_or(&0);
+    // An agentic container awaits the next turn (collection read live); a
+    // declarative one completed and propagated its collection to the root.
+    let results = container_output_collection(&engine, inst, container, "results")
+        .or_else(|| io_var(&engine, inst, "results"))
+        .or_else(|| merged_var(&events, "results"));
+    let r = io_var(&engine, inst, "r").or_else(|| merged_var(&events, "r"));
+    (results, r)
+}
+
+/// #3099: the same script-tool set yields an identical `outputElement`
+/// sequence and identical variables whichever path activates it, including
+/// siblings in one batch that read and write the SAME leaf (each must see the
+/// earlier sibling's still-pending write).
+#[test]
+fn adhoc_script_tool_outputs_are_identical_across_activation_paths() {
+    for calls in 1..=3usize {
+        let seeds = vec![None; calls];
+        let expected = (
+            Some(Value::List((1..=calls as i64).map(Value::Int).collect())),
+            Some(Value::Int(calls as i64)),
+        );
+        for path in [
+            ScriptToolPath::AgentJob,
+            ScriptToolPath::ExternalCommand,
+            ScriptToolPath::Declarative,
+        ] {
+            assert_eq!(
+                run_script_tool_path(path, &seeds),
+                expected,
+                "{path:?} with {calls} sibling call(s)"
+            );
+        }
+    }
+}
+
+/// #3099: a per-call seed of the leaf `r` is captured by that call's own
+/// scope, while an unseeded sibling in the same batch reads the earlier
+/// siblings' pending root write — identically for both per-call-seed paths
+/// (a declarative collection carries no per-call seed).
+/// `(per-call seeds of r, expected outputs, expected root r)`.
+type SeededCase = (&'static [Option<i64>], Vec<i64>, i64);
+
+#[test]
+fn adhoc_seeded_script_tool_outputs_are_identical_across_activation_paths() {
+    let cases: [SeededCase; 4] = [
+        (&[Some(10)], vec![11], 0),
+        (&[Some(10), None], vec![11, 1], 1),
+        (&[None, Some(10), None], vec![1, 11, 2], 2),
+        (&[None, Some(0)], vec![1, 1], 1),
+    ];
+    for (seeds, outputs, root) in cases {
+        let expected = (
+            Some(Value::List(outputs.into_iter().map(Value::Int).collect())),
+            Some(Value::Int(root)),
+        );
+        for path in [ScriptToolPath::AgentJob, ScriptToolPath::ExternalCommand] {
+            assert_eq!(
+                run_script_tool_path(path, seeds),
+                expected,
+                "{path:?} with seeds {seeds:?}"
+            );
+        }
+    }
+}
+
+/// #3099 review: the inline boundary fan-out path activates `calls` sibling
+/// `r := r + 1` scripts BEFORE applying any of their events, so each reads
+/// the earlier siblings' still-pending (buffered) writes. Returns the same
+/// observable outcome as `run_script_tool_path`.
+fn run_boundary_fanout_script_tools(calls: usize) -> (Option<Value>, Option<Value>) {
+    let mut scripts = String::new();
+    let mut flows = String::new();
+    for i in 0..calls {
+        scripts.push_str(&format!(
+            r#"<bpmn:scriptTask id="Inc{i}"><bpmn:extensionElements>
+              <zeebe:script expression="=r + 1" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:sequenceFlow id="b{i}" sourceRef="tmo" targetRef="Inc{i}" />"#
+        ));
+    }
+    flows.push_str(
+        r#"<bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+           <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />"#,
+    );
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=r" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="false">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            {scripts}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          {flows}
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    engine.set_adhoc_script_tools(true);
+    for def in crate::bpmn::parse_bpmn(&xml).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let mut events = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(0))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap();
+    events.extend(
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+    );
+    events.extend(engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0));
+    let container = agent.element_instance_key;
+    let results = container_output_collection(&engine, inst, container, "results")
+        .or_else(|| io_var(&engine, inst, "results"))
+        .or_else(|| merged_var(&events, "results"));
+    let r = io_var(&engine, inst, "r").or_else(|| merged_var(&events, "r"));
+    (results, r)
+}
+
+/// #3099 review: the inline boundary fan-out (the one path that passes a
+/// NON-empty pending-event buffer) yields the same ordered `outputElement`
+/// collection and root `r` as the other activation paths.
+#[test]
+fn adhoc_boundary_fanout_script_tool_outputs_match_other_activation_paths() {
+    for calls in 1..=3usize {
+        let expected = (
+            Some(Value::List((1..=calls as i64).map(Value::Int).collect())),
+            Some(Value::Int(calls as i64)),
+        );
+        assert_eq!(
+            run_script_tool_path(ScriptToolPath::AgentJob, &vec![None; calls]),
+            expected,
+            "AgentJob reference with {calls} call(s)"
+        );
+        assert_eq!(
+            run_boundary_fanout_script_tools(calls),
+            expected,
+            "boundary fan-out with {calls} sibling call(s)"
+        );
+    }
+}
+
+/// #3082: a tool's path seed is dropped when its `#innerInstance` ends, not
+/// by an O(n) sweep of every seed on each `AdHocToolCompleted`; draining n
+/// seeded tools therefore costs O(n log n), and the teardown alone clears it.
+#[test]
+fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+                 <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        ),
+        "Head",
+    );
+    let seeds = |e: &Engine| -> Vec<Key> {
+        e.state().instances[&inst]
+            .adhoc_instances
+            .values()
+            .flat_map(|a| a.path_seeds.keys().copied())
+            .collect()
+    };
+    let inner = seeds(&engine);
+    assert_eq!(inner.len(), 1, "the seeded tool records one path seed");
+    let element_id = engine.state().instances[&inst]
+        .active
+        .get(&inner[0])
+        .cloned()
+        .expect("inner instance is live");
+    crate::state::apply(
+        engine.state_mut(),
+        &Event::ElementCompleted {
+            instance_key: inst,
+            element_instance_key: inner[0],
+            element_id,
+        },
+    );
+    assert!(
+        seeds(&engine).is_empty(),
+        "the inner instance's teardown drops its seed"
+    );
+}
+
+/// #2980: a non-interrupting boundary parked (STEP_BUDGET_EXCEEDED) while its
+/// unmapped host completes with an updated seeded value. The host's scope is
+/// torn down at completion, so the update must reach the `#innerInstance`
+/// seed first, or resuming the boundary seeds its handler with the stale
+/// original (`toolCallResult = ""` instead of `24`).
+/// Covers a leaf host and a host chaining into a follow-up, and (`deferred`)
+/// a chained host whose satisfied completion condition defers container
+/// completion (`cancelRemainingInstances="false"`) behind the parked boundary.
+fn parked_boundary_handler_sees_updated_seed(chained: bool, deferred: bool) {
+    let container = if deferred {
+        r#"cancelRemainingInstances="false"><bpmn:completionCondition>=true</bpmn:completionCondition>"#
+    } else {
+        ""
+    };
+    let chain = if chained {
+        r#"<bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolN" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="nf" sourceRef="Head" targetRef="Next" />"#
+    } else {
+        ""
+    };
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    let def = ai_agent_process_with_container(
+        container,
+        &format!(
+            r#"{chain}<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:boundaryEvent id="nb" attachedToRef="Head" cancelActivity="false">
+             <bpmn:signalEventDefinition signalRef="Sig" />
+           </bpmn:boundaryEvent>
+           <bpmn:serviceTask id="JobB"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolB" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="JobB" />"#
+        ),
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the boundary activation parks");
+    let incident_key = incidents[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    let b = job_b_variables(&mut engine);
+    assert_eq!(
+        b.get("toolCallResult"),
+        Some(&Value::Int(24)),
+        "the resumed handler sees the host's update, not the stale seed"
+    );
+    assert_eq!(b.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_leaf_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(false, false);
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_chained_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(true, false);
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_deferred_chained_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(true, true);
+}
+
+/// #2981: a seeded chain `Head (callActivity, no outputs) -> Next (job)` with
+/// `r = ""` seeded. The child returns `r = 24`. `propagate` sets the call
+/// activity's `propagateAllChildVariables`; returns the `r` the follow-up sees.
+fn seeded_call_activity_chain_follow_up_r(propagate: bool) -> Option<Value> {
+    let mut engine = Engine::new();
+    let head = format!(
+        r#"<bpmn:callActivity id="Head"><bpmn:extensionElements>
+             <zeebe:calledElement processId="child" propagateAllChildVariables="{propagate}" />
+           </bpmn:extensionElements></bpmn:callActivity>
+           <bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="next" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="inner" sourceRef="Head" targetRef="Next" />"#
+    );
+    let defs = leaf_r_processes(
+        &head,
+        r#"<bpmn:process id="child">
+             <bpmn:startEvent id="cs" />
+             <bpmn:serviceTask id="cw"><bpmn:extensionElements>
+               <zeebe:taskDefinition type="child-work" /></bpmn:extensionElements></bpmn:serviceTask>
+             <bpmn:endEvent id="ce" />
+             <bpmn:sequenceFlow id="c1" sourceRef="cs" targetRef="cw" />
+             <bpmn:sequenceFlow id="c2" sourceRef="cw" targetRef="ce" />
+           </bpmn:process>"#,
+    );
+    start_seeded_r_turn(&mut engine, defs, "Head");
+    let job = engine
+        .activate_jobs("child-work", "W", 10, 1_000, 0)
+        .pop()
+        .expect("child job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("r", Value::Int(24))]),
+        ))
+        .unwrap();
+    let next = engine
+        .activate_jobs("next", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Next chained from Head");
+    next.variables.get("r").cloned()
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_propagates_child_value_to_follow_up() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(true),
+        Some(Value::Int(24)),
+        "propagateAllChildVariables=true: the child's value replaces the seed"
+    );
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_without_propagation_keeps_the_seed() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(false),
+        Some(Value::Str(String::new())),
+        "propagateAllChildVariables=false: nothing crosses back, the seed stays"
+    );
+}
+
+/// The observable outcome of a `Head -> JobB` chain: what JobB sees and the
+/// `toolCallResults` the re-emitted agent job reads.
+fn seeded_chain_outcome(
+    head: &str,
+    marked_completion: bool,
+    recover: bool,
+) -> (BTreeMap<String, Value>, Option<Value>) {
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    start_ai_agent_turn(&mut engine, ai_agent_seeded_chain_process(head), "Head");
+    let seeded: usize = engine
+        .state()
+        .instances
+        .values()
+        .flat_map(|i| i.adhoc_instances.values())
+        .map(|a| a.path_seeds.len())
+        .sum();
+    assert_eq!(seeded, 0, "the unmarked activation records no path seed");
+    if recover {
+        #[cfg(feature = "serde")]
+        {
+            engine = Engine::from_snapshot(engine.snapshot());
+        }
+    }
+    // The gate (possibly) opens while Head is in flight.
+    engine.set_adhoc_script_tools(marked_completion);
+    complete_head_job(
+        &mut engine,
+        &[("toolCallResult", Value::Int(24)), ("r", Value::Int(24))],
+    );
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    let job_b_vars = job_b.variables.as_ref().clone();
+    engine
+        .apply_command(Command::complete_job(job_b.key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the chain drains");
+    (job_b_vars, agent.variables.get("toolCallResults").cloned())
+}
+
+/// #2979 (review of #2911): a seeded tool activated under an UNMARKED entry
+/// records no path seed. If it completes after the `adhoc-script-tools-v1`
+/// gate opens, its in-flight path must keep the previous release's routing:
+/// the result is not captured into a tool-local scope that the (seedless)
+/// hand-off never carries, so neither the follow-up nor `outputElement` loses
+/// it. Pinned as an equivalence against an all-unmarked run, over plain,
+/// output-mapped and input-mapped tools, with and without a snapshot recovery
+/// between the activation and the completion.
+#[test]
+fn adhoc_unmarked_activation_marked_completion_keeps_legacy_routing() {
+    let heads = [
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:output source="=r" target="toolCallResult" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:input source="=toolCallResult" target="toolCallResult" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:input source="=1" target="r" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+    ];
+    for head in heads {
+        let legacy = seeded_chain_outcome(head, false, false);
+        assert_eq!(
+            legacy.0.get("toolCallResult"),
+            Some(&Value::Int(24)),
+            "{head}"
+        );
+        // Snapshot recovery needs the `serde` feature; default builds still
+        // pin the in-memory gate transition.
+        let recovers: &[bool] = if cfg!(feature = "serde") {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &recover in recovers {
+            let mixed = seeded_chain_outcome(head, true, recover);
+            assert_eq!(mixed, legacy, "recover={recover}: {head}");
+        }
+    }
+}
+
+/// #3383: a user-task ad-hoc TOOL lives only in its container's catalog (it
+/// is pruned from the executable graph), so listener resolution through
+/// `ProcessDefinition.elements` never saw it and global task listeners
+/// silently skipped it — the tool's `UserTaskCreated` ran no creating chain.
+/// A global listener must fire on it exactly as on an ordinary user task:
+/// the creating chain gates the task, the initial assignee is routed through
+/// the assigning chain, and completing still drains the tool.
+#[test]
+fn global_task_listeners_fire_on_user_task_tools() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType as G,
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "global-audit".to_string(),
+                event_types: vec![G::Creating, G::Assigning, G::Completing],
+                retries: 3,
+                after_non_global: false,
+                priority: 0,
+                source: GlobalListenerSource::Api,
+            },
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(adhoc_agent_with_user_task_tool()))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let activated = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("ask")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let (user_task_key, created_assignee) = activated
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated {
+                user_task_key,
+                element_id,
+                assignee,
+                ..
+            } if element_id == "ask" => Some((*user_task_key, assignee.clone())),
+            _ => None,
+        })
+        .expect("user task created");
+    assert_eq!(
+        created_assignee, None,
+        "the initial assignee is deferred to the assigning chain"
+    );
+    let creating: Vec<_> = activated
+        .iter()
+        .filter_map(|e| match e {
+            Event::TaskListenerJobCreated {
+                job_type,
+                event_type,
+                user_task_key: k,
+                ..
+            } if *k == user_task_key => Some((job_type.clone(), *event_type)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creating,
+        vec![(
+            "global-audit".to_string(),
+            crate::model::TaskListenerEventType::Creating
+        )],
+        "the global creating listener fires on the tool's user task"
+    );
+    // Creating drains → assigning chain for the initial assignee.
+    let after_creating = complete_one(&mut engine, "global-audit");
+    assert!(
+        after_creating.iter().any(|e| matches!(
+            e,
+            Event::TaskListenerJobCreated {
+                event_type: crate::model::TaskListenerEventType::Assigning,
+                ..
+            }
+        )),
+        "the initial assignee routes through the global assigning listener"
+    );
+    complete_one(&mut engine, "global-audit");
+    assert_eq!(
+        engine
+            .state
+            .user_tasks
+            .get(&user_task_key)
+            .and_then(|t| t.assignee.clone())
+            .as_deref(),
+        Some("alice")
+    );
+    // Completing fires the global completing listener, then drains the tool.
+    let completing = engine
+        .apply_command(Command::complete_user_task_with(
+            user_task_key,
+            BTreeMap::from([("result".to_string(), Value::Str("ok".to_string()))]),
+        ))
+        .unwrap();
+    assert!(completing.iter().any(|e| matches!(
+        e,
+        Event::TaskListenerJobCreated {
+            event_type: crate::model::TaskListenerEventType::Completing,
+            ..
+        }
+    )));
+    complete_one(&mut engine, "global-audit");
+    assert!(
+        engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .values()
+            .all(|a| a.active.is_empty()),
+        "the tool drains after the completing chain"
     );
 }

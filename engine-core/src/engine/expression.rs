@@ -100,7 +100,7 @@ pub(crate) fn evaluate_or_failure(
             item_kinds: Vec::new(),
         });
     }
-    crate::feel::eval_typed(raw.trim(), vars)
+    crate::feel::eval_typed(raw, vars)
         .map(|(value, kind, item_kinds)| Evaluated {
             value,
             kind,
@@ -213,6 +213,27 @@ pub(crate) fn evaluate_feel(
     } else {
         evaluate_or_failure(&format!("={trimmed}"), vars)
     }
+}
+
+/// Evaluates an `outputElement` whose result is stored one level down,
+/// inside an output collection (multi-instance and ad-hoc subprocess). The
+/// COMPOSED collection is what the engine stores, so the element is bounded
+/// one level below [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390); legacy
+/// entries keep the previous behaviour.
+pub(crate) fn evaluate_collection_element(
+    expr: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Result<Evaluated, Failure> {
+    let evaluated = evaluate_feel(expr, vars)?;
+    let max = crate::model::MAX_STORED_VALUE_DEPTH;
+    if crate::feel::env::bounded() && evaluated.value.depth_exceeds(max.saturating_sub(1)) {
+        return Err(Failure::extract_value(format!(
+            "Expected to evaluate expression '{}', but failed: the output collection \
+             nesting would exceed the maximum stored depth of {max}",
+            expr.trim()
+        )));
+    }
+    Ok(evaluated)
 }
 
 /// Zeebe `evaluateBooleanExpression`: the result must be a `BOOLEAN` (a `null`
@@ -434,6 +455,18 @@ pub(crate) fn evaluate_timer<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_expressions_are_charged_before_the_trim() {
+        // #2390: engine callers must hand FEEL the raw source, so padding
+        // cannot bypass the source-length bound.
+        let pad = " ".repeat(crate::feel::MAX_EVAL_ELEMENTS as usize + 1);
+        let v = BTreeMap::new();
+        for raw in [format!("=1{pad}"), format!("{pad}=1")] {
+            let err = evaluate_or_failure(&raw, &v).expect_err("must fail");
+            assert!(format!("{err:?}").contains("allocated elements"));
+        }
+    }
 
     #[test]
     fn evaluate_long_rejects_non_finite_static_values() {

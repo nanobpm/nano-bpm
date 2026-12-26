@@ -30,17 +30,27 @@ pub enum ProblemKind {
     /// A transient, environmental failure; retrying may succeed (Zeebe
     /// `UNAVAILABLE`, 503).
     Unavailable,
+    /// The caller lacks the permission the command needs (Zeebe
+    /// `FORBIDDEN`, 403; engine authorization, #2828).
+    Forbidden,
 }
 
 impl ProblemKind {
     /// Every class, for table tests.
-    pub const ALL: [ProblemKind; 5] = [
+    pub const ALL: [ProblemKind; 6] = [
         ProblemKind::InvalidArgument,
         ProblemKind::NotFound,
         ProblemKind::InvalidState,
         ProblemKind::AlreadyExists,
         ProblemKind::Unavailable,
+        ProblemKind::Forbidden,
     ];
+
+    /// The class whose [`title`](Self::title) is `title`, derived from
+    /// [`ALL`](Self::ALL) (the inverse of `title`).
+    pub fn from_title(title: &str) -> Option<ProblemKind> {
+        Self::ALL.into_iter().find(|k| k.title() == title)
+    }
 
     /// HTTP status of this class.
     pub fn status(self) -> u16 {
@@ -49,6 +59,7 @@ impl ProblemKind {
             ProblemKind::NotFound => 404,
             ProblemKind::InvalidState | ProblemKind::AlreadyExists => 409,
             ProblemKind::Unavailable => 503,
+            ProblemKind::Forbidden => 403,
         }
     }
 
@@ -61,6 +72,7 @@ impl ProblemKind {
             ProblemKind::InvalidState => "INVALID_STATE",
             ProblemKind::AlreadyExists => "ALREADY_EXISTS",
             ProblemKind::Unavailable => "UNAVAILABLE",
+            ProblemKind::Forbidden => "FORBIDDEN",
         }
     }
 
@@ -72,7 +84,8 @@ impl ProblemKind {
             ProblemKind::InvalidArgument
             | ProblemKind::NotFound
             | ProblemKind::InvalidState
-            | ProblemKind::AlreadyExists => false,
+            | ProblemKind::AlreadyExists
+            | ProblemKind::Forbidden => false,
         }
     }
 }
@@ -98,6 +111,21 @@ impl EngineError {
         use EngineError as E;
         use ProblemKind as K;
         match self {
+            // An identity rejection carries Camunda's class (#2701).
+            E::IdentityRejected { kind, .. } => match kind {
+                crate::identity::RejectionKind::InvalidArgument => ProblemKind::InvalidArgument,
+                crate::identity::RejectionKind::NotFound => ProblemKind::NotFound,
+                crate::identity::RejectionKind::AlreadyExists => ProblemKind::AlreadyExists,
+                crate::identity::RejectionKind::InvalidState => ProblemKind::InvalidState,
+                // Camunda's REST gateway rejects blank mapping-rule fields
+                // with 400 before the broker's `NULL_VAL` is reached.
+                crate::identity::RejectionKind::NullVal => ProblemKind::InvalidArgument,
+            },
+            // An authorization rejection carries Camunda's type (#2828).
+            E::AuthorizationRejected { kind, .. } => match kind {
+                crate::identity::authz::AuthorizationRejectionType::Forbidden => K::Forbidden,
+                crate::identity::authz::AuthorizationRejectionType::NotFound => K::NotFound,
+            },
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition
             // yet (#1954): retryable, but deterministic (not environmental).
@@ -107,12 +135,14 @@ impl EngineError {
             | E::PartitionFenced { .. }
             | E::DefinitionNotYetInstalled { .. }
             | E::ResourceDeletionInProgress { .. }
-            | E::StartDispatchAckPending { .. } => K::Unavailable,
+            | E::StartDispatchAckPending { .. }
+            | E::StartAdmissionShed { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
             | E::ResourceNotFound { .. }
             | E::JobNotFound { .. }
             | E::ClusterVariableNotFound { .. }
+            | E::GlobalTaskListenerNotFound { .. }
             | E::InstanceNotFound { .. }
             | E::IncidentNotFound { .. }
             | E::UserTaskNotFound { .. }
@@ -125,6 +155,7 @@ impl EngineError {
             | E::AgentInstanceJobLeaseMismatch { .. } => K::NotFound,
 
             E::ClusterVariableAlreadyExists { .. }
+            | E::GlobalTaskListenerAlreadyExists { .. }
             | E::MessageAlreadyExists { .. }
             | E::MessageRetryMismatch { .. }
             | E::AgentInstanceAlreadyExists { .. } => K::AlreadyExists,
@@ -139,6 +170,7 @@ impl EngineError {
             | E::InstanceTransitionInvalid { .. }
             | E::ProcessDefinitionSuspended { .. }
             | E::ResourceHasLiveInstances { .. }
+            | E::ResourceDeletionDraining { .. }
             | E::IncidentNotResolvable { .. }
             | E::UserTaskNotActive { .. }
             | E::UserTaskAlreadyAssigned { .. }
@@ -176,6 +208,7 @@ impl EngineError {
             | E::AgentInstanceAlreadyCompleted { .. }
             | E::AgentInstanceLimitExceeded { .. }
             | E::BusinessIdInvalid { .. }
+            | E::ValueTooDeep { .. }
             | E::TaskListenerJobWithVariables { .. }
             | E::TaskListenerDenyWithCorrections { .. }
             | E::TaskListenerDenyNotSupported { .. }
@@ -290,13 +323,16 @@ mod tests {
             (ProblemKind::InvalidState, 409, "INVALID_STATE", false),
             (ProblemKind::AlreadyExists, 409, "ALREADY_EXISTS", false),
             (ProblemKind::Unavailable, 503, "UNAVAILABLE", true),
+            (ProblemKind::Forbidden, 403, "FORBIDDEN", false),
         ];
         assert_eq!(table.len(), ProblemKind::ALL.len());
         for (kind, status, title, retryable) in table {
             assert_eq!(kind.status(), status, "{kind:?}");
             assert_eq!(kind.title(), title, "{kind:?}");
             assert_eq!(kind.retryable(), retryable, "{kind:?}");
+            assert_eq!(ProblemKind::from_title(title), Some(kind), "{kind:?}");
         }
+        assert_eq!(ProblemKind::from_title("CONFLICT"), None);
     }
 
     /// Representative variants per class, including every retryability edge.
@@ -464,6 +500,7 @@ mod tests {
                 "InstanceUnavailable",
                 "PartitionFenced",
                 "ResourceDeletionInProgress",
+                "StartAdmissionShed",
                 "StartDispatchAckPending"
             ]
         );

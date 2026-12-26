@@ -13,6 +13,8 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { parse as parseYaml } from 'yaml';
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const workflowsDir = join(root, '.github', 'workflows');
 const actionsDir = join(root, '.github', 'actions');
@@ -595,4 +597,259 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
     return hits;
   });
   assert.deepEqual(bad, []);
+});
+
+/**
+ * Concurrency rule (#2768): a workflow triggered by `pull_request` must not let
+ * its top-level concurrency cancel PR runs, running or pending.
+ * - `cancel-in-progress` must be exactly `false` or exactly the known-safe
+ *   `${{ github.event_name != 'pull_request' }}`. Anything else (e.g.
+ *   `${{ github.event_name != 'pull_request' || true }}`) fails closed.
+ * - The group must contain `github.run_id`. GitHub keeps only one pending run
+ *   per group, so any shared group (head SHA, ref, PR number) lets a third
+ *   overlapping run replace (cancel) the pending second one, even with
+ *   `cancel-in-progress: false`. Fail closed: only the heavy workflows listed
+ *   in PR_QUEUE_EXEMPT may use a deliberate shared per-PR queue.
+ * Otherwise a duplicate run on the same head (`opened` then `ready_for_review`,
+ * or a draft toggle) is cancelled, and its CANCELLED checks block the merge.
+ */
+const SAFE_CANCEL = new Set(['false', "${{ github.event_name != 'pull_request' }}"]);
+// Heavy nightly/daily suites that intentionally queue per PR (one run at a time).
+export const PR_QUEUE_EXEMPT = new Set([
+  '.github/workflows/kani-nightly.yml',
+  '.github/workflows/parity-camunda-daily.yml',
+  '.github/workflows/parity-exhaustive-nightly.yml',
+  '.github/workflows/parity-fuzz-nightly.yml',
+  '.github/workflows/parity-identity-daily.yml',
+  '.github/workflows/parity-mutation-nightly.yml',
+  '.github/workflows/zeebe-conformance-nightly.yml',
+  '.github/workflows/zeebe-fuzz-nightly.yml',
+]);
+/** True when a parsed `on:` value (string, list or map form) includes `pull_request`. */
+export function triggersOnPullRequest(on) {
+  if (typeof on === 'string') return on === 'pull_request';
+  if (Array.isArray(on)) return on.includes('pull_request');
+  if (on && typeof on === 'object') return Object.prototype.hasOwnProperty.call(on, 'pull_request');
+  return false;
+}
+
+// Parsed with a YAML parser (#2959), not text patterns, so flow vs block style,
+// string vs object `concurrency`, anchors/aliases/merge keys and list vs map
+// `on` are all seen the way GitHub sees them.
+export function prConcurrencyViolations(name, text, exempt = PR_QUEUE_EXEMPT) {
+  let doc;
+  try {
+    doc = parseYaml(text, { merge: true, maxAliasCount: -1 });
+  } catch (e) {
+    return [`${name}: unparseable workflow YAML (${e.message})`];
+  }
+  if (!doc || typeof doc !== 'object' || !triggersOnPullRequest(doc.on)) return [];
+  const conc = doc.concurrency;
+  if (conc === undefined || conc === null) return [];
+  let group;
+  let cancelRaw;
+  if (typeof conc === 'string') {
+    group = conc;
+    cancelRaw = false;
+  } else if (typeof conc === 'object' && !Array.isArray(conc)) {
+    group = conc.group;
+    cancelRaw = conc['cancel-in-progress'] ?? false;
+  } else {
+    return [`${name}: concurrency has an unrecognised form (${JSON.stringify(conc)})`];
+  }
+  group = typeof group === 'string' ? group.trim() : String(group ?? '');
+  const cancel = typeof cancelRaw === 'string' ? cancelRaw.trim() : String(cancelRaw);
+  const bad = [];
+  if (!SAFE_CANCEL.has(cancel)) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
+  // For `event_name == 'pull_request' && A || B`, run_id must be in the PR branch A:
+  // run_id only in the non-PR fallback B still gives PRs a shared group.
+  const ternary = group.match(/github\.event_name\s*==\s*'pull_request'\s*&&([\s\S]*?)\|\|/);
+  const prBranch = ternary ? ternary[1] : group;
+  if (!/github\.run_id\b/.test(prBranch) && !exempt.has(name)) {
+    bad.push(`${name}: concurrency group (${group}) is shared across runs, so a newer run replaces a pending one; key PR runs by github.run_id`);
+  }
+  return bad;
+}
+
+test('pull_request concurrency never cancels a duplicate run on the same head (#2768)', () => {
+  const bad = yamlFiles()
+    .filter((f) => f.workflow)
+    .flatMap((f) => prConcurrencyViolations(f.name, readFileSync(f.path, 'utf8')));
+  assert.deepEqual(bad, []);
+});
+
+test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-cancelling concurrency', () => {
+  const on = 'on:\n  pull_request:\n    types: [opened]\n';
+  assert.equal(prConcurrencyViolations('a', `${on}concurrency:\n  group: ci-\${{ github.run_id }}\n  cancel-in-progress: true\n`).length, 1);
+  assert.equal(
+    prConcurrencyViolations('b', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('c', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' }}\n`),
+    [],
+  );
+  // Fail closed on an expression that merely contains the safe clause.
+  assert.equal(
+    prConcurrencyViolations('e', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' || true }}\n`).length,
+    1,
+  );
+  // Head-SHA keying lets a third run replace the pending second run.
+  assert.equal(
+    prConcurrencyViolations('f', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.head.sha }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  // A shared ref group fails even without cancel-in-progress (third run replaces the pending second).
+  assert.equal(
+    prConcurrencyViolations('h', `${on}concurrency:\n  group: ci-\${{ github.ref }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  // run_id only in the non-PR fallback branch still shares a per-PR group.
+  assert.equal(
+    prConcurrencyViolations('i', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}', github.event.pull_request.number) || format('x-{0}', github.run_id) }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('j', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}-{1}', github.event.pull_request.number, github.run_id) || format('x-{0}', github.ref) }}\n  cancel-in-progress: false\n`),
+    [],
+  );
+  // A per-PR queue fails unless the workflow is explicitly exempt.
+  const queue = `${on}concurrency:\n  group: x-\${{ github.event.pull_request.number || 'main' }}\n  cancel-in-progress: false\n`;
+  assert.equal(prConcurrencyViolations('g', queue).length, 1);
+  assert.deepEqual(prConcurrencyViolations('g', queue, new Set(['g'])), []);
+  // Every exemption names an existing workflow (no stale entries).
+  const names = new Set(yamlFiles().filter((f) => f.workflow).map((f) => f.name));
+  for (const n of PR_QUEUE_EXEMPT) assert.ok(names.has(n), `stale PR_QUEUE_EXEMPT entry ${n}`);
+  assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
+});
+
+// #2959: one fixture per YAML form that a text-pattern guard could miss.
+test('the PR-concurrency guard sees every YAML trigger and concurrency form (#2959)', () => {
+  const okConc = 'concurrency:\n  group: x-${{ github.run_id }}\n  cancel-in-progress: false\n';
+  const badConc = 'concurrency:\n  group: x-${{ github.run_id }}\n  cancel-in-progress: true\n';
+  // `on` forms: scalar string, block list, flow list, flow map, block map, quoted key.
+  for (const on of [
+    'on: pull_request\n',
+    'on:\n  - push\n  - pull_request\n',
+    'on: [push, pull_request]\n',
+    'on: {pull_request: {types: [opened]}}\n',
+    'on:\n  push:\n  pull_request:\n',
+    '"on":\n  pull_request:\n',
+  ]) {
+    assert.equal(prConcurrencyViolations('t', on + badConc).length, 1, `missed on-form ${JSON.stringify(on)}`);
+    assert.deepEqual(prConcurrencyViolations('t', on + okConc), [], `false positive on-form ${JSON.stringify(on)}`);
+  }
+  // Non-PR triggers in every form are ignored.
+  for (const on of ['on: push\n', 'on: [push, schedule]\n', 'on: {push: {}}\n']) {
+    assert.deepEqual(prConcurrencyViolations('t', on + badConc), []);
+  }
+  const on = 'on: [pull_request]\n';
+  // String concurrency: the string is the group, cancel defaults to false.
+  assert.equal(prConcurrencyViolations('s', `${on}concurrency: ci-\${{ github.ref }}\n`).length, 1);
+  assert.deepEqual(prConcurrencyViolations('s', `${on}concurrency: ci-\${{ github.run_id }}\n`), []);
+  // Flow-style concurrency map.
+  assert.equal(prConcurrencyViolations('f', `${on}concurrency: {group: "x-\${{ github.run_id }}", cancel-in-progress: true}\n`).length, 1);
+  assert.deepEqual(prConcurrencyViolations('f', `${on}concurrency: {group: "x-\${{ github.run_id }}", cancel-in-progress: false}\n`), []);
+  // Keys in any order, comments, quoted values.
+  assert.equal(
+    prConcurrencyViolations('o', `${on}concurrency: # c\n  cancel-in-progress: 'true'\n  group: "x-\${{ github.run_id }}"\n`).length,
+    1,
+  );
+  // Concurrency not at the top of the document / `on` after it.
+  assert.equal(prConcurrencyViolations('r', `${badConc}name: r\non: pull_request\n`).length, 1);
+  // Anchors, aliases and merge keys.
+  assert.equal(
+    prConcurrencyViolations('a', `x-c: &c\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: true\n${on}concurrency: *c\n`).length,
+    1,
+  );
+  assert.equal(
+    prConcurrencyViolations('m', `x-c: &c\n  group: x-\${{ github.ref }}\n${on}concurrency:\n  <<: *c\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  assert.equal(prConcurrencyViolations('p', `x-t: &t pull_request\non: [*t]\n${badConc}`).length, 1);
+  // Block scalar group.
+  assert.equal(prConcurrencyViolations('b', `${on}concurrency:\n  group: >-\n    ci-\${{ github.ref }}\n`).length, 1);
+  // Unrecognised forms and invalid YAML fail closed.
+  assert.equal(prConcurrencyViolations('l', `${on}concurrency: [a, b]\n`).length, 1);
+  assert.equal(prConcurrencyViolations('y', `${on}concurrency: {group: [\n`).length, 1);
+});
+
+// Scheduled-suite PR trigger lint (#3068). A nightly/daily suite that also runs
+// on pull_request must not run on every push (`synchronize`, the default when
+// `types:` is absent): the fleet pushes many PR commits an hour, and each rerun
+// spends the repository's shared GITHUB_TOKEN API quota, which then fails the
+// site build on main and CodeQL on PRs.
+export const SCHEDULED_PR_TYPES = ['opened', 'reopened', 'ready_for_review'];
+
+/** Violations of the scheduled-suite PR trigger rule in one workflow text. */
+export function scheduledPrTriggerViolations(name, text) {
+  // Decode with the real YAML parser so no indentation, quoting or comment
+  // layout can hide the trigger (#3068). A parse failure fails closed.
+  let doc;
+  try {
+    doc = parseYaml(text);
+  } catch (e) {
+    return [`${name}: workflow is not valid YAML (${e.message})`];
+  }
+  if (!doc || typeof doc !== 'object') return [];
+  // YAML 1.2 keeps `on` a string key; `true` covers a YAML 1.1 decoder.
+  const on = Object.hasOwn(doc, 'on') ? doc.on : doc[true];
+  // Sequence form (`on: [schedule, pull_request]`): pull_request is untyped.
+  if (Array.isArray(on)) {
+    return on.includes('schedule') && on.includes('pull_request')
+      ? [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`]
+      : [];
+  }
+  if (!on || typeof on !== 'object') return [];
+  if (!Object.hasOwn(on, 'schedule') || !Object.hasOwn(on, 'pull_request')) return [];
+  const pr = on.pull_request;
+  // Null (bare key) or a mapping without types: runs on every push.
+  if (pr === null || pr === undefined) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  if (typeof pr !== 'object' || Array.isArray(pr)) {
+    return [`${name}: scheduled suite pull_request must be a mapping with types:`];
+  }
+  // A missing, null or empty types list means GitHub's defaults (incl. synchronize).
+  if (!Object.hasOwn(pr, 'types') || pr.types === null || (Array.isArray(pr.types) && pr.types.length === 0)) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  const got = Array.isArray(pr.types) ? pr.types : [pr.types];
+  const extra = got.filter((t) => !SCHEDULED_PR_TYPES.includes(t));
+  return extra.length ? [`${name}: scheduled suite pull_request types include ${extra.join(', ')}`] : [];
+}
+
+test('scheduled suites do not run on every PR push (#3068)', () => {
+  const bad = yamlFiles()
+    .filter((f) => f.workflow)
+    .flatMap(({ name, path }) => scheduledPrTriggerViolations(name, readFileSync(path, 'utf8')));
+  assert.deepEqual(bad, []);
+});
+
+test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () => {
+  const head = "on:\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n";
+  assert.equal(scheduledPrTriggerViolations('a', `${head}    paths:\n      - 'x/**'\npermissions: {}\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('b', `${head}    types: [opened, synchronize]\npermissions: {}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('c', `${head}    # why\n    types: [opened, reopened, ready_for_review]\n    paths:\n      - 'x'\n`), []);
+  // Trailing comment on the key line must not hide an untyped trigger.
+  const sched = "on:\n  schedule:\n    - cron: '1 2 * * *'\n";
+  assert.equal(scheduledPrTriggerViolations('e', `${sched}  pull_request: # PR validation\npermissions: {}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('e2', `${sched}  pull_request: # why\n    types: [opened]\n`), []);
+  // Inline flow forms are rejected, not treated as absent.
+  assert.equal(scheduledPrTriggerViolations('f', `${sched}  pull_request: {}\npermissions: {}\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('g', `${sched}  pull_request: {types: [opened, synchronize]}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('h', `${sched}  pull_request: {types: [opened]}\n`), []);
+  // Any valid YAML layout must be seen: deeper indentation, quoted keys, block-list types.
+  assert.equal(scheduledPrTriggerViolations('l', "on:\n    schedule:\n        - cron: '1 2 * * *'\n    pull_request:\n        paths: ['x']\n").length, 1);
+  assert.equal(scheduledPrTriggerViolations('m', `${sched}  'pull_request':\n    paths: ['x']\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('n', `"on":\n  "schedule":\n    - cron: '1'\n  "pull_request":\n    types:\n      - synchronize\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('o', `${sched}  pull_request:\n    types: synchronize\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('p', `${sched}  pull_request: [x]\n`).length, 1);
+  // Sequence form and empty/null types mean the default types (incl. synchronize).
+  assert.equal(scheduledPrTriggerViolations('q', 'on: [schedule, pull_request]\n').length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('q2', 'on: [schedule, push]\n'), []);
+  assert.equal(scheduledPrTriggerViolations('r', `${sched}  pull_request:\n    types: []\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('s', `${sched}  pull_request:\n    types:\n`).length, 1);
+  // Comments on the `on:` line or unindented between keys must not bypass (#3068).
+  assert.equal(scheduledPrTriggerViolations('i', `on: # nightly\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('j', `on:\n  schedule:\n    - cron: '1 2 * * *'\n# note\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('k', `on:\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n# note\n    types: [opened, synchronize]\n`).length, 1);
+  // Not scheduled: CI-style per-PR workflows are out of scope for this rule.
+  assert.deepEqual(scheduledPrTriggerViolations('d', 'on:\n  pull_request:\n  push:\n'), []);
 });

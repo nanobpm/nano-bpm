@@ -114,6 +114,40 @@ paths:
             entirely for no incident constraint (instances with and without
             incidents).
           schema: { type: boolean }
+        - name: processDefinitionId
+          in: query
+          required: false
+          description: >-
+            Restrict the list to instances of this BPMN process id (every
+            version, unless `processDefinitionVersion` narrows it). Matched by
+            the same definition matcher as `POST /v2/process-instances/search`.
+          schema: { type: string }
+        - name: processDefinitionVersion
+          in: query
+          required: false
+          description: >-
+            Restrict the list to instances of this process definition version.
+            Usually paired with `processDefinitionId`.
+          schema: { type: integer, format: int32 }
+        - name: processDefinitionKey
+          in: query
+          required: false
+          description: >-
+            Restrict the list to instances of the process definition with this
+            key (one deployed version).
+          schema: { type: string }
+        - name: include
+          in: query
+          required: false
+          description: >-
+            `archive` extends the list to archived (evicted) history (#1783):
+            hot and cold rows are merged newest first, de-duplicated by key with
+            the hot row winning, and the page carries an `archive` completeness
+            notice. Cold reads are bounded (segments, bytes, records and time
+            per request); a bounded or degraded read is reported, never
+            presented as complete. Omit for hot-only (never touches the
+            archive).
+          schema: { type: string, enum: [archive] }
       responses:
         '200':
           description: One page of process instances
@@ -121,6 +155,46 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InstancePage' }
 
+  /process-definitions:
+    get:
+      operationId: listProcessDefinitions
+      tags: [instances]
+      summary: List deployed processes, grouped by BPMN process id (paged)
+      description: >-
+        One row per BPMN process id, with its latest version's name and key and
+        the number of deployed versions, ordered by process id. Paged
+        server-side; `total` counts process ids, not versions.
+      parameters:
+        - { name: page, in: query, required: false, schema: { type: integer, format: int32, default: 0 } }
+        - { name: pageSize, in: query, required: false, schema: { type: integer, format: int32, default: 50 } }
+        - name: search
+          in: query
+          required: false
+          description: >-
+            Case-insensitive substring matched against the process id and the
+            latest version's name. Omit or leave blank for no constraint.
+          schema: { type: string }
+      responses:
+        '200':
+          description: One page of processes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProcessDefinitionGroupPage' }
+  /process-definition-versions:
+    get:
+      operationId: listProcessDefinitionVersions
+      tags: [instances]
+      summary: List the deployed versions of one process (paged, newest first)
+      parameters:
+        - { name: processDefinitionId, in: query, required: true, schema: { type: string } }
+        - { name: page, in: query, required: false, schema: { type: integer, format: int32, default: 0 } }
+        - { name: pageSize, in: query, required: false, schema: { type: integer, format: int32, default: 50 } }
+      responses:
+        '200':
+          description: One page of versions (empty for an unknown process id)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProcessDefinitionVersionPage' }
   /instances/{key}:
     get:
       operationId: getInstance
@@ -135,6 +209,15 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InstanceDetail' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: >-
+            The instance is not in the hot read model and the history archive
+            could not be fully read (a segment or manifest unavailable, or a
+            read budget exhausted), so whether it exists is unknown. Retryable;
+            the body says what could not be read.
+          content:
+            text/plain:
+              schema: { type: string }
 
   /instances/{key}/incidents/{incidentKey}/resolution:
     post:
@@ -151,6 +234,7 @@ paths:
         - { name: incidentKey, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The incident was resolved }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -172,6 +256,7 @@ paths:
         - { name: key, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The instance was cancelled }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -194,6 +279,7 @@ paths:
       responses:
         '204': { description: The instance was suspended }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -215,6 +301,7 @@ paths:
       responses:
         '204': { description: The instance was resumed }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -238,6 +325,7 @@ paths:
       responses:
         '204': { description: The variables were merged }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -741,6 +829,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ProjectConfig' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /projects/{name}/files:
     get:
@@ -772,6 +861,7 @@ paths:
       responses:
         '204': { description: Saved }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
       operationId: createProjectPath
       tags: [projects]
@@ -785,6 +875,7 @@ paths:
       responses:
         '201': { description: Created }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
     delete:
       operationId: deleteProjectPath
@@ -796,6 +887,7 @@ paths:
       responses:
         '204': { description: Deleted }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /projects/{name}/run:
     post:
@@ -816,6 +908,13 @@ paths:
       operationId: stopProject
       tags: [projects]
       summary: Stop a running project
+      description: >-
+        Returns 200 only once the project has reached a terminal phase, so a
+        client may save the config, rename or delete the project immediately
+        after a 200. The wait is bounded: a child not reaped in time has its
+        process group hard-killed, and if the project still is not terminal
+        (e.g. startup in flight) the call fails with 400 and the project stays
+        busy. Stopping a project that is not running is a no-op.
       parameters: [ { $ref: '#/components/parameters/NamePath' } ]
       responses:
         '200':
@@ -823,6 +922,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RunState' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /projects/{name}/rename:
@@ -1507,6 +1607,11 @@ components:
       content:
         text/plain:
           schema: { type: string }
+    Forbidden:
+      description: Forbidden (e.g. the project config file via the file API)
+      content:
+        text/plain:
+          schema: { type: string }
     NotFound:
       description: Not found
       content:
@@ -1548,14 +1653,30 @@ components:
     # ---- Cluster / topology (snake_case wire fields) ----------------------
     NodeInfo:
       type: object
-      required: [node_id, address, is_self]
+      required: [node_id, address, is_self, is_observer]
       properties:
         node_id: { type: integer, format: int64 }
         address: { type: string }
         is_self: { type: boolean }
+        is_observer:
+          type: boolean
+          description: A non-voting observer node (ADR 0072); it never owns, leads or votes.
+    ObserverReplica:
+      type: object
+      required: [node_id, replication_lag]
+      properties:
+        node_id: { type: integer, format: int64 }
+        replication_lag:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Raft log entries the observer is behind the partition leader. Only
+            the leader knows it, so null when the answering gateway does not
+            lead the partition.
     PartitionInfo:
       type: object
-      required: [partition_id, replicas, owner, leader, raft_term, recovering]
+      required: [partition_id, replicas, owner, leader, raft_term, recovering, observers]
       properties:
         partition_id: { type: integer, format: int64 }
         replicas:
@@ -1565,6 +1686,10 @@ components:
         leader: { type: integer, format: int64, nullable: true }
         raft_term: { type: integer, format: int64, nullable: true }
         recovering: { type: boolean }
+        observers:
+          type: array
+          description: Observer nodes replicating this partition as learners (never in `replicas`).
+          items: { $ref: '#/components/schemas/ObserverReplica' }
     Topology:
       type: object
       required: [node_id, num_nodes, num_partitions, replication_factor, raft_enabled, gateway_version, nodes, partitions]
@@ -1643,6 +1768,12 @@ components:
             the element-instance key of the call-activity that spawned this
             instance in the parent. `null` for a top-level instance. Mirrors
             C8's `parentElementInstanceKey`.
+        archived:
+          description: >-
+            Present only when the instance was read from the history archive
+            (#1783) because it has been evicted from the hot read model.
+          allOf:
+            - $ref: '#/components/schemas/ArchiveLocation'
     Variable:
       type: object
       required: [name, value, scope_key]
@@ -1721,6 +1852,128 @@ components:
         total: { type: integer, format: int64 }
         page: { type: integer, format: int32 }
         pageSize: { type: integer, format: int32 }
+        archive:
+          description: >-
+            Present only for `include=archive`: what the archive part of the
+            query covered.
+          allOf:
+            - $ref: '#/components/schemas/ArchiveCompleteness'
+    ProcessDefinitionGroup:
+      type: object
+      description: One deployed BPMN process, summarised over all its versions.
+      required: [processDefinitionId, latestVersion, latestKey, versionCount]
+      properties:
+        processDefinitionId: { type: string, description: The BPMN process id. }
+        name: { type: string, description: The latest version's display name, when it has one. }
+        latestVersion: { type: integer, format: int32 }
+        latestKey: { type: string, description: The latest version's process definition key. }
+        versionCount: { type: integer, format: int32 }
+    ProcessDefinitionGroupPage:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProcessDefinitionGroup' }
+        total: { type: integer, format: int64 }
+        page: { type: integer, format: int32 }
+        pageSize: { type: integer, format: int32 }
+    ProcessDefinitionVersion:
+      type: object
+      required: [key, version]
+      properties:
+        key: { type: string }
+        version: { type: integer, format: int32 }
+        name: { type: string }
+    ProcessDefinitionVersionPage:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProcessDefinitionVersion' }
+        total: { type: integer, format: int64 }
+        page: { type: integer, format: int32 }
+        pageSize: { type: integer, format: int32 }
+    ArchiveLocation:
+      type: object
+      description: Where an archived (evicted) instance was read from (#1783).
+      required: [segment, archivedAt]
+      properties:
+        segment:
+          type: string
+          description: Archive segment file name.
+        archivedAt:
+          type: string
+          format: date-time
+          description: When the instance was archived.
+    ArchivePartitionCoverage:
+      type: object
+      required: [partition, segmentsTotal, segmentsScanned, from, to]
+      properties:
+        partition: { type: integer, format: int64 }
+        segmentsTotal:
+          type: integer
+          format: int64
+          description: Archive segments the query needed in this partition.
+        segmentsScanned:
+          type: integer
+          format: int64
+          description: Of those, the segments read in full.
+        from:
+          type: string
+          format: date-time
+          nullable: true
+          description: Earliest archive time covered by the scanned segments.
+        to:
+          type: string
+          format: date-time
+          nullable: true
+          description: Latest archive time covered by the scanned segments.
+    ArchiveUnavailable:
+      type: object
+      required: [file, reason]
+      properties:
+        file: { type: string }
+        reason: { type: string }
+    ArchiveCompleteness:
+      type: object
+      description: >-
+        Completeness notice for a query that included the history archive
+        (#1783). `complete` is true only when the archive was readable, every
+        needed segment was read in full and nothing was skipped.
+      required: [complete, available, reason, truncated, truncatedBy, partitions, unavailable, corruptRecords]
+      properties:
+        complete: { type: boolean }
+        available:
+          type: boolean
+          description: False when no archive is configured or this node cannot read it.
+        reason:
+          type: string
+          nullable: true
+          description: Why the archive is not available, when it is not.
+        truncated:
+          type: boolean
+          description: A per-request budget stopped the archive read early.
+        truncatedBy:
+          type: string
+          nullable: true
+          description: >-
+            Which budget stopped it: `segments`, `bytes`, `records` (segment
+            lines scanned, decoded or not), `timeout`, `manifest` (manifest
+            entries indexed) or `busy` (too many archive reads already in
+            flight on this node; nothing was read).
+        partitions:
+          type: array
+          items: { $ref: '#/components/schemas/ArchivePartitionCoverage' }
+        unavailable:
+          type: array
+          description: Segments, manifests or the directory that could not be read.
+          items: { $ref: '#/components/schemas/ArchiveUnavailable' }
+        corruptRecords:
+          type: integer
+          format: int64
+          description: Archived records skipped as corrupt or of an unknown format.
     InstanceDetail:
       type: object
       required: [instance, variables, jobs, incidents, active_elements, called_instances]
@@ -2808,22 +3061,51 @@ components:
             Present only when the pre-update snapshot could not be taken
             (best-effort): the update still proceeded, but no restore point was
             created.
+        lockfileFromPack:
+          type: boolean
+          description: >-
+            True when the pack ships an `npm-shrinkwrap.json`, which the overlay
+            installs as the project's `package-lock.json`; the refresh then runs
+            `npm ci` against it.
+        lockfileDiscarded:
+          type: boolean
+          description: >-
+            True when the pack ships no lockfile but changed `package.json`, so
+            the project's stale `package-lock.json` is discarded (removed on
+            apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
         postUpdate:
           $ref: '#/components/schemas/PostUpdateOutcome'
     PostUpdateOutcome:
       type: object
       description: >-
         Outcome of the automatic refresh run after a clean template apply
-        (`npm install` + `urban gen`), so the updated project is immediately
-        runnable without those two manual steps. Present only on a clean apply
-        (no conflicts); omitted for a dry run or when conflicts remain.
-      required: [installedDeps, generated]
+        (`npm ci` / `npm install` + `urban gen`), so the updated project is
+        immediately runnable without those manual steps. Present only on a
+        clean apply (no conflicts); omitted for a dry run or when conflicts
+        remain. A failed dependency install is blocking: `ok` is false and
+        `error` says what to run.
+      required: [ok, installedDeps, generated]
       properties:
+        ok:
+          type: boolean
+          description: >-
+            False when the refresh left the project unable to run (a failed
+            dependency install). The overlay files are written regardless.
+        error:
+          type: string
+          description: >-
+            The blocking failure when `ok` is false, naming the command to run
+            in the project.
         installedDeps:
           type: boolean
           description: >-
-            True when `npm install` ran to materialise dependencies the update
-            introduced or bumped out of the installed range.
+            True when `npm ci` / `npm install` ran to materialise dependencies
+            the update introduced or bumped out of the installed range.
+        cleanInstall:
+          type: boolean
+          description: >-
+            True when the install was an exact `npm ci` from the lockfile the
+            pack shipped (`npm-shrinkwrap.json`).
         generated:
           type: boolean
           description: >-
@@ -2833,9 +3115,8 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Non-fatal problems (npm/urban unavailable, an install or gen
-            failure). The overlay itself still succeeded; these tell the maker
-            what to re-run by hand.
+            Non-fatal problems (urban unavailable, a gen failure). The overlay
+            itself still succeeded; these tell the maker what to re-run by hand.
     ActiveRunConfigRequest:
       type: object
       properties:

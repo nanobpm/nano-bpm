@@ -13,7 +13,7 @@
 //! * **IDE config** ([`ide_config`]) — the language-pack toolchains and the
 //!   external system dependencies they need. Any missing dependency (e.g. Node
 //!   for embedded workers, or `cargo` for the Rust pack) is surfaced with
-//!   OS-aware install guidance, mirroring what ProcessOS does — so a user whose
+//!   OS-aware install guidance, mirroring what the optimization plane does — so a user whose
 //!   Node is not installed is told exactly what to install and why. Language
 //!   packs can extend this panel with their own config fields
 //!   ([`extensions::ConfigField`]).
@@ -71,6 +71,20 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Max create queue",
         "adaptive",
         "Create-queue depth rail — a memory-safety guard active in every SLA mode.",
+    ),
+    (
+        "NANOBPMN_COMMAND_MAX_QUEUE_WAIT_MS",
+        "Admission & SLA",
+        "Max command queue wait",
+        "5000",
+        "Longest a client command waits in front of the engine before it is refused with a retryable 503 (0 = off).",
+    ),
+    (
+        "NANOBPMN_COMMAND_MAX_QUEUE_DEPTH",
+        "Admission & SLA",
+        "Max command queue depth",
+        "0 (off)",
+        "Hard per-queue depth cap for client commands; excess is refused with a retryable 503.",
     ),
     (
         "NANOBPMN_WORKER_CONCURRENCY",
@@ -237,6 +251,62 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Bound on one history archive write (#2304). A write that hangs past it is rolled back (nothing is deleted), eviction pauses until the target responds, and WAL reclamation continues.",
     ),
     (
+        "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+        "Exporter & read model",
+        "History archive endpoint",
+        "(unset)",
+        "nano-exporter `POST /archive` URL that evicted history is archived to (#2271), authenticated with NANOBPMN_EXPORTER_SECRET. A batch is deleted only once nano-exporter acknowledges it. If an archive directory is also set, the directory wins.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET",
+        "Exporter & read model",
+        "History archive S3 bucket",
+        "(unset)",
+        "S3-compatible bucket (S3, R2, B2, MinIO) that evicted history is archived to (#2270), as zstd NDJSON objects under `<prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/`. A batch is deleted only once every object is acknowledged. Credentials: NANOBPMN_HISTORY_ARCHIVE_S3_ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _SESSION_TOKEN (or the AWS_* equivalents). Precedence: archive directory, then bucket, then nano-exporter.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_ENDPOINT",
+        "Exporter & read model",
+        "History archive S3 endpoint",
+        "https://s3.<region>.amazonaws.com",
+        "Endpoint URL of the S3-compatible store (e.g. `http://minio:9000`, an R2 or B2 S3 URL).",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_REGION",
+        "Exporter & read model",
+        "History archive S3 region",
+        "us-east-1 (or AWS_REGION)",
+        "SigV4 signing region (R2 uses `auto`).",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_PREFIX",
+        "Exporter & read model",
+        "History archive S3 key prefix",
+        "nanobpm-history",
+        "Key prefix inside the bucket.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_PATH_STYLE",
+        "Exporter & read model",
+        "History archive S3 path-style URLs",
+        "true",
+        "`true` for path-style URLs (MinIO and most S3-compatibles), `false` for virtual-hosted style.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_S3_MAX_ATTEMPTS",
+        "Exporter & read model",
+        "History archive S3 PUT attempts",
+        "5",
+        "Attempts per object; transport errors, 429 and 5xx are retried with exponential backoff (200 ms doubling, capped at 5 s).",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES",
+        "Exporter & read model",
+        "History archive max POST body (bytes)",
+        "8388608 (8 MiB)",
+        "Largest archive POST sent to nano-exporter. Must not exceed nano-exporter's NANO_EXPORTER_MAX_BODY_BYTES, or every chunk is rejected with 413.",
+    ),
+    (
         "NANOBPMN_HISTORY_RETENTION_MB",
         "Exporter & read model",
         "History retention budget (MB)",
@@ -394,7 +464,7 @@ pub fn server_config_json(current: SlaMode) -> serde_json::Value {
 const NODE_INSTALL_URL: &str = "https://nodejs.org/en/download";
 
 /// One external toolchain the IDE needs, and whether it is available — the
-/// deps-preflight shape ProcessOS uses so missing tools come with guidance.
+/// deps-preflight shape the optimization plane uses so missing tools come with guidance.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dependency {

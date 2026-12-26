@@ -18,9 +18,7 @@ use nanobpmn_agent_command as agent_command;
 /// Used only by the lean build's direct-`Command` positional methods; the
 /// `read-model` build routes those through `handle()` (#2046).
 #[cfg(not(feature = "read-model"))]
-use nanobpmn_engine_core::{
-    bpmn::parse_bpmn, form_id_of, FormResource, GenericResource, JobActivationOptions,
-};
+use nanobpmn_engine_core::{form_id_of, FormResource, GenericResource, JobActivationOptions};
 use nanobpmn_engine_core::{
     ActivateElementInstruction, AdHocActivateElement, AdHocJobResult, BreakCondition, Command,
     DebugSession, Engine, Event, IncidentKind, IncidentState, JobState, MessageSubscriptionKind,
@@ -106,6 +104,9 @@ mod sdk_conformance_tests;
 )]
 mod search_parity_tests;
 
+mod parsed;
+pub use parsed::ParsedDefinitions;
+
 /// A simulated engine instance bound to one modeler session.
 #[wasm_bindgen]
 pub struct TestEngine {
@@ -136,6 +137,13 @@ pub struct TestEngine {
     /// (and unlinked) in the baseline engine.
     #[cfg(feature = "read-model")]
     read_model: ReadStore,
+    /// The `/v2/documents` store `handle()` serves (#3200): the shared
+    /// `in-memory` backend, per engine session.
+    #[cfg(feature = "read-model")]
+    documents: nanobpmn_document_store::MemoryDocuments,
+    /// Ids handed to documents uploaded without a `documentId`.
+    #[cfg(feature = "read-model")]
+    document_seq: u64,
 }
 
 /// The log-derived, monotonically-growing parts of a snapshot, accumulated once
@@ -155,13 +163,21 @@ struct LogEntry {
     event: Event,
 }
 
+/// The engine a [`TestEngine`] runs. An in-browser simulator has no Raft
+/// command budget to protect and no leader tick to propose
+/// `ContinueFanout` chunks, so it applies every fan-out (a signal broadcast,
+/// an instance cancel) whole in one command, as the pre-#2578 engine did.
+fn simulator_engine() -> Engine {
+    Engine::new_unbounded_fanout()
+}
+
 #[wasm_bindgen]
 impl TestEngine {
     /// Create a fresh, empty simulated engine. The virtual clock starts at 0.
     #[wasm_bindgen(constructor)]
     pub fn new() -> TestEngine {
         TestEngine {
-            engine: Engine::new(),
+            engine: simulator_engine(),
             now: 0,
             seq: 0,
             log: Vec::new(),
@@ -171,7 +187,23 @@ impl TestEngine {
             debug_now: 0,
             #[cfg(feature = "read-model")]
             read_model: open_read_model(),
+            #[cfg(feature = "read-model")]
+            documents: nanobpmn_document_store::MemoryDocuments::default(),
+            #[cfg(feature = "read-model")]
+            document_seq: 0,
         }
+    }
+
+    /// Deploy definitions parsed once by `ParsedDefinitions.parse` (#3827), so
+    /// many engines can share one parse. Returns
+    /// the same JSON as `deploy` of the same document (BPMN:
+    /// `{ "processIds": [...], "snapshot": {...} }`; DMN: the decision
+    /// deployment object, #4069) — or throws a JS error carrying the deploy
+    /// failure.
+    #[wasm_bindgen(js_name = deployParsed)]
+    pub fn deploy_parsed(&mut self, parsed: &ParsedDefinitions) -> Result<String, JsValue> {
+        self.guard_paused()?;
+        self.deploy_parsed_resource(parsed.defs.as_ref().clone())
     }
 
     /// The current virtual clock (milliseconds).
@@ -186,7 +218,7 @@ impl TestEngine {
     /// to start a clean run — this is what makes a re-run start from zero
     /// completed instances rather than accumulating across runs.
     pub fn reset(&mut self) {
-        self.engine = Engine::new();
+        self.engine = simulator_engine();
         self.now = 0;
         self.seq = 0;
         self.log.clear();
@@ -197,6 +229,8 @@ impl TestEngine {
         #[cfg(feature = "read-model")]
         {
             self.read_model = open_read_model();
+            self.documents = nanobpmn_document_store::MemoryDocuments::default();
+            self.document_seq = 0;
         }
     }
 
@@ -414,6 +448,7 @@ impl TestEngine {
         self.guard_paused()?;
         let variables = parse_vars(variables_json)?;
         self.apply(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.to_string(),
             correlation_key: correlation_key.to_string(),
             variables,
@@ -443,6 +478,8 @@ impl TestEngine {
             .map_err(|e| engine_err("timer error", &e))?;
         self.apply(Command::ExpireJobs { now })
             .map_err(|e| engine_err("expire error", &e))?;
+        #[cfg(feature = "read-model")]
+        self.sweep_documents();
         to_json(&self.snapshot_value(None))
     }
 
@@ -466,6 +503,8 @@ impl TestEngine {
             .map_err(|e| engine_err("timer error", &e))?;
         self.apply(Command::ExpireJobs { now })
             .map_err(|e| engine_err("expire error", &e))?;
+        #[cfg(feature = "read-model")]
+        self.sweep_documents();
         to_json(&self.snapshot_value(None))
     }
 
@@ -652,6 +691,10 @@ impl TestEngine {
         let events: Vec<_> = records.iter().map(|record| record.event.clone()).collect();
         let mut restored = Self::new();
         restored.engine = Engine::replay(events);
+        // Replay restores the default bounds; the simulator has no tick to
+        // drive continuations, so lift every fan-out bound like `new`
+        // (#2578, #2584 review).
+        restored.engine.unbound_fanout();
         for record in records {
             restored.now = record.now;
             restored.seq = record.seq;
@@ -822,31 +865,9 @@ impl TestEngine {
         // Try BPMN first (the common case). A DMN document carries no BPMN
         // `<process>`, so it fails the BPMN parse and falls back to the DMN
         // parser — no fragile up-front content sniffing on the happy path.
-        match parse_bpmn(xml) {
-            Ok(defs) => {
-                let ids: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
-                self.apply(Command::DeployResources(defs))
-                    .map_err(|e| engine_err("deploy error", &e))?;
-                let snapshot = self.snapshot_value(None);
-                to_json(&serde_json::json!({
-                    "processIds": ids,
-                    "snapshot": snapshot,
-                }))
-            }
-            Err(bpmn_err) => match nanobpmn_engine_core::dmn::parse_dmn(xml) {
-                Ok(drg) => to_json(&self.deploy_decision_drg(drg)?),
-                // Neither parser accepted it: report the error for the format the
-                // document most resembles (a DMN-namespaced doc gets the DMN
-                // error), so the message is actionable rather than misleading.
-                Err(dmn_err) => {
-                    if resource_looks_like_dmn(xml) {
-                        Err(js_err(&format!("parse error: {dmn_err}")))
-                    } else {
-                        Err(js_err(&format!("parse error: {bpmn_err}")))
-                    }
-                }
-            },
-        }
+        // (see `parsed::parse_resource`, shared with `ParsedDefinitions.parse`).
+        let resource = parsed::parse_resource(xml).map_err(|e| js_err(&e))?;
+        self.deploy_parsed_resource(resource)
     }
 
     /// Parse and deploy a DMN decision-requirements resource explicitly. Registers
@@ -865,59 +886,6 @@ impl TestEngine {
         let drg = nanobpmn_engine_core::dmn::parse_dmn(xml)
             .map_err(|e| js_err(&format!("parse error: {e}")))?;
         to_json(&self.deploy_decision_drg(drg)?)
-    }
-
-    /// Register a parsed DRG as a decision deployment and build the response
-    /// object. Shared by [`Self::deploy`] (DMN auto-route) and
-    /// [`Self::deploy_decision`]. Resolves the assigned identities from post-apply
-    /// state rather than the emitted events, so an idempotent redeploy of the
-    /// identical latest DRG (which emits no `DecisionDeployed` event) still returns
-    /// the existing identity (native parity — the server builds responses from
-    /// resolved state, not events).
-    fn deploy_decision_drg(
-        &mut self,
-        drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph,
-    ) -> Result<serde_json::Value, JsValue> {
-        let drg_id = drg.id.clone();
-        self.apply(Command::DeployDecisionRequirements(vec![drg]))
-            .map_err(|e| engine_err("deploy error", &e))?;
-        let (drg_key, version, decisions) = {
-            let state = self.engine.state();
-            let deployed = state.decision_requirements.get(&drg_id).ok_or_else(|| {
-                js_err("deploy error: decision requirements not found after deploy")
-            })?;
-            let decisions: Vec<serde_json::Value> = deployed
-                .drg
-                .decisions
-                .iter()
-                .map(|d| {
-                    // Every <decision> in a successfully-deployed DRG must be
-                    // registered; a missing identity is a deploy bug, so fail
-                    // loudly rather than silently emitting null key/version.
-                    let identity = state.decisions.get(&d.id).ok_or_else(|| {
-                        js_err(&format!(
-                            "deploy error: decision '{}' was not registered after deploy",
-                            d.id
-                        ))
-                    })?;
-                    Ok(serde_json::json!({
-                        "decisionId": d.id,
-                        "decisionName": d.name,
-                        "decisionKey": identity.key.to_string(),
-                        "version": identity.version,
-                    }))
-                })
-                .collect::<Result<Vec<_>, JsValue>>()?;
-            (deployed.key, deployed.version, decisions)
-        };
-        let snapshot = self.snapshot_value(None);
-        Ok(serde_json::json!({
-            "decisionRequirementsId": drg_id,
-            "decisionRequirementsKey": drg_key.to_string(),
-            "version": version,
-            "decisions": decisions,
-            "snapshot": snapshot,
-        }))
     }
 
     /// Deploy a single `form-js` `.form` resource (the verbatim form-js JSON
@@ -1139,6 +1107,7 @@ impl TestEngine {
             retries,
             error_message: message.to_string(),
             retry_back_off: back_off_ms(retry_back_off_ms),
+            variables: Default::default(),
         })
         .map_err(|e| engine_err("fail error", &e))?;
         to_json(&self.snapshot_value(None))
@@ -1540,6 +1509,87 @@ impl TestEngine {
         }))
     }
 
+    /// Deploy an already-parsed resource; the single deploy path behind both
+    /// [`Self::deploy`] and [`Self::deploy_parsed`].
+    fn deploy_parsed_resource(
+        &mut self,
+        resource: parsed::ParsedResource,
+    ) -> Result<String, JsValue> {
+        match resource {
+            parsed::ParsedResource::Bpmn(defs) => self.deploy_definitions(defs),
+            parsed::ParsedResource::Dmn(drg) => to_json(&self.deploy_decision_drg(drg)?),
+        }
+    }
+
+    /// Register a parsed DRG as a decision deployment and build the response
+    /// object. Shared by [`Self::deploy`] (DMN auto-route) and
+    /// [`Self::deploy_decision`]. Resolves the assigned identities from post-apply
+    /// state rather than the emitted events, so an idempotent redeploy of the
+    /// identical latest DRG (which emits no `DecisionDeployed` event) still returns
+    /// the existing identity (native parity — the server builds responses from
+    /// resolved state, not events).
+    fn deploy_decision_drg(
+        &mut self,
+        drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph,
+    ) -> Result<serde_json::Value, JsValue> {
+        let drg_id = drg.id.clone();
+        self.apply(Command::DeployDecisionRequirements(vec![drg]))
+            .map_err(|e| engine_err("deploy error", &e))?;
+        let (drg_key, version, decisions) = {
+            let state = self.engine.state();
+            let deployed = state.decision_requirements.get(&drg_id).ok_or_else(|| {
+                js_err("deploy error: decision requirements not found after deploy")
+            })?;
+            let decisions: Vec<serde_json::Value> = deployed
+                .drg
+                .decisions
+                .iter()
+                .map(|d| {
+                    // Every <decision> in a successfully-deployed DRG must be
+                    // registered; a missing identity is a deploy bug, so fail
+                    // loudly rather than silently emitting null key/version.
+                    let identity = state.decisions.get(&d.id).ok_or_else(|| {
+                        js_err(&format!(
+                            "deploy error: decision '{}' was not registered after deploy",
+                            d.id
+                        ))
+                    })?;
+                    Ok(serde_json::json!({
+                        "decisionId": d.id,
+                        "decisionName": d.name,
+                        "decisionKey": identity.key.to_string(),
+                        "version": identity.version,
+                    }))
+                })
+                .collect::<Result<Vec<_>, JsValue>>()?;
+            (deployed.key, deployed.version, decisions)
+        };
+        let snapshot = self.snapshot_value(None);
+        Ok(serde_json::json!({
+            "decisionRequirementsId": drg_id,
+            "decisionRequirementsKey": drg_key.to_string(),
+            "version": version,
+            "decisions": decisions,
+            "snapshot": snapshot,
+        }))
+    }
+
+    /// Deploy already-parsed BPMN definitions: the shared tail of `deploy` and
+    /// `deployParsed`.
+    fn deploy_definitions(
+        &mut self,
+        defs: Vec<nanobpmn_engine_core::ProcessDefinition>,
+    ) -> Result<String, JsValue> {
+        let ids: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
+        self.apply(Command::DeployResources(defs))
+            .map_err(|e| engine_err("deploy error", &e))?;
+        let snapshot = self.snapshot_value(None);
+        to_json(&serde_json::json!({
+            "processIds": ids,
+            "snapshot": snapshot,
+        }))
+    }
+
     /// Apply a command at the current virtual clock, recording the emitted
     /// events in the log.
     fn apply(&mut self, command: Command) -> Result<Vec<Event>, nanobpmn_engine_core::EngineError> {
@@ -1752,6 +1802,7 @@ impl TestEngine {
             .map(|j| JobDto {
                 key: j.key.to_string(),
                 instance_key: j.instance_key.to_string(),
+                element_instance_key: j.element_instance_key.to_string(),
                 element_id: j.element_id.clone(),
                 job_type: j.job_type.clone(),
                 state: job_state(&j.state),
@@ -1781,6 +1832,7 @@ impl TestEngine {
             .map(|t| TimerDto {
                 key: t.key.to_string(),
                 instance_key: t.instance_key.to_string(),
+                element_instance_key: t.element_instance_key.to_string(),
                 element_id: t.element_id.clone(),
                 due_at: t.due_at,
                 due_in_ms: t.due_at.saturating_sub(self.now),
@@ -1824,6 +1876,7 @@ impl TestEngine {
             .map(|s| MessageSubscriptionDto {
                 key: s.key.to_string(),
                 instance_key: s.instance_key.to_string(),
+                element_instance_key: s.element_instance_key.to_string(),
                 element_id: s.element_id.clone(),
                 message_name: s.message_name.clone(),
                 correlation_key: s.correlation_key.clone(),
@@ -1846,6 +1899,7 @@ impl TestEngine {
             .map(|s| SignalSubscriptionDto {
                 key: s.key.to_string(),
                 instance_key: s.instance_key.to_string(),
+                element_instance_key: s.element_instance_key.to_string(),
                 element_id: s.element_id.clone(),
                 signal_name: s.signal_name.clone(),
                 kind: subscription_kind_tag(&s.kind).to_string(),
@@ -1983,6 +2037,10 @@ struct ActiveEl {
 struct JobDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     job_type: String,
     state: String,
@@ -2004,6 +2062,10 @@ struct IncidentDto {
 struct TimerDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     due_at: u64,
     due_in_ms: u64,
@@ -2033,6 +2095,10 @@ struct UserTaskDto {
 struct MessageSubscriptionDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     message_name: String,
     correlation_key: String,
@@ -2044,6 +2110,10 @@ struct MessageSubscriptionDto {
 struct SignalSubscriptionDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     signal_name: String,
     kind: String,
@@ -2652,6 +2722,69 @@ mod tests {
     use serde_json::Value as J;
 
     use super::*;
+
+    /// #2584 review: `replayEvents` must leave the simulator with exactly
+    /// the fan-out bounds a fresh `TestEngine` has (every bound lifted, the
+    /// recipient cap AND the emitted-bytes budget), since it has no tick to
+    /// drain continuations.
+    #[test]
+    fn replay_events_restores_the_unbounded_fanout_of_new() {
+        let fresh = TestEngine::new();
+        assert_eq!(
+            fresh.engine.fanout_bounds(),
+            (
+                usize::MAX,
+                nanobpmn_engine_core::UNBOUNDED_FANOUT_BYTE_BUDGET
+            )
+        );
+        let mut replayed = TestEngine::new();
+        replayed.replay_events(&fresh.events().unwrap()).unwrap();
+        assert_eq!(
+            replayed.engine.fanout_bounds(),
+            fresh.engine.fanout_bounds()
+        );
+    }
+
+    /// #3827: one parse deploys into many engines, matching a plain BPMN
+    /// deploy, and identical XML hits the content-hash cache.
+    #[test]
+    fn deploy_parsed_shares_one_parse_across_engines() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="p3827" isExecutable="true">
+    <bpmn:startEvent id="s"/><bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e"/><bpmn:endEvent id="e"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+        let a = ParsedDefinitions::parse_inner(xml).unwrap();
+        let before = parsed::cache_len();
+        let b = ParsedDefinitions::parse_inner(xml).unwrap();
+        assert_eq!(
+            parsed::cache_len(),
+            before,
+            "identical XML must hit the cache"
+        );
+        assert!(std::rc::Rc::ptr_eq(&a.defs, &b.defs));
+        assert_eq!(a.process_ids(), r#"["p3827"]"#);
+        let mut plain = TestEngine::new();
+        let expected = parse(&plain.deploy(xml).unwrap());
+        let expected_events = parse(&plain.events().unwrap());
+        assert_eq!(expected["processIds"], serde_json::json!(["p3827"]));
+        for _ in 0..3 {
+            let mut engine = TestEngine::new();
+            let out = parse(&engine.deploy_parsed(&a).unwrap());
+            assert_eq!(out, expected, "response must match a plain deploy");
+            assert_eq!(
+                parse(&engine.events().unwrap()),
+                expected_events,
+                "emitted events must match a plain deploy"
+            );
+            // The definition is registered: an instance can start from it.
+            assert!(engine
+                .create_instance("p3827", "{}", None, None, None)
+                .is_ok());
+        }
+        assert!(ParsedDefinitions::parse_inner("<nope/>").is_err());
+    }
 
     fn parse(s: &str) -> J {
         serde_json::from_str(s).expect("valid JSON")
@@ -4010,6 +4143,41 @@ mod tests {
         }
     }
 
+    /// #4069: a DMN document parses once (memoised by content, like BPMN) and
+    /// deploys into many engines without re-parsing, matching a plain deploy.
+    #[test]
+    fn deploy_parsed_shares_one_dmn_parse_across_engines() {
+        let a = ParsedDefinitions::parse_inner(GREETING_DMN).unwrap();
+        let before = parsed::cache_len();
+        let b = ParsedDefinitions::parse_inner(GREETING_DMN).unwrap();
+        assert_eq!(
+            parsed::cache_len(),
+            before,
+            "identical DMN must hit the cache"
+        );
+        assert!(std::rc::Rc::ptr_eq(&a.defs, &b.defs));
+        assert_eq!(a.process_ids(), "[]");
+        assert_eq!(a.decision_ids(), r#"["greeting"]"#);
+        let mut plain = TestEngine::new();
+        let expected = parse(&plain.deploy(GREETING_DMN).unwrap());
+        let expected_events = parse(&plain.events().unwrap());
+        for _ in 0..3 {
+            let mut engine = TestEngine::new();
+            let out = parse(&engine.deploy_parsed(&a).unwrap());
+            assert_eq!(out, expected, "response must match a plain deploy");
+            assert_eq!(parse(&engine.events().unwrap()), expected_events);
+            assert!(engine
+                .evaluate_decision("greeting", r#"{"lang":"en"}"#)
+                .is_ok());
+        }
+        // A DMN-namespaced document neither parser accepts reports the DMN error.
+        let err = ParsedDefinitions::parse_inner(
+            r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="e" />"#,
+        )
+        .unwrap_err();
+        assert!(!err.contains("<process>"), "{err}");
+    }
+
     #[test]
     fn resource_dmn_detection_distinguishes_dmn_from_bpmn() {
         // Error attribution in deploy() relies on this: a DMN-namespaced document
@@ -4021,6 +4189,90 @@ mod tests {
         ));
         assert!(!resource_looks_like_dmn(SERVICE_TASK_XML));
         assert!(!resource_looks_like_dmn(BUSINESS_RULE_TASK_XML));
+    }
+
+    /// #3107: an event-based gateway owns its subscriptions (Zeebe parity,
+    /// #2006): the token rests on the GATEWAY, not on its catch events. Every
+    /// wait row in the snapshot (jobs, timers, message and signal
+    /// subscriptions) must therefore carry the element instance that owns it,
+    /// so a consumer (the urban-testkit `searchElementInstanceWaitStates`
+    /// emulation) can key the wait to the gateway instead of joining the
+    /// catch element id to an active element that does not exist.
+    #[test]
+    fn snapshot_wait_rows_carry_their_owning_element_instance_key() {
+        const EBG_XML: &str = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:message id="m1" name="reply">
+          <bpmn:extensionElements>
+            <zeebe:subscription correlationKey="=key" />
+          </bpmn:extensionElements>
+        </bpmn:message>
+        <bpmn:signal id="s1" name="sig" />
+        <bpmn:process id="ebg" isExecutable="true">
+          <bpmn:startEvent id="start" />
+          <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="gw" />
+          <bpmn:eventBasedGateway id="gw" />
+          <bpmn:sequenceFlow id="f1" sourceRef="gw" targetRef="onMsg" />
+          <bpmn:sequenceFlow id="f2" sourceRef="gw" targetRef="onTimer" />
+          <bpmn:sequenceFlow id="f3" sourceRef="gw" targetRef="onSig" />
+          <bpmn:intermediateCatchEvent id="onMsg">
+            <bpmn:messageEventDefinition messageRef="m1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="onTimer">
+            <bpmn:timerEventDefinition>
+              <bpmn:timeDuration>PT1H</bpmn:timeDuration>
+            </bpmn:timerEventDefinition>
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="onSig">
+            <bpmn:signalEventDefinition signalRef="s1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:sequenceFlow id="f4" sourceRef="onMsg" targetRef="work" />
+          <bpmn:sequenceFlow id="f5" sourceRef="onTimer" targetRef="work" />
+          <bpmn:sequenceFlow id="f6" sourceRef="onSig" targetRef="work" />
+          <bpmn:serviceTask id="work">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="w" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:sequenceFlow id="f7" sourceRef="work" targetRef="end" />
+          <bpmn:endEvent id="end" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+        let mut eng = TestEngine::new();
+        eng.deploy(EBG_XML).unwrap();
+        let snap = parse(
+            &eng.create_instance("ebg", r#"{"key":"k1"}"#, None, None, None)
+                .unwrap(),
+        );
+        let active = snap["instances"][0]["activeElements"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "token rests on the gateway: {snap}");
+        assert_eq!(active[0]["elementId"], "gw");
+        let gw_key = active[0]["key"].as_str().unwrap().to_string();
+
+        let msgs = snap["messageSubscriptions"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{snap}");
+        assert_eq!(msgs[0]["elementId"], "onMsg");
+        assert_eq!(msgs[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+        let sigs = snap["signalSubscriptions"].as_array().unwrap();
+        assert_eq!(sigs.len(), 1, "{snap}");
+        assert_eq!(sigs[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+        let timers = snap["timers"].as_array().unwrap();
+        assert_eq!(timers.len(), 1, "{snap}");
+        assert_eq!(timers[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+
+        // Correlating the message fires the gateway: every gateway-owned wait
+        // clears, and the job parked on `work` names its own element instance.
+        let snap = parse(&eng.correlate_message("reply", "k1", "{}").unwrap());
+        assert!(snap["messageSubscriptions"].as_array().unwrap().is_empty());
+        assert!(snap["signalSubscriptions"].as_array().unwrap().is_empty());
+        assert!(snap["timers"].as_array().unwrap().is_empty());
+        let active = snap["instances"][0]["activeElements"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "{snap}");
+        assert_eq!(active[0]["elementId"], "work");
+        let jobs = snap["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{snap}");
+        assert_eq!(jobs[0]["elementInstanceKey"], active[0]["key"], "{snap}");
     }
 }
 

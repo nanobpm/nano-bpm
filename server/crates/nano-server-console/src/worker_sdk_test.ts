@@ -11,7 +11,14 @@
 import { test } from "node:test";
 import { assertEquals, assertThrows } from "./test_support.ts";
 
-import { decodeJobIdentity, defineWorker, MalformedJobError } from "./worker_sdk.ts";
+import {
+  clampHeartbeatMs,
+  decodeJobIdentity,
+  defineWorker,
+  HEARTBEAT_MAX_MS,
+  HEARTBEAT_MIN_MS,
+  MalformedJobError,
+} from "./worker_sdk.ts";
 
 test("decodeJobIdentity accepts a well-formed job frame", () => {
   assertEquals(decodeJobIdentity({ jobKey: "7", processInstanceKey: "42", type: "t" }), {
@@ -123,4 +130,15 @@ test("dispatch recovers a job frame with an absent payload without invoking the 
     globalThis.setInterval = realSetInterval;
     g.WebSocket = realWS;
   }
+});
+
+// CodeQL js/resource-exhaustion (nanobpm/nano-bpm#2679): the welcome frame's
+// heartbeatMs drives a timer, so it must be bounded.
+test("clampHeartbeatMs disables non-positive and bounds server-supplied cadences", () => {
+  assertEquals(clampHeartbeatMs(0), 0);
+  assertEquals(clampHeartbeatMs(-1), 0);
+  assertEquals(clampHeartbeatMs("x"), 0);
+  assertEquals(clampHeartbeatMs(1), HEARTBEAT_MIN_MS);
+  assertEquals(clampHeartbeatMs(1e12), HEARTBEAT_MAX_MS);
+  assertEquals(clampHeartbeatMs(5000), 5000);
 });

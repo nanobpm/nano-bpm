@@ -11,13 +11,26 @@ use crate::state::{self, Key};
 impl Engine {
     /// Locate the AgentInstance identified by `agent_instance_key`, returning a
     /// reference. Agent instances live inside their owning
-    /// [`crate::state::ProcessInstance::agent_instances`], so this scans the
-    /// live instances; the S3 processors call it once per command and the live
-    /// set is small relative to a turn's cost.
+    /// [`crate::state::ProcessInstance::agent_instances`]; the
+    /// [`crate::state::State::agent_instance_owners`] index resolves the owner
+    /// in `O(log n)` (#3123: `PATCH /v2/agent-instances/{key}` scanned every
+    /// resident instance per call). A hit is validated against `instances`; only
+    /// an index miss (an unknown key, or a writer that bypassed the index) falls
+    /// back to the full scan, so the answer is always that of the scan.
     pub(super) fn find_agent_instance(
         &self,
         agent_instance_key: Key,
     ) -> Option<&crate::agent::AgentInstance> {
+        let indexed = self
+            .state
+            .agent_instance_owners
+            .get(&agent_instance_key)
+            .and_then(|pi| self.state.instances.get(pi))
+            .and_then(|inst| inst.agent_instances.get(&agent_instance_key));
+        if indexed.is_some() {
+            return indexed;
+        }
+        scan_guard::note_full_scan();
         self.state
             .instances
             .values()
@@ -48,6 +61,7 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Option<(Key, crate::model::ElementId)> {
+        scan_guard::note_full_scan();
         self.state.instances.iter().find_map(|(pi_key, inst)| {
             inst.active
                 .get(&element_instance_key)
@@ -59,6 +73,7 @@ impl Engine {
     /// i.e. lists it in `element_instance_keys`. Used by the UPDATE processor to
     /// detect a *conflicting* instance before it links a re-entry key.
     pub(super) fn owning_agent_instance(&self, element_instance_key: Key) -> Option<Key> {
+        scan_guard::note_full_scan();
         self.state.instances.values().find_map(|inst| {
             inst.agent_instances.values().find_map(|ai| {
                 ai.element_instance_keys
@@ -66,6 +81,70 @@ impl Engine {
                     .then_some(ai.agent_instance_key)
             })
         })
+    }
+
+    /// [`Self::resolve_active_element_instance`] with a hint: the process
+    /// instance expected to hold `element_instance_key` is probed first, so the
+    /// common case is one map lookup (#3123). Element-instance keys are minted
+    /// uniquely, so a hit in the hinted instance is exactly the scan's answer;
+    /// a miss falls back to the scan, preserving the rejection it decides.
+    pub(super) fn resolve_active_element_instance_near(
+        &self,
+        hint: Key,
+        element_instance_key: Key,
+    ) -> Option<(Key, crate::model::ElementId)> {
+        if let Some(element_id) = self
+            .state
+            .instances
+            .get(&hint)
+            .and_then(|inst| inst.active.get(&element_instance_key))
+        {
+            return Some((hint, element_id.clone()));
+        }
+        self.resolve_active_element_instance(element_instance_key)
+    }
+
+    /// [`Self::owning_agent_instance`] restricted to the agent instances of
+    /// `process_instance_key` (#3123). Exact whenever `element_instance_key` is
+    /// active in that instance: an agent instance only ever links element
+    /// instances resolved active in its own process instance (CREATE and UPDATE
+    /// both check it), so no other instance can own the key.
+    fn owning_agent_instance_in(
+        &self,
+        process_instance_key: Key,
+        element_instance_key: Key,
+    ) -> Option<Key> {
+        self.state
+            .instances
+            .get(&process_instance_key)?
+            .agent_instances
+            .values()
+            .find_map(|ai| {
+                ai.element_instance_keys
+                    .contains(&element_instance_key)
+                    .then_some(ai.agent_instance_key)
+            })
+    }
+
+    /// Whether `element_instance_key` (of `process_instance_key`) has an
+    /// ACTIVATED job, read through `jobs_by_instance` rather than every job in
+    /// the system (#3123). A job's `instance_key` is the process instance of its
+    /// element instance, so the per-instance set holds every candidate.
+    fn element_has_activated_job(
+        &self,
+        process_instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        self.state
+            .jobs_by_instance
+            .get(&process_instance_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.state.jobs.get(key))
+            .any(|job| {
+                job.element_instance_key == element_instance_key
+                    && job.state == state::JobState::Activated
+            })
     }
 
     /// Validate the job context an agent's
@@ -296,7 +375,10 @@ impl Engine {
         // The actual element and process ownership precede association conflicts
         // and the job gate, including when the command proposes a re-entry key.
         let (active_pi, active_element_id) = self
-            .resolve_active_element_instance(element_instance_key)
+            .resolve_active_element_instance_near(
+                updated.process_instance_key,
+                element_instance_key,
+            )
             .ok_or(EngineError::AgentInstanceElementInstanceInactive {
                 element_instance_key,
             })?;
@@ -305,7 +387,9 @@ impl Engine {
         }
         // 4. No conflicting instance: the element instance may only be owned by
         //    this agent instance (or be a fresh re-entry key owned by none).
-        if let Some(owner) = self.owning_agent_instance(element_instance_key) {
+        //    `element_instance_key` is active in `active_pi` (checked above), so
+        //    only that instance's agent instances can own it.
+        if let Some(owner) = self.owning_agent_instance_in(active_pi, element_instance_key) {
             if owner != agent_instance_key {
                 return Err(EngineError::AgentInstanceConflict {
                     agent_instance_key,
@@ -315,10 +399,10 @@ impl Engine {
             }
         }
         if updated.element_instance_key != element_instance_key
-            && self.state.jobs.values().any(|job| {
-                job.element_instance_key == updated.element_instance_key
-                    && job.state == state::JobState::Activated
-            })
+            && self.element_has_activated_job(
+                updated.process_instance_key,
+                updated.element_instance_key,
+            )
         {
             return Err(EngineError::AgentInstanceActiveWriter {
                 agent_instance_key,
@@ -618,4 +702,28 @@ pub(super) struct AgentHistoryBase {
     bpmn_process_id: String,
     process_definition_key: Key,
     tenant_id: String,
+}
+
+/// Test-build counter of full scans over resident instances on the
+/// agent-instance paths (#3123). The guard test drives `UpdateAgentInstance`
+/// at load and asserts the happy path never scans; release builds compile the
+/// hook to nothing.
+pub(crate) mod scan_guard {
+    #[cfg(test)]
+    thread_local! {
+        static FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Record one full scan (test builds only).
+    #[inline]
+    pub(crate) fn note_full_scan() {
+        #[cfg(test)]
+        FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    /// Full scans recorded on this thread so far.
+    #[cfg(test)]
+    pub(crate) fn full_scans() -> u64 {
+        FULL_SCANS.with(std::cell::Cell::get)
+    }
 }

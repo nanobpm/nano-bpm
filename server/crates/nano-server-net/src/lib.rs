@@ -12,9 +12,16 @@
 //!
 //! [`Connected`]: axum::extract::connect_info::Connected
 
+pub mod cluster_addr;
+pub mod cluster_ca;
+pub mod cluster_channel_kernel;
+pub mod cluster_link;
 pub mod cluster_tls;
+pub mod cluster_tls_kernel;
+pub mod public_tls;
 pub mod remote_auth;
 pub mod secret;
+pub mod security;
 use std::net::SocketAddr;
 
 pub use secret::secret_eq;
@@ -62,6 +69,61 @@ pub struct PeerAddr(
     // built without the `console` feature still carries it but never inspects it.
     pub SocketAddr,
 );
+
+/// Request extension marking an app served by the native-TLS public listener
+/// (issue #2627). On that listener plaintext is accepted only from loopback, so
+/// a request from a non-loopback peer carrying this marker arrived over TLS —
+/// URL builders use it to advertise `https` links the client can reach.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTlsListener;
+
+/// Request extension carrying the DER leaf of the client certificate verified
+/// at the connection's TLS handshake (#2630). Only [`with_tls_peer`] inserts
+/// it, from the connection itself, so a client can never forge it.
+#[derive(Clone, Debug)]
+pub struct ClientCertificate(pub std::sync::Arc<[u8]>);
+
+/// Connection info of a [`cluster_tls::TlsListener`] connection: the peer
+/// address and the verified client certificate, if any. Serve with
+/// `into_make_service_with_connect_info::<TlsPeer>()` on a router wrapped by
+/// [`with_tls_peer`].
+#[derive(Clone, Debug)]
+pub struct TlsPeer {
+    pub addr: SocketAddr,
+    pub client_cert: Option<ClientCertificate>,
+}
+
+/// Re-exposes a [`TlsPeer`] connection as the `ConnectInfo<PeerAddr>` every
+/// handler and the gate read, plus a [`ClientCertificate`] extension when the
+/// client presented a verified certificate. Add it as the router's outermost
+/// layer (after the gate), so it runs before the gate.
+pub fn with_tls_peer<S>(router: axum::Router<S>) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn(tls_peer_layer))
+}
+
+async fn tls_peer_layer(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<TlsPeer>>()
+        .map(|axum::extract::ConnectInfo(p)| p.clone());
+    // A client-supplied value can never be present: extensions only come from
+    // the server, but drop any stale one regardless (fail closed).
+    req.extensions_mut().remove::<ClientCertificate>();
+    if let Some(peer) = peer {
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(PeerAddr(peer.addr)));
+        if let Some(cert) = peer.client_cert {
+            req.extensions_mut().insert(cert);
+        }
+    }
+    next.run(req).await
+}
 
 /// Enables `ConnectInfo<PeerAddr>` extraction when the app is served over the
 /// custom [`NoDelayListener`]; axum ships a `Connected` impl for the stock

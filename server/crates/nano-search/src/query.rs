@@ -422,6 +422,65 @@ pub fn match_cluster_variable_scope(
     }
 }
 
+/// Matches a `GlobalListenerSourceFilterProperty` (bare enum or advanced)
+/// against a source's wire spelling (`API`/`CONFIGURATION`, #3277).
+pub fn match_global_listener_source(
+    filter: &Option<models::GlobalListenerSourceFilterProperty>,
+    value: &str,
+) -> bool {
+    match filter {
+        None => true,
+        Some(models::GlobalListenerSourceFilterProperty::GlobalListenerSourceEnum(e)) => {
+            e.to_string() == value
+        }
+        Some(models::GlobalListenerSourceFilterProperty::AdvancedGlobalListenerSourceFilter(a)) => {
+            ops!(
+                a,
+                |e: &models::GlobalListenerSourceEnum| e.to_string(),
+                like_no_notin
+            )
+            .matches(Some(value))
+        }
+    }
+}
+
+/// Matches a global task listener's `eventTypes` filter (#3277): every
+/// filter entry (bare enum or advanced) must match at least one of the
+/// listener's event types (wire spelling, `all`/`creating`/…).
+pub fn match_global_task_listener_event_types(
+    filter: &Option<Vec<models::GlobalTaskListenerEventTypeFilterProperty>>,
+    values: &[&str],
+) -> bool {
+    let Some(entries) = filter else {
+        return true;
+    };
+    entries.iter().all(|entry| match entry {
+        models::GlobalTaskListenerEventTypeFilterProperty::GlobalTaskListenerEventTypeEnum(e) => {
+            let want = e.to_string();
+            values.iter().any(|v| *v == want)
+        }
+        models::GlobalTaskListenerEventTypeFilterProperty::AdvancedGlobalTaskListenerEventTypeFilter(a) => {
+            let mut ops = ops!(
+                a,
+                |e: &models::GlobalTaskListenerEventTypeEnum| e.to_string(),
+                like_no_notin
+            );
+            if values.is_empty() {
+                return ops.matches(None);
+            }
+            // `$neq` is an exclusion over the whole set: a listener subscribed
+            // to the excluded type never matches, even when another of its
+            // types differs from it. The positive operators stay existential.
+            if let Some(neq) = ops.neq.take()
+                && values.iter().any(|v| *v == neq)
+            {
+                return false;
+            }
+            values.iter().any(|v| ops.matches(Some(*v)))
+        }
+    })
+}
+
 /// Matches a `ClusterVariableKindFilterProperty` (bare enum or advanced)
 /// against a kind's wire spelling (`JSON`/`SECRET_REFERENCE`).
 pub fn match_cluster_variable_kind(
@@ -542,11 +601,21 @@ pub fn match_cluster_variable_metadata(
 /// Matches a `BasicStringFilterProperty` (bare string or basic filter — no
 /// `$like`) against a value.
 pub fn match_basic_string(filter: &Option<models::BasicStringFilterProperty>, value: &str) -> bool {
+    match_basic_string_opt(filter, Some(value))
+}
+
+/// Matches a `BasicStringFilterProperty` against a possibly-absent value,
+/// applying every operator conjunctively with [`Ops::matches`]' absence
+/// semantics (`{}` matches, `$exists: false` with a value operator does not).
+pub fn match_basic_string_opt(
+    filter: &Option<models::BasicStringFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
-        Some(models::BasicStringFilterProperty::String(s)) => s == value,
+        Some(models::BasicStringFilterProperty::String(s)) => value == Some(s.as_str()),
         Some(models::BasicStringFilterProperty::BasicStringFilter(a)) => {
-            ops!(a, |s: &String| s.clone()).matches(Some(value))
+            ops!(a, |s: &String| s.clone()).matches(value)
         }
     }
 }
@@ -1024,10 +1093,19 @@ pub fn match_batch_operation_type(
     filter: &Option<models::BatchOperationTypeFilterProperty>,
     value: &str,
 ) -> bool {
+    match_batch_operation_type_opt(filter, Some(value))
+}
+
+/// [`match_batch_operation_type`] over a possibly-absent value, with
+/// [`Ops::matches`]' conjunctive absence semantics.
+pub fn match_batch_operation_type_opt(
+    filter: &Option<models::BatchOperationTypeFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
         Some(models::BatchOperationTypeFilterProperty::BatchOperationTypeEnum(e)) => {
-            e.to_string() == value
+            value == Some(e.to_string().as_str())
         }
         Some(models::BatchOperationTypeFilterProperty::AdvancedBatchOperationTypeFilter(a)) => {
             ops!(
@@ -1035,7 +1113,7 @@ pub fn match_batch_operation_type(
                 |e: &models::BatchOperationTypeEnum| e.to_string(),
                 like_no_notin
             )
-            .matches(Some(value))
+            .matches(value)
         }
     }
 }
@@ -1103,6 +1181,66 @@ pub fn process_instance_key_candidates(
         models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(a) => {
             ops!(a, |k: &models::ProcessInstanceKey| k.0.clone()).equality_candidates()
         }
+    }
+}
+
+/// Equality candidates for an `AgentInstanceKeyFilterProperty` (#3398).
+pub fn agent_instance_key_candidates(
+    filter: &Option<models::AgentInstanceKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentInstanceKeyFilterProperty::AgentInstanceKey(k) => Some(vec![k.0.clone()]),
+        models::AgentInstanceKeyFilterProperty::AdvancedAgentInstanceKeyFilter(a) => {
+            ops!(a, |k: &models::AgentInstanceKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates for an `AgentDefinitionKeyFilterProperty` (#3398).
+pub fn agent_definition_key_candidates(
+    filter: &Option<models::AgentDefinitionKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentDefinitionKeyFilterProperty::AgentDefinitionKey(k) => Some(vec![k.0.clone()]),
+        models::AgentDefinitionKeyFilterProperty::AdvancedAgentDefinitionKeyFilter(a) => {
+            ops!(a, |k: &models::AgentDefinitionKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates (wire spellings) for an
+/// `AgentInstanceStatusFilterProperty` (#3398).
+pub fn agent_instance_status_candidates(
+    filter: &Option<models::AgentInstanceStatusFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentInstanceStatusFilterProperty::AgentInstanceStatusEnum(e) => {
+            Some(vec![e.to_string()])
+        }
+        models::AgentInstanceStatusFilterProperty::AdvancedAgentInstanceStatusFilter(a) => ops!(
+            a,
+            |e: &models::AgentInstanceStatusEnum| e.to_string(),
+            like_no_notin
+        )
+        .equality_candidates(),
+    }
+}
+
+/// Equality candidates (wire spellings) for a
+/// `ProcessInstanceStateFilterProperty` (#3103).
+pub fn process_instance_state_candidates(
+    filter: &Option<models::ProcessInstanceStateFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(e) => {
+            Some(vec![e.to_string()])
+        }
+        models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(a) => ops!(
+            a,
+            |e: &models::ProcessInstanceStateEnum| e.to_string(),
+            like_no_notin
+        )
+        .equality_candidates(),
     }
 }
 
@@ -1221,7 +1359,7 @@ pub fn sort_keys<S>(
 /// entity key (the full key space, incl. keys above `i64::MAX`) and every `i64`
 /// timestamp — pre-epoch included — orders numerically without wrapping, and
 /// absence never collides with a real value (#1298).
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub enum SortVal {
     Null,
     Num(i128),
@@ -1355,6 +1493,116 @@ impl CursorKey for (u64, u64) {
     }
 }
 
+/// [`paginate`] for a list sorted ascending by its (unique) entity key alone.
+/// Because key order is the sort order, a forward cursor resumes at the first
+/// key strictly greater than the cursor even when the cursor's own row has
+/// since disappeared — [`paginate`] cannot (its sort is arbitrary) and would
+/// restart at the first row, repeating earlier pages. `totalItems` stays the
+/// full count.
+pub fn paginate_key_ordered<T, K: CursorKey + Ord>(
+    sorted: Vec<(K, T)>,
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<Page<T>, InvalidCursor> {
+    if let Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) = page
+        && let Some(after) = decode_page_cursor("after", p.after.as_deref(), K::decode)?
+    {
+        let total = sorted.len() as i64;
+        let skip = sorted.partition_point(|(k, _)| *k <= after);
+        let rest: Vec<(K, T)> = sorted.into_iter().skip(skip).collect();
+        let fresh = models::CursorForwardPagination {
+            after: None,
+            ..p.clone()
+        };
+        let mut out = paginate(
+            rest,
+            Some(&models::SearchQueryPageRequest::CursorForwardPagination(
+                fresh,
+            )),
+        )?;
+        out.response.total_items = total;
+        return Ok(out);
+    }
+    paginate(sorted, page)
+}
+
+/// A page request whose `after` / `before` cursor is not a cursor this search
+/// issued: undecodable, or of another search's cursor shape. Always a client
+/// error (HTTP 400): a search never treats an invalid cursor as the first page
+/// or as an empty page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCursor {
+    /// The page-request field holding the cursor (`after` or `before`).
+    pub field: &'static str,
+}
+
+impl InvalidCursor {
+    /// The client-facing validation message.
+    pub fn detail(&self) -> String {
+        format!(
+            "page.{} is not a valid cursor for this search; pass a startCursor or endCursor \
+             returned by the same search",
+            self.field
+        )
+    }
+}
+
+impl std::fmt::Display for InvalidCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail())
+    }
+}
+
+impl std::error::Error for InvalidCursor {}
+
+/// The single cursor-decoding gate of every pagination helper: an absent
+/// cursor is `None`; a present one decodes or fails closed.
+pub fn decode_page_cursor<C>(
+    field: &'static str,
+    raw: Option<&str>,
+    decode: impl Fn(&str) -> Option<C>,
+) -> Result<Option<C>, InvalidCursor> {
+    match raw {
+        None => Ok(None),
+        Some(c) => decode(c).map(Some).ok_or(InvalidCursor { field }),
+    }
+}
+
+/// Which rows of a sorted list a page request reads, as [`paginate`] reads
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageWindow<K> {
+    /// The rows after the cursor row (`None`: from the first row).
+    After(Option<K>),
+    /// The rows immediately before the cursor row, in list order.
+    Before(K),
+    /// The rows from this position on (limit, offset or absent paging).
+    Offset(usize),
+}
+
+/// The window and page size of a page request: the single reading of a
+/// request's paging, shared by [`paginate`] and the query layers that
+/// serve the same pages (#4364). A backward request without a cursor reads
+/// from the first row; an undecodable cursor is an [`InvalidCursor`].
+pub fn page_window<K: CursorKey>(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<(PageWindow<K>, usize), InvalidCursor> {
+    Ok(match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
+            (PageWindow::After(after), clamp_page_limit(p.limit))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let before = decode_page_cursor("before", p.before.as_deref(), K::decode)?;
+            let window = before.map_or(PageWindow::After(None), PageWindow::Before);
+            (window, clamp_page_limit(p.limit))
+        }
+        _ => match positional_window(page) {
+            Some((start, limit)) => (PageWindow::Offset(start), limit),
+            None => (PageWindow::Offset(0), DEFAULT_PAGE_LIMIT),
+        },
+    })
+}
+
 /// Applies pagination (limit + offset/forward-cursor/backward-cursor) to an
 /// already-sorted `sorted` list of `(entity key, item)` pairs. Cursors are
 /// opaque encodings of the entity key (see [`CursorKey`]); because the sort
@@ -1364,75 +1612,297 @@ impl CursorKey for (u64, u64) {
 pub fn paginate<T, K: CursorKey>(
     sorted: Vec<(K, T)>,
     page: Option<&models::SearchQueryPageRequest>,
-) -> Page<T> {
+) -> Result<Page<T>, InvalidCursor> {
     let total = sorted.len() as i64;
-
-    // Per the search spec every `limit` defaults to 100 when absent and is
-    // bounded to [0, 10000]: an explicit 0 is a count-only query (empty page,
-    // `totalItems` retained); clamp so an oversized limit can never
-    // materialize an unbounded page. The generated `limit` fields differ in
-    // width across pagination variants, so accept anything convertible to u64.
-    let default_limit = 100usize;
-    const MAX_LIMIT: u64 = 10_000;
-    fn clamp_limit<T: Into<u64>>(limit: Option<T>, default: usize) -> usize {
-        match limit {
-            Some(l) => (l.into().min(MAX_LIMIT)) as usize,
-            None => default,
+    let (window, limit) = page_window::<K>(page)?;
+    let window: Vec<(K, T)> = match window {
+        // A well-formed cursor whose row is gone cannot be resumed from in
+        // an arbitrary sort order; it is rejected, never restarted at the
+        // first page.
+        PageWindow::After(after) => {
+            let start = match after {
+                None => 0,
+                Some(k) => match sorted.iter().position(|(key, _)| *key == k) {
+                    Some(i) => i + 1,
+                    None => return Err(InvalidCursor { field: "after" }),
+                },
+            };
+            sorted.into_iter().skip(start).take(limit).collect()
         }
-    }
-    let (start, limit, backward_before) = match page {
-        Some(models::SearchQueryPageRequest::LimitPagination(p)) => {
-            (0usize, clamp_limit(p.limit, default_limit), None)
-        }
-        Some(models::SearchQueryPageRequest::OffsetPagination(p)) => (
-            p.from.map(|f| f as usize).unwrap_or(0),
-            clamp_limit(p.limit, default_limit),
-            None,
-        ),
-        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
-            let after = p.after.as_deref().and_then(K::decode);
-            let start = after
-                .and_then(|k| sorted.iter().position(|(key, _)| *key == k).map(|i| i + 1))
-                .unwrap_or(0);
-            (start, clamp_limit(p.limit, default_limit), None)
-        }
-        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
-            let before = p.before.as_deref().and_then(K::decode);
-            (0usize, clamp_limit(p.limit, default_limit), before)
-        }
-        None => (0usize, default_limit, None),
-    };
-
-    let window: Vec<(K, T)> = if let Some(before_key) = backward_before {
         // Backward paging: take the `limit` items immediately preceding the
         // cursor (keeping ascending order within the page).
-        let end = sorted
-            .iter()
-            .position(|(key, _)| *key == before_key)
-            .unwrap_or(0);
-        let begin = end.saturating_sub(limit);
-        sorted.into_iter().take(end).skip(begin).collect()
-    } else {
-        sorted.into_iter().skip(start).take(limit).collect()
+        PageWindow::Before(before_key) => {
+            let Some(end) = sorted.iter().position(|(key, _)| *key == before_key) else {
+                return Err(InvalidCursor { field: "before" });
+            };
+            let begin = end.saturating_sub(limit);
+            sorted.into_iter().take(end).skip(begin).collect()
+        }
+        PageWindow::Offset(start) => sorted.into_iter().skip(start).take(limit).collect(),
     };
 
-    let start_cursor = window
-        .first()
-        .map(|(k, _)| types::Nullable::Present(k.encode()))
-        .unwrap_or(types::Nullable::Null);
-    let end_cursor = window
-        .last()
-        .map(|(k, _)| types::Nullable::Present(k.encode()))
-        .unwrap_or(types::Nullable::Null);
-
-    Page {
+    let response = page_response(
+        total,
+        window.first().map(|(k, _)| *k),
+        window.last().map(|(k, _)| *k),
+    );
+    Ok(Page {
         items: window.into_iter().map(|(_, item)| item).collect(),
-        response: models::SearchQueryPageResponse {
-            total_items: total,
-            has_more_total_items: false,
-            start_cursor,
-            end_cursor,
-        },
+        response,
+    })
+}
+
+/// A seek cursor over a list sorted by `(sort values…, string id)` — the order
+/// [`sort_items`] produces when its tiebreaker key is a unique string id.
+/// Unlike an ordinal (row-position) cursor, it carries the row's sort values
+/// and id, so a resumed page starts at the first row strictly after (or, going
+/// backward, strictly before) the cursor's position in the sort order even
+/// when rows were inserted or removed between pages, or when the cursor's own
+/// row has disappeared (#3607).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekCursor {
+    pub vals: Vec<SortVal>,
+    pub id: String,
+}
+
+const SEEK_CURSOR_VERSION: u8 = 2;
+
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+impl SeekCursor {
+    /// Version byte, a value count, each value (tag + payload), the id, then
+    /// zero padding to a multiple of three bytes so the base64 form needs no
+    /// `=` padding (length a multiple of four, as the spec charset requires).
+    pub fn encode(&self) -> String {
+        let mut out = vec![SEEK_CURSOR_VERSION];
+        // Lossless u32 count: the schema does not bound the number of sort
+        // criteria, so a u8 would truncate at 256 (#3673 review).
+        let count = u32::try_from(self.vals.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&count.to_be_bytes());
+        for v in &self.vals {
+            match v {
+                SortVal::Null => out.push(0),
+                SortVal::Num(n) => {
+                    out.push(1);
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+                SortVal::Str(s) => {
+                    out.push(2);
+                    push_bytes(&mut out, s.as_bytes());
+                }
+            }
+        }
+        push_bytes(&mut out, self.id.as_bytes());
+        while out.len() % 3 != 0 {
+            out.push(0);
+        }
+        base64_encode(&out)
+    }
+
+    /// Inverse of [`SeekCursor::encode`]; `None` on any malformed input
+    /// (including a non-canonical padding).
+    pub fn decode(cursor: &str) -> Option<Self> {
+        let bytes = base64_decode(cursor)?;
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            Some(s)
+        };
+        if *take(&mut pos, 1)?.first()? != SEEK_CURSOR_VERSION {
+            return None;
+        }
+        let mut count_be = [0u8; 4];
+        count_be.copy_from_slice(take(&mut pos, 4)?);
+        let count = u32::from_be_bytes(count_be) as usize;
+        // Every value takes at least one tag byte: bound the allocation by
+        // the payload actually present before trusting the count.
+        if count > bytes.len().saturating_sub(pos) {
+            return None;
+        }
+        let read_str = |pos: &mut usize| -> Option<String> {
+            let mut len = [0u8; 4];
+            len.copy_from_slice(take(pos, 4)?);
+            let n = u32::from_be_bytes(len) as usize;
+            String::from_utf8(take(pos, n)?.to_vec()).ok()
+        };
+        let mut vals = Vec::with_capacity(count);
+        for _ in 0..count {
+            let v = match *take(&mut pos, 1)?.first()? {
+                0 => SortVal::Null,
+                1 => {
+                    let mut n = [0u8; 16];
+                    n.copy_from_slice(take(&mut pos, 16)?);
+                    SortVal::Num(i128::from_be_bytes(n))
+                }
+                2 => SortVal::Str(read_str(&mut pos)?),
+                _ => return None,
+            };
+            vals.push(v);
+        }
+        let id = read_str(&mut pos)?;
+        let rest = bytes.get(pos..)?;
+        if rest.len() >= 3 || rest.iter().any(|b| *b != 0) || bytes.len() % 3 != 0 {
+            return None;
+        }
+        Some(SeekCursor { vals, id })
+    }
+
+    /// Orders two cursors exactly as [`sort_items`] orders their rows.
+    fn cmp_in(&self, other: &Self, keys: &[SortKey]) -> std::cmp::Ordering {
+        for (i, sk) in keys.iter().enumerate() {
+            let ord = self.vals.get(i).cmp(&other.vals.get(i));
+            let ord = if sk.descending { ord.reverse() } else { ord };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        self.id.cmp(&other.id)
+    }
+}
+
+/// Seek pagination over `sorted` — rows already ordered by [`sort_items`] with
+/// `keys` and a unique string `id` tiebreaker. Cursors are [`SeekCursor`]s
+/// (sort values + id), so forward/backward paging stays stable across
+/// mutations between pages. Limit/offset pages are positional as usual; an
+/// undecodable cursor restarts at the first row (forward) or yields an empty
+/// page (backward), matching [`paginate`]. `totalItems` is the full count.
+pub fn paginate_seek<T>(
+    sorted: Vec<T>,
+    page: Option<&models::SearchQueryPageRequest>,
+    keys: &[SortKey],
+    project: impl Fn(&T, &str) -> SortVal,
+    id: impl Fn(&T) -> String,
+) -> Result<Page<T>, InvalidCursor> {
+    let total = sorted.len() as i64;
+    let cursor_of = |t: &T| SeekCursor {
+        vals: keys.iter().map(|k| project(t, &k.field)).collect(),
+        id: id(t),
+    };
+    // A cursor issued for a different sort (another number of sort values)
+    // cannot be positioned in this ordering: reject it, never restart.
+    let decode = |c: &str| SeekCursor::decode(c).filter(|cur| cur.vals.len() == keys.len());
+    let (begin, end) = match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let limit = clamp_page_limit(p.limit);
+            let start = match decode_page_cursor("after", p.after.as_deref(), decode)? {
+                Some(after) => sorted.partition_point(|t| {
+                    cursor_of(t).cmp_in(&after, keys) != std::cmp::Ordering::Greater
+                }),
+                None => 0,
+            };
+            (start, start.saturating_add(limit).min(sorted.len()))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let limit = clamp_page_limit(p.limit);
+            let end = match decode_page_cursor("before", p.before.as_deref(), decode)? {
+                Some(before) => sorted.partition_point(|t| {
+                    cursor_of(t).cmp_in(&before, keys) == std::cmp::Ordering::Less
+                }),
+                None => 0,
+            };
+            (end.saturating_sub(limit), end)
+        }
+        _ => {
+            let (start, limit) = positional_window(page).unwrap_or((0, DEFAULT_PAGE_LIMIT));
+            let start = start.min(sorted.len());
+            (start, start.saturating_add(limit).min(sorted.len()))
+        }
+    };
+    let window: Vec<T> = sorted.into_iter().take(end).skip(begin).collect();
+    let cursor = |t: Option<&T>| {
+        t.map(|t| types::Nullable::Present(cursor_of(t).encode()))
+            .unwrap_or(types::Nullable::Null)
+    };
+    let response = models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(window.first()),
+        end_cursor: cursor(window.last()),
+    };
+    Ok(Page {
+        items: window,
+        response,
+    })
+}
+/// Per the search spec every `limit` defaults to 100 when absent.
+const DEFAULT_PAGE_LIMIT: usize = 100;
+
+/// Clamps a requested `limit` to the spec's `[0, 10000]` (an explicit 0 is a
+/// count-only query; an oversized limit can never materialize an unbounded
+/// page). The generated `limit` fields differ in width across pagination
+/// variants, so accept anything convertible to u64.
+fn clamp_page_limit<T: Into<u64>>(limit: Option<T>) -> usize {
+    const MAX_LIMIT: u64 = 10_000;
+    match limit {
+        Some(l) => (l.into().min(MAX_LIMIT)) as usize,
+        None => DEFAULT_PAGE_LIMIT,
+    }
+}
+
+/// The `(offset, limit)` window of a positional page request (absent, limit
+/// or offset pagination); `None` for a cursor page, whose start depends on the
+/// sorted rows. The single source [`paginate`] and the store-paged fast paths
+/// (#3103) share, so the two cannot disagree on defaults or clamping.
+pub fn positional_window(page: Option<&models::SearchQueryPageRequest>) -> Option<(usize, usize)> {
+    match page {
+        None => Some((0, DEFAULT_PAGE_LIMIT)),
+        Some(models::SearchQueryPageRequest::LimitPagination(p)) => {
+            Some((0, clamp_page_limit(p.limit)))
+        }
+        Some(models::SearchQueryPageRequest::OffsetPagination(p)) => Some((
+            p.from.map(|f| f as usize).unwrap_or(0),
+            clamp_page_limit(p.limit),
+        )),
+        Some(
+            models::SearchQueryPageRequest::CursorForwardPagination(_)
+            | models::SearchQueryPageRequest::CursorBackwardPagination(_),
+        ) => None,
+    }
+}
+
+/// The keyset window of a page request over a list in its default key order
+/// (#3756): the forward cursor to resume after (`None`: from the start) and
+/// the page size, or `None` when the request cannot be served by a keyset
+/// read (a non-zero `from` offset, or a backward cursor) and the caller must
+/// fall back to [`paginate`]. An undecodable cursor is an [`InvalidCursor`],
+/// as in [`paginate`].
+pub fn keyset_window<K: CursorKey>(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<Option<(Option<K>, usize)>, InvalidCursor> {
+    match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
+            Ok(Some((after, clamp_page_limit(p.limit))))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(_)) => Ok(None),
+        _ => Ok(match positional_window(page) {
+            Some((0, limit)) => Some((None, limit)),
+            _ => None,
+        }),
+    }
+}
+
+/// The page envelope for a window of `total` matches whose first / last row
+/// keys are `first` / `last` (cursors are the encoded keys).
+pub fn page_response<K: CursorKey>(
+    total: i64,
+    first: Option<K>,
+    last: Option<K>,
+) -> models::SearchQueryPageResponse {
+    let cursor = |k: Option<K>| {
+        k.map(|k| types::Nullable::Present(k.encode()))
+            .unwrap_or(types::Nullable::Null)
+    };
+    models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(first),
+        end_cursor: cursor(last),
     }
 }
 
@@ -1462,7 +1932,7 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard base64 without padding. Inputs are always nine bytes, so the output
 /// is a clean multiple of four characters.
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as usize;
@@ -1483,7 +1953,7 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Standard base64 decode (no padding expected), returning `None` on any invalid
 /// character or length.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -1516,10 +1986,237 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+/// Defines a key-filter matcher over a possibly-absent key's decimal string
+/// (the `*KeyFilterProperty` shape: a bare key or an advanced filter).
+macro_rules! key_filter_opt {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $key:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(k)) => value == Some(k.0.as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |k: &models::$key| k.0.clone()).matches(value)
+                }
+            }
+        }
+    };
+}
+
+/// Defines an enum-filter matcher over an enum's wire spelling (a bare enum
+/// value or an advanced filter carrying `$like` but no `$notIn`).
+macro_rules! enum_filter {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $enum:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(e)) => value == Some(e.to_string().as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |e: &models::$enum| e.to_string(), like_no_notin).matches(value)
+                }
+            }
+        }
+    };
+}
+
+key_filter_opt!(
+    /// Matches an `AuditLogKeyFilterProperty` (#2705).
+    match_audit_log_key, AuditLogKeyFilterProperty, AuditLogKey, AdvancedAuditLogKeyFilter,
+    AuditLogKey
+);
+key_filter_opt!(
+    /// Matches a `DeploymentKeyFilterProperty` against a possibly-absent key.
+    match_deployment_key_opt, DeploymentKeyFilterProperty, DeploymentKey,
+    AdvancedDeploymentKeyFilter, DeploymentKey
+);
+key_filter_opt!(
+    /// Matches a `FormKeyFilterProperty` against a possibly-absent key.
+    match_form_key_opt, FormKeyFilterProperty, FormKey, AdvancedFormKeyFilter, FormKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionEvaluationKeyFilterProperty` against a possibly-absent key.
+    match_decision_evaluation_key_opt, DecisionEvaluationKeyFilterProperty,
+    DecisionEvaluationKey, AdvancedDecisionEvaluationKeyFilter, DecisionEvaluationKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_decision_definition_key_opt, DecisionDefinitionKeyFilterProperty,
+    DecisionDefinitionKey, AdvancedDecisionDefinitionKeyFilter, DecisionDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionRequirementsKeyFilterProperty` against a possibly-absent key.
+    match_decision_requirements_key_opt, DecisionRequirementsKeyFilterProperty,
+    DecisionRequirementsKey, AdvancedDecisionRequirementsKeyFilter, DecisionRequirementsKey
+);
+key_filter_opt!(
+    /// Matches a `ProcessDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_process_definition_key_opt, ProcessDefinitionKeyFilterProperty,
+    ProcessDefinitionKey, AdvancedProcessDefinitionKeyFilter, ProcessDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `ResourceKeyFilterProperty` against a possibly-absent key.
+    match_resource_key_opt, ResourceKeyFilterProperty, ResourceKey, AdvancedResourceKeyFilter,
+    ResourceKey
+);
+enum_filter!(
+    /// Matches an audit-log `operationType` filter (#2705).
+    match_audit_operation_type, OperationTypeFilterProperty, AuditLogOperationTypeEnum,
+    AdvancedOperationTypeFilter, AuditLogOperationTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `entityType` filter (#2705).
+    match_audit_entity_type, EntityTypeFilterProperty, AuditLogEntityTypeEnum,
+    AdvancedEntityTypeFilter, AuditLogEntityTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `category` filter (#2705).
+    match_audit_category, CategoryFilterProperty, AuditLogCategoryEnum, AdvancedCategoryFilter,
+    AuditLogCategoryEnum
+);
+enum_filter!(
+    /// Matches an audit-log `result` filter (#2705).
+    match_audit_result, AuditLogResultFilterProperty, AuditLogResultEnum, AdvancedResultFilter,
+    AuditLogResultEnum
+);
+enum_filter!(
+    /// Matches an audit-log `actorType` filter (#2705).
+    match_audit_actor_type, AuditLogActorTypeFilterProperty, AuditLogActorTypeEnum,
+    AdvancedActorTypeFilter, AuditLogActorTypeEnum
+);
+
+/// Matches an `AuditLogEntityKeyFilterProperty` against a possibly-absent
+/// entity key (#2705).
+pub fn match_audit_entity_key(
+    filter: &Option<models::AuditLogEntityKeyFilterProperty>,
+    value: Option<&str>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(models::AuditLogEntityKeyFilterProperty::String(k)) => value == Some(k.as_str()),
+        Some(models::AuditLogEntityKeyFilterProperty::AdvancedAuditLogEntityKeyFilter(a)) => Ops {
+            eq: a.dollar_eq.clone(),
+            neq: a.dollar_neq.clone(),
+            exists: a.dollar_exists,
+            in_: a
+                .dollar_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            not_in: a
+                .dollar_not_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            like: None,
+        }
+        .matches(value),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3277: `$neq` on a set-valued field excludes a listener carrying the
+    /// value among others; positive operators remain existential.
+    /// #3756: a keyset window is a first page or a forward cursor page;
+    /// an offset or a backward cursor falls back to `paginate`.
+    #[test]
+    fn keyset_window_classifies_page_requests() {
+        let req = |v: serde_json::Value| -> models::SearchQueryPageRequest {
+            serde_json::from_value(v).expect("page request")
+        };
+        let w = |p: Option<&models::SearchQueryPageRequest>| keyset_window::<(u64, u64)>(p);
+        assert_eq!(w(None), Ok(Some((None, DEFAULT_PAGE_LIMIT))));
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"limit": 7})))),
+            Ok(Some((None, 7)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"from": 0, "limit": 7})))),
+            Ok(Some((None, 7)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"from": 3, "limit": 7})))),
+            Ok(None)
+        );
+        let after = (5u64, u64::MAX).encode();
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"after": after, "limit": 2})))),
+            Ok(Some((Some((5, u64::MAX)), 2)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"before": after, "limit": 2})))),
+            Ok(None)
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"after": "bm90", "limit": 2})))),
+            Err(InvalidCursor { field: "after" })
+        );
+    }
+
+    #[test]
+    fn event_type_neq_excludes_over_the_whole_set() {
+        let f = |j: serde_json::Value| -> Option<Vec<models::GlobalTaskListenerEventTypeFilterProperty>> {
+            Some(vec![serde_json::from_value(j).unwrap()])
+        };
+        let mixed = ["creating", "completing"];
+        assert!(!match_global_task_listener_event_types(
+            &f(serde_json::json!({"$neq": "creating"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$neq": "assigning"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$eq": "completing"})),
+            &mixed
+        ));
+        assert!(!match_global_task_listener_event_types(
+            &f(serde_json::json!({"$eq": "completing", "$neq": "creating"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$in": ["creating"]})),
+            &mixed
+        ));
+    }
+
+    /// #2705 defect-class guard: an absent value is matched by every
+    /// operator conjunctively, exactly as [`Ops::matches`] does.
+    #[test]
+    fn absent_value_applies_every_operator_conjunctively() {
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (serde_json::json!({"$exists": true}), false),
+            (serde_json::json!({"$exists": false, "$eq": "42"}), false),
+            (serde_json::json!({"$eq": "42"}), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BasicStringFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(match_basic_string_opt(&f, None), want, "basic {json}");
+        }
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (
+                serde_json::json!({"$exists": false, "$eq": "RESOLVE_INCIDENT"}),
+                false,
+            ),
+            (serde_json::json!("RESOLVE_INCIDENT"), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BatchOperationTypeFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(
+                match_batch_operation_type_opt(&f, None),
+                want,
+                "batch {json}"
+            );
+        }
+    }
 
     /// #1886 defect-class guard: the equality pushdown must never narrow a
     /// search below its true result. For every filter shape, any value the
@@ -1623,7 +2320,7 @@ mod tests {
         let rows: Vec<(u64, u64)> = (0..500).map(|k| (k, k)).collect();
 
         // No page request -> spec default of 100, full total reported.
-        let p = paginate(rows.clone(), None);
+        let p = paginate(rows.clone(), None).unwrap();
         assert_eq!(p.items.len(), 100);
         assert_eq!(p.response.total_items, 500);
 
@@ -1631,7 +2328,7 @@ mod tests {
         let req = models::SearchQueryPageRequest::LimitPagination(models::LimitPagination {
             limit: Some(10),
         });
-        let p = paginate(rows.clone(), Some(&req));
+        let p = paginate(rows.clone(), Some(&req)).unwrap();
         assert_eq!(p.items.len(), 10);
         assert_eq!(p.response.total_items, 500);
 
@@ -1640,7 +2337,7 @@ mod tests {
         let req = models::SearchQueryPageRequest::LimitPagination(models::LimitPagination {
             limit: Some(u16::MAX),
         });
-        let p = paginate(big, Some(&req));
+        let p = paginate(big, Some(&req)).unwrap();
         assert_eq!(p.items.len(), 10_000);
         assert_eq!(p.response.total_items, 20_000);
     }
@@ -1673,12 +2370,94 @@ mod tests {
             ),
         ];
         for req in &variants {
-            let p = paginate(rows.clone(), Some(req));
+            let p = paginate(rows.clone(), Some(req)).unwrap();
             assert!(p.items.is_empty(), "limit 0 yields no items: {req:?}");
             assert_eq!(p.response.total_items, 5, "total retained: {req:?}");
             assert_eq!(p.response.start_cursor, types::Nullable::Null);
             assert_eq!(p.response.end_cursor, types::Nullable::Null);
         }
+    }
+
+    #[test]
+    fn seek_cursor_round_trips_and_rejects_malformed() {
+        for id in ["", "a", "ab", "abc", "listener-ünïcode"] {
+            for vals in [
+                vec![],
+                vec![SortVal::Null],
+                vec![SortVal::Num(i128::MIN), SortVal::Str("x y".into())],
+            ] {
+                let c = SeekCursor {
+                    vals: vals.clone(),
+                    id: id.to_string(),
+                };
+                let s = c.encode();
+                assert_eq!(s.len() % 4, 0, "{s}");
+                assert!(!s.contains('='));
+                assert_eq!(SeekCursor::decode(&s), Some(c));
+            }
+        }
+        assert_eq!(SeekCursor::decode("short"), None);
+        // Count boundary: 255/256/300 values round-trip losslessly.
+        for n in [255usize, 256, 300] {
+            let c = SeekCursor {
+                vals: vec![SortVal::Num(3); n],
+                id: "x".into(),
+            };
+            assert_eq!(SeekCursor::decode(&c.encode()), Some(c), "n={n}");
+        }
+        // A count larger than the payload is rejected without allocating.
+        let mut forged = vec![SEEK_CURSOR_VERSION];
+        forged.extend_from_slice(&u32::MAX.to_be_bytes());
+        forged.push(0);
+        assert_eq!(SeekCursor::decode(&base64_encode(&forged)), None);
+        assert_eq!(SeekCursor::decode(&encode_cursor(7)), None);
+    }
+
+    #[test]
+    fn seek_pagination_resumes_after_a_vanished_cursor_row() {
+        let keys = [SortKey {
+            field: "n".into(),
+            descending: true,
+        }];
+        let rows = |ids: &[(&str, i128)]| -> Vec<(String, i128)> {
+            ids.iter().map(|(i, n)| (i.to_string(), *n)).collect()
+        };
+        let project = |r: &(String, i128), _: &str| SortVal::Num(r.1);
+        let id = |r: &(String, i128)| r.0.clone();
+        let fwd = |after: Option<String>| {
+            models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after,
+                    limit: Some(2),
+                },
+            )
+        };
+        let p1 = paginate_seek(
+            rows(&[("a", 4), ("b", 3), ("c", 2), ("d", 1)]),
+            Some(&fwd(None)),
+            &keys,
+            project,
+            id,
+        )
+        .unwrap();
+        let end = match p1.response.end_cursor {
+            types::Nullable::Present(c) => c,
+            types::Nullable::Null => panic!("end cursor"),
+        };
+        // `b` (the cursor row) is gone and `e` (sorting first) was added.
+        let p2 = paginate_seek(
+            rows(&[("e", 9), ("a", 4), ("c", 2), ("d", 1)]),
+            Some(&fwd(Some(end))),
+            &keys,
+            project,
+            id,
+        )
+        .unwrap();
+        assert_eq!(
+            p2.items.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+        assert_eq!(p2.response.total_items, 4);
     }
 
     #[test]
@@ -1718,7 +2497,7 @@ mod tests {
                 limit: Some(10),
             },
         );
-        let p = paginate(rows, Some(&req));
+        let p = paginate(rows, Some(&req)).unwrap();
         assert_eq!(p.items, vec![30, 40], "resume must not skip or duplicate");
     }
 
@@ -1783,5 +2562,152 @@ mod tests {
         assert!(!match_job_key_opt(&bare, None));
         // No filter matches anything, present or absent.
         assert!(match_job_key_opt(&None, None));
+    }
+}
+
+#[cfg(test)]
+mod paginate_key_ordered_tests {
+    use super::*;
+
+    fn forward(after: Option<String>, limit: u16) -> models::SearchQueryPageRequest {
+        models::SearchQueryPageRequest::CursorForwardPagination(models::CursorForwardPagination {
+            after,
+            limit: Some(limit),
+        })
+    }
+
+    /// #2925 review: a cursor whose row vanished between pages resumes after
+    /// it instead of restarting at the first row.
+    #[test]
+    fn resumes_after_a_removed_cursor_key() {
+        let page1 = paginate_key_ordered(
+            vec![(10u64, 10), (20, 20), (30, 30)],
+            Some(&forward(None, 2)),
+        )
+        .unwrap();
+        assert_eq!(page1.items, vec![10, 20]);
+        let types::Nullable::Present(cursor) = page1.response.end_cursor else {
+            panic!("end cursor");
+        };
+        // Definition 20 disappears before the next page.
+        let page2 =
+            paginate_key_ordered(vec![(10u64, 10), (30, 30)], Some(&forward(Some(cursor), 2)))
+                .unwrap();
+        assert_eq!(page2.items, vec![30]);
+        assert_eq!(page2.response.total_items, 2);
+    }
+
+    #[test]
+    fn present_cursor_and_no_cursor_match_paginate() {
+        let rows = || vec![(1u64, 1), (2, 2), (3, 3)];
+        let c = Some(encode_cursor(1));
+        assert_eq!(
+            paginate_key_ordered(rows(), Some(&forward(c.clone(), 5)))
+                .unwrap()
+                .items,
+            paginate(rows(), Some(&forward(c, 5))).unwrap().items
+        );
+        assert_eq!(
+            paginate_key_ordered(rows(), None).unwrap().items,
+            vec![1, 2, 3]
+        );
+    }
+
+    /// An `after` / `before` cursor this search did not issue is a 400, never
+    /// the first page or an empty page — for every paginator (offset/key,
+    /// key-ordered and seek) and both directions.
+    #[test]
+    fn every_paginator_rejects_an_invalid_cursor() {
+        let fwd = |c: &str| {
+            models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after: Some(c.to_string()),
+                    limit: Some(2),
+                },
+            )
+        };
+        let back = |c: &str| {
+            models::SearchQueryPageRequest::CursorBackwardPagination(
+                models::CursorBackwardPagination {
+                    before: Some(c.to_string()),
+                    limit: Some(2),
+                },
+            )
+        };
+        let rows = || -> Vec<(u64, u64)> { (1..=5).map(|k| (k, k)).collect() };
+        let keys = [SortKey {
+            field: "n".into(),
+            descending: false,
+        }];
+        let project = |r: &(u64, u64), _: &str| SortVal::Num(i128::from(r.1));
+        let id = |r: &(u64, u64)| r.0.to_string();
+        // Undecodable text, and another paginator's (well-formed) cursor shape.
+        let seek_cursor = SeekCursor {
+            id: "1".into(),
+            vals: vec![SortVal::Num(1)],
+        }
+        .encode();
+        for bad in ["not base64!!", "", "AAAA"] {
+            for (req, field) in [(fwd(bad), "after"), (back(bad), "before")] {
+                let want = Err(InvalidCursor { field });
+                assert_eq!(paginate(rows(), Some(&req)).map(|p| p.items), want, "{bad}");
+                assert_eq!(
+                    paginate_key_ordered(rows(), Some(&req)).map(|p| p.items),
+                    want,
+                    "{bad}"
+                );
+                assert_eq!(
+                    paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p
+                        .items
+                        .into_iter()
+                        .map(|r| r.1)
+                        .collect::<Vec<_>>()),
+                    want,
+                    "{bad}"
+                );
+            }
+        }
+        for (req, field) in [(fwd(&seek_cursor), "after"), (back(&seek_cursor), "before")] {
+            assert_eq!(
+                paginate(rows(), Some(&req)).map(|p| p.items),
+                Err(InvalidCursor { field })
+            );
+        }
+        let key_cursor = encode_cursor(2);
+        for (req, field) in [(fwd(&key_cursor), "after"), (back(&key_cursor), "before")] {
+            assert_eq!(
+                paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p.items.len()),
+                Err(InvalidCursor { field })
+            );
+        }
+        // A seek cursor issued for another sort (0 or 2 sort values against a
+        // 1-key sort) cannot be positioned: rejected, never a restart.
+        for vals in [vec![], vec![SortVal::Num(1), SortVal::Num(1)]] {
+            let other = SeekCursor {
+                id: "1".into(),
+                vals,
+            }
+            .encode();
+            for (req, field) in [(fwd(&other), "after"), (back(&other), "before")] {
+                assert_eq!(
+                    paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p.items.len()),
+                    Err(InvalidCursor { field })
+                );
+            }
+        }
+        // A well-formed key cursor whose row is gone is rejected too, never a
+        // restart at the first page or an empty page.
+        let gone = encode_cursor(99);
+        for (req, field) in [(fwd(&gone), "after"), (back(&gone), "before")] {
+            assert_eq!(
+                paginate(rows(), Some(&req)).map(|p| p.items),
+                Err(InvalidCursor { field })
+            );
+        }
+        // A valid cursor still pages.
+        assert_eq!(
+            paginate(rows(), Some(&fwd(&key_cursor))).unwrap().items,
+            vec![3, 4]
+        );
     }
 }

@@ -16,6 +16,12 @@ import type {
 } from "./gen";
 import { useExplorerData, useLiveInvalidation } from "./dataSource.tsx";
 import {
+  ANCESTOR_CHAIN_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
+  TRACE_QUERY_KEY,
+} from "./queryKeys.ts";
+import {
   isCancellable,
   isResumable,
   isSuspendable,
@@ -25,7 +31,7 @@ import { usePaneResize } from "./usePaneResize";
 import { ResizeHandle } from "./ResizeHandle";
 import BpmnViewer from "./BpmnViewer";
 import AgentSessionPanel from "./AgentSessionPanel";
-import { agentBadge, agentsByElement } from "./agentHistory";
+import { agentBadge, agentsByElement, historyMayChange } from "./agentHistory";
 import {
   AGENT_HISTORY_KEY,
   AGENT_INSTANCES_KEY,
@@ -78,14 +84,6 @@ export default function InstanceDetail({
   // from the same event stream, so refresh it on the same signal too. Agent
   // sessions ride the same edge: a committed AgentHistory item advances the
   // exported position, so the scrubber is live at turn granularity (#1314).
-  useLiveInvalidation([
-    "instance",
-    "trace",
-    AGENT_INSTANCES_KEY,
-    AGENT_HISTORY_KEY,
-  ]);
-  const qc = useQueryClient();
-  const source = useExplorerData();
   const narrow = useIsNarrow();
   // Which drill-down is open full-screen on mobile (Model / Variables / Trace).
   const [panel, setPanel] = useState<null | "model" | "variables" | "trace">(
@@ -109,6 +107,20 @@ export default function InstanceDetail({
   // process instance, grouped by BPMN element, drawn as badges; `agentElement`
   // is the element whose session scrubber is open.
   const { data: agentInstances } = useAgentInstances(instanceKey);
+  // A final (COMPLETED/UNKNOWN) run's history is immutable: leave it out of live refetches
+  // (nano-bpm#3255). Its status still refreshes via AGENT_INSTANCES_KEY, so a
+  // resumed run becomes live again on the next edge.
+  useLiveInvalidation(
+    [
+      INSTANCE_QUERY_KEY,
+      TRACE_QUERY_KEY,
+      AGENT_INSTANCES_KEY,
+      AGENT_HISTORY_KEY,
+    ],
+    (queryKey) => historyMayChange(queryKey, agentInstances),
+  );
+  const qc = useQueryClient();
+  const source = useExplorerData();
   const agentMap = useMemo(
     () => agentsByElement(agentInstances ?? []),
     [agentInstances],
@@ -149,13 +161,13 @@ export default function InstanceDetail({
   });
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["instance", instanceKey],
+    queryKey: [INSTANCE_QUERY_KEY, instanceKey],
     queryFn: () => source.getInstance(instanceKey),
   });
 
   const defKey = data?.instance.process_definition_key;
   const { data: xml } = useQuery({
-    queryKey: ["process-xml", defKey],
+    queryKey: [PROCESS_XML_QUERY_KEY, defKey],
     queryFn: () => source.getProcessXml(defKey!),
     enabled: !!defKey,
     staleTime: Infinity,
@@ -165,24 +177,27 @@ export default function InstanceDetail({
   // call activity (`parent_process_instance_key` is non-null — the snake_case
   // wire field from #1113), climb the parent linkage hop-by-hop to the root and
   // render a clickable path. Each parent's summary comes from the same
-  // `["instance", key]` query the detail pane uses, so the climb reuses cache
+  // `[INSTANCE_QUERY_KEY, key]` query the detail pane uses, so the climb reuses cache
   // and dedupes. Gated on the current instance having a parent so a top-level
   // instance issues no extra request.
   const hasParent = data?.instance.parent_process_instance_key != null;
   const { data: ancestors } = useQuery({
-    queryKey: ["ancestor-chain", instanceKey],
+    queryKey: [ANCESTOR_CHAIN_QUERY_KEY, instanceKey],
     queryFn: () =>
       buildAncestorChain(instanceKey, async (key) => {
-        // Reuse the detail-pane cache: the base `["instance", key]` query has
+        // Reuse the detail-pane cache: the base `[INSTANCE_QUERY_KEY, key]` query has
         // no `staleTime`, so `fetchQuery` would treat every cached entry as
         // stale and refetch each hop (including the currently viewed
         // instance). Read the cache first and only hit the network for hops we
         // haven't loaded yet, so the climb dedupes as intended.
-        const cached = qc.getQueryData<InstanceDetailData>(["instance", key]);
+        const cached = qc.getQueryData<InstanceDetailData>([
+          INSTANCE_QUERY_KEY,
+          key,
+        ]);
         const detail =
           cached ??
           (await qc.fetchQuery({
-            queryKey: ["instance", key],
+            queryKey: [INSTANCE_QUERY_KEY, key],
             queryFn: () => source.getInstance(key),
           }));
         return detail?.instance ?? null;
@@ -206,7 +221,7 @@ export default function InstanceDetail({
     isLoading: traceLoading,
     error: traceError,
   } = useQuery({
-    queryKey: ["trace", instanceKey],
+    queryKey: [TRACE_QUERY_KEY, instanceKey],
     queryFn: () => source.getTrace(instanceKey),
     enabled: !!instanceKey,
     retry: false,
@@ -216,8 +231,8 @@ export default function InstanceDetail({
   // incident list, the variables and the Process Trace section all reflect the
   // new engine state right away rather than waiting for the next SSE signal.
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: ["instance", instanceKey] });
-    qc.invalidateQueries({ queryKey: ["trace", instanceKey] });
+    qc.invalidateQueries({ queryKey: [INSTANCE_QUERY_KEY, instanceKey] });
+    qc.invalidateQueries({ queryKey: [TRACE_QUERY_KEY, instanceKey] });
   };
 
   const onResolve = (incidentKey: string) => {
@@ -362,9 +377,12 @@ export default function InstanceDetail({
   const jobEls = jobs
     .filter((j) => j.state === "Created" || j.state === "Activated")
     .map((j) => j.element_id);
-  const activeEls = Array.from(
-    new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
-  );
+  // An archived (evicted) instance has no live tokens or jobs (#1783).
+  const activeEls = instance.archived
+    ? []
+    : Array.from(
+        new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
+      );
   const incidentEls = incidents
     .filter((i) => i.state === "Active")
     .map((i) => i.element_id);
@@ -376,6 +394,11 @@ export default function InstanceDetail({
           {instance.process_id}
         </h1>
         <Badge tone="neutral">{instance.state}</Badge>
+        {instance.archived && (
+          <Badge tone="neutral" className="uppercase tracking-wide">
+            Archived
+          </Badge>
+        )}
         {instance.has_incident && <Badge tone="danger">Incident</Badge>}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {source.suspendInstance && isSuspendable(instance.state) && (
@@ -422,6 +445,14 @@ export default function InstanceDetail({
           suspendedDate={instance.suspendedDate}
         />
       </div>
+      {instance.archived && (
+        <p role="status" className="mt-2 text-xs text-fg-muted">
+          Read from the history archive (segment{" "}
+          <span className="font-mono">{instance.archived.segment}</span>,
+          archived {instance.archived.archivedAt}). It has been evicted from the
+          live read model: no live tokens or jobs.
+        </p>
+      )}
     </header>
   );
 

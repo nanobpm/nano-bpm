@@ -125,7 +125,11 @@ test("POST /app/actions/start surfaces an engine error as 502", async () => {
     }),
   );
   assertEquals(res.status, 502);
-  assert((await res.json()).error.includes("engine down"));
+  // CodeQL js/stack-trace-exposure (nanobpm/nano-bpm#2679): the engine's error
+  // text stays in the server log; the client gets a fixed message.
+  const body = await res.json();
+  assert(!JSON.stringify(body).includes("engine down"));
+  assertEquals(body.error, "engine request failed");
 });
 
 test("unknown route is 404", async () => {

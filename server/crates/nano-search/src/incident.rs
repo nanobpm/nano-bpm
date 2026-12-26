@@ -8,17 +8,41 @@ use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
 
+/// The indexed candidate rows of an incident search (#1890): every incident
+/// when unfiltered, else the superset its key predicates admit.
+fn incident_candidates<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+) -> Vec<readstore::IncidentRow> {
+    let pushdown = body
+        .and_then(|q| q.filter.as_ref())
+        .map(crate::pushdown::incident_pushdown)
+        .unwrap_or_default();
+    store.incidents_matching(&pushdown)
+}
+
 /// `POST /v2/incidents/search`: filter, sort and paginate every incident.
 pub fn search_incidents<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::IncidentSearchQuery>,
-) -> models::IncidentSearchQueryResult {
+) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
     // Indexed candidates (#1890); the shared matcher still runs over them.
-    let rows = match body.and_then(|q| q.filter.as_ref()) {
-        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
-        None => store.incidents(),
-    };
+    let rows = incident_candidates(store, body);
     search_incident_rows(&rows, body, |_| true)
+}
+
+/// [`search_incidents`] restricted to incidents of the process ids `visible`
+/// admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`), inside the
+/// match so totals and pages count only visible incidents.
+pub fn search_incidents_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+    visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
+    let rows = incident_candidates(store, body);
+    search_incident_rows(&rows, body, |inc| {
+        visible.admits(&inc.process_definition_id)
+    })
 }
 
 /// Runs the incident search pipeline over `rows`, pre-restricted by `scope`
@@ -27,7 +51,7 @@ pub fn search_incident_rows(
     rows: &[readstore::IncidentRow],
     body: Option<&models::IncidentSearchQuery>,
     scope: impl Fn(&readstore::IncidentRow) -> bool,
-) -> models::IncidentSearchQueryResult {
+) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let mut matched: Vec<&readstore::IncidentRow> = rows
         .iter()
@@ -49,9 +73,9 @@ pub fn search_incident_rows(
 
     let sorted: Vec<(u64, &readstore::IncidentRow)> =
         matched.into_iter().map(|inc| (inc.key, inc)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     let items: Vec<models::IncidentResult> = page.items.into_iter().map(incident_result).collect();
-    models::IncidentSearchQueryResult::new(page.response, items)
+    Ok(models::IncidentSearchQueryResult::new(page.response, items))
 }
 
 /// The incident search sort projection.
@@ -194,17 +218,18 @@ mod tests {
             row(1, 11, IncidentState::Active),
             row(2, 10, IncidentState::Resolved),
         ];
-        let all = search_incident_rows(&rows, None, |_| true);
+        let all = search_incident_rows(&rows, None, |_| true).unwrap();
         assert_eq!(keys(&all), ["1", "2", "3"]);
 
         let q: models::IncidentSearchQuery = serde_json::from_str(
             r#"{"filter":{"state":"ACTIVE"},"sort":[{"field":"creationTime","order":"DESC"}]}"#,
         )
         .unwrap();
-        let active = search_incident_rows(&rows, Some(&q), |_| true);
+        let active = search_incident_rows(&rows, Some(&q), |_| true).unwrap();
         assert_eq!(keys(&active), ["3", "1"]);
 
-        let scoped = search_incident_rows(&rows, None, |inc| inc.element_instance_key == 10);
+        let scoped =
+            search_incident_rows(&rows, None, |inc| inc.element_instance_key == 10).unwrap();
         assert_eq!(keys(&scoped), ["2", "3"]);
         assert_eq!(
             scoped.items[0].error_type,
@@ -216,20 +241,21 @@ mod tests {
     #[test]
     fn tenant_filter_matches_the_projected_tenant() {
         let rows = vec![row(1, 10, IncidentState::Active)];
-        let projected = search_incident_rows(&rows, None, |_| true).items[0]
+        let projected = search_incident_rows(&rows, None, |_| true).unwrap().items[0]
             .tenant_id
             .clone();
         let q: models::IncidentSearchQuery =
             serde_json::from_value(serde_json::json!({ "filter": { "tenantId": projected } }))
                 .unwrap();
         assert_eq!(
-            keys(&search_incident_rows(&rows, Some(&q), |_| true)),
+            keys(&search_incident_rows(&rows, Some(&q), |_| true).unwrap()),
             ["1"]
         );
         let q: models::IncidentSearchQuery =
             serde_json::from_str(r#"{"filter":{"tenantId":"other"}}"#).unwrap();
         assert!(
             search_incident_rows(&rows, Some(&q), |_| true)
+                .unwrap()
                 .items
                 .is_empty()
         );

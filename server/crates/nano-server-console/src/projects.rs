@@ -266,7 +266,8 @@ const STATUS_PREFIX: &str = "@@NBPM_STATUS@@";
 const LISTENING_PREFIX: &str = "@@NBPM_LISTENING@@";
 const LOG_RING_CAP: usize = 1000;
 
-/// Upper bound on how long [`ProjectSupervisor::stop_all`] waits for every
+/// Upper bound on how long [`ProjectSupervisor::stop_all`] (and, per
+/// project, [`ProjectSupervisor::stop`]) waits for every
 /// supervised child process group to be reaped on shutdown. Kept comfortably
 /// under c8ctl's 8s SIGTERM→SIGKILL grace window so the reap (plus the HTTP
 /// graceful shutdown) completes before c8ctl escalates to SIGKILL.
@@ -280,6 +281,74 @@ const STOP_ALL_TIMEOUT_MS: u64 = 5_000;
 /// backstop still fires only after a genuine timeout.
 #[cfg(test)]
 const STOP_ALL_TIMEOUT_MS: u64 = 250;
+
+/// Total budget for draining every project's on-disk app log in `stop_all`.
+/// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
+const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
+
+/// Waits until `inner` reaches a terminal phase, polling until `deadline`
+/// (the run task owns the `Child`, so we poll rather than join). On timeout
+/// the run task is stuck or was dropped without reaping, so hard-kill the
+/// child's process group via the stored leader pid. With `forge_on_timeout`
+/// (shutdown) mark the project `Stopped` ourselves; without it, wait a short
+/// grace for the run task to reap and leave the phase live otherwise.
+/// Returns whether the project ended terminal. Shared
+/// by [`ProjectSupervisor::stop`] and [`ProjectSupervisor::stop_all`] (#3092).
+async fn await_terminal_or_hard_kill(
+    name: &str,
+    inner: &ProjectInner,
+    deadline: std::time::Instant,
+    caller: &'static str,
+    forge_on_timeout: bool,
+) -> bool {
+    loop {
+        if inner.phase.lock().await.is_terminal() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let pid = inner.pid.load(Ordering::Relaxed);
+            tracing::warn!(
+                project = %name,
+                pid,
+                caller,
+                "reap timed out before terminal phase; hard-killing process group"
+            );
+            // On Windows `kill_group_by_pid` blocks waiting for `taskkill`,
+            // so run it on a blocking thread (a no-op cost on Unix).
+            tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
+                .await
+                .ok();
+            if !forge_on_timeout {
+                // Fail closed (#3092): the run task may still be mid-startup
+                // (pid 0, e.g. npm install / auto-deploy) or the kill may have
+                // failed, so we cannot prove the child is gone. Give the run
+                // task a short grace to reap after the kill, and otherwise
+                // leave the phase live (the project stays busy) and report
+                // failure instead of forging `Stopped`.
+                let grace = std::time::Instant::now()
+                    + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+                while std::time::Instant::now() < grace {
+                    if inner.phase.lock().await.is_terminal() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                return inner.phase.lock().await.is_terminal();
+            }
+            // The reap task never ran, so nothing else will clear the pid or
+            // advance the phase: do it here so introspection doesn't report a
+            // process we just killed as `Running`.
+            inner.pid.store(0, Ordering::Relaxed);
+            inner.detected_port.store(0, Ordering::Relaxed);
+            *inner.last_error.lock().await = Some(format!(
+                "{caller}: reap timed out; process group hard-killed"
+            ));
+            *inner.phase.lock().await = Phase::Stopped;
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
 
 /// The config file name at the root of every project.
 pub const CONFIG_FILE: &str = "nanobpm.project.json";
@@ -1049,6 +1118,298 @@ pub fn safe_project_path(name: &str, rel: &str) -> Option<PathBuf> {
         return None;
     }
     Some(out)
+}
+
+/// Whether `path` (as resolved by [`safe_project_path`]) is the project config
+/// file [`CONFIG_FILE`] of project `name` (issue #3085). The config holds the
+/// project `env` map, which may carry secrets; the generic file API must not
+/// read or overwrite it (that would bypass the redaction and write-only rules
+/// of the config API). Compared case-insensitively so a case-insensitive
+/// filesystem cannot alias it.
+pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
+    let Some(dir) = project_dir(name) else {
+        return false;
+    };
+    let is_config_name = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case(CONFIG_FILE))
+    };
+    if path.parent() == Some(dir.as_path()) && is_config_name(path) {
+        return true;
+    }
+    // The whole checkpoint tree (#3085): a checkpoint copies every authored
+    // file, so a config alias (a hard link such as `config-alias.json`) lands
+    // there as an independent copy with the same plaintext secrets that no
+    // name or identity check can recognise. Checkpoints are internal restore
+    // points, so the file API refuses all of them.
+    if is_checkpoint_entry(&dir, path) {
+        return true;
+    }
+    // Aliases: an in-project file or directory symlink (`alias.json ->
+    // nanobpm.project.json`, `d -> .`) passes the lexical check above, so
+    // compare the resolved identity too. A path that does not exist yet is
+    // judged by its resolved parent (creating through a directory alias).
+    let Ok(dir_c) = dir.canonicalize() else {
+        return false;
+    };
+    if let Ok(resolved) = path.canonicalize() {
+        if resolved.parent() == Some(dir_c.as_path()) && is_config_name(&resolved) {
+            return true;
+        }
+        if is_checkpoint_entry(&dir_c, &resolved) {
+            return true;
+        }
+        return same_file(&resolved, &dir_c.join(CONFIG_FILE));
+    }
+    match path.parent().map(std::path::Path::canonicalize) {
+        Some(Ok(parent)) => parent == dir_c && is_config_name(path),
+        _ => false,
+    }
+}
+
+/// Whether `path` is a template-update checkpoint copy of the config,
+/// `<dir>/.nano/checkpoints/<id>/nanobpm.project.json` (#3085). Those copies
+/// carry the same plaintext secret env as the live config, so the file API
+/// and project export must treat them like it. Case-insensitive, like the
+/// live-config check.
+fn is_checkpoint_config(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let eq = |i: usize, want: &str| {
+        parts
+            .get(i)
+            .and_then(|c| c.to_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case(want))
+    };
+    parts.len() == 4 && eq(0, ".nano") && eq(1, "checkpoints") && eq(3, CONFIG_FILE)
+}
+
+/// Whether `path` is anything under `<dir>/.nano/checkpoints/` (the
+/// checkpoint root itself included), case-insensitively (#3085).
+fn is_checkpoint_entry(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut parts = rel.iter().map(|c| c.to_str());
+    matches!(parts.next(), Some(Some(a)) if a.eq_ignore_ascii_case(".nano"))
+        && matches!(parts.next(), Some(Some(b)) if b.eq_ignore_ascii_case("checkpoints"))
+}
+
+/// Whether `bytes` are a project config, so a checkpoint copy of a config
+/// alias is redacted on export even though its name says nothing (#3085).
+/// It must deserialize as [`ProjectConfig`] AND carry at least one env entry
+/// (project `env` or any `toolchain.runConfigs[*].env`) — the only thing
+/// redaction rewrites. A lenient parse alone is not enough: `name` is the only
+/// required field, so e.g. a checkpointed `package.json` would match and be
+/// clobbered on export. A config with no env entry holds nothing to redact,
+/// so exporting it verbatim is safe.
+fn looks_like_config(bytes: &[u8]) -> bool {
+    let Ok(cfg) = serde_json::from_slice::<ProjectConfig>(bytes) else {
+        return false;
+    };
+    !cfg.env.is_empty()
+        || cfg
+            .toolchain
+            .as_ref()
+            .is_some_and(|tc| tc.run_configs.iter().any(|rc| !rc.env.is_empty()))
+}
+
+/// Whether two existing paths are the same file, by file identity
+/// (device+inode on Unix, volume serial+file index on Windows), so a hard-link
+/// alias of the config file is detected on every platform (#3085). Any error
+/// (e.g. a missing path) means "not the same".
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Why the generic file API refused a path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileApiPathError {
+    /// Not a safe in-project path (traversal, bad segment, symlink escape).
+    Invalid,
+    /// The project config file, which only the config API may touch (#3085).
+    ConfigFile,
+}
+
+/// The single path guard for the generic project file API (read, save,
+/// create, delete): [`safe_project_path`] plus the [`CONFIG_FILE`] deny, so
+/// every file route inherits the deny (#3085).
+pub fn file_api_path(name: &str, rel: &str) -> Result<PathBuf, FileApiPathError> {
+    let path = safe_project_path(name, rel).ok_or(FileApiPathError::Invalid)?;
+    if is_project_config_path(name, &path) {
+        return Err(FileApiPathError::ConfigFile);
+    }
+    Ok(path)
+}
+
+/// The job secret store prefix for env redaction. An invalid (empty) prefix
+/// fails closed: the empty string makes every name count as secret.
+fn redaction_secret_prefix() -> String {
+    use nano_server_runtime::secret_env::{SECRET_ENV_PREFIX_ENV, secret_env_prefix};
+    secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref()).unwrap_or_default()
+}
+
+/// The echo-safe view of one env value (#3085): a secret-named entry becomes
+/// [`REDACTED`](nano_server_runtime::secret_env::REDACTED); any other value
+/// goes through `redact_value` (URL userinfo, credential query params).
+fn redact_env_value(key: &str, value: &str, prefix: &str) -> String {
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret, redact_value};
+    if env_name_is_secret(key, prefix) {
+        REDACTED.to_string()
+    } else {
+        redact_value(value)
+    }
+}
+
+fn redact_env_map(env: &mut std::collections::BTreeMap<String, String>, prefix: &str) {
+    for (k, v) in env.iter_mut() {
+        *v = redact_env_value(k, v, prefix);
+    }
+}
+
+/// The echo-safe copy of a project config (#3085): the project `env` and
+/// every run-config `env` redacted. Every console route that returns a
+/// [`ProjectConfig`] (or its run configs) goes through this one helper.
+pub fn redacted_config(cfg: &ProjectConfig) -> ProjectConfig {
+    redacted_config_with_prefix(cfg, &redaction_secret_prefix())
+}
+
+fn redacted_config_with_prefix(cfg: &ProjectConfig, prefix: &str) -> ProjectConfig {
+    let mut out = cfg.clone();
+    redact_env_map(&mut out.env, prefix);
+    if let Some(tc) = out.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            redact_env_map(&mut rc.env, prefix);
+        }
+    }
+    out
+}
+
+/// Write-only secrets (#3085): an incoming env value equal to the redacted
+/// view of the stored value (e.g. `***`, or a URL with `***` userinfo) means
+/// "keep the stored value", so a GET → edit → PUT round trip is lossless.
+/// A new value replaces it; a key absent from `incoming` is deleted.
+///
+/// Fails closed: any other value still carrying the placeholder (a redacted
+/// view of a stored value that changed since the client read it) is a stale
+/// edit and is refused with an error, never persisted as literal `***`.
+fn merge_env_write_only(
+    incoming: &mut std::collections::BTreeMap<String, String>,
+    stored: Option<&std::collections::BTreeMap<String, String>>,
+    prefix: &str,
+) -> Result<(), String> {
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret};
+    let mut drop = Vec::new();
+    for (k, v) in incoming.iter_mut() {
+        match stored.and_then(|s| s.get(k)) {
+            Some(old) if *v == redact_env_value(k, old, prefix) => v.clone_from(old),
+            // A placeholder for a key with no stored value is not a value.
+            None if v == REDACTED => drop.push(k.clone()),
+            // A secret-named key only ever redacts to exactly `***` (handled
+            // above), so embedded asterisks in its new value are a genuine
+            // replacement, not a partial-redaction echo. Only keys that can
+            // echo a partial redaction (URL userinfo) are checked.
+            _ if !env_name_is_secret(k, prefix) && placeholder_in_credential_position(v) => {
+                return Err(format!(
+                    "env `{k}` carries a redacted placeholder that no longer matches the \
+                     stored value (changed since it was read); reload the config and retry"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for k in drop {
+        incoming.remove(&k);
+    }
+    Ok(())
+}
+
+/// Whether `v` carries the redaction placeholder in a position redaction
+/// would rewrite (URL userinfo, credential query params) — i.e. it can be a
+/// redacted echo. A literal `***` elsewhere (`left***right`, a URL path, a
+/// non-credential query param) is an ordinary value and must stay writable
+/// verbatim (#3085), even when the same value also carries fresh credentials
+/// that redaction would rewrite (#3160). Probe: put a unique neutral token
+/// where each placeholder is; a placeholder sat in a credential position iff
+/// redaction erases one of those tokens.
+fn placeholder_in_credential_position(v: &str) -> bool {
+    use nano_server_runtime::secret_env::{REDACTED, redact_value};
+    if !v.contains(REDACTED) {
+        return false;
+    }
+    // A compact token absent from `v`, so every occurrence after the swap is
+    // one we placed. Shape `Z<n>Y`: no proper prefix equals a proper suffix,
+    // so no spurious match can straddle a token boundary. `n` is the smallest
+    // number not already used as `Z<n>Y` in `v` (one linear scan), so the
+    // token stays O(log len) long and the probe stays O(len) (#3160 review).
+    let token = unused_probe_token(v);
+    let probe = v.replace(REDACTED, &token);
+    redact_value(&probe).matches(&token).count() < probe.matches(&token).count()
+}
+
+/// Smallest `Z<n>Y` (decimal `n`) not occurring in `v`. At most one `n` per
+/// `Z` in `v` is taken, so a free one is found within `count('Z') + 1`.
+fn unused_probe_token(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut used = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'Z' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < b.len()
+                && b[j] == b'Y'
+                && let Ok(n) = v[i + 1..j].parse::<u64>()
+                && v[i + 1..j] == n.to_string()
+            {
+                used.insert(n);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    let mut n = 0u64;
+    while used.contains(&n) {
+        n = n.saturating_add(1);
+    }
+    format!("Z{n}Y")
+}
+
+/// Restores write-only secret values in a config submitted by the console
+/// from the `stored` config (#3085); see [`merge_env_write_only`]. Run-config
+/// envs are matched by run-config id.
+/// Errors when a submitted value still carries a stale redacted placeholder.
+pub fn restore_redacted_secrets(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+) -> Result<(), String> {
+    restore_redacted_secrets_with_prefix(incoming, stored, &redaction_secret_prefix())
+}
+
+fn restore_redacted_secrets_with_prefix(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+    prefix: &str,
+) -> Result<(), String> {
+    merge_env_write_only(&mut incoming.env, Some(&stored.env), prefix)?;
+    if let Some(tc) = incoming.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            let old = stored
+                .toolchain
+                .as_ref()
+                .and_then(|t| t.run_configs.iter().find(|o| o.id == rc.id))
+                .map(|o| &o.env);
+            merge_env_write_only(&mut rc.env, old, prefix)?;
+        }
+    }
+    Ok(())
 }
 
 /// True when `path` — after resolving symlinks in its deepest existing
@@ -1951,7 +2312,7 @@ fn heal_package_json_npm_deps(dir: &Path) -> std::io::Result<()> {
     if added {
         let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
         out.push('\n');
-        std::fs::write(&pkg_path, out)?;
+        publish_atomic(&pkg_path, out)?;
     }
     Ok(())
 }
@@ -2006,7 +2367,7 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             // `join` treats a scoped name's single `/` as a path separator, so
             // `@nanobpm/urban` resolves to `node_modules/@nanobpm/urban`.
             let pkg_dir = node_modules.join(name);
-            let needs = if !pkg_dir.is_dir() {
+            let needs = if !dep_dir_installed(&pkg_dir) {
                 true
             } else {
                 // Present: reinstall only when we can prove the installed
@@ -2019,6 +2380,16 @@ fn node_modules_needing_install(dir: &Path) -> Vec<String> {
             needs.then(|| name.clone())
         })
         .collect()
+}
+
+/// Whether `pkg_dir` (`node_modules/<name>`) holds an installed package, not
+/// just a directory. An interrupted install can leave an empty or partially
+/// extracted directory behind; Node cannot resolve a package without its
+/// `package.json`, so a directory without one counts as missing (#4427). This
+/// is the single presence test for both the install decision and the run
+/// pre-flight.
+fn dep_dir_installed(pkg_dir: &Path) -> bool {
+    pkg_dir.join("package.json").is_file()
 }
 
 /// Whether the package installed at `pkg_dir` provably violates the declared
@@ -2135,16 +2506,39 @@ fn is_safe_dependency_name(name: &str) -> bool {
     })
 }
 
-/// Best-effort guarded `npm install` to materialise a project's declared npm
-/// `dependencies` into `node_modules` before a Node-first run. Third-party
-/// package installation only: dev dependencies and lifecycle scripts are omitted,
-/// so a pack's runtime deps (e.g. `@nanobpm/urban`) resolve without paying a
-/// build-script surface. Requires `npm` on PATH; returns an error when npm is
-/// unavailable or the install fails.
-fn install_project_node_modules(dir: &Path) -> Result<(), String> {
-    let npm = super::extensions::find_program("npm").ok_or("npm not found on PATH")?;
-    let out = std::process::Command::new(&npm)
-        .arg("install")
+/// The lockfile name npm publishes inside a package tarball. npm never packs a
+/// `package-lock.json`, but it does pack `npm-shrinkwrap.json`, so a pack ships
+/// its exact dependency tree under this name (issue #4427).
+pub(crate) const PACK_SHRINKWRAP: &str = "npm-shrinkwrap.json";
+
+/// The project's own lockfile, which `npm ci` installs from verbatim.
+pub(crate) const PROJECT_LOCKFILE: &str = "package-lock.json";
+
+/// How the project's `node_modules` is (re)materialised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepsRefresh {
+    /// Install only when a declared runtime dependency is missing or out of
+    /// range (`npm install`), else do nothing.
+    Auto,
+    /// Always run `npm install` (the lockfile was discarded as stale, so npm
+    /// must re-resolve it from `package.json`).
+    Install,
+    /// Always run `npm ci`: the lockfile came from the pack and is installed
+    /// exactly, with no re-resolution.
+    CleanInstall,
+}
+
+/// Guarded install of a project's npm `dependencies` into `node_modules`.
+/// Third-party package installation only: dev dependencies and lifecycle
+/// scripts are omitted, so a pack's runtime deps (e.g. `@nanobpm/urban`)
+/// resolve without paying a build-script surface. `ci` selects `npm ci` (exact
+/// install from the lockfile) over `npm install`. `npm` is passed explicitly
+/// (callers resolve it with `find_program`) so tests drive a stub instead of
+/// mutating the process-wide PATH.
+fn run_npm_install(npm: &Path, dir: &Path, ci: bool) -> Result<(), String> {
+    let verb = if ci { "ci" } else { "install" };
+    let out = std::process::Command::new(npm)
+        .arg(verb)
         .arg("--omit=dev")
         .arg("--ignore-scripts")
         .arg("--no-audit")
@@ -2166,9 +2560,107 @@ fn install_project_node_modules(dir: &Path) -> Result<(), String> {
                 detail = format!("{detail}\n{stdout}");
             }
         }
-        return Err(format!("npm install exited {}: {}", out.status, detail));
+        return Err(format!("npm {verb} exited {}: {}", out.status, detail));
     }
     Ok(())
+}
+
+/// Materialise a project's dependencies per `refresh`. Returns whether an
+/// install ran (`Ok(false)` for an `Auto` refresh with nothing to install).
+/// `npm` is the resolved binary (`None` when npm is not on PATH, which fails
+/// only when an install is actually needed).
+fn refresh_project_deps(
+    dir: &Path,
+    refresh: DepsRefresh,
+    npm: Option<&Path>,
+) -> Result<bool, String> {
+    let ci = match refresh {
+        DepsRefresh::Auto if node_modules_needing_install(dir).is_empty() => return Ok(false),
+        DepsRefresh::Auto | DepsRefresh::Install => false,
+        // `npm ci` needs the lockfile; without one, fall back to `npm install`.
+        DepsRefresh::CleanInstall => dir.join(PROJECT_LOCKFILE).is_file(),
+    };
+    let npm = npm.ok_or("npm not found on PATH")?;
+    run_npm_install(npm, dir, ci).map(|()| true)
+}
+
+/// Declared runtime `dependencies` with no package directory under
+/// `node_modules` — the ones a Node run would crash on with
+/// ERR_MODULE_NOT_FOUND. A subset of [`node_modules_needing_install`]
+/// (out-of-range packages still resolve, so they do not block a start).
+fn missing_runtime_deps(dir: &Path) -> Vec<String> {
+    let node_modules = dir.join("node_modules");
+    node_modules_needing_install(dir)
+        .into_iter()
+        .filter(|name| !dep_dir_installed(&node_modules.join(name)))
+        .collect()
+}
+
+/// Whether a toolchain launch runs a Node app, so it needs the npm dependency
+/// pre-flight (#4427): an Urban-shaped project, or a run command whose program
+/// is a Node launcher. Decided from the program's file stem, so a path such as
+/// `/usr/bin/node` or `npx.cmd` is recognised too.
+fn toolchain_runs_node(program: &str, is_urban: bool) -> bool {
+    if is_urban {
+        return true;
+    }
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    matches!(stem, "node" | "npm" | "npx" | "tsx" | "urban")
+}
+
+/// Run pre-flight for a Node app (issue #4427): make sure every declared
+/// runtime dependency resolves in `node_modules` before the spawn. When some
+/// need installing, try the guarded install; if a dependency is still missing
+/// afterwards, refuse to start with an error naming it (and the install
+/// failure) rather than let the app crash-loop on ERR_MODULE_NOT_FOUND. An
+/// out-of-range dependency whose reinstall failed is only logged: the old
+/// version still resolves. Returns the `(stream, text)` log lines on success.
+fn preflight_runtime_deps(
+    dir: &Path,
+    npm: Option<&Path>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut logs: Vec<(&'static str, String)> = Vec::new();
+    let needing = node_modules_needing_install(dir);
+    if needing.is_empty() {
+        return Ok(logs);
+    }
+    logs.push((
+        "info",
+        format!(
+            "installing {} npm dependenc{} ({})…",
+            needing.len(),
+            if needing.len() == 1 { "y" } else { "ies" },
+            needing.join(", "),
+        ),
+    ));
+    let install = match npm {
+        Some(npm) => run_npm_install(npm, dir, false),
+        None => Err("npm not found on PATH".to_string()),
+    };
+    match &install {
+        Ok(()) => logs.push(("info", "npm install complete".into())),
+        Err(e) => logs.push(("err", format!("npm install: {e}"))),
+    }
+    let missing = missing_runtime_deps(dir);
+    if missing.is_empty() {
+        return Ok(logs);
+    }
+    let noun = if missing.len() == 1 {
+        "dependency"
+    } else {
+        "dependencies"
+    };
+    let reason = match install {
+        Err(e) => format!("npm install failed: {e}"),
+        Ok(()) => "npm install did not provide it".to_string(),
+    };
+    Err(format!(
+        "{noun} {} missing — {reason}. Run `npm install` (or `npm ci`) in the project and start it again.",
+        missing.join(", ")
+    ))
 }
 /// and workers on disk, so dropping a file into the project is all it takes.
 const MAIN_TS: &str = r#"// Generated entrypoint for your Nano application. Edit freely. The deploy +
@@ -3510,35 +4002,132 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     let dir = project_dir(name).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid project name")
     })?;
+    ensure_project_sdk_in(name, &dir)
+}
+
+/// Publish `body` at `path` so a concurrent reader (a gateway child importing
+/// the SDK while another request re-materialises it, issue #2369) only ever
+/// sees the old or the new complete file, never a truncated one: unchanged
+/// content is left untouched, otherwise the bytes go to a unique sibling temp
+/// file that is atomically renamed over `path`.
+fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    publish_atomic_seq(path.as_ref(), body.as_ref(), &mut || {
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    })
+}
+
+/// Maximum extra temp names [`publish_atomic`] tries after a collision.
+const PUBLISH_TMP_RETRIES: u32 = 16;
+
+/// [`publish_atomic`] with an injectable temp-name sequence, so tests can
+/// predict the exact temp names deterministically.
+fn publish_atomic_seq(
+    path: &Path,
+    body: &[u8],
+    next_seq: &mut dyn FnMut() -> u64,
+) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|cur| cur == body) {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Exclusively create the temp file (`create_new` = O_CREAT|O_EXCL, which
+    // never follows a pre-existing symlink), retrying on a name collision, and
+    // only ever clean up a file this call created.
+    // Read the replaced file's permissions first: when one exists, the temp
+    // file is created owner-only (0600 on Unix) and narrowed/widened to those
+    // permissions *before* any content is written, so a private file's new
+    // contents are never readable by others, even transiently (a reader that
+    // opened a wider temp file could not be revoked). A brand-new file keeps
+    // the process's default create mode.
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut attempts = 0u32;
+    let (tmp, mut file) = loop {
+        let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), next_seq()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if existing_perms.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < PUBLISH_TMP_RETRIES =>
+            {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // Carry the replaced file's permissions over before writing, so the rename
+    // never widens access to a file the owner had made private.
+    let res = {
+        use std::io::Write;
+        match existing_perms {
+            Some(perms) => file.set_permissions(perms),
+            None => Ok(()),
+        }
+        .and_then(|()| file.write_all(body))
+        .and_then(|()| file.sync_all())
+    };
+    drop(file);
+    let res = res.and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// [`ensure_project_sdk`] into an already-resolved (pinned) project directory.
+/// Never recreates the project itself (issue #2369): a directory deleted before
+/// materialisation fails with `NotFound` instead of being resurrected by
+/// `create_dir_all`.
+fn ensure_project_sdk_in(name: &str, dir: &Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "project directory no longer exists",
+        ));
+    }
     let nano = dir.join(GEN_DIR);
     std::fs::create_dir_all(&nano)?;
-    std::fs::write(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
-    std::fs::write(nano.join("app-pages.ts"), APP_PAGES_TS)?;
-    std::fs::write(nano.join("data-cli.ts"), DATA_CLI_TS)?;
-    std::fs::write(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
+    publish_atomic(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
+    publish_atomic(nano.join("app-pages.ts"), APP_PAGES_TS)?;
+    publish_atomic(nano.join("data-cli.ts"), DATA_CLI_TS)?;
+    publish_atomic(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
     // Seed the typed data-object accessor only when absent, so a reified,
     // per-table `domain.ts` (written by the `domaintypes` op) is not clobbered by
     // SDK re-materialisation (ADR 0029 §6).
     let domain_ts = nano.join("domain.ts");
     if !domain_ts.exists() {
-        std::fs::write(&domain_ts, DOMAIN_TS_STUB)?;
+        publish_atomic(&domain_ts, DOMAIN_TS_STUB)?;
     }
     // The typed `defineWorker` wrapper (ADR 0033 §3) is static — write it every
     // run like the rest of the SDK. Its IO map (`worker-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `domain.ts`) so the
     // wrapper's type import resolves before the first reification.
-    std::fs::write(nano.join("workers.ts"), WORKERS_TS)?;
+    publish_atomic(nano.join("workers.ts"), WORKERS_TS)?;
     let workers_dts = nano.join("worker-io.d.ts");
     if !workers_dts.exists() {
-        std::fs::write(&workers_dts, WORKERS_DTS_STUB)?;
+        publish_atomic(&workers_dts, WORKERS_DTS_STUB)?;
     }
     // The typed `publishMessage` wrapper (ADR 0040 slice 2) is static — write it
     // every run; its payload map (`message-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `worker-io.d.ts`).
-    std::fs::write(nano.join("messages.ts"), MESSAGES_TS)?;
+    publish_atomic(nano.join("messages.ts"), MESSAGES_TS)?;
     let messages_dts = nano.join("message-io.d.ts");
     if !messages_dts.exists() {
-        std::fs::write(&messages_dts, MESSAGES_DTS_STUB)?;
+        publish_atomic(&messages_dts, MESSAGES_DTS_STUB)?;
     }
     // The start-payload map (`start-io.d.ts`: the none start events' input
     // envelopes, keyed by process) is reified by the `domaintypes` op; seed it
@@ -3546,32 +4135,32 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     // before the first reification.
     let starts_dts = nano.join("start-io.d.ts");
     if !starts_dts.exists() {
-        std::fs::write(&starts_dts, STARTS_DTS_STUB)?;
+        publish_atomic(&starts_dts, STARTS_DTS_STUB)?;
     }
     // The typed model-metadata accessor (`@nanobpm/meta`, ADR 0040 §5) is reified by
     // the `domaintypes` op; seed it only when absent (mirrors `domain.ts`) so the
     // `meta()` import resolves before the first reification.
     let meta_ts = nano.join("meta.ts");
     if !meta_ts.exists() {
-        std::fs::write(&meta_ts, META_TS_STUB)?;
+        publish_atomic(&meta_ts, META_TS_STUB)?;
     }
-    std::fs::write(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
-    std::fs::write(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
-    std::fs::write(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
-    std::fs::write(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
+    publish_atomic(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
+    publish_atomic(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
+    publish_atomic(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
+    publish_atomic(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
     // Seed the standard-tooling config (VS Code / `tsc`) and the Node-first
     // project manifest for projects scaffolded before these existed. Seed-once so
     // a maker's own `tsconfig.json`/`package.json` edits (extra deps, options)
     // survive SDK re-materialisation.
     let tsconfig = dir.join("tsconfig.json");
     if !tsconfig.exists() {
-        std::fs::write(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
+        publish_atomic(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
     }
     let package_json = dir.join("package.json");
     if !package_json.exists() {
-        std::fs::write(
+        publish_atomic(
             &package_json,
-            project_package_json(name, &required_npm_deps(&dir)),
+            project_package_json(name, &required_npm_deps(dir)),
         )?;
     }
     // Heal projects scaffolded before deps were derived from `node.json`: add any
@@ -3579,7 +4168,7 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     // materialises it and the Node fallback loader resolves the stripped `npm:`
     // specifier (issue #437). Additive + no-op when already covered — this runs
     // on every project build, so a pre-existing broken project self-heals.
-    heal_package_json_npm_deps(&dir)?;
+    heal_package_json_npm_deps(dir)?;
     Ok(())
 }
 
@@ -3989,15 +4578,12 @@ async fn urban_gen_is_fresh(urban: &Path, dir: &Path) -> bool {
 }
 
 /// Best-effort boot-readiness for an Urban-shaped app, run just before its Run
-/// spawn (#1036). Two halves, both best-effort — a flaky npm/network or an
-/// unreachable toolkit must never block Run:
+/// spawn (#1036) — an unreachable toolkit must never block Run:
 ///
-/// 1. **Deps** — materialise any declared dependency missing from `node_modules`
-///    (or out of its declared range), *regardless of the eventual spawn runtime*.
-///    Unlike the legacy non-Urban lazy install, this fires for an Urban app too,
-///    because `urban` itself resolves from the app's own
-///    `node_modules/.bin/urban` (#776) — without deps there is no toolkit to gen
-///    with.
+/// 1. **Deps** — handled before this by the caller's run pre-flight
+///    ([`preflight_runtime_deps`], #4427), which installs missing deps and
+///    refuses to start when one stays missing. `urban` itself resolves from the
+///    app's own `node_modules/.bin/urban` (#776), so the gen step relies on it.
 /// 2. **Gen** — probe the derived facade with `urban gen --check` and, when it is
 ///    missing/stale, delegate to [`gen_via_urban`] (the one deriver, ADR 0053).
 ///    An unresolvable toolkit warns and proceeds; a fresh facade is skipped so a
@@ -4016,26 +4602,8 @@ async fn ensure_urban_boot_ready(name: &str) -> Vec<(&'static str, String)> {
         return logs;
     };
 
-    // 1. Deps — for either runtime (see the doc comment).
-    let needing = node_modules_needing_install(&dir);
-    if !needing.is_empty() {
-        logs.push((
-            "info",
-            format!(
-                "installing {} npm dependenc{} ({})…",
-                needing.len(),
-                if needing.len() == 1 { "y" } else { "ies" },
-                needing.join(", "),
-            ),
-        ));
-        let install_dir = dir.clone();
-        match tokio::task::spawn_blocking(move || install_project_node_modules(&install_dir)).await
-        {
-            Ok(Ok(())) => logs.push(("info", "npm install complete".into())),
-            Ok(Err(e)) => logs.push(("err", format!("npm install: {e}"))),
-            Err(e) => logs.push(("err", format!("npm install task: {e}"))),
-        }
-    }
+    // 1. Deps are materialised by the caller's run pre-flight
+    //    (`preflight_runtime_deps`), which refuses to start when one is missing.
 
     // 2. Gen freshness. Resolve the toolkit project-scoped (#776) so the app's
     //    own `node_modules/.bin/urban` — just materialised above — is honoured.
@@ -4096,11 +4664,250 @@ enum DataGatewayPath {
 /// legacy app always keeps the embedded gateway. `urban_data_available` folds
 /// both "an `urban` resolves" and "it carries the `data` op" (probed at the call
 /// site via [`super::urban::urban_supports_data`]).
-fn data_gateway_path(is_urban: bool, urban_data_available: bool) -> DataGatewayPath {
-    match (is_urban, urban_data_available) {
-        (true, true) => DataGatewayPath::UrbanData,
+///
+/// `sqlite_contained` (issue #2369): when the project opted into sqlite path
+/// containment, the request always takes the embedded gateway, which enforces
+/// it (`data_sdk.ts` `sqlitePath`). The shared toolkit's `urban data --serve`
+/// does not enforce containment, so delegating to it would fail open.
+fn data_gateway_path(
+    is_urban: bool,
+    urban_data_available: bool,
+    sqlite_contained: bool,
+) -> DataGatewayPath {
+    match (is_urban, urban_data_available, sqlite_contained) {
+        (true, true, false) => DataGatewayPath::UrbanData,
         _ => DataGatewayPath::Embedded,
     }
+}
+
+/// Migration ops the embedded gateway refuses for a contained Urban project
+/// (issue #2369). `data-cli.ts` keeps its own `_nano_migrations` ledger, while
+/// an Urban app's runtime records migrations in `_urban_migrations`; serving
+/// these ops would report applied migrations as pending and could re-run them
+/// (one DB, two ledgers — #673). Fail closed until the embedded gateway reads
+/// the Urban ledger.
+fn contained_urban_op_rejection(is_urban: bool, contained: bool, op: &str) -> Option<&'static str> {
+    if is_urban && contained && matches!(op, "migrate" | "migrations") {
+        Some(
+            "migrations are not available from the console for a sqlite-contained Urban app: \
+             they are owned by the Urban runtime (`urban run`) and its `_urban_migrations` ledger",
+        )
+    } else {
+        None
+    }
+}
+
+/// Contained Urban `domaintypes` is a dry run (issue #2369): the embedded
+/// gateway reifies from the *live* schema, which on a fresh database with
+/// unapplied Urban migrations lacks the app's tables, so writing would clobber
+/// the Urban-generated artifacts (dropping table accessors). Artifact
+/// generation for an Urban app belongs to [`gen_via_urban`]; the embedded path
+/// only answers with the reified output (`write:false`), matching the toolkit
+/// gateway's default. Returns whether the request was rewritten.
+fn force_contained_urban_dry_run(
+    is_urban: bool,
+    contained: bool,
+    request: &mut serde_json::Value,
+) -> bool {
+    if !(is_urban && contained) {
+        return false;
+    }
+    match request.as_object_mut() {
+        Some(obj) if obj.get("op").and_then(|v| v.as_str()) == Some("domaintypes") => {
+            obj.insert("write".to_string(), serde_json::Value::Bool(false));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What sqlite containment means for one datasource op's target sources
+/// (issue #2369, operator decision on https://github.com/nanobpm/nano-bpm/pull/2574).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+enum ContainedTargets {
+    /// Every target is sqlite (or there is none to classify): contained, so the
+    /// embedded gateway, which enforces containment, serves it.
+    Sqlite,
+    /// No target is sqlite (e.g. Postgres): containment does not apply, so the
+    /// op routes as in legacy mode (the toolkit, unchanged).
+    NonSqlite,
+    /// The targets mix sqlite and non-sqlite sources: refused (fail closed).
+    Mixed,
+}
+
+/// Pure kernel: classify an op's targets from one `is_sqlite` flag per target.
+fn classify_contained_targets(is_sqlite: &[bool]) -> ContainedTargets {
+    let mut sqlite = 0usize;
+    let mut i = 0usize;
+    while i < is_sqlite.len() {
+        if is_sqlite[i] {
+            sqlite = sqlite.saturating_add(1);
+        }
+        i += 1;
+    }
+    if sqlite == is_sqlite.len() {
+        ContainedTargets::Sqlite
+    } else if sqlite == 0 {
+        ContainedTargets::NonSqlite
+    } else {
+        ContainedTargets::Mixed
+    }
+}
+
+/// Collector: the `(name, driver)` of every source `request` targets, with the
+/// driver resolved as the runtime resolves it (`resolve_env_template`). The
+/// `domaintypes` op spans every declared source; any other op targets
+/// `request.source`, else `data.default`; with neither, every source is
+/// returned (fail closed, see below). A target the manifest does not declare is omitted:
+/// the embedded gateway reports it.
+///
+/// An unreadable or malformed `nano.app.json` is an `Err` (fail closed): treating
+/// it as "no targets" would classify the op as sqlite and dispatch it to the
+/// embedded gateway, whose manifest lookup skips the malformed file and can
+/// select a PARENT manifest, so containment would admit the parent's database.
+fn contained_op_targets(
+    dir: &Path,
+    request: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
+    let path = dir.join("nano.app.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} cannot be read: {e}",
+            path.display()
+        )
+    })?;
+    let manifest = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: {e}",
+            path.display()
+        )
+    })?;
+    // The SDK's manifest lookup throws on a non-object root (`null`, an array,
+    // a scalar) and falls through to a parent manifest, exactly like a parse
+    // error, so any non-object root is malformed here too (fail closed).
+    if !manifest.is_object() {
+        return Err(format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: \
+             the manifest root is not a JSON object",
+            path.display()
+        ));
+    }
+    let Some(data) = manifest.get("data") else {
+        return Ok(Vec::new());
+    };
+    let Some(sources) = data.get("sources").and_then(|s| s.as_object()) else {
+        return Ok(Vec::new());
+    };
+    // `sources` is metadata-only: it opens no database, so there is nothing to
+    // contain or refuse, and the Data panel needs it to list every source.
+    if request.get("op").and_then(|v| v.as_str()) == Some("sources") {
+        return Ok(Vec::new());
+    }
+    let driver_of = |raw: &serde_json::Value| match raw.get("driver") {
+        Some(serde_json::Value::String(d)) => resolve_env_template(d),
+        _ => String::new(),
+    };
+    let explicit = contained_explicit_source(data, request);
+    let explicit = explicit.as_deref();
+    // With no explicit target the runtime opens the manifest's FIRST source
+    // (insertion order), but `serde_json::Map` here iterates alphabetically, so
+    // "first" cannot be recovered faithfully. Fail closed: classify over every
+    // source, so a mixed-driver manifest is refused instead of misrouted, and a
+    // uniform one is classified correctly whichever source the runtime picks.
+    if explicit.is_none() || request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
+        return Ok(sources
+            .iter()
+            .map(|(name, raw)| (name.clone(), driver_of(raw)))
+            .collect());
+    }
+    Ok(explicit
+        .and_then(|n| {
+            sources
+                .get(n)
+                .map(|raw| vec![(n.to_string(), driver_of(raw))])
+        })
+        .unwrap_or_default())
+}
+
+/// The op's explicit target: `request.source`, else `data.default` resolved as
+/// the toolkit's loader resolves it (`resolve_env_template`). Empty is none.
+fn contained_explicit_source(
+    data: &serde_json::Value,
+    request: &serde_json::Value,
+) -> Option<String> {
+    let raw = match request.get("source").and_then(|v| v.as_str()) {
+        Some(s) => s.to_string(),
+        None => resolve_env_template(data.get("default").and_then(|v| v.as_str())?),
+    };
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// For an op routed to the embedded gateway: pin the resolved default source
+/// into `request.source`, so the gateway opens exactly the source routing
+/// classified (the embedded SDK keeps the raw, unexpanded `data.default`).
+fn pin_contained_source(dir: &Path, request: &mut serde_json::Value) {
+    let op = request.get("op").and_then(|v| v.as_str());
+    if matches!(op, Some("sources") | Some("domaintypes")) || request.get("source").is_some() {
+        return;
+    }
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(data) = manifest.as_ref().and_then(|m| m.get("data")) else {
+        return;
+    };
+    if let (Some(src), Some(obj)) = (
+        contained_explicit_source(data, request),
+        request.as_object_mut(),
+    ) {
+        obj.insert("source".to_string(), serde_json::Value::String(src));
+    }
+}
+
+/// Decide whether a contained project's op is contained (`Ok(true)`), routes
+/// as legacy (`Ok(false)`), or is refused because its sources mix sqlite and
+/// non-sqlite drivers (`Err`, naming the op and every source with its driver).
+fn contained_op_decision(dir: &Path, request: &serde_json::Value) -> Result<bool, String> {
+    let targets = contained_op_targets(dir, request)?;
+    let flags: Vec<bool> = targets.iter().map(|(_, d)| d == "sqlite").collect();
+    match classify_contained_targets(&flags) {
+        ContainedTargets::Sqlite => Ok(true),
+        ContainedTargets::NonSqlite => Ok(false),
+        ContainedTargets::Mixed => {
+            let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let list: Vec<String> = targets.iter().map(|(n, d)| format!("{n} ({d})")).collect();
+            Err(format!(
+                "datasource op \"{op}\" refused: sqlite path containment is on and its sources \
+                 mix sqlite and non-sqlite drivers: {}. Split the op per source or turn \
+                 containment off (nano.app.json data.sqliteContained / NANOBPM_SQLITE_CONTAINED)",
+                list.join(", ")
+            ))
+        }
+    }
+}
+
+/// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
+/// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
+/// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
+/// contained here; the embedded gateway reports the manifest error itself.
+fn sqlite_contained_requested(dir: &Path, env: impl Fn(&str) -> Option<String>) -> bool {
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if manifest
+        .as_ref()
+        .and_then(|m| m.pointer("/data/sqliteContained"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let v = env("NANOBPM_SQLITE_CONTAINED")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(v.as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Drive one datasource op through an already-configured gateway subprocess: pipe
@@ -4180,28 +4987,48 @@ fn gateway_output_parse_error(err: &serde_json::Error, raw_len: usize, trimmed: 
     )
 }
 
+// Only the `cfg(unix)` gateway tests call this; gating it the same way keeps the
+// Windows clippy entry free of dead code.
+#[cfg(all(test, unix))]
 async fn pipe_data_gateway(
     cmd: Command,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, DataError> {
-    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request).await
+    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request, || Some(())).await
 }
 
 /// [`pipe_data_gateway`] against an explicit [`DataGatewayLimiter`]: the child
 /// is spawned only while holding a slot, and the slot is held until the child
 /// has exited (`wait`), so at most `concurrency` gateway processes are ever
 /// alive at once (#1329).
-async fn pipe_data_gateway_limited(
+///
+/// `still_valid` is rechecked after the admission waits and immediately
+/// before spawning (issue #2369): a project deleted/renamed while this request
+/// was queued fails with [`DataError::NoProject`] and spawns nothing.
+async fn pipe_data_gateway_limited<G: Send + 'static>(
     limiter: &DataGatewayLimiter,
     mut cmd: Command,
     request: &serde_json::Value,
+    admit: impl Fn() -> Option<G>,
 ) -> Result<serde_json::Value, DataError> {
+    // Cheap pre-admission check; the returned hold is dropped at once so a
+    // request queued for a slot does not stall a project retirement.
+    if admit().is_none() {
+        return Err(DataError::NoProject);
+    }
     let _permit = limiter.acquire().await?;
     // Idle resident serve workers count against the same live-process budget.
     urban_data_worker::enforce_resident_budget(limiter);
     tokio::time::timeout(limiter.timeout, limiter.await_teardown_capacity())
         .await
         .map_err(|_| limiter.busy())?;
+    // Re-admit after the async waits and keep the hold until the child has
+    // exited (issue #2369): for a leased project it registers this op with the
+    // project's worker slot, so a delete/rename drains (or fails closed on)
+    // this in-flight gateway instead of moving the directory under it.
+    let Some(hold) = admit() else {
+        return Err(DataError::NoProject);
+    };
 
     cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
@@ -4216,10 +5043,22 @@ async fn pipe_data_gateway_limited(
 
     let body = serde_json::to_vec(request)
         .map_err(|e| DataError::Gateway(format!("serialize request: {e}")))?;
-    let mut child = cmd
+    let spawned = cmd
         .spawn()
         .map_err(|e| DataError::Gateway(format!("spawn data gateway: {e}")))?;
-    // Declared after `_permit`, so on cancellation (this future dropped) the
+    // The child and its lifecycle hold travel together (issue #2369): the
+    // hold is released only once the child is confirmed exited, even when
+    // this future is cancelled or the bounded reap below gives up — see
+    // [`HeldGatewayChild`].
+    let mut held = HeldGatewayChild {
+        child: Some(spawned),
+        hold: Some(hold),
+        limiter_reaping: limiter,
+    };
+    let Some(child) = held.child.as_mut() else {
+        return Err(DataError::Gateway("data gateway child missing".into()));
+    };
+    // Declared after `_permit` and `held`, so on cancellation (this future dropped) the
     // tree is SIGKILLed *before* the permit is released. On Windows the guard
     // also owns the `Child` and the permit through the blocking `taskkill /T`
     // wait, so the wrapper cannot be reaped by `kill_on_drop` before taskkill
@@ -4233,7 +5072,7 @@ async fn pipe_data_gateway_limited(
     // leader while still holding the permit.
     let res = tokio::time::timeout(
         limiter.timeout,
-        run_data_gateway_child(&mut child, stdin, stdout, stderr, body),
+        run_data_gateway_child(child, stdin, stdout, stderr, body),
     )
     .await;
     let out = match res {
@@ -4246,13 +5085,13 @@ async fn pipe_data_gateway_limited(
             // stdin write error): the child may still be running, so kill the
             // whole tree and wait for the leader before releasing the slot —
             // the same cleanup the timeout arm performs.
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(e);
         }
         Err(_) => {
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(DataError::Gateway(format!(
                 "data gateway timed out after {:?}",
                 limiter.timeout
@@ -4260,6 +5099,104 @@ async fn pipe_data_gateway_limited(
         }
     };
     parse_data_gateway_output(out)
+}
+
+/// Owns a spawned gateway child together with its project lifecycle hold
+/// (issue #2369). Dropping it while the child may still be alive — the caller
+/// was cancelled, or a bounded reap gave up — moves both into a background
+/// reaper that keeps killing and waiting until the child has exited, and only
+/// then releases the hold. A project retirement draining the hold therefore
+/// never observes the op as finished while its child still runs (it fails
+/// closed instead), on every platform: [`GatewayTreeGuard`]'s drop only
+/// signals the tree and never waits for exit.
+///
+/// The background reaper also carries a live-process accounting ticket
+/// ([`urban_data_worker::Reaping`]), taken before this value drops and
+/// therefore before the op's permit is released, so
+/// [`DataGatewayLimiter::await_teardown_capacity`] keeps counting a
+/// still-running child and never admits a replacement beyond `concurrency`.
+struct HeldGatewayChild<'a, G: Send + 'static> {
+    child: Option<tokio::process::Child>,
+    hold: Option<G>,
+    limiter_reaping: &'a DataGatewayLimiter,
+}
+
+impl<G: Send + 'static> Drop for HeldGatewayChild<'_, G> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Already reaped (the normal path): release the hold at once.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let hold = self.hold.take();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to wait on (shutdown): best-effort kill only.
+            let _ = child.start_kill();
+            return;
+        };
+        let ticket = urban_data_worker::Reaping::new(self.limiter_reaping);
+        rt.spawn(async move {
+            let _ticket = ticket;
+            // Windows: `taskkill /T` must finish walking the descendant tree
+            // BEFORE the wrapper is terminated, or the descendants are
+            // reparented out from under it (see `GatewayTreeGuard::kill`).
+            // The guard's cancellation `Drop` only fires taskkill async, so
+            // the owning reaper awaits its own tree kill first.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                })
+                .await;
+            }
+            loop {
+                let _ = child.start_kill();
+                let outcome = tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait()).await;
+                if reap_confirmed_exit(&outcome) {
+                    break;
+                }
+                tracing::error!(
+                    pid = ?child.id(),
+                    "data gateway: child exit not confirmed after kill; keeping its project hold"
+                );
+                if matches!(outcome, Ok(Err(_))) {
+                    // A wait error returns at once: back off so the retry
+                    // loop never spins hot.
+                    tokio::time::sleep(GATEWAY_REAP_GRACE).await;
+                }
+            }
+            drop(hold);
+            drop(_ticket);
+        });
+    }
+}
+
+/// Whether a bounded `child.wait()` confirmed the child exited (#2369). Only
+/// `Ok(Ok(_))` proves exit; a timeout or a wait error must keep the project
+/// hold and the reaping ticket.
+fn reap_confirmed_exit<T, E, TO>(outcome: &Result<Result<T, E>, TO>) -> bool {
+    matches!(outcome, Ok(Ok(_)))
+}
+
+#[cfg(test)]
+mod reap_confirmed_exit_tests {
+    use super::reap_confirmed_exit;
+
+    #[test]
+    fn only_a_successful_wait_confirms_exit() {
+        let exited: Result<Result<i32, &str>, ()> = Ok(Ok(0));
+        let wait_failed: Result<Result<i32, &str>, ()> = Ok(Err("wait failed"));
+        let timed_out: Result<Result<i32, &str>, ()> = Err(());
+        assert!(reap_confirmed_exit(&exited));
+        assert!(!reap_confirmed_exit(&wait_failed));
+        assert!(!reap_confirmed_exit(&timed_out));
+    }
 }
 
 /// Kills a data gateway's whole process tree (group on Unix, `taskkill /T` on
@@ -4509,8 +5446,7 @@ pub async fn run_data_op(
 
 /// The error an Urban app's data op returns when its toolkit has `urban data`
 /// but not `--serve` (#1836): the console has no single-shot fallback.
-const UPGRADE_URBAN_FOR_SERVE: &str =
-    "this console requires @nanobpm/urban >= 0.100.0 (`urban data --serve`); upgrade urban";
+const UPGRADE_URBAN_FOR_SERVE: &str = "this console requires @nanobpm/urban >= 0.107.6 (`urban data --serve` with the hardened SQLite datasource); upgrade urban";
 
 async fn run_data_op_inner(
     project: &str,
@@ -4658,7 +5594,18 @@ async fn run_data_op_inner(
     if is_urban && !name_still_binds() {
         return Err(DataError::NoProject);
     }
-    match data_gateway_path(is_urban, urban.is_some()) {
+    // #2369: containment applies only to sqlite targets; non-sqlite targets
+    // route to the toolkit unchanged, and a mixed-driver op fails closed.
+    // The opt-in is checked independently of `is_urban`: with the global env
+    // opt-in a manifest-less project would otherwise skip validation and the
+    // embedded SDK could contain to a PARENT manifest's database. Without a
+    // local manifest `contained_op_decision` fails closed ("cannot be read").
+    let contained = sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
+        && contained_op_decision(&dir, &request).map_err(DataError::Gateway)?;
+    if contained {
+        pin_contained_source(&dir, &mut request);
+    }
+    match data_gateway_path(is_urban, urban.is_some(), contained) {
         DataGatewayPath::UrbanData => {
             let urban = urban.ok_or_else(|| {
                 DataError::Gateway(
@@ -4666,13 +5613,16 @@ async fn run_data_op_inner(
                         .to_string(),
                 )
             })?;
-            // #1836: the console requires @nanobpm/urban >= 0.100.0, whose
+            // #1836/#3585: the console requires @nanobpm/urban >= 0.107.6
+            // (URBAN_DATA_MIN_VERSION: hardened SQLite datasource), whose
             // `urban data --serve` answers every op from the project's one
             // long-lived worker (NDJSON over stdin/stdout, CWD = the project
             // dir), so a warm worker starts no new Node process. There is no
             // spawn-per-op fallback: a `data`-capable toolkit that predates
             // `--serve` is rejected with an upgrade instruction.
-            if !super::urban::urban_supports_data_serve(&urban).await {
+            if !super::urban::urban_meets_data_min_version(&urban)
+                || !super::urban::urban_supports_data_serve(&urban).await
+            {
                 return Err(DataError::Gateway(UPGRADE_URBAN_FOR_SERVE.to_string()));
             }
             // A second probe is another async gap (#1881): revalidate.
@@ -4694,6 +5644,11 @@ async fn run_data_op_inner(
         }
         DataGatewayPath::Embedded => {}
     }
+    let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(msg) = contained_urban_op_rejection(is_urban, contained, op) {
+        return Err(DataError::Gateway(msg.to_string()));
+    }
+    force_contained_urban_dry_run(is_urban, contained, &mut request);
 
     // Embedded `data-cli.ts` (legacy-shaped project, or transitional Urban
     // fallback while the pack's toolkit is unresolved).
@@ -4704,14 +5659,39 @@ async fn run_data_op_inner(
     // specifiers resolve. Node has no capability sandbox; the gateway only
     // touches the project dir.
     let node = workers::usable_node().ok_or(DataError::NoRuntime)?;
-    ensure_project_sdk(project).map_err(|e| DataError::Gateway(format!("materialise SDK: {e}")))?;
+    // Materialise into the pinned directory under a checked lifecycle hold
+    // (issue #2369), so a delete/rename either drains this write or has already
+    // revoked the lease; the hold is dropped before admission waits.
+    {
+        let _hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(data_gateway_limiter()).ok_or(DataError::NoProject)?),
+            None => None,
+        };
+        if is_urban && !name_still_binds() {
+            return Err(DataError::NoProject);
+        }
+        ensure_project_sdk_in(project, &dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound if !dir.is_dir() => DataError::NoProject,
+            _ => DataError::Gateway(format!("materialise SDK: {e}")),
+        })?;
+    }
     let cli = dir.join(GEN_DIR).join("data-cli.ts");
 
     let mut c = Command::new(node);
     c.current_dir(&dir);
     node_fallback_command(&mut c, &dir.join(GEN_DIR).join("node-register.mjs"));
     c.arg(&cli);
-    pipe_data_gateway(c, &request).await
+    // Carry the lifecycle lease through admission (issue #2369): an alias
+    // deleted while this request waits for a slot must not run its op.
+    let limiter = data_gateway_limiter();
+    pipe_data_gateway_limited(limiter, c, &request, || {
+        let hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(limiter)?),
+            None => None,
+        };
+        (!is_urban || name_still_binds()).then_some(hold)
+    })
+    .await
 }
 
 /// Case-insensitive project-name collision guard, the server-side half of the
@@ -5585,25 +6565,84 @@ pub struct UpdatePlan {
     /// conflicts remain (nothing was refreshed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_update: Option<PostUpdateOutcome>,
+    /// True when the pack ships an `npm-shrinkwrap.json` that the overlay
+    /// installs as the project's `package-lock.json` (#4427); the post-update
+    /// refresh then runs `npm ci` against it.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub lockfile_from_pack: bool,
+    /// True when the pack ships no lockfile but changed `package.json`, so the
+    /// project's old `package-lock.json` (and any project-level
+    /// `npm-shrinkwrap.json`, which npm would prefer) is stale and is discarded (removed on
+    /// apply; the pre-update checkpoint keeps a copy). The refresh then
+    /// re-resolves it with `npm install`.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub lockfile_discarded: bool,
 }
 
-/// Result of the best-effort refresh run after a clean template apply, so an
-/// updated project is immediately runnable without a manual `npm install` /
-/// `urban gen`. All steps are best-effort: a failure is reported as a `warning`
-/// rather than failing the (already-written) overlay.
-#[derive(Serialize, Default, Debug, PartialEq)]
+impl UpdatePlan {
+    /// How the post-update refresh must materialise dependencies for this plan.
+    pub fn deps_refresh(&self) -> DepsRefresh {
+        if self.lockfile_from_pack {
+            DepsRefresh::CleanInstall
+        } else if self.lockfile_discarded {
+            DepsRefresh::Install
+        } else {
+            DepsRefresh::Auto
+        }
+    }
+}
+
+/// Result of the refresh run after a clean template apply, so an updated
+/// project is immediately runnable without a manual `npm install` / `urban gen`.
+/// A failed dependency install is **blocking** (`ok: false`, `error`): the
+/// overlay files are written, but the app cannot boot until the install is
+/// re-run (#4427). A failed `urban gen` is a non-fatal `warning`.
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PostUpdateOutcome {
-    /// True when `npm install` ran to materialise missing/out-of-range deps that
+    /// False when the refresh left the project unable to run (a failed
+    /// dependency install); `error` then says what to run.
+    pub ok: bool,
+    /// The blocking failure when `ok` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True when `npm install` / `npm ci` ran to materialise the dependencies
     /// the update introduced (e.g. a bumped `@nanobpm/urban` range).
     pub installed_deps: bool,
+    /// True when the install was an exact `npm ci` from the pack's lockfile.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub clean_install: bool,
     /// True when `urban gen` regenerated the project's `nano-generated/`
     /// artifacts from the updated manifest/models.
     pub generated: bool,
-    /// Non-fatal problems (npm/urban unavailable, an install or gen failure).
-    /// The overlay itself still succeeded; these tell the maker what to re-run.
+    /// Non-fatal problems (urban unavailable, a gen failure). These tell the
+    /// maker what to re-run.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub warnings: Vec<String>,
+}
+
+impl Default for PostUpdateOutcome {
+    fn default() -> Self {
+        Self {
+            ok: true,
+            error: None,
+            installed_deps: false,
+            clean_install: false,
+            generated: false,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl PostUpdateOutcome {
+    /// Record the blocking dependency-install failure `e`.
+    fn fail_install(&mut self, e: &str) {
+        self.ok = false;
+        self.error = Some(format!(
+            "dependency install failed — the updated files are written, but the app \
+             cannot start until you run `npm ci` (or `npm install`) in the project: {e}"
+        ));
+    }
 }
 
 /// Directory names (any depth) whose entire subtree is preserved across an
@@ -5895,6 +6934,14 @@ fn checkpoint_before_update(dir: &Path) -> Result<String, String> {
             Ok(md) if md.file_type().is_file() => {}
             _ => continue,
         }
+        // A hard-link alias of the config (#3085) is the config itself, which
+        // is already snapshotted under its own name; copying it would mint an
+        // unrecognisable plaintext-secret copy.
+        if !relf.as_os_str().eq_ignore_ascii_case(CONFIG_FILE)
+            && same_file(&src, &dir.join(CONFIG_FILE))
+        {
+            continue;
+        }
         let dst = dest_root.join(relf);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
@@ -6108,16 +7155,15 @@ pub fn update_from_template(
     Ok(plan)
 }
 
-/// Refresh a project after a clean template apply so it is immediately runnable
-/// without the maker having to run `npm install` + `urban gen` by hand (the
-/// exact two steps a Windows user hit after a marketplace pack update). Both
-/// steps are best-effort: a newer pack may bump the `@nanobpm/urban` range or
-/// add deps, and it (re)writes the manifest/models the generated `nano-generated/`
-/// artifacts derive from — so we materialise missing/out-of-range deps and, for
-/// an Urban-shaped app, re-run `urban gen`. Failures are collected as warnings
-/// rather than surfaced as errors: the overlay already succeeded, so a flaky
-/// install or a missing toolchain must not present the update as failed.
-pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
+/// Refresh a project after a clean template apply (or a create) so it is
+/// immediately runnable without the maker having to run `npm install` +
+/// `urban gen` by hand. Materialises the dependencies per `refresh` (see
+/// [`UpdatePlan::deps_refresh`]) and, for an Urban-shaped app, re-runs
+/// `urban gen`. A failed install makes the outcome non-successful (`ok:
+/// false`): the overlay is written but the app would crash on a missing
+/// module, so it must not read as a successful update (#4427). A failed gen
+/// stays a warning.
+pub async fn finalize_after_update(name: &str, refresh: DepsRefresh) -> PostUpdateOutcome {
     let mut outcome = PostUpdateOutcome::default();
     let Some(dir) = project_dir(name) else {
         outcome
@@ -6126,22 +7172,17 @@ pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
         return outcome;
     };
 
-    // 1. Materialise any dependency the update left missing or out of its
-    //    declared range (mirrors the lazy install the run flow does), so a
-    //    bumped `@nanobpm/urban` resolves before the next run/gen.
-    if !node_modules_needing_install(&dir).is_empty() {
-        let install_dir = dir.clone();
-        match tokio::task::spawn_blocking(move || install_project_node_modules(&install_dir)).await
-        {
-            Ok(Ok(())) => outcome.installed_deps = true,
-            Ok(Err(e)) => outcome
-                .warnings
-                .push(format!("npm install failed — run it manually: {e}")),
-            Err(e) => outcome
-                .warnings
-                .push(format!("npm install task did not complete: {e}")),
-        }
-    }
+    // 1. Materialise the dependencies (an exact `npm ci` when the pack shipped
+    //    the lockfile), so a bumped `@nanobpm/urban` resolves before the next
+    //    run/gen.
+    let install_dir = dir.clone();
+    let installed = tokio::task::spawn_blocking(move || {
+        let npm = super::extensions::find_program("npm");
+        refresh_project_deps(&install_dir, refresh, npm.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("npm install task did not complete: {e}")));
+    apply_install_result(&mut outcome, refresh, &dir, installed);
 
     // 2. Regenerate the derived artifacts for an Urban-shaped app. `urban gen`
     //    resolves `@nanobpm/urban` from `node_modules`, so it runs after the
@@ -6161,6 +7202,23 @@ pub async fn finalize_after_update(name: &str) -> PostUpdateOutcome {
     }
 
     outcome
+}
+
+/// Fold a [`refresh_project_deps`] result into the outcome.
+fn apply_install_result(
+    outcome: &mut PostUpdateOutcome,
+    refresh: DepsRefresh,
+    dir: &Path,
+    installed: Result<bool, String>,
+) {
+    match installed {
+        Ok(ran) => {
+            outcome.installed_deps = ran;
+            outcome.clean_install =
+                ran && refresh == DepsRefresh::CleanInstall && dir.join(PROJECT_LOCKFILE).is_file();
+        }
+        Err(e) => outcome.fail_install(&e),
+    }
 }
 
 /// Write `to_version` into the project's `scaffolded_from.version` breadcrumb.
@@ -6234,7 +7292,18 @@ fn overlay_plan(
         }
     }
     new_files.sort();
-    let new_set: BTreeSet<PathBuf> = new_files.iter().cloned().collect();
+    // The lockfile travels with the pack as `npm-shrinkwrap.json` (npm never
+    // packs a `package-lock.json`). It is handled after `package.json` below,
+    // installed as the project's `package-lock.json`, so take both out of the
+    // generic per-file walk.
+    let ships_shrinkwrap = new_files.iter().any(|r| r == Path::new(PACK_SHRINKWRAP));
+    if ships_shrinkwrap {
+        new_files.retain(|r| r != Path::new(PACK_SHRINKWRAP) && r != Path::new(PROJECT_LOCKFILE));
+    }
+    let mut new_set: BTreeSet<PathBuf> = new_files.iter().cloned().collect();
+    if ships_shrinkwrap {
+        new_set.insert(PathBuf::from(PROJECT_LOCKFILE));
+    }
 
     for rel in &new_files {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -6372,6 +7441,9 @@ fn overlay_plan(
         }
     }
 
+    let shrinkwrap_retired =
+        overlay_lockfile(dir, new_src, ships_shrinkwrap, apply, resolution, &mut plan)?;
+
     // Orphans: files present locally but absent from the new pack (kept).
     // Preserved subtrees are pruned during traversal; report any that exist
     // locally (e.g. `.git/`, `node_modules/`) so the plan's "Preserved" list
@@ -6396,6 +7468,14 @@ fn overlay_plan(
         if rel_str == CONFIG_FILE {
             continue;
         }
+        // A discarded stale lockfile is reported as such (and is gone on apply).
+        if plan.lockfile_discarded && rel_str == PROJECT_LOCKFILE {
+            continue;
+        }
+        // A retired project shrinkwrap is likewise gone on apply.
+        if shrinkwrap_retired && rel_str == PACK_SHRINKWRAP {
+            continue;
+        }
         if !new_set.contains(&rel) {
             plan.orphans.push(rel_str);
         }
@@ -6408,6 +7488,124 @@ fn overlay_plan(
     plan.conflicts.sort();
     plan.orphans.sort();
     Ok(plan)
+}
+
+/// Keep the project's lockfile in step with the overlaid `package.json`
+/// (issue #4427). Runs after the per-file walk, so `plan` already classifies
+/// `package.json`.
+///
+/// * **The pack ships `npm-shrinkwrap.json`:** it becomes the project's
+///   `package-lock.json`, treated like `package.json` — created when absent,
+///   overwritten when the project adopted the pack's `package.json` (the user
+///   has not changed deps). When the user's deps diverge (a merged, kept or
+///   conflicting `package.json`) the pack's lock does not describe the
+///   project's manifest — whether the project's lock is absent, different or
+///   already byte-identical — and `npm ci` would reject the mismatch, so it is
+///   a conflict unless the user takes upstream. Sets `lockfile_from_pack`, so
+///   the refresh runs `npm ci`.
+/// * **No shrinkwrap, but `package.json` changed:** the old lock pins the old
+///   tree and would make npm re-resolve against stale pins (ERESOLVE), so it
+///   is discarded (`lockfile_discarded`, removed on apply) and the refresh
+///   runs `npm install`.
+///
+/// Either way, a project-level `npm-shrinkwrap.json` (copied in when the
+/// project was scaffolded from a shrinkwrapped pack) is retired alongside: npm
+/// prefers it over `package-lock.json`, so leaving it would make the refresh
+/// install the stale tree. It is removed only when the lockfile itself is
+/// replaced or discarded (never on a lock conflict), under the same symlink
+/// guard; the pre-update checkpoint keeps a copy. Returns whether it was
+/// retired, so the caller does not report it as an orphan.
+fn overlay_lockfile(
+    dir: &Path,
+    new_src: &Path,
+    ships_shrinkwrap: bool,
+    apply: bool,
+    resolution: &ConflictResolution,
+    plan: &mut UpdatePlan,
+) -> Result<bool, String> {
+    let pkg = "package.json".to_string();
+    let lock_rel = Path::new(PROJECT_LOCKFILE);
+    let shrink_rel = Path::new(PACK_SHRINKWRAP);
+    let dst = dir.join(PROJECT_LOCKFILE);
+    let local_shrink = dir.join(PACK_SHRINKWRAP);
+    let retire_shrinkwrap = || -> Result<bool, String> {
+        if !local_shrink.is_file() {
+            return Ok(false);
+        }
+        if apply {
+            std::fs::remove_file(&local_shrink)
+                .map_err(|e| format!("remove stale {PACK_SHRINKWRAP}: {e}"))?;
+        }
+        Ok(true)
+    };
+    if !ships_shrinkwrap {
+        let pkg_changed = plan.create.contains(&pkg)
+            || plan.overwrite.contains(&pkg)
+            || plan.merged.contains(&pkg);
+        if !pkg_changed {
+            return Ok(false);
+        }
+        if is_symlink_safe(dir, lock_rel) && dst.is_file() {
+            plan.lockfile_discarded = true;
+            if apply {
+                std::fs::remove_file(&dst)
+                    .map_err(|e| format!("remove stale {PROJECT_LOCKFILE}: {e}"))?;
+            }
+        }
+        if is_symlink_safe(dir, shrink_rel) && local_shrink.is_file() {
+            plan.lockfile_discarded = true;
+            return retire_shrinkwrap();
+        }
+        return Ok(false);
+    }
+    plan.lockfile_from_pack = true;
+    let lock = PROJECT_LOCKFILE.to_string();
+    if !is_symlink_safe(new_src, shrink_rel)
+        || !is_symlink_safe(dir, lock_rel)
+        || !is_symlink_safe(dir, shrink_rel)
+    {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    }
+    let Ok(new_bytes) = std::fs::read(new_src.join(PACK_SHRINKWRAP)) else {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    };
+    // The project adopted the pack's `package.json` when it was
+    // created/overwritten, or already matches it byte for byte. Checked before
+    // every destination branch: the pack's lock only fits the pack's manifest.
+    let pkg_adopted = plan.create.contains(&pkg)
+        || plan.overwrite.contains(&pkg)
+        || match (
+            std::fs::read(new_src.join(&pkg)),
+            std::fs::read(dir.join(&pkg)),
+        ) {
+            (Ok(a), Ok(b)) => a == b && !plan.merged.contains(&pkg),
+            _ => false,
+        };
+    if !pkg_adopted && !resolution.take_upstream(&lock) {
+        plan.conflicts.push(lock);
+        return Ok(false);
+    }
+    match std::fs::read(&dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            plan.create.push(lock);
+        }
+        Err(_) => {
+            plan.conflicts.push(lock);
+            return Ok(false);
+        }
+        // Lock already current: nothing to write unless a stale project
+        // shrinkwrap still shadows it. Then schedule the (idempotent) lock
+        // rewrite so the plan carries a writable change and Apply is enabled.
+        Ok(cur) if cur == new_bytes && !local_shrink.is_file() => return Ok(false),
+        Ok(cur) if cur == new_bytes => plan.overwrite.push(lock),
+        Ok(_) => plan.overwrite.push(lock),
+    }
+    if apply {
+        std::fs::write(&dst, &new_bytes).map_err(|e| format!("write {PROJECT_LOCKFILE}: {e}"))?;
+    }
+    retire_shrinkwrap()
 }
 
 /// A node in the project file tree.
@@ -6544,11 +7742,108 @@ pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
     let _ = ensure_project_sdk(name);
     let mut entries = Vec::new();
     collect_files(&dir, name, opts, &mut entries);
+    redact_exported_config(name, &mut entries);
     if entries.is_empty() {
         return Err("project is empty".into());
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(worker_export::build_stored_zip(&entries))
+}
+
+/// Redacts a config-shaped JSON document in place, preserving every other
+/// field (#3085): only the project `env` and each `toolchain.runConfigs[*].env`
+/// map are rewritten, so a checkpointed non-config document that merely looks
+/// like a config (e.g. `{"name":..,"script":..,"env":..}`) keeps its unknown
+/// fields. Unchanged documents keep their original bytes. `None` when the
+/// bytes are not JSON (the caller ships nothing rather than plaintext).
+fn redact_config_json(bytes: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    use serde_json::Value;
+    fn redact_env(v: Option<&mut Value>, prefix: &str, changed: &mut bool) {
+        let Some(Value::Object(env)) = v else { return };
+        for (k, val) in env.iter_mut() {
+            if let Value::String(s) = val {
+                let r = redact_env_value(k, s, prefix);
+                if r != *s {
+                    *s = r;
+                    *changed = true;
+                }
+            }
+        }
+    }
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    let mut changed = false;
+    redact_env(doc.get_mut("env"), prefix, &mut changed);
+    if let Some(Value::Array(rcs)) = doc
+        .get_mut("toolchain")
+        .and_then(|tc| tc.get_mut("runConfigs"))
+    {
+        for rc in rcs.iter_mut() {
+            redact_env(rc.get_mut("env"), prefix, &mut changed);
+        }
+    }
+    if !changed {
+        return Some(bytes.to_vec());
+    }
+    serde_json::to_string_pretty(&doc)
+        .ok()
+        .map(|json| format!("{json}\n").into_bytes())
+}
+
+/// A project export is a raw download: its copy of [`CONFIG_FILE`] carries
+/// the redacted config, never the stored secret env values (#3085).
+fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    let config_entry = format!("{name}/{CONFIG_FILE}");
+    for (path, bytes) in entries.iter_mut() {
+        // Case-insensitive, like the file-API guard: on a case-insensitive
+        // filesystem `NANOBPM.project.JSON` is the same config file.
+        // Also by file identity: a hard-linked alias (`config-alias.json`)
+        // is a regular file `collect_files` includes, and carries the same
+        // plaintext bytes as the config (#3085).
+        let is_alias = || {
+            path.strip_prefix(&format!("{name}/"))
+                .and_then(|rel| project_dir(name).map(|d| d.join(rel)))
+                .is_some_and(|fs| is_project_config_path(name, &fs))
+        };
+        let fs_path = path
+            .strip_prefix(&format!("{name}/"))
+            .and_then(|rel| project_dir(name).map(|d| (d.join(rel), d)));
+        // A checkpoint copy (#3085) is redacted from its OWN bytes, so the
+        // export stays a faithful (but secret-free) restore point.
+        // So is any other checkpoint file that carries a config `env` (a
+        // copied hard-link alias of the config).
+        if fs_path.as_ref().is_some_and(|(fs, d)| {
+            is_checkpoint_config(d, fs) || (is_checkpoint_entry(d, fs) && looks_like_config(bytes))
+        }) {
+            *bytes = redact_config_json(bytes, &redaction_secret_prefix())
+                .unwrap_or_else(|| b"{}\n".to_vec());
+            continue;
+        }
+        // Every other checkpoint file is exported verbatim: the file API's
+        // whole-tree deny must not turn ordinary restore-point files into
+        // the live config (#3085).
+        if fs_path
+            .as_ref()
+            .is_some_and(|(fs, d)| is_checkpoint_entry(d, fs))
+        {
+            continue;
+        }
+        if !path.eq_ignore_ascii_case(&config_entry) && !is_alias() {
+            continue;
+        }
+        *bytes = match read_config(name)
+            .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
+        {
+            Some(json) => format!("{json}\n").into_bytes(),
+            // Unparseable config: ship nothing rather than unredacted bytes.
+            None => b"{}\n".to_vec(),
+        };
+    }
+}
+
+/// Test hook for [`redact_exported_config`].
+#[cfg(test)]
+pub(crate) fn redact_exported_config_for_test(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    redact_exported_config(name, entries);
 }
 
 /// The download filename for a project export.
@@ -7442,10 +8737,48 @@ struct ProjectInner {
     /// predates the handshake). Atomic so [`ProjectSupervisor::app_ui`] can read
     /// it without awaiting. Cleared on each (re)start and on exit.
     detected_port: AtomicU32,
+    /// Project name, used to tag on-disk log records.
+    project: String,
+    /// Where the persistent rotating on-disk copy of every log line goes
+    /// (#962), or `None` in tests that build a bare inner.
+    file_sink_path: Option<std::path::PathBuf>,
+    /// The sink, opened lazily on the first log line. `entry()` is reached
+    /// from read-only paths with unvalidated names, so opening eagerly would
+    /// spawn a writer thread per looked-up name.
+    file_sink: std::sync::OnceLock<super::app_log::AppLogSink>,
+    /// The current run's stdout/stderr reader tasks. Reaching a terminal
+    /// phase does not mean the pipes are drained, so shutdown awaits these
+    /// (bounded) before flushing the on-disk log.
+    readers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// One NDJSON record in a project's on-disk app log.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppLogRecord<'a> {
+    ts_ms: u64,
+    project: &'a str,
+    stream: &'a str,
+    text: &'a str,
 }
 
 impl ProjectInner {
+    /// An inner whose log lines are also persisted to
+    /// `<logs dir>/app-<project>.log`.
+    fn for_project(name: &str) -> Arc<Self> {
+        Self::build(Some((name.to_string(), super::app_log::app_log_path(name))))
+    }
+
+    #[cfg(test)]
     fn new() -> Arc<Self> {
+        Self::build(None)
+    }
+
+    fn build(sink: Option<(String, std::path::PathBuf)>) -> Arc<Self> {
+        let (project, file_sink_path) = match sink {
+            Some((n, s)) => (n, Some(s)),
+            None => (String::new(), None),
+        };
         let (logs_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             phase: Mutex::new(Phase::Stopped),
@@ -7458,7 +8791,56 @@ impl ProjectInner {
             logs_tx,
             log_ring: Mutex::new(VecDeque::with_capacity(LOG_RING_CAP)),
             detected_port: AtomicU32::new(0),
+            project,
+            file_sink_path,
+            file_sink: std::sync::OnceLock::new(),
+            readers: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Tracks a run's pipe reader so shutdown can await it. Finished handles
+    /// from earlier runs are pruned so the list stays bounded.
+    fn track_reader(&self, h: tokio::task::JoinHandle<()>) {
+        let mut v = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|h| !h.is_finished());
+        v.push(h);
+    }
+
+    /// Awaits every tracked reader until `deadline`; aborts any still running.
+    async fn drain_readers(&self, deadline: std::time::Instant) {
+        let handles: Vec<_> =
+            std::mem::take(&mut *self.readers.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut h in handles {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if tokio::time::timeout(left, &mut h).await.is_err() {
+                h.abort();
+            }
+        }
+    }
+
+    /// Records the compile's final line, then releases the compile guard.
+    /// `forget` only evicts (and closes the sink) once `compiling` is clear,
+    /// so logging first means the last build line can never be dropped.
+    async fn finish_compile(&self, result: &Result<Vec<String>, String>) {
+        match result {
+            Ok(_) => self.push_log("sys", "compile complete".into()).await,
+            Err(e) => self.push_log("sys", format!("compile failed: {e}")).await,
+        }
+        self.compiling.store(false, Ordering::Relaxed);
+    }
+
+    /// Records a run's final lifecycle line (and error) and only THEN
+    /// publishes the terminal phase. `forget` evicts an entry and closes its
+    /// on-disk sink as soon as the phase is terminal, so publishing the phase
+    /// first would let a concurrent `forget` close the sink before the exit
+    /// diagnostics were written (#962). Every exit path goes through here.
+    async fn finish_run(&self, phase: Phase, line: String, error: Option<String>) {
+        debug_assert!(phase.is_terminal());
+        if let Some(e) = error {
+            *self.last_error.lock().await = Some(e);
+        }
+        self.push_log("sys", line).await;
+        *self.phase.lock().await = phase;
     }
 
     async fn push_log(&self, stream: &str, text: String) {
@@ -7473,6 +8855,20 @@ impl ProjectInner {
                 ring.pop_front();
             }
             ring.push_back(line.clone());
+        }
+        if let Some(path) = &self.file_sink_path {
+            let sink = self.file_sink.get_or_init(|| {
+                super::app_log::AppLogSink::open(path.clone(), super::app_log::Rotation::default())
+            });
+            let rec = AppLogRecord {
+                ts_ms: line.ts_ms,
+                project: &self.project,
+                stream: &line.stream,
+                text: &line.text,
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                sink.write_line(&json);
+            }
         }
         let _ = self.logs_tx.send(line);
     }
@@ -7814,8 +9210,75 @@ impl ProjectSupervisor {
     async fn entry(&self, name: &str) -> Arc<ProjectInner> {
         let mut map = self.projects.lock().await;
         map.entry(name.to_string())
-            .or_insert_with(ProjectInner::new)
+            .or_insert_with(|| ProjectInner::for_project(name))
             .clone()
+    }
+
+    /// Looks up (or creates) the entry and marks it `Starting`, all under the
+    /// map lock. [`forget`] decides eviction under the same lock, so an entry
+    /// can never be evicted between lookup and activation (which would let a
+    /// same-name run start a second entry beside this one). `None` when the
+    /// project is already starting or running.
+    async fn claim_start(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        let mut phase = inner.phase.lock().await;
+        if matches!(*phase, Phase::Starting | Phase::Running) {
+            return None;
+        }
+        *phase = Phase::Starting;
+        drop(phase);
+        Some(inner)
+    }
+
+    /// Like [`claim_start`] for a compile: sets `compiling` under the map
+    /// lock. `None` when a compile is already in progress.
+    async fn claim_compile(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        if inner.compiling.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// Drops a stopped project's supervisor entry and closes its on-disk log
+    /// sink (bounded), so deleting or renaming projects never accumulates
+    /// writer threads or open files. A later run under the same name starts a
+    /// fresh entry and sink. Returns whether an entry was evicted.
+    pub async fn forget(&self, name: &str) -> bool {
+        let removed = {
+            let mut map = self.projects.lock().await;
+            match map.get(name) {
+                // A compile leaves the phase terminal but holds `compiling`;
+                // evicting then would let a second build start in the same
+                // directory and strip the running build's log sink.
+                Some(inner)
+                    if !inner.compiling.load(Ordering::Relaxed)
+                        && inner.phase.lock().await.is_terminal() =>
+                {
+                    map.remove(name)
+                }
+                _ => None,
+            }
+        };
+        let Some(inner) = removed else {
+            return false;
+        };
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        inner.drain_readers(deadline).await;
+        if let Some(sink) = inner.file_sink.get().cloned() {
+            let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = tokio::task::spawn_blocking(move || sink.close(timeout)).await;
+        }
+        true
     }
 
     /// Looks up an existing supervisor entry without creating one. Unlike
@@ -7880,6 +9343,21 @@ impl ProjectSupervisor {
         ui
     }
 
+    /// The identity of `name`'s current run — its process id and start
+    /// time — or `None` when it is not tracked, not running, or has no pid
+    /// yet. Two equal identities name the same supervised run, so a caller
+    /// can bind a decision taken against one run to a later action on it
+    /// (issue #2917: the agentic mode probe and the WebSocket upgrade).
+    pub async fn run_identity(&self, name: &str) -> Option<(u32, u64)> {
+        let inner = self.existing_entry(name).await?;
+        if inner.phase.lock().await.is_terminal() {
+            return None;
+        }
+        let pid = inner.pid.load(Ordering::Relaxed);
+        let started = (*inner.started_at_ms.lock().await)?;
+        (pid != 0).then_some((pid, started))
+    }
+
     pub async fn is_running(&self, name: &str) -> bool {
         // Read-only probe: use `existing_entry` rather than `entry` so gating an
         // arbitrary/nonexistent project name (e.g. via `console_app_running_guard`)
@@ -7897,6 +9375,19 @@ impl ProjectSupervisor {
         }
     }
 
+    /// Whether `name` is running *or* compiling. Delete and rename gate on
+    /// this: removing a project mid-compile would leave the build writing
+    /// into a vanished directory and keep its supervisor entry (and log sink)
+    /// alive, since `forget` never evicts a compiling entry.
+    pub async fn is_busy(&self, name: &str) -> bool {
+        match self.existing_entry(name).await {
+            Some(inner) => {
+                inner.compiling.load(Ordering::Relaxed) || !inner.phase.lock().await.is_terminal()
+            }
+            None => false,
+        }
+    }
+
     /// Test-only: mark `name` as running with a handshake-detected UI `port`
     /// (0 ⇒ headless). Lets the app-view proxy tests drive `is_running` /
     /// `app_ui` on the *global* supervisor without spawning a real app process.
@@ -7907,6 +9398,12 @@ impl ProjectSupervisor {
         inner
             .detected_port
             .store(u32::from(port), Ordering::Relaxed);
+        // Each forced start is a distinct run (see `run_identity`).
+        static NEXT_RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        inner
+            .pid
+            .store(NEXT_RUN.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        *inner.started_at_ms.lock().await = Some(now_ms());
     }
 
     /// Test-only: return `name` to the stopped state seeded by
@@ -8039,7 +9536,7 @@ impl ProjectSupervisor {
         if files.is_empty() {
             return;
         }
-        let client = match reqwest::Client::builder()
+        let client = match nano_tls::reqwest_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
         {
@@ -8179,11 +9676,9 @@ impl ProjectSupervisor {
             );
         };
 
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let _ = ensure_project_sdk(name);
         // Boot hook: refresh the generated domain types from the live schema so
         // workers type against the current DB (ADR 0029 §4.1/§6). Best-effort and
@@ -8215,45 +9710,23 @@ impl ProjectSupervisor {
         //   `npm i && urban gen` run by hand. `ensure_urban_boot_ready` heals the
         //   whole class here — deps (since `urban` itself resolves from
         //   `node_modules/.bin/urban`) plus a `urban gen --check`
-        //   guarded regen — so the first endpoint hit works. Best-effort: every
-        //   step warns rather than blocks Run.
+        //   guarded regen — so the first endpoint hit works. The gen step warns
+        //   rather than blocks Run.
         // * **Legacy Node project**: Node resolves npm `dependencies` as bare
         //   specifiers from `node_modules`, and the host never populates it, so a
-        //   missing/out-of-range dep fails with ERR_MODULE_NOT_FOUND. Lazily
-        //   materialise them before the Node spawn. A failure is logged, not
-        //   fatal: the spawn then surfaces the underlying error.
+        //   missing/out-of-range dep fails with ERR_MODULE_NOT_FOUND.
+        //
+        // Run pre-flight (#4427), for both shapes: every runtime dependency
+        // must resolve before the spawn. A missing one is installed; if that
+        // fails the start is refused naming the dependency, never a
+        // crash-looping ERR_MODULE_NOT_FOUND.
+        if let Err(e) = Self::run_dep_preflight(&dir, &inner).await {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
+        }
         if is_urban_app(name) {
             for (stream, text) in ensure_urban_boot_ready(name).await {
                 inner.push_log(stream, text).await;
-            }
-        } else {
-            let needing = node_modules_needing_install(&dir);
-            if !needing.is_empty() {
-                inner
-                    .push_log(
-                        "info",
-                        format!(
-                            "installing {} npm dependenc{} ({})…",
-                            needing.len(),
-                            if needing.len() == 1 { "y" } else { "ies" },
-                            needing.join(", "),
-                        ),
-                    )
-                    .await;
-                let install_dir = dir.clone();
-                match tokio::task::spawn_blocking(move || {
-                    install_project_node_modules(&install_dir)
-                })
-                .await
-                {
-                    Ok(Ok(())) => inner.push_log("info", "npm install complete".into()).await,
-                    Ok(Err(e)) => inner.push_log("err", format!("npm install: {e}")).await,
-                    Err(e) => {
-                        inner
-                            .push_log("err", format!("npm install task: {e}"))
-                            .await
-                    }
-                }
             }
         }
 
@@ -8309,22 +9782,24 @@ impl ProjectSupervisor {
             .await;
 
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
 
         let inner = inner.clone();
@@ -8342,25 +9817,56 @@ impl ProjectSupervisor {
             let desired = inner.desired_running.load(Ordering::Relaxed);
             let code = status.and_then(|s| s.code());
             if !desired {
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application stopped".into()).await;
+                inner
+                    .finish_run(Phase::Stopped, "application stopped".into(), None)
+                    .await;
             } else if code == Some(0) {
                 // Finite apps (e.g. the Throughput Explorer) exit 0 when their
                 // work is done — a clean completion, not a crash.
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
 
         Ok(())
+    }
+
+    /// Run the dependency pre-flight (#4427, [`preflight_runtime_deps`]) off
+    /// the async runtime and stream its log lines into the run log. The one
+    /// pre-flight entry for every Node launch path — the built-in runner and a
+    /// Node/Urban toolchain alike — so no launch path can skip it. On `Err`
+    /// the error is already logged; the caller stops the run.
+    async fn run_dep_preflight(dir: &Path, inner: &Arc<ProjectInner>) -> Result<(), String> {
+        let preflight_dir = dir.to_path_buf();
+        let preflight = tokio::task::spawn_blocking(move || {
+            let npm = super::extensions::find_program("npm");
+            preflight_runtime_deps(&preflight_dir, npm.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("dependency pre-flight task: {e}")));
+        match preflight {
+            Ok(logs) => {
+                for (stream, text) in logs {
+                    inner.push_log(stream, text).await;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                inner.push_log("err", e.clone()).await;
+                Err(e)
+            }
+        }
     }
 
     /// Runs a project via its resolved toolchain argv (from `cfg.toolchain`
@@ -8384,12 +9890,20 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found — install it and retry", argv[0]))?;
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // A Node/Urban toolchain resolves npm `dependencies` from
+        // `node_modules` just like the built-in runner, so it gets the same
+        // pre-flight (#4427). Other toolchains (cargo, uv, …) never install npm
+        // packages.
+        if toolchain_runs_node(&argv[0], is_urban_app(name))
+            && let Err(e) = Self::run_dep_preflight(&dir, &inner).await
+        {
+            *inner.phase.lock().await = Phase::Stopped;
+            return Err(e);
+        }
         let base_url = Self::base_url(cfg);
         Self::auto_deploy_resources(cfg, &dir, &base_url, &inner).await;
         let mut cmd = Command::new(&bin);
@@ -8434,22 +9948,24 @@ impl ProjectSupervisor {
             )
             .await;
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
         let inner = inner.clone();
         tokio::spawn(async move {
@@ -8463,14 +9979,17 @@ impl ProjectSupervisor {
             let code = status.and_then(|s| s.code());
             if !desired || code == Some(0) {
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
@@ -8488,7 +10007,23 @@ impl ProjectSupervisor {
         }
         inner.desired_running.store(false, Ordering::Relaxed);
         inner.stop.notify_waiters();
-        Ok(())
+        // #3092: wait, bounded, for the run task to reap the child and land a
+        // terminal phase before returning, so a caller that stops and then
+        // immediately edits the project (e.g. `PUT …/config`, delete, rename)
+        // never races a still-`Running` phase. Shares `stop_all`'s wait and
+        // hard-kill backstop but, unlike shutdown, never forges `Stopped`: if
+        // the run task does not reach a terminal phase (startup still in
+        // flight with no pid, or a failed kill) `stop` returns an error and
+        // the project stays busy, so edits/deletes remain refused.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+        if await_terminal_or_hard_kill(name, &inner, deadline, "stop", false).await {
+            Ok(())
+        } else {
+            Err(format!(
+                "project '{name}' did not stop in time; it is still shutting down"
+            ))
+        }
     }
 
     /// Stops **every** supervised project and waits, bounded, for each child
@@ -8535,44 +10070,22 @@ impl ProjectSupervisor {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
         for (name, inner) in &entries {
-            loop {
-                if inner.phase.lock().await.is_terminal() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    // Backstop: the run task is stuck or was dropped without
-                    // reaping, so the notify never drove it to a terminal phase.
-                    // Hard-kill the child's process group directly via the stored
-                    // leader pid so we don't orphan the subtree — the exact
-                    // failure this shutdown reap exists to prevent.
-                    let pid = inner.pid.load(Ordering::Relaxed);
-                    tracing::warn!(
-                        project = %name,
-                        pid,
-                        "stop_all: reap timed out before terminal phase; hard-killing process group"
-                    );
-                    // On Windows `kill_group_by_pid` blocks waiting for
-                    // `taskkill` to exit, so run it on a blocking thread to
-                    // avoid stalling the async runtime (a no-op cost on Unix,
-                    // where it is just a `libc::kill` syscall).
-                    tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
-                        .await
-                        .ok();
-                    // Uphold `stop_all`'s "drive every project to a terminal
-                    // phase" contract even on this hard-kill path: the reap task
-                    // never ran, so nothing else will clear the pid or advance
-                    // the phase. Do it here, otherwise `stop_all()` can return
-                    // with the project still marked `Running`, making any
-                    // post-shutdown introspection/logging lie about a process we
-                    // just killed.
-                    inner.pid.store(0, Ordering::Relaxed);
-                    inner.detected_port.store(0, Ordering::Relaxed);
-                    *inner.last_error.lock().await =
-                        Some("stop_all: reap timed out; process group hard-killed".to_string());
-                    *inner.phase.lock().await = Phase::Stopped;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            await_terminal_or_hard_kill(name, inner, deadline, "stop_all", true).await;
+        }
+        // Children are reaped, so no new lines arrive: drain each on-disk app
+        // log (#962) with a bounded wait so accepted records survive a
+        // graceful restart. `push_log` never waits on this.
+        let flush_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        // The pipe readers are detached from the reap task, so wait (within
+        // the same budget) for them to enqueue the final lines first.
+        for (_, inner) in &entries {
+            inner.drain_readers(flush_deadline).await;
+        }
+        for (_, inner) in &entries {
+            if let Some(sink) = inner.file_sink.get().cloned() {
+                let timeout = flush_deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = tokio::task::spawn_blocking(move || sink.flush(timeout)).await;
             }
         }
     }
@@ -8640,10 +10153,9 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found", argv[0]))?;
-        let inner = self.entry(name).await;
-        if inner.compiling.swap(true, Ordering::Relaxed) {
+        let Some(inner) = self.claim_compile(name).await else {
             return Err("a compile is already in progress".into());
-        }
+        };
         inner
             .push_log("sys", format!("compiling: {}", argv.join(" ")))
             .await;
@@ -8659,25 +10171,37 @@ impl ProjectSupervisor {
         }
         let result = match cmd.spawn() {
             Ok(mut child) => {
+                let mut readers = Vec::new();
                 if let Some(o) = child.stdout.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(o).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("out", line).await;
                         }
-                    });
+                    }));
                 }
                 if let Some(e) = child.stderr.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(e).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("err", line).await;
                         }
-                    });
+                    }));
                 }
-                match child.wait().await {
+                let status = child.wait().await;
+                // Finish logging the compiler's last lines before releasing
+                // the compile guard, so `forget` cannot close the sink first.
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+                for mut h in readers {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if tokio::time::timeout(left, &mut h).await.is_err() {
+                        h.abort();
+                    }
+                }
+                match status {
                     Ok(st) if st.success() => Ok(vec!["target/release/".to_string()]),
                     Ok(st) => Err(format!("compile failed (code {:?})", st.code())),
                     Err(e) => Err(format!("compile error: {e}")),
@@ -8685,21 +10209,220 @@ impl ProjectSupervisor {
             }
             Err(e) => Err(format!("failed to spawn {}: {e}", argv[0])),
         };
-        inner.compiling.store(false, Ordering::Relaxed);
-        match &result {
-            Ok(_) => inner.push_log("sys", "compile complete".into()).await,
-            Err(e) => inner.push_log("sys", format!("compile failed: {e}")).await,
-        }
+        inner.finish_compile(&result).await;
         result
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholder_probe_stays_linear_and_collision_free() {
+        // #3160 review: a long `x` run plus many placeholders must not blow
+        // up the probe (the old growing-`x` token made it quadratic).
+        let v = format!(
+            "https://u:p@h/{}{}",
+            "x".repeat(100_000),
+            "***".repeat(100_000)
+        );
+        assert_eq!(super::unused_probe_token(&v), "Z0Y");
+        assert!(!super::placeholder_in_credential_position(&v));
+        // Tokens already in the value are skipped.
+        assert_eq!(super::unused_probe_token("Z0Y Z1Y Z01Y Z2"), "Z2Y");
+        assert!(super::placeholder_in_credential_position(
+            "https://***:***@h/Z0Y"
+        ));
+        assert!(!super::placeholder_in_credential_position(
+            "https://h/Z0Y/***"
+        ));
+    }
+
+    /// #3085: a secret-named key only ever redacts to exactly `***`, so a new
+    /// value with embedded asterisks is a real replacement, not a stale echo.
+    #[test]
+    fn secret_key_replacement_with_embedded_asterisks_is_accepted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("API_TOKEN".to_string(), "old".to_string())]);
+        let mut incoming =
+            BTreeMap::from([("API_TOKEN".to_string(), "new***credential".to_string())]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "new***credential");
+        // Also for a newly added secret key.
+        let mut incoming = BTreeMap::from([("API_TOKEN".to_string(), "a***b".to_string())]);
+        merge_env_write_only(&mut incoming, None, prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "a***b");
+    }
+
+    /// #3085: template-update checkpoint copies of the config are recognised
+    /// (case-insensitively) so the file API and export protect them too.
+    #[test]
+    fn checkpoint_config_copies_are_recognised() {
+        let d = std::path::Path::new("/p");
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/123/nanobpm.project.json")
+        ));
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".NANO/Checkpoints/1/NANOBPM.project.JSON")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/sub/nanobpm.project.json")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/other.json")
+        ));
+        assert!(!is_checkpoint_config(d, &d.join("nanobpm.project.json")));
+    }
+
+    #[test]
+    fn stale_redacted_env_value_is_refused_not_persisted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        // Client read `https://alice:pw@gw.test/v1` (shown as `***` userinfo);
+        // another client then rotated it to a different URL.
+        let read = BTreeMap::from([("GW".to_string(), "https://alice:pw@gw.test/v1".to_string())]);
+        let shown = redact_env_value("GW", &read["GW"], prefix);
+        assert!(shown.contains("***"));
+        let stored = BTreeMap::from([(
+            "GW".to_string(),
+            "https://bob:rotated@gw.test/v2".to_string(),
+        )]);
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown.clone())]);
+        assert!(merge_env_write_only(&mut incoming, Some(&stored), prefix).is_err());
+        // Same for a stale placeholder against a removed key in a run config.
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown)]);
+        assert!(merge_env_write_only(&mut incoming, None, prefix).is_err());
+        // An unchanged echo is still restored losslessly.
+        let mut incoming = BTreeMap::from([(
+            "GW".to_string(),
+            redact_env_value("GW", &stored["GW"], prefix),
+        )]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming, stored);
+    }
+
+    #[test]
+    fn literal_asterisks_in_non_secret_values_are_writable() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("BANNER".to_string(), "old".to_string())]);
+        for v in [
+            "left***right",
+            "https://gw.test/a***b",
+            "https://gw.test/?note=a***",
+            // Fresh credentials plus a literal `***` elsewhere (#3160): the
+            // placeholder is not in a credential position, so this is a
+            // genuine replacement, not a stale echo.
+            "https://alice:fresh@gw.test/a***b",
+            "https://alice:fresh@gw.test/?note=a***",
+            "https://gw.test/?token=fresh&note=***",
+        ] {
+            let mut incoming = BTreeMap::from([("BANNER".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+            assert_eq!(incoming["BANNER"], v);
+            let mut incoming = BTreeMap::from([("NEW".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, None, prefix).unwrap();
+            assert_eq!(incoming["NEW"], v);
+        }
+        // Placeholders in credential positions are still stale echoes.
+        for v in [
+            "https://***@gw.test/v1",
+            "https://gw.test/?token=***",
+            "https://***@gw.test/a***b",
+            "https://gw.test/?token=***&note=***",
+        ] {
+            let mut incoming = BTreeMap::from([("GW".to_string(), v.to_string())]);
+            assert!(
+                merge_env_write_only(&mut incoming, None, prefix).is_err(),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_json_redaction_preserves_unknown_fields() {
+        let prefix = "NANO_SECRET_";
+        let doc = br#"{"name":"worker","script":"worker.js","env":{"NODE_ENV":"production"}}"#;
+        assert_eq!(redact_config_json(doc, prefix).unwrap(), doc.to_vec());
+        let doc = br#"{"name":"w","script":"w.js","env":{"NANO_SECRET_X":"PLAIN"},
+            "toolchain":{"runConfigs":[{"id":"a","extra":1,"env":{"NANO_SECRET_Y":"PLAIN2"}}]}}"#;
+        let out = String::from_utf8(redact_config_json(doc, prefix).unwrap()).unwrap();
+        assert!(!out.contains("PLAIN"));
+        assert!(out.contains("\"script\": \"w.js\""));
+        assert!(out.contains("\"extra\": 1"));
+        assert!(redact_config_json(b"not json", prefix).is_none());
+    }
+
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU64, Ordering as AOrd};
 
     use super::*;
+
+    /// #2369: dropping a [`HeldGatewayChild`] whose child is still running
+    /// (the op was cancelled) must keep that child counted in the limiter's
+    /// live-process budget until it has exited, so
+    /// [`DataGatewayLimiter::await_teardown_capacity`] cannot admit a
+    /// replacement beyond `concurrency`; the project hold is released only
+    /// after exit, when the count returns to 0.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_gateway_child_drop_counts_reaping_until_child_exits() {
+        use futures_util::FutureExt as _;
+
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let hold = std::sync::Arc::new(());
+        drop(HeldGatewayChild {
+            child: Some(child),
+            hold: Some(hold.clone()),
+            limiter_reaping: &limiter,
+        });
+        // The ticket is taken synchronously in drop, before an op's permit
+        // could be released. On the current-thread runtime the reaper task
+        // has not run yet, so the child is certainly still alive here.
+        assert_eq!(limiter.reaping.count.load(Ordering::Acquire), 1);
+        assert_eq!(std::sync::Arc::strong_count(&hold), 2, "hold kept");
+        {
+            // One running op + one reaping child exceeds concurrency 1, so a
+            // replacement must not be admitted (single poll, no yield).
+            let _permit = limiter
+                .acquire()
+                .now_or_never()
+                .expect("ready")
+                .expect("permit");
+            assert!(
+                limiter.await_teardown_capacity().now_or_never().is_none(),
+                "a reaping gateway child must count against the live budget"
+            );
+        }
+        // The background reaper kills and waits; the count falls to 0 and the
+        // hold is released only then.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limiter.reaping.count.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reaping ticket never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&hold), 1, "hold released");
+        // With the child gone the budget admits the next op again.
+        let _permit = limiter.acquire().await.expect("permit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            limiter.await_teardown_capacity(),
+        )
+        .await
+        .expect("capacity after reap");
+    }
 
     /// `file_url_arg` yields a `file://` URL (never a raw path), so Node's ESM
     /// loader accepts it on Windows where a bare `C:\...` argument would be
@@ -9782,6 +11505,121 @@ mod tests {
             );
             assert!(phase.is_terminal(), "{phase:?} is terminal");
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_lookups_open_no_app_log_sink() {
+        // #962 review: entry() is reached from read-only paths (logs history,
+        // subscribe, run_state) with unvalidated names; a lookup must not
+        // spawn a writer thread or create a file.
+        let inner = ProjectInner::for_project("probe-typo-name");
+        let _ = inner.log_ring.lock().await.len();
+        let _rx = inner.logs_tx.subscribe();
+        assert!(inner.file_sink.get().is_none());
+        inner.push_log("out", "hi".to_string()).await;
+        assert!(inner.file_sink.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn finish_compile_logs_before_releasing_the_compile_guard() {
+        // #962: `forget` evicts once `compiling` is clear, so the final build
+        // line must be recorded while the guard is still held.
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        for (result, line) in [
+            (Ok(vec![]), "compile complete".to_string()),
+            (Err("x".to_string()), "compile failed: x".to_string()),
+        ] {
+            let inner = sup.claim_compile("c").await.expect("claim");
+            assert!(sup.is_busy("c").await, "a compiling project is busy");
+            let ring = inner.log_ring.lock().await;
+            let fut = inner.finish_compile(&result);
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+            assert!(
+                inner.compiling.load(Ordering::Relaxed),
+                "guard released before the final line was logged"
+            );
+            drop(ring);
+            fut.await;
+            assert!(inner.log_ring.lock().await.iter().any(|l| l.text == line));
+            assert!(!sup.is_busy("c").await);
+            assert!(sup.forget("c").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_run_logs_before_publishing_terminal_phase() {
+        // #962: `forget` closes the sink once the phase is terminal, so the
+        // final lifecycle line must be accepted while the phase is still live.
+        let inner = ProjectInner::build(None);
+        *inner.phase.lock().await = Phase::Running;
+        let held = inner.phase.lock().await;
+        let fut = inner.finish_run(
+            Phase::Crashed,
+            "application exited".into(),
+            Some("boom".into()),
+        );
+        tokio::pin!(fut);
+        // While the phase lock is held the helper must already have logged.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+        assert!(
+            inner
+                .log_ring
+                .lock()
+                .await
+                .iter()
+                .any(|l| l.text == "application exited"),
+            "exit line must be recorded before the terminal phase is published"
+        );
+        assert_eq!(inner.last_error.lock().await.as_deref(), Some("boom"));
+        assert!(!held.is_terminal());
+        drop(held);
+        fut.await;
+        assert!(inner.phase.lock().await.is_terminal());
+    }
+
+    #[tokio::test]
+    async fn push_log_tees_to_the_on_disk_app_log() {
+        // #962: the ring and SSE are unchanged, and every line also lands in
+        // the persistent per-project NDJSON file.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-push-log-tee-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("app-proj.log");
+        let inner = ProjectInner::build(Some(("proj".to_string(), path.clone())));
+        assert!(inner.file_sink.get().is_none(), "sink opens lazily");
+        for i in 0..(LOG_RING_CAP + 4) {
+            inner.push_log("err", format!("warn {i}")).await;
+        }
+        let mut rx = inner.logs_tx.subscribe();
+        inner.push_log("err", "last".to_string()).await;
+        assert_eq!(inner.log_ring.lock().await.len(), LOG_RING_CAP);
+        assert_eq!(
+            rx.recv().await.map(|l| l.text).ok().as_deref(),
+            Some("last")
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lines = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            if lines.len() == LOG_RING_CAP + 5 {
+                break lines;
+            }
+            assert!(std::time::Instant::now() < deadline, "app log incomplete");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        // Lines rolled off the ring are still on disk.
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["project"], "proj");
+        assert_eq!(first["stream"], "err");
+        assert_eq!(first["text"], "warn 0");
+        assert!(first["tsMs"].as_u64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -11602,6 +13440,125 @@ mod tests {
         assert!(!with_dot.contains("VCS-CONFIG"));
     }
 
+    /// #3085: a hard-linked alias of the config is a regular file the export
+    /// includes, so it must be redacted by identity, not only by name.
+    #[cfg(unix)]
+    #[test]
+    fn export_redacts_hard_linked_config_alias() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zhard", "", "starter").unwrap();
+        let dir = root.join("zhard");
+        let mut cfg = read_config("zhard").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "HARDLINK-PLAINTEXT".into());
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        let blob = String::from_utf8_lossy(&export_zip("zhard", ExportOptions::default()).unwrap())
+            .to_string();
+        assert!(blob.contains("zhard/config-alias.json"));
+        assert!(
+            !blob.contains("HARDLINK-PLAINTEXT"),
+            "hard-linked config leaked"
+        );
+    }
+
+    /// #3085: a checkpoint taken after a hard-link config alias exists must
+    /// not mint an unprotected plaintext copy; and a pre-existing checkpoint
+    /// copy of an alias (from an older build) is refused by the file API and
+    /// redacted on a dotfile export.
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_config_alias_copies_are_protected() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zckal", "", "starter").unwrap();
+        let dir = root.join("zckal");
+        let mut cfg = read_config("zckal").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "CKPT-ALIAS-PLAINTEXT".into());
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), &json).unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        // New checkpoints skip the alias (the config itself is snapshotted).
+        let rel = checkpoint_before_update(&dir).unwrap();
+        assert!(!dir.join(&rel).join("config-alias.json").exists());
+        assert!(dir.join(&rel).join(CONFIG_FILE).is_file());
+        // An older checkpoint that already holds an alias copy.
+        let old = dir.join(".nano/checkpoints/1/sub");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config-alias.json"), &json).unwrap();
+        std::fs::write(old.join("plain.txt"), "PLAIN-CKPT-KEPT").unwrap();
+        // A name-bearing non-config JSON must not be mistaken for a config.
+        let pkg = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        std::fs::write(old.join("package.json"), pkg).unwrap();
+        // A config alias whose only secret is in a run-config env (the empty
+        // project env is omitted on write).
+        let mut rc_cfg = read_config("zckal").unwrap();
+        rc_cfg.env.clear();
+        rc_cfg.toolchain = Some(ProjectToolchain {
+            run: vec![],
+            compile: vec![],
+            run_configs: vec![ProjectRunConfig {
+                id: "a".into(),
+                label: "A".into(),
+                env: [(
+                    "NANO_AGENTIC_TOKEN".to_string(),
+                    "RUNCFG-ALIAS-PLAINTEXT".to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            }],
+            active_run_config: None,
+        });
+        let rc_json = serde_json::to_string_pretty(&rc_cfg).unwrap();
+        assert!(!rc_json.contains("\"env\": {}"));
+        std::fs::write(old.join("rc-alias.json"), &rc_json).unwrap();
+        for p in [
+            ".nano/checkpoints/1/sub/config-alias.json",
+            ".nano/checkpoints/1/sub/plain.txt",
+            ".NANO/Checkpoints/1/sub/config-alias.json",
+        ] {
+            assert_eq!(
+                file_api_path("zckal", p),
+                Err(FileApiPathError::ConfigFile),
+                "{p}"
+            );
+        }
+        let blob = String::from_utf8_lossy(
+            &export_zip(
+                "zckal",
+                ExportOptions {
+                    include_dotfiles: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .to_string();
+        assert!(blob.contains("zckal/.nano/checkpoints/1/sub/config-alias.json"));
+        assert!(
+            !blob.contains("CKPT-ALIAS-PLAINTEXT"),
+            "checkpoint alias copy leaked"
+        );
+        assert!(
+            !blob.contains("RUNCFG-ALIAS-PLAINTEXT"),
+            "run-config-only checkpoint alias leaked"
+        );
+        assert!(
+            blob.contains("PLAIN-CKPT-KEPT"),
+            "ordinary checkpoint file was replaced on export"
+        );
+        assert!(
+            blob.contains(r#"{"name":"x","dependencies":{"a":"1"}}"#),
+            "checkpoint package.json was mistaken for a config on export"
+        );
+    }
+
     /// Guard for the containment defect class (issue #2299): a symlink inside
     /// the project must not let the project path helper reach outside it.
     #[cfg(unix)]
@@ -12346,7 +14303,7 @@ mod tests {
         write_urban_stub(&stub, "");
         unsafe { std::env::set_var("NANOBPMN_URBAN_BIN", &stub) };
 
-        let outcome = finalize_after_update(name).await;
+        let outcome = finalize_after_update(name, DepsRefresh::Auto).await;
 
         unsafe { std::env::remove_var("NANOBPMN_URBAN_BIN") };
 
@@ -12373,7 +14330,7 @@ mod tests {
         std::fs::write(dir.join("nanobpm.project.json"), "{}").unwrap();
         std::fs::write(dir.join("package.json"), r#"{"name":"finalize-legacy"}"#).unwrap();
 
-        let outcome = finalize_after_update(name).await;
+        let outcome = finalize_after_update(name, DepsRefresh::Auto).await;
 
         assert!(!outcome.installed_deps);
         assert!(!outcome.generated, "legacy app is not Urban-shaped");
@@ -12827,12 +14784,12 @@ mod tests {
         // the Data panel keeps working until the pack ships a `urban` with `data`
         // (slice c then removes the fallback).
         assert_eq!(
-            data_gateway_path(true, true),
+            data_gateway_path(true, true, false),
             DataGatewayPath::UrbanData,
             "urban app + toolkit → urban data"
         );
         assert_eq!(
-            data_gateway_path(true, false),
+            data_gateway_path(true, false, false),
             DataGatewayPath::Embedded,
             "urban app + no toolkit → transitional embedded fallback"
         );
@@ -12842,8 +14799,406 @@ mod tests {
     fn data_gateway_legacy_app_always_uses_embedded() {
         // A legacy-shaped project keeps the embedded gateway regardless of whether
         // an urban binary happens to be resolvable on the host.
-        assert_eq!(data_gateway_path(false, false), DataGatewayPath::Embedded);
-        assert_eq!(data_gateway_path(false, true), DataGatewayPath::Embedded);
+        assert_eq!(
+            data_gateway_path(false, false, false),
+            DataGatewayPath::Embedded
+        );
+        assert_eq!(
+            data_gateway_path(false, true, false),
+            DataGatewayPath::Embedded
+        );
+    }
+
+    #[test]
+    fn data_gateway_contained_project_never_delegates_to_urban() {
+        // #2369: `urban data --serve` does not enforce sqlite containment, so a
+        // contained project must take the embedded gateway that does.
+        for (u, a) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(data_gateway_path(u, a, true), DataGatewayPath::Embedded);
+        }
+    }
+
+    #[test]
+    fn contained_urban_rejects_migration_ops_only() {
+        // #2369: the embedded gateway's `_nano_migrations` ledger is not the
+        // Urban `_urban_migrations` ledger, so a contained Urban app must not
+        // list or apply migrations through it.
+        for op in ["migrate", "migrations"] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_some(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(true, false, op).is_none(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(false, true, op).is_none(),
+                "{op}"
+            );
+        }
+        for op in [
+            "schema",
+            "query",
+            "exec",
+            "script",
+            "sources",
+            "domaintypes",
+            "",
+        ] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_none(),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn contained_urban_domaintypes_is_forced_dry_run() {
+        // #2369: the embedded gateway must never overwrite Urban-generated
+        // artifacts from the live schema (compile/run call `domaintypes`
+        // without `write:false`).
+        for write in [None, Some(true), Some(false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            if let Some(w) = write {
+                req["write"] = serde_json::Value::Bool(w);
+            }
+            assert!(force_contained_urban_dry_run(true, true, &mut req));
+            assert_eq!(req["write"], serde_json::Value::Bool(false), "{write:?}");
+        }
+        for (u, c) in [(true, false), (false, true), (false, false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            assert!(!force_contained_urban_dry_run(u, c, &mut req));
+            assert!(req.get("write").is_none());
+        }
+        for op in ["schema", "query", "exec", "migrate", ""] {
+            let mut req = serde_json::json!({ "op": op });
+            assert!(!force_contained_urban_dry_run(true, true, &mut req));
+            assert!(req.get("write").is_none(), "{op}");
+        }
+    }
+
+    /// #2369: cancelling an in-flight gateway op must not release its
+    /// project lifecycle hold until the child has exited — otherwise a
+    /// retirement observes zero waiters and moves the directory under a
+    /// still-running writer. The probe hold records, when dropped, whether the
+    /// child's pid is still present (alive or an unreaped zombie).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_gateway_keeps_hold_until_child_exits() {
+        struct Probe {
+            pidfile: PathBuf,
+            alive_at_drop: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let pid: i32 = std::fs::read_to_string(&self.pidfile)
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                    .unwrap_or(0);
+                // SAFETY: signal 0 only probes for the pid's existence.
+                let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+                *self.alive_at_drop.lock().unwrap() = Some(alive);
+            }
+        }
+        let dir = ext_app_dir("cancel-hold-2369");
+        let pidfile = dir.join("pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let alive_at_drop = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", pidfile.display()));
+        let (pf, ad) = (pidfile.clone(), alive_at_drop.clone());
+        let op = tokio::spawn(async move {
+            let limiter = DataGatewayLimiter::new(1, 0);
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                Some(Probe {
+                    pidfile: pf.clone(),
+                    alive_at_drop: ad.clone(),
+                })
+            })
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_to_string(&pidfile).map_or(true, |t| !t.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The pre-admission probe already dropped (recording `Some(false)`
+        // before the child existed); clear it so only the in-flight hold's
+        // drop is observed below.
+        *alive_at_drop.lock().unwrap() = None;
+        op.abort();
+        let _ = op.await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let alive = loop {
+            if let Some(a) = *alive_at_drop.lock().unwrap() {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "hold never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            !alive,
+            "hold released while the cancelled gateway child still existed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn limited_gateway_spawns_nothing_once_invalidated_during_admission() {
+        // #2369: a request queued for a slot must recheck its project lifecycle
+        // after admission; an alias deleted meanwhile spawns nothing.
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let marker = ext_app_dir("admission-2369").join("spawned");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
+        let r =
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                // valid on entry, revoked by the post-admission recheck
+                (calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then_some(())
+            })
+            .await;
+        assert!(matches!(r, Err(DataError::NoProject)));
+        assert!(!marker.exists(), "gateway spawned after invalidation");
+    }
+
+    #[test]
+    fn classify_contained_targets_covers_every_mix() {
+        assert_eq!(classify_contained_targets(&[]), ContainedTargets::Sqlite);
+        assert_eq!(
+            classify_contained_targets(&[true, true]),
+            ContainedTargets::Sqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[false]),
+            ContainedTargets::NonSqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[true, false]),
+            ContainedTargets::Mixed
+        );
+        assert_eq!(
+            classify_contained_targets(&[false, true]),
+            ContainedTargets::Mixed
+        );
+    }
+
+    #[test]
+    fn contained_op_decision_fails_closed_on_unreadable_or_malformed_manifest() {
+        // #2369: with containment on, a malformed child manifest beneath a valid
+        // parent must be refused before dispatch, not classified as sqlite (the
+        // embedded gateway would skip it and contain to the PARENT's database).
+        let _g = lock();
+        let parent = temp_root();
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            parent.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        let env_on = |k: &str| (k == "NANOBPM_SQLITE_CONTAINED").then(|| "1".to_string());
+        // Unparseable and every parseable non-object root (the SDK throws on
+        // each and falls through to the parent manifest).
+        for body in ["{ not json", "null", "[]", "42", "\"s\"", "true"] {
+            std::fs::write(child.join("nano.app.json"), body).unwrap();
+            assert!(sqlite_contained_requested(&child, env_on));
+            for op in ["tables", "query", "domaintypes", "sources"] {
+                let req = serde_json::json!({"op": op, "source": "app"});
+                let err = contained_op_decision(&child, &req).unwrap_err();
+                assert!(err.contains("malformed"), "{body} {op}: {err}");
+                assert!(!err.contains("parent.db"), "{body} {op}: {err}");
+            }
+        }
+        // unreadable (absent) manifest: refused too
+        let empty = parent.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = contained_op_decision(&empty, &serde_json::json!({"op":"tables"})).unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        // the valid parent still classifies normally
+        assert_eq!(
+            contained_op_decision(&parent, &serde_json::json!({"op":"tables"})),
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serialises on the shared PROJECTS_DIR env
+    async fn run_data_op_refuses_manifestless_child_under_env_containment() {
+        // #2369: with the global env opt-in, a project without its own
+        // nano.app.json beneath a valid parent manifest must be refused, not
+        // routed to the embedded SDK (which would contain to the parent db).
+        let _g = lock();
+        let root = temp_root();
+        std::fs::write(
+            root.join("nano.app.json"),
+            r#"{"data":{"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        let name = "manifestless-child";
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        // SAFETY: serialised by `lock()`; restored below.
+        unsafe { std::env::set_var("NANOBPM_SQLITE_CONTAINED", "1") };
+        let res = run_data_op(name, serde_json::json!({ "op": "tables" })).await;
+        unsafe { std::env::remove_var("NANOBPM_SQLITE_CONTAINED") };
+        match res {
+            Err(DataError::Gateway(msg)) => {
+                assert!(msg.contains("cannot be read"), "{msg}");
+                assert!(!msg.contains("parent.db"), "{msg}");
+            }
+            other => panic!("expected containment refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contained_op_decision_sqlite_postgres_and_mixed() {
+        // #2369 operator decision: sqlite-only is contained, postgres-only is
+        // delegated unchanged, a domaintypes op mixing both is refused.
+        let _g = lock();
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./app.db"},
+                "wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        let req = |v: serde_json::Value| v;
+        // sqlite-only (explicit and default source)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"app"}))),
+            Ok(true)
+        );
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
+            Ok(true)
+        );
+        // postgres-only: delegated (not contained)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query","source":"wh"}))),
+            Ok(false)
+        );
+        // mixed domaintypes: rejected, naming the op and its sources
+        let err =
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))).unwrap_err();
+        assert!(err.contains("\"domaintypes\""), "{err}");
+        assert!(
+            err.contains("app (sqlite)") && err.contains("wh (postgres)"),
+            "{err}"
+        );
+        // postgres-only domaintypes is delegated, sqlite-only is contained
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(false)
+        );
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"app":{"driver":"${NO_SUCH_DRIVER_VAR_2369:-sqlite}","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(true)
+        );
+        // No source and no default: the runtime opens the first source in
+        // manifest order, which a sorted map cannot recover. Mixed drivers are
+        // refused in both key orders; uniform drivers classify either way.
+        for manifest in [
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+            r#"{"data":{"sources":{"app":{"driver":"sqlite","url":"file:./a.db"},"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        ] {
+            std::fs::write(td.join("nano.app.json"), manifest).unwrap();
+            assert!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))).is_err(),
+                "{manifest}"
+            );
+            // an explicit source still routes precisely
+            assert_eq!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"wh"}))),
+                Ok(false)
+            );
+        }
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"z":{"driver":"sqlite","url":"file:./z.db"},"a":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
+            Ok(true)
+        );
+        // `sources` is metadata-only: never refused, even mixed with no default.
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"sources"}))),
+            Ok(true)
+        );
+        // An env-templated default is resolved for routing and pinned into the
+        // request for the embedded gateway (which keeps the raw default).
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"default":"${NO_SUCH_SOURCE_VAR_2369:-app}","sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query"}))),
+            Ok(true)
+        );
+        let mut r = serde_json::json!({"op":"schema"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "app");
+        let mut r = serde_json::json!({"op":"schema","source":"wh"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "wh");
+        let mut r = serde_json::json!({"op":"sources"});
+        pin_contained_source(&td, &mut r);
+        assert!(r.get("source").is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn sqlite_contained_requested_reads_manifest_and_env() {
+        let _g = lock();
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        let none = |_: &str| None;
+        assert!(!sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true}}"#,
+        )
+        .unwrap();
+        assert!(sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":false}}"#,
+        )
+        .unwrap();
+        assert!(!sqlite_contained_requested(&td, none));
+        for v in ["1", "true", " YES ", "on"] {
+            assert!(sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        for v in ["", "0", "off", "no"] {
+            assert!(!sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// #522 slice (b) end-to-end: an Urban-shaped app whose toolkit resolves *and*
@@ -13422,7 +15777,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         let tasks: Vec<_> = (0..K + Q)
             .map(|_| {
                 let (l, cmd, req) = (limiter.clone(), mk(), req.clone());
-                tokio::spawn(async move { pipe_data_gateway_limited(&l, cmd, &req).await })
+                tokio::spawn(
+                    async move { pipe_data_gateway_limited(&l, cmd, &req, || Some(())).await },
+                )
             })
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -13437,7 +15794,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Overflow: refused as Busy and no child is spawned for it.
-        let r = pipe_data_gateway_limited(&limiter, mk(), &req).await;
+        let r = pipe_data_gateway_limited(&limiter, mk(), &req, || Some(())).await;
         assert!(
             matches!(r, Err(DataError::Busy(_))),
             "overflow must be Busy, got {r:?}"
@@ -13481,7 +15838,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
     #[cfg(unix)]
     #[tokio::test]
     async fn pipe_data_gateway_times_out_hung_child_and_frees_slot() {
-        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_millis(200));
+        // The timeout must leave the child time to fork and record the
+        // descendant pid even on a loaded CI runner.
+        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_secs(1));
         let req = serde_json::json!({ "op": "schema" });
         // The hung "wrapper" forks a descendant (like `urban data` → Node) and
         // records its pid; the timeout must reap the descendant too.
@@ -13495,10 +15854,13 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         ));
         let mut hung = Command::new("sh");
         hung.arg("-c").arg(format!(
-            "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
-            pidfile.display()
+            // Record the pid atomically (write a temp file, then rename) and
+            // before blocking on stdin: a `> file` redirect truncates first,
+            // so a kill mid-write would leave an empty pidfile.
+            "sleep 30 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; cat >/dev/null; wait",
+            p = pidfile.display()
         ));
-        let r = pipe_data_gateway_limited(&limiter, hung, &req).await;
+        let r = pipe_data_gateway_limited(&limiter, hung, &req, || Some(())).await;
         assert!(
             matches!(&r, Err(DataError::Gateway(m)) if m.contains("timed out")),
             "hung child must time out, got {r:?}"
@@ -13532,7 +15894,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null; printf '{\"ok\":true}'");
-        pipe_data_gateway_limited(&limiter, cmd, &req)
+        pipe_data_gateway_limited(&limiter, cmd, &req, || Some(()))
             .await
             .expect("slot is released after a timeout");
     }
@@ -14817,9 +17179,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         got.sort();
         assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
 
-        // Materialise one (scoped) → only the other remains. No inner
-        // package.json version, so it is treated as satisfied, not stale.
+        // An empty package directory (an interrupted install, #4427) is not an
+        // installed package: still reported.
         std::fs::create_dir_all(dir.join("node_modules/@nanobpm/urban")).unwrap();
+        let mut got = node_modules_needing_install(&dir);
+        got.sort();
+        assert_eq!(got, vec!["@nanobpm/urban".to_string(), "left-pad".into()]);
+
+        // Materialise one (scoped) → only the other remains. Its package.json
+        // has no version, so it is treated as satisfied, not stale.
+        std::fs::write(dir.join("node_modules/@nanobpm/urban/package.json"), "{}").unwrap();
         assert_eq!(
             node_modules_needing_install(&dir),
             vec!["left-pad".to_string()]
@@ -14827,6 +17196,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // Materialise the rest → no-op.
         std::fs::create_dir_all(dir.join("node_modules/left-pad")).unwrap();
+        std::fs::write(dir.join("node_modules/left-pad/package.json"), "{}").unwrap();
         assert!(node_modules_needing_install(&dir).is_empty());
 
         // A manifest without `dependencies` is a no-op.
@@ -15109,6 +17479,18 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
                 }
             }
         }
+    }
+
+    /// #2369: materialising the SDK into a pinned directory deleted after it
+    /// was resolved must fail `NotFound`, never recreate the project.
+    #[test]
+    fn ensure_project_sdk_in_never_resurrects_a_deleted_project() {
+        let _g = lock();
+        let root = temp_root();
+        let dir = root.join("gone");
+        let err = ensure_project_sdk_in("gone", &dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.exists(), "deleted project was recreated");
     }
 
     /// The chokepoint heals an already-scaffolded broken project on its next
@@ -15894,6 +18276,508 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert_eq!(read(&proj, "sub/b.txt"), "hi\n");
     }
 
+    const PKG_OLD: &str = r#"{"name":"app","dependencies":{"@nanobpm/urban":"^0.112.0"}}"#;
+    const PKG_NEW: &str =
+        r#"{"name":"app","dependencies":{"@nanobpm/urban":"^1.1.0","marked":"^15.0.0"}}"#;
+
+    /// #4427: a pack that adds a dependency and ships `npm-shrinkwrap.json`
+    /// installs it as the project's `package-lock.json` (replacing the stale
+    /// scaffold-era lock) and asks the refresh for an exact `npm ci`.
+    #[test]
+    fn overlay_plan_installs_pack_shrinkwrap_as_project_lockfile() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("package-lock.json", "stale lock\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.overwrite, vec!["package-lock.json", "package.json"]);
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert!(
+            plan.create.is_empty(),
+            "shrinkwrap is not copied verbatim: {plan:?}"
+        );
+        assert!(plan.lockfile_from_pack);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::CleanInstall);
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+    }
+
+    /// A project without a lockfile gets the pack's shrinkwrap created as one.
+    #[test]
+    fn overlay_plan_creates_lockfile_from_pack_shrinkwrap() {
+        let _g = lock();
+        let proj = tree(&[("package.json", PKG_NEW)]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            None,
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.create, vec!["package-lock.json"]);
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+    }
+
+    /// When the user changed their deps (a kept local `package.json`), a
+    /// generated lockfile cannot be merged: it is a conflict and not written,
+    /// unless the user takes upstream.
+    #[test]
+    fn overlay_plan_pack_lockfile_conflicts_when_user_changed_deps() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[("package.json", user), ("package-lock.json", "user lock\n")]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(
+            plan.conflicts.contains(&"package-lock.json".to_string()),
+            "{plan:?}"
+        );
+        assert_eq!(read(&proj, "package-lock.json"), "user lock\n");
+
+        let take = ConflictResolution {
+            take_theirs: ["package.json".to_string(), "package-lock.json".to_string()]
+                .into_iter()
+                .collect(),
+            all_theirs: false,
+        };
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &take,
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+    }
+
+    /// #4427 review: a user-modified manifest with an unchanged upstream one
+    /// must not receive the pack's lock when the project's lock is absent or
+    /// already byte-identical either — `npm ci` would reject the mismatch.
+    #[test]
+    fn overlay_plan_pack_lockfile_conflicts_for_diverged_manifest_on_every_destination() {
+        let _g = lock();
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        for existing in [None, Some("pack lock\n")] {
+            let base = tree(&[("package.json", PKG_NEW)]);
+            let mut files = vec![("package.json", user)];
+            if let Some(l) = existing {
+                files.push(("package-lock.json", l));
+            }
+            let proj = tree(&files);
+            let new = tree(&[
+                ("package.json", PKG_NEW),
+                ("npm-shrinkwrap.json", "pack lock\n"),
+            ]);
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                true,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.conflicts.contains(&"package-lock.json".to_string()),
+                "{existing:?}: {plan:?}"
+            );
+            assert!(!plan.create.contains(&"package-lock.json".to_string()));
+            assert_eq!(read(&proj, "package.json"), user);
+            assert_eq!(proj.join("package-lock.json").is_file(), existing.is_some());
+        }
+    }
+
+    /// #4427 review: a project scaffolded from a shrinkwrapped pack still holds
+    /// `npm-shrinkwrap.json`, which npm prefers over `package-lock.json`. When
+    /// the lock is refreshed (or discarded) it is retired too, and not
+    /// reported as an orphan; on a lock conflict it is left alone.
+    #[test]
+    fn overlay_plan_retires_stale_project_shrinkwrap() {
+        let _g = lock();
+        // Pack ships a shrinkwrap: replaced lock + retired project shrinkwrap.
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty(), "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Pack ships none but changed package.json: the shrinkwrap is discarded.
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[("package.json", PKG_NEW)]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.lockfile_discarded, "{plan:?}");
+        assert!(plan.orphans.is_empty(), "{plan:?}");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Lock conflict (user changed deps): the shrinkwrap stays.
+        let user = r#"{"name":"app","dependencies":{"left-pad":"1.0.0"}}"#;
+        let proj = tree(&[
+            ("package.json", user),
+            ("npm-shrinkwrap.json", "user shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.conflicts.contains(&"package-lock.json".to_string()));
+        assert_eq!(read(&proj, "npm-shrinkwrap.json"), "user shrinkwrap\n");
+    }
+
+    /// #4427 review: manifest and lock already match the pack, but a stale
+    /// project shrinkwrap remains. The dry run must still carry a writable
+    /// change (else it reports zero changes and Apply is disabled), and apply
+    /// retires the shrinkwrap.
+    #[test]
+    fn overlay_plan_retires_shrinkwrap_when_lock_already_current() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_NEW)]);
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+            ("npm-shrinkwrap.json", "stale shrinkwrap\n"),
+        ]);
+        let new = tree(&[
+            ("package.json", PKG_NEW),
+            ("npm-shrinkwrap.json", "pack lock\n"),
+        ]);
+        for apply in [false, true] {
+            let plan = overlay_plan(
+                &proj,
+                &new,
+                Some(base.as_path()),
+                apply,
+                "p",
+                None,
+                None,
+                &ConflictResolution::default(),
+            )
+            .unwrap();
+            assert!(
+                plan.overwrite.contains(&"package-lock.json".to_string()),
+                "{plan:?}"
+            );
+            assert!(plan.orphans.is_empty(), "{plan:?}");
+        }
+        assert_eq!(read(&proj, "package-lock.json"), "pack lock\n");
+        assert!(!proj.join("npm-shrinkwrap.json").exists());
+
+        // Without a project shrinkwrap a current lock is no change at all.
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            false,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(
+            !plan.overwrite.contains(&"package-lock.json".to_string()),
+            "{plan:?}"
+        );
+    }
+
+    /// Without a shrinkwrap, a changed `package.json` makes the old lock stale:
+    /// it is discarded so the refresh re-resolves it with `npm install`, never
+    /// npm re-resolving new ranges against stale pins (the ERESOLVE of #4427).
+    #[test]
+    fn overlay_plan_discards_stale_lockfile_when_pack_has_no_shrinkwrap() {
+        let _g = lock();
+        let base = tree(&[("package.json", PKG_OLD)]);
+        let proj = tree(&[
+            ("package.json", PKG_OLD),
+            ("package-lock.json", "stale lock\n"),
+        ]);
+        let new = tree(&[("package.json", PKG_NEW)]);
+        let dry = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            false,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(dry.lockfile_discarded);
+        assert!(dry.orphans.is_empty(), "{dry:?}");
+        assert!(
+            proj.join("package-lock.json").exists(),
+            "dry run writes nothing"
+        );
+
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            Some(base.as_path()),
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(plan.lockfile_discarded);
+        assert!(!plan.lockfile_from_pack);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::Install);
+        assert!(!proj.join("package-lock.json").exists());
+
+        // An unchanged `package.json` keeps the lock (nothing went stale).
+        let proj = tree(&[("package.json", PKG_NEW), ("package-lock.json", "lock\n")]);
+        let plan = overlay_plan(
+            &proj,
+            &new,
+            None,
+            true,
+            "p",
+            None,
+            None,
+            &ConflictResolution::default(),
+        )
+        .unwrap();
+        assert!(!plan.lockfile_discarded);
+        assert_eq!(plan.deps_refresh(), DepsRefresh::Auto);
+        assert_eq!(read(&proj, "package-lock.json"), "lock\n");
+    }
+
+    /// A stub `npm` that records its argv to `npm-args.txt` in its CWD, then
+    /// runs `extra` (e.g. create a package or fail).
+    #[cfg(unix)]
+    fn write_npm_stub(path: &std::path::Path, extra: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > npm-args.txt\n{extra}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #4427: the refresh after a shrinkwrap overlay runs `npm ci` (exact, no
+    /// re-resolution) and reports a clean install.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_after_pack_lockfile_runs_npm_ci() {
+        let _g = lock();
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+        ]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "");
+        let res = refresh_project_deps(&proj, DepsRefresh::CleanInstall, Some(&npm));
+        assert_eq!(res, Ok(true));
+        assert!(read(&proj, "npm-args.txt").starts_with("ci --omit=dev"));
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(&mut outcome, DepsRefresh::CleanInstall, &proj, res);
+        assert!(
+            outcome.ok && outcome.installed_deps && outcome.clean_install,
+            "{outcome:?}"
+        );
+
+        // A discarded lock re-resolves with `npm install`.
+        let res = refresh_project_deps(&proj, DepsRefresh::Install, Some(&npm));
+        assert_eq!(res, Ok(true));
+        assert!(read(&proj, "npm-args.txt").starts_with("install --omit=dev"));
+    }
+
+    /// #4427: a failed post-update install is not a successful update — the
+    /// outcome is `ok: false` with a blocking error saying what to run.
+    #[cfg(unix)]
+    #[test]
+    fn failed_post_update_install_is_not_success() {
+        let _g = lock();
+        let proj = tree(&[
+            ("package.json", PKG_NEW),
+            ("package-lock.json", "pack lock\n"),
+        ]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "echo 'npm error code ERESOLVE' >&2; exit 1");
+        let res = refresh_project_deps(&proj, DepsRefresh::CleanInstall, Some(&npm));
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(&mut outcome, DepsRefresh::CleanInstall, &proj, res);
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(!outcome.installed_deps);
+        let err = outcome.error.as_deref().unwrap_or_default();
+        assert!(err.contains("ERESOLVE") && err.contains("npm ci"), "{err}");
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].is_string());
+
+        // npm missing entirely is the same blocking failure.
+        let mut outcome = PostUpdateOutcome::default();
+        apply_install_result(
+            &mut outcome,
+            DepsRefresh::Install,
+            &proj,
+            refresh_project_deps(&proj, DepsRefresh::Install, None),
+        );
+        assert!(!outcome.ok);
+    }
+
+    /// #4427 run pre-flight: a missing runtime dependency whose install fails
+    /// refuses the start with a message naming it, instead of a crash-looping
+    /// ERR_MODULE_NOT_FOUND; a successful install lets the start proceed.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_refuses_start_when_runtime_dependency_stays_missing() {
+        let _g = lock();
+        let pkg = r#"{"name":"app","dependencies":{"marked":"^15.0.0"},"devDependencies":{"vitest":"^3.0.0"}}"#;
+        let proj = tree(&[("package.json", pkg)]);
+        let npm = proj.join("npm-stub.sh");
+        write_npm_stub(&npm, "echo 'npm error code ERESOLVE' >&2; exit 1");
+        let err = preflight_runtime_deps(&proj, Some(&npm)).unwrap_err();
+        assert!(err.contains("dependency marked missing"), "{err}");
+        assert!(
+            err.contains("npm install failed") && err.contains("ERESOLVE"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("vitest"),
+            "dev deps are not runtime deps: {err}"
+        );
+
+        let err = preflight_runtime_deps(&proj, None).unwrap_err();
+        assert!(
+            err.contains("marked") && err.contains("npm not found"),
+            "{err}"
+        );
+
+        // An install that leaves only an empty package directory (interrupted
+        // extraction) does not make the dependency resolvable.
+        write_npm_stub(&npm, "mkdir -p node_modules/marked");
+        let err = preflight_runtime_deps(&proj, Some(&npm)).unwrap_err();
+        assert!(
+            err.contains("dependency marked missing") && err.contains("did not provide it"),
+            "{err}"
+        );
+        assert!(
+            preflight_runtime_deps(&proj, None).is_err(),
+            "empty dir is not installed"
+        );
+
+        write_npm_stub(
+            &npm,
+            "mkdir -p node_modules/marked && echo '{\"version\":\"15.0.1\"}' > node_modules/marked/package.json",
+        );
+        let logs = preflight_runtime_deps(&proj, Some(&npm)).unwrap();
+        assert!(
+            logs.iter().any(|(_, t)| t == "npm install complete"),
+            "{logs:?}"
+        );
+
+        // Everything present ⇒ no install, no logs.
+        assert!(preflight_runtime_deps(&proj, None).unwrap().is_empty());
+    }
+
+    /// #4427 review: Node/Urban toolchain launches get the dependency
+    /// pre-flight; non-Node toolchains do not.
+    #[test]
+    fn toolchain_preflight_applies_to_node_launchers_only() {
+        for p in ["node", "/usr/bin/node", "npm", "npx.cmd", "tsx", "urban"] {
+            assert!(toolchain_runs_node(p, false), "{p}");
+        }
+        for p in ["cargo", "uv", "python3", "java", "mvn", "nodemon-not"] {
+            assert!(!toolchain_runs_node(p, false), "{p}");
+        }
+        assert!(
+            toolchain_runs_node("cargo", true),
+            "an Urban app always runs Node"
+        );
+    }
+
     #[test]
     fn checkpoint_before_update_snapshots_authored_files_and_excludes_heavy_dirs() {
         let _g = lock();
@@ -16016,9 +18900,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // The production reap task: SIGKILL the group on stop, then settle phase.
         let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): enable the `Notified` before
+        // signalling `parked`, so the test never signals an unregistered waiter.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
             let status = tokio::select! {
-                _ = reap_inner.stop.notified() => {
+                _ = &mut notified => {
                     kill_process_group(&mut child);
                     child.wait().await.ok()
                 }
@@ -16034,8 +18925,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .await
             .insert("proj".to_string(), inner.clone());
 
-        // Let the reap task park on `stop.notified()` before we signal.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
 
         sup.stop_all().await;
 
@@ -16047,6 +18939,200 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         // `kill(pid, 0)` returns ESRCH once it's reaped.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "child process {pid} should have been reaped");
+    }
+
+    fn app_log_test_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nbpm-applog-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    /// #962 review: `forget` evicts a stopped project's entry and closes its
+    /// sink (the writer thread exits, so later lines are dropped, not
+    /// written), but never evicts a running project.
+    #[tokio::test]
+    async fn forget_evicts_stopped_entry_and_closes_its_sink() {
+        let dir = app_log_test_dir("forget");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("out", "hello".into()).await;
+
+        *inner.phase.lock().await = Phase::Running;
+        assert!(!sup.forget("p").await, "a running project is never evicted");
+        assert!(sup.projects.lock().await.contains_key("p"));
+
+        *inner.phase.lock().await = Phase::Stopped;
+        inner.compiling.store(true, Ordering::Relaxed);
+        assert!(
+            !sup.forget("p").await,
+            "an actively compiling project is never evicted"
+        );
+        assert!(sup.projects.lock().await.contains_key("p"));
+        inner.compiling.store(false, Ordering::Relaxed);
+        assert!(sup.forget("p").await);
+        assert!(sup.projects.lock().await.is_empty());
+        assert!(!sup.forget("p").await, "idempotent");
+        let sink = inner.file_sink.get().cloned().expect("sink opened");
+        let before = sink.dropped();
+        sink.write_line("{}");
+        assert_eq!(sink.dropped(), before + 1, "writer thread has exited");
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(text.lines().count(), 1, "queued line drained on close");
+
+        // #962 review: activation is claimed under the map lock, so a claimed
+        // entry is never evicted and same-name claims see the same entry.
+        let started = sup.claim_start("q").await.expect("claim start");
+        assert!(!sup.forget("q").await, "a claimed start is never evicted");
+        assert!(sup.claim_start("q").await.is_none(), "no second start");
+        *started.phase.lock().await = Phase::Stopped;
+        let compiling = sup.claim_compile("q").await.expect("claim compile");
+        assert!(Arc::ptr_eq(&compiling, &started));
+        assert!(!sup.forget("q").await, "a claimed compile is never evicted");
+        assert!(sup.claim_compile("q").await.is_none(), "no second compile");
+        compiling.compiling.store(false, Ordering::Relaxed);
+        assert!(sup.forget("q").await);
+
+        // A later run under the same name gets a fresh entry with a fresh sink.
+        let fresh = sup.entry("p").await;
+        assert!(!Arc::ptr_eq(&fresh, &inner));
+        assert!(fresh.file_sink.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #962 review: `stop_all` must await the detached pipe readers before
+    /// flushing, so a final line enqueued after the phase went terminal is on
+    /// disk when it returns.
+    #[tokio::test]
+    async fn stop_all_awaits_readers_before_flushing() {
+        let dir = app_log_test_dir("readers");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("sys", "start".into()).await;
+        let reader = inner.clone();
+        inner.track_reader(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            reader.push_log("err", "final warning".into()).await;
+        }));
+        // Phase is already terminal (Stopped), as after a reap.
+        sup.stop_all().await;
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert!(
+            text.contains("final warning"),
+            "late reader line lost: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3092: `stop` must not return while the child is still being reaped,
+    /// otherwise an immediate config save / delete sees a `Running` project.
+    /// The reap task here takes a moment after the kill before settling.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_terminal_phase() {
+        use std::process::Stdio;
+
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        inner.desired_running.store(true, Ordering::Relaxed);
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        inner
+            .pid
+            .store(child.id().expect("child pid"), Ordering::Relaxed);
+        let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): `notify_waiters` only wakes
+        // waiters already registered, so the task enables its `Notified`
+        // before signalling `parked`, and the test waits on that signal.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
+            notified.await;
+            kill_process_group(&mut child);
+            let _ = child.wait().await;
+            // A slow teardown, but well inside the stop bound.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reap_inner.pid.store(0, Ordering::Relaxed);
+            *reap_inner.phase.lock().await = Phase::Stopped;
+        });
+        sup.projects
+            .lock()
+            .await
+            .insert("stop-waits".to_string(), inner.clone());
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
+
+        sup.stop("stop-waits").await.expect("stop");
+        assert!(
+            inner.phase.lock().await.is_terminal(),
+            "stop must return only once the project is terminal"
+        );
+        assert!(
+            inner.last_error.lock().await.is_none(),
+            "a timely reap must not take the hard-kill backstop"
+        );
+        assert!(!sup.is_busy("stop-waits").await);
+    }
+
+    /// #3092: stopping a project that is not running stays an immediate no-op.
+    #[tokio::test]
+    async fn stop_of_not_running_project_is_noop() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let started = std::time::Instant::now();
+        sup.stop("never-ran").await.expect("stop");
+        assert!(started.elapsed() < std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS));
+        assert!(!sup.is_busy("never-ran").await);
+    }
+
+    /// #3092 timeout path: a run task that never reaches a terminal phase
+    /// (here: startup still in flight, pid 0, so there is nothing to kill)
+    /// must make `stop` fail closed — an error, the phase left live and the
+    /// project still busy — rather than forge `Stopped` and unlock edits
+    /// while startup could still spawn the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_timeout_fails_closed_and_stays_busy() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        // pid 0 ⇒ no process to kill; nothing will ever reap.
+        sup.projects
+            .lock()
+            .await
+            .insert("stuck".to_string(), inner.clone());
+        let res = sup.stop("stuck").await;
+        assert!(res.is_err(), "stop must fail closed on timeout: {res:?}");
+        assert_eq!(*inner.phase.lock().await, Phase::Running);
+        assert!(sup.is_busy("stuck").await, "project must stay busy");
+        assert!(inner.last_error.lock().await.is_none());
     }
 
     /// When the run task is stuck or was dropped without reaping (so the stop
@@ -16114,5 +19200,151 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             Some(libc::SIGKILL),
             "child {pid} should have been killed by SIGKILL from the backstop"
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_atomic_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test module")]
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("nano-publish-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Issue #2369: a reader racing SDK re-materialisation must never observe a
+    /// truncated or partial module — only a complete old or new body.
+    #[test]
+    fn concurrent_publish_never_exposes_partial_file() {
+        let dir = Scratch::new("race");
+        let path = dir.path().join("worker-sdk.ts");
+        let a = "a".repeat(1 << 20);
+        let b = "b".repeat(1 << 20);
+        publish_atomic(&path, &a).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, a, b, stop) = (path.clone(), a.clone(), b.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    publish_atomic(&path, if i % 2 == 0 { &b } else { &a }).unwrap();
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert!(got == a || got == b, "partial read of {} bytes", got.len());
+        }
+        writer.join().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked");
+    }
+
+    /// A precreated symlink at a predicted temp name must never be followed:
+    /// the outside file stays intact and the SDK path is never a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn predicted_temp_symlink_is_never_followed() {
+        let dir = Scratch::new("symlink");
+        let outside = Scratch::new("symlink-victim");
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let plant = |n: u64| {
+            for seq in 0..n {
+                let tmp = dir
+                    .path()
+                    .join(format!(".m.ts.{}.{seq}.tmp", std::process::id()));
+                let _ = std::fs::remove_file(&tmp);
+                std::os::unix::fs::symlink(&victim, tmp).unwrap();
+            }
+        };
+        let path = dir.path().join("m.ts");
+        // Fewer planted names than retries: skips them all, then publishes.
+        plant(8);
+        let mut seq = 0u64;
+        publish_atomic_seq(&path, b"sdk body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap();
+        assert_eq!(seq, 9, "every planted name must have been tried");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file(), "published a non-regular file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        // More planted names than retries: fails closed with AlreadyExists.
+        plant(u64::from(PUBLISH_TMP_RETRIES) + 1);
+        let mut seq = 0u64;
+        let err = publish_atomic_seq(&path, b"other body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
+    }
+
+    #[test]
+    fn unchanged_content_is_not_rewritten() {
+        let dir = Scratch::new("same");
+        let path = dir.path().join("x.ts");
+        publish_atomic(&path, "same").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        publish_atomic(&path, "same").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), ino);
+    }
+
+    /// Replacing a file must keep its permissions: a private (0600) file such
+    /// as a hand-tightened package.json must not become world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Permissions are applied to the temp file *before* its contents are
+    /// written (so private contents are never exposed through a wider temp
+    /// file); writing through the already-open handle must still succeed
+    /// when the replaced file is read-only.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_of_read_only_file_keeps_mode_and_writes_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms-ro");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
     }
 }

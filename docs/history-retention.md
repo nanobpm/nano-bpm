@@ -17,11 +17,11 @@ Set the mode with `NANOBPMN_HISTORY_RETENTION`.
 | Mode | When it applies | What happens to old terminal instances |
 |---|---|---|
 | `off` | **The default when no archive directory is set** | Kept. Disk use is bounded by disk-pressure degradation (see below). |
-| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR` is set** | Written to the archive and `fsync`ed, then deleted. If the archive fails, nothing is deleted. |
+| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR`, `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, acked by every object-storage PUT and read back intact, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
 | `drop` (`adaptive`, `auto` and `dynamic` are legacy aliases) | Opt-in | Deleted without an archive. Each batch is logged at WARN and counted. |
 | fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive. Each batch is logged and counted. |
 
-`NANOBPMN_HISTORY_RETENTION=archive` without an archive directory resolves to
+`NANOBPMN_HISTORY_RETENTION=archive` without an archive target resolves to
 `off`. The node never falls back to deleting.
 
 ## Budget
@@ -31,8 +31,19 @@ then evicts the oldest terminal instances until the read model is back under
 7/8 of the budget. By default the budget is:
 
 ```
-min(60% × capacity, current read-model size + (free − reserve))
+min(60% × capacity − terminal-archive size, current read-model size + (free − reserve))
 ```
+
+The terminal-audit archive (`read-model.terminal-archive.sqlite`, next to each
+shard) is the durable record of completed history that snapshot recovery and
+history deletion read. Retention never prunes it, in any mode: it is kept, and
+its size at startup is deducted from the 60% history share. This is startup
+accounting, not a combined-size limit: the archive is measured once, and the
+budget is not recomputed as the archive grows afterwards, so the read model and
+the archive together can exceed the 60% share until the next restart. The
+separate safeguard against filling the disk is the reserve and disk-pressure
+degradation described below. Its size is logged in the retention inputs and
+reported as `nanobpm_history_storage_bytes{kind="terminal_archive"}`.
 
 The node measures the budget at startup on the data-dir volume and logs its
 inputs as `read-model retention inputs`. The 8 GiB fallback applies only when
@@ -69,6 +80,32 @@ disk is full. It then sets `nanobpm_disk_pressure_unmeasurable` to `1` and logs
 five minutes after. Alert on that gauge: while it is `1`, nothing stops the
 disk from filling.
 
+## Reading archived history (experimental)
+
+The console API can serve archived instances (get-by-key fallback and
+`GET /console/api/instances?include=archive`, see
+[the design](design/fused-history-view.md)). This is **experimental:
+deletion coverage is incomplete**, so it is off by default. Set
+`NANOBPMN_HISTORY_COLD_READS=1` to turn it on. With it off, reads are
+hot-only and deleted history can never reappear from the archive.
+
+At most `NANOBPMN_HISTORY_COLD_READS_MAX` archive reads run at once (default
+4, capped at 64; `0` or an invalid value means the default). A read over the
+limit is answered without archive rows and marked `busy` in its archive
+completeness, so concurrent archive reads cannot saturate the blocking pool.
+
+Cold reads work for a directory archive and for a nano-exporter archive whose
+exporter keeps a readable copy (`NANO_EXPORTER_ARCHIVE_DIR`, see
+[below](#archive-to-nano-exporter)). For nano-exporter, the node fetches the
+manifests and the segments it needs from `GET <archive endpoint>/files` and
+`GET <archive endpoint>/files/<name>` with the shared exporter secret, under
+the same per-read limits (segments, bytes, records, wall time); a fetched file
+is staged in a temporary directory removed when the read ends. If the exporter
+keeps no readable copy (`501`), refuses the secret or cannot be reached, the
+archive is reported unavailable in the completeness notice and a hot miss on
+get-by-key answers `503`, never a definitive `404`. An S3 archive is not
+readable yet and is reported the same way.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)
@@ -94,6 +131,173 @@ The node deletes a batch only after the segment and the manifest line are
 `fsync`ed. A crash between the archive write and the delete can archive a
 batch twice. Deduplicate on `instanceKey`.
 
+## Archive to S3-compatible object storage
+
+Set `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` to archive evicted history to an
+S3-compatible bucket: AWS S3, Cloudflare R2, Backblaze B2, MinIO and others.
+Precedence when several targets are set: directory, then bucket, then
+nano-exporter.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` | (unset) | Bucket name. Selects this target. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_ENDPOINT` | `https://s3.<region>.amazonaws.com` | Endpoint URL, e.g. `http://minio:9000`, `https://<account>.r2.cloudflarestorage.com`, `https://s3.<region>.backblazeb2.com`. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_REGION` | `AWS_REGION`, else `us-east-1` | SigV4 signing region (R2: `auto`). |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_PREFIX` | `nanobpm-history` | Key prefix. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_ACCESS_KEY_ID` | `AWS_ACCESS_KEY_ID` | Required. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_SECRET_ACCESS_KEY` | `AWS_SECRET_ACCESS_KEY` | Required. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | Optional (temporary credentials). |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_PATH_STYLE` | `true` | Path-style URLs (`<endpoint>/<bucket>/<key>`); `false` for virtual-hosted style. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_MAX_ATTEMPTS` | `5` | PUT attempts per object. |
+
+A bucket without credentials, or with an invalid value, is logged as an error
+at startup and ignored: it never causes history to be deleted.
+
+Each eviction batch is split by partition key and written as one
+zstd-compressed NDJSON object per key, holding the same versioned records as a
+directory segment:
+
+```
+<prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<digest>.ndjson.zst
+```
+
+`<digest>` is the first 128 bits of the SHA-256 of the object's content, so
+independent writers sharing a bucket, prefix and partition never overwrite each
+other's different batches, and re-uploading identical content reuses the key.
+
+`date` is the UTC day the instance **started**, so a record's location does not
+depend on when it was evicted. Bytes of the process definition id outside
+`[A-Za-z0-9_-]` are percent-escaped (`ordér` becomes `ord%C3%A9r`), the
+escaping Hive-style partition discovery decodes, so distinct ids never share a
+directory. A record without an id goes to `__HIVE_DEFAULT_PARTITION__`. The
+Hive-style layout lets query engines prune by date and definition, for example
+DuckDB:
+
+```sql
+SELECT * FROM read_json('s3://bucket/nanobpm-history/**/*.ndjson.zst',
+                        hive_partitioning = true)
+WHERE date = '2026-12-01' AND processDefinitionId = 'order';
+```
+
+- Every request is signed with AWS Signature V4. An object counts as
+  acknowledged only after its `PUT` returned a `2xx` **and** a signed read-back
+  `GET` returned the same bytes (SHA-256) and, when the store sends one, the
+  same `ETag`. The node deletes a batch only once **every** object of it was
+  acknowledged; a failed or mismatched read-back is retried like a failed
+  `PUT`. The node needs `s3:GetObject` as well as `s3:PutObject` on the prefix.
+- Transport errors, `429` and `5xx` are retried with exponential backoff
+  (200 ms, doubling, capped at 5 s) up to the attempt limit, reusing the same
+  key so a retry overwrites. Other statuses (a wrong bucket or credential) fail
+  at once. A failed or timed-out batch is rolled back and retried on a later
+  pass; objects the node already saw acknowledged are skipped, so a large
+  batch makes progress across passes instead of restarting. A group whose
+  records changed gets a new key, so duplicates remain possible: deduplicate on
+  `instanceKey`.
+- The timeout and stall behaviour below applies unchanged; keep
+  `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` above the total retry time.
+
+## Archive to nano-exporter
+
+Set `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` to nano-exporter's archive URL (for
+example `https://exporter-host:9700/archive`) to make nano-exporter the archive
+target instead of a directory. If both are set, the directory wins.
+
+- Each eviction batch is sent as `POST /archive` with the shard in
+  `x-nano-partition` and the shared secret (`NANOBPMN_EXPORTER_SECRET`, the
+  same one `/ingest` uses) in `x-nano-exporter-secret`. The body is NDJSON:
+  the same versioned records a directory segment holds, one per line.
+- nano-exporter answers `204` only after its downstream target has accepted
+  every record. The node deletes the batch only on that `2xx`. Any other
+  answer, a network error or a timeout rolls the eviction back, and the batch
+  is retried on a later pass.
+- With Elasticsearch (`NANO_EXPORTER_ES_URL`), records go to
+  `NANO_EXPORTER_ES_ARCHIVE_INDEX` (default `<NANO_EXPORTER_ES_INDEX>-history`)
+  with the document id `p<partition>-<instanceKey>-<digest>` (an FNV-1a 64
+  digest of the record). A redelivered identical record overwrites itself, but
+  differing snapshots of one instance become separate documents, so readers
+  must pick the latest per `instanceKey`. nano-exporter creates the archive
+  index on first use with `instanceKey` mapped as `unsigned_long` (keys exceed
+  the signed `long` range) and date detection off (a date-looking business id must not pin a `date` mapping); a pre-existing index keeps its own mapping. A
+  malformed batch is rejected whole with `400`.
+- A batch is split into POSTs of at most
+  `NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES` (default 8 MiB), well under
+  nano-exporter's default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB). If you lower
+  the exporter limit, set this one to the same value or less; otherwise every
+  oversized POST is answered `413`, the eviction rolls back each pass and the
+  history is never pruned (it is kept, not lost; the failures are counted in
+  `nanobpm_history_archive_failures_total`). A single record larger than the
+  exporter limit can never be archived; raise the exporter limit.
+- With `NANO_EXPORTER_ARCHIVE_DIR` set, nano-exporter also writes every batch
+  to that directory in the directory archive format above (one writer per
+  partition; give each exporter its own directory) and answers `204` only once
+  it is `fsync`ed there and, with Elasticsearch, indexed too. Without
+  Elasticsearch the directory alone is the durable target. The directory is
+  served read-only behind the secret: `GET /archive/files` lists its manifest
+  and segment files as `[{"name","bytes"}]`, and `GET /archive/files/<name>`
+  returns one. Nodes use these for cold reads. Without the directory both
+  answer `501`.
+- Each `POST /archive` also carries the node's archive time for the batch in
+  `x-nano-archived-at-ms`. The node is the source of truth for that time (it
+  compares it with its own deletion coverage), so the directory stores it, not
+  the exporter's clock. A batch from an older node without the header is
+  stamped with the exporter's clock, and the exporter logs a warning.
+- The archive time is data, never an order. Each `POST /archive` also carries
+  a per-partition generation in `x-nano-archive-generation` (`<epoch>.<seq>`).
+  The node takes a fresh one before every request and never reuses one: the
+  epoch is kept in `<read-model shard file>.archive-epoch` and is bumped and
+  `fsync`ed at startup, before anything is sent. The exporter keeps, per
+  partition, the newest generation it accepted (`.archive-generation-p<N>`,
+  `fsync`ed before the batch's content). A batch whose generation is not newer
+  is answered `409` with that watermark in the same header, and nothing is
+  written or acknowledged. The only exception is an exact retry (same
+  generation and content) of the newest batch this exporter process made
+  durable. On a `409` the node moves its epoch past the watermark and
+  retries, so a delayed older request never lands after a newer snapshot,
+  and a new partition owner with a lower epoch catches up after one rejected
+  attempt. A batch without the header (an older node) is written unordered.
+- Cross-owner fencing: before its first request, and again after a `409`
+  once it has re-confirmed that it still leads the partition, the node reserves a writer epoch with `POST /archive/epoch` (same
+  secret and partition header; its newest local generation in
+  `x-nano-archive-generation` as a floor). The exporter answers an epoch newer
+  than every epoch it reserved or accepted and than the floor, records it
+  durably (`.archive-epoch-p<N>`), and from then on answers `409` to every
+  batch of an older epoch, even one newer than the watermark. So a request
+  still in flight from an earlier owner of the partition cannot land after
+  the new owner reserved its epoch. After a `409` the archive pauses (no
+  epoch reservation, no write) until the node re-confirms partition
+  leadership, so a deposed owner cannot out-fence the new one by reserving
+  a newer epoch. An exporter without a readable directory
+  answers `501` (an older one `404`), and the node keeps its local epoch.
+- Bounded growth during an Elasticsearch outage: when the directory append
+  succeeds but Elasticsearch fails, the node retries at a fresh generation.
+  The exporter remembers, per partition, the batches it made durable whose
+  content is still the newest copy of each of their instances (up to 4096,
+  the most requests one eviction sends; dropped before any later write
+  touching one of their instances, and on restart). A retry with the same
+  content and the same time provenance moves the watermark without writing
+  the content again, so a long outage, including whole retries of a split
+  eviction, does not grow the archive. After an exporter restart a batch is
+  written at most once more.
+- If the directory is created empty while Elasticsearch is configured,
+  Elasticsearch may already hold history the directory never received. The
+  exporter then writes `coverage-start.json` (`{"coverageStartMs": …}`) into
+  the directory and reports it in the listing's
+  `x-nano-archive-coverage-start-ms` header. Cold-read hits are served as
+  usual, but a get-by-key miss answers `503` (the instance may have been
+  archived before the directory existed), never a definitive `404`. A
+  directory that already holds archive files is left without a marker.
+  Optional later step: backfill the directory from Elasticsearch (not yet
+  automated), then delete `coverage-start.json` to declare it complete.
+- The timeout and stall behaviour below applies unchanged.
+
+The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is
+ack-gated in the same way: the journal-compaction watermark advances only once
+nano-exporter has acknowledged a batch, through the contiguous acknowledged
+prefix, so compaction never passes a batch that is still retryable. One
+exception: a batch nano-exporter rejects permanently (a non-retryable `4xx`)
+is counted as dropped and resolved, so the watermark moves past it; that loss
+is visible in the server's dropped-batch counter, not silent.
+
 ### A blocked archive target
 
 An archive write that hangs (for example on a stalled NFS mount) must not stop
@@ -111,16 +315,54 @@ does. Each append therefore runs on its own thread and is bounded by
 - When the blocked append returns, eviction resumes. Its batch was rolled back
   already and is archived again, so the archive may hold a duplicate.
 
+## Archived correlation history GC
+
+Correlation history (`correlated_message_subscriptions`) is written through to
+each shard's terminal archive, because for an instance evicted below the
+snapshot floor the archive is its only copy. A background GC
+(`NANOBPMN_CORRELATION_GC_INTERVAL_SECS`, default `300`, `0` disables) removes
+an archived row only once its instance is **provably** gone: the instance's
+owning shard holds it neither live nor in its archive, and has already
+projected a newer instance of the same partition (so projection lag, a journal
+replay or a reseed in progress never qualifies). Rows whose owning partition
+is not hosted on this node are kept. Once the owner proves an instance gone
+(for example after its history was deleted on the owning shard), the GC removes
+**both** copies of its correlation rows on the message shard: the live row
+first, then the archived row (#2645). Otherwise the surviving live row would
+keep the archived copy forever and a below-floor recovery would restore it.
+Rows of an instance whose process instance the shard itself still holds live
+are never deleted. The scan covers keys from the live store and from the
+archive, so a cleanup interrupted between the two stores finishes on a later
+pass. Each pass examines at most 512 instances per shard.
+
+"Not in its archive" only proves the instance is gone because eviction is
+gated on the terminal archive: the export-time capture is best-effort, so
+before evicting, the pruner re-captures each candidate and keeps live any
+terminal instance the archive still does not hold (or every candidate, if the
+archive cannot be read). A persistently failing archive therefore stops
+eviction rather than letting the GC delete an instance's last history.
+A below-floor reseed likewise archives every terminal instance before it wipes
+the live tables, and fails if it cannot.
+
+Archives written before this gate existed may lack instances an older binary
+pruned unarchived. So the first time a binary with the GC opens an archive, it
+records a per-partition floor: the highest instance key with archived
+correlation history. The GC never deletes rows at or below that floor, and
+deletes nothing if no floor was recorded.
+
 ## Observability (Prometheus)
 
 | Metric | Meaning |
 |---|---|
 | `nanobpm_history_retention_mode{mode}` | `1` on the active mode (`off`, `archive`, `drop` or `fixed`) |
-| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `budget`, `disk_free`, `reserve` |
+| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `terminal_archive` (at startup; the never-pruned #831 terminal-audit archive, #2274), `budget`, `disk_free`, `reserve` |
 | `nanobpm_history_evicted_instances_total{mode}` | Evicted instances: `archive` (archived first) or `drop` (deleted without an archive) |
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
+| `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
+| `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
+| `nanobpm_history_archive_uploaded_bytes_total` | Compressed bytes acknowledged by object storage |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
 
@@ -138,3 +380,23 @@ I/O runs on the pruner thread *outside* the write lock that the projection
 (exporter) takes, so a slow archive only slows pruning. Disk-pressure shedding
 bounds the history that accumulates meanwhile. The lock is held only for the
 short delete transaction.
+
+## Cold jobs of live instances
+
+Completed and canceled jobs leave the hot `jobs` table once they ended more
+than `NANOBPMN_COLD_JOB_RETENTION_SECS` ago (default `3600`), even while their
+instance is still running: a background task
+(`NANOBPMN_COLD_JOB_INTERVAL_SECS`, default `60`, `0` disables) moves them to
+the `jobs_cold` table of the same shard in short batches of at most 1000 jobs.
+Every job read, including `POST /v2/jobs/search` with its cursors and
+`totalItems`, reads both tables, so results do not change; open-job reads and
+their indexes no longer carry the completed history. Failed and errored jobs
+stay hot (they can still be retried). Cold jobs are deleted and archived with
+their instance like every other history row.
+
+The archiver pauses between batches for at least as long as each batch took,
+so reads on the shard get its connection between batches. After an upgrade
+that adds `jobs_cold` to a store with a large job history, the first move can
+take many passes and reads may be slower until it ends; the log has one line
+when such a backlog move starts and one, with the row count, when it ends.
+Set `NANOBPMN_COLD_JOB_INTERVAL_SECS=0` to postpone it to a quiet time.

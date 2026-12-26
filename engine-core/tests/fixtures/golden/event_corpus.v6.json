@@ -1755,6 +1755,7 @@
       "element_instance_key": 37,
       "handler": "cancel",
       "instance_key": 35,
+      "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": false
     }
@@ -2261,6 +2262,7 @@
       "element_instance_key": 48,
       "handler": "cancel",
       "instance_key": 44,
+      "multi_instance_body": false,
       "scope": 46,
       "scope_subscription": false
     }
@@ -2323,6 +2325,7 @@
       "element_instance_key": 46,
       "handler": "",
       "instance_key": 44,
+      "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": true
     }
@@ -2822,6 +2825,7 @@
       "element_instance_key": 60,
       "handler": "cancel",
       "instance_key": 56,
+      "multi_instance_body": false,
       "scope": 58,
       "scope_subscription": false
     }
@@ -2884,6 +2888,7 @@
       "element_instance_key": 58,
       "handler": "",
       "instance_key": 56,
+      "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": true
     }

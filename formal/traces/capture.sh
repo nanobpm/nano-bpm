@@ -21,6 +21,13 @@
 # JAVA_HOME). The camunda checkout + build is cached in
 # ${NANO_TRACES_CACHE:-$HOME/.cache/nano-zeebe-traces}; that path must not
 # contain spaces (the camunda build breaks on them).
+#
+# NANO_TRACES_OFFLINE=1 (#2693): never touch the network. The cache must already
+# hold the built checkout, its saved classpath and every JAR on it (CI restores
+# them from the `zeebe-traces-m2-<pin hash>` cache, which only
+# .github/workflows/zeebe-traces-cache.yml writes). Anything missing is a
+# distinct "cache miss" failure (exit 3) instead of a cold clone + Maven build
+# that depends on Maven Central being reachable at check time.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -34,6 +41,24 @@ export JAVA_HOME="${ZEEBE_TRACES_JAVA_HOME:-${JAVA_HOME:-}}"
 if [ -z "$JAVA_HOME" ]; then echo "capture.sh: set ZEEBE_TRACES_JAVA_HOME to a JDK 21" >&2; exit 2; fi
 java="$JAVA_HOME/bin/java"
 
+if [ "${NANO_TRACES_OFFLINE:-}" = "1" ]; then
+  cache_miss () {
+    echo "capture.sh: cache miss — $1 (NANO_TRACES_OFFLINE=1, so no cold clone/Maven build)." >&2
+    echo "capture.sh: warm the zeebe-traces-m2 cache for pin $sha by running .github/workflows/zeebe-traces-cache.yml (workflow_dispatch on main), or unset NANO_TRACES_OFFLINE locally." >&2
+    exit 3
+  }
+  [ -d "$src/.git" ] || cache_miss "no pinned camunda checkout at $src"
+  [ -f "$src/.nano-traces-built" ] || cache_miss "the pinned camunda engine build is absent ($src/.nano-traces-built)"
+  [ -s "$src/.nano-traces-classpath" ] || cache_miss "no saved test classpath ($src/.nano-traces-classpath)"
+  # The classpath points into ~/.m2: a restored build without its Maven
+  # repository would hand javac missing JARs.
+  # `|| true`: Maven writes the file without a trailing newline (read then exits 1).
+  IFS=: read -r -a cp_entries < "$src/.nano-traces-classpath" || true
+  for entry in "${cp_entries[@]}"; do
+    [ -e "$entry" ] || cache_miss "classpath entry missing from the Maven repository: $entry"
+  done
+fi
+
 mkdir -p "$cache"
 if [ ! -d "$src/.git" ]; then
   git init -q "$src"
@@ -43,8 +68,15 @@ if [ ! -d "$src/.git" ]; then
 fi
 # `-e`: a failed cold Maven run (e.g. an unresolvable core extension, #2286)
 # must print its full cause chain, not just "Failed to read artifact descriptor".
+# Transport retries (#3749): Zeebe's `.mvn/extensions.xml` core extension is
+# fetched from Central at Maven bootstrap, before any dependency cache helps, so
+# one HTTP hiccup failed the warm job. Retrying a network fetch is not a test
+# retry. Passed on the command line so they also cover extension resolution.
+mvn_net_retry=(-Daether.connector.http.retryHandler.count=5
+  -Daether.connector.http.retryHandler.interval=10000
+  -Dmaven.wagon.http.retryHandler.count=5)
 if [ ! -f "$src/.nano-traces-built" ]; then
-  (cd "$src" && ./mvnw -q -e -B install -Dquickly -T1C -pl zeebe/engine -am)
+  (cd "$src" && ./mvnw -q -e -B "${mvn_net_retry[@]}" install -Dquickly -T1C -pl zeebe/engine -am)
   touch "$src/.nano-traces-built"
 fi
 cp_file="$src/.nano-traces-classpath"
@@ -86,13 +118,9 @@ jvm_flags=(-XX:+EnableDynamicAgentLoading -Djdk.attach.allowAttachSelf=true
 if [ "${1:-}" = "harvest" ]; then
   # Dynamic harvest (#1391 step 2): run the pinned Zeebe engine tests of the
   # packages in harvest/harvest.json and turn each passing test's deployment +
-  # client commands into scenarios/h-*/. processos lays out models whose
-  # builder output lacks DI.
+  # client commands into scenarios/h-*/. Layout.java adds DI to models whose
+  # builder output lacks it.
   shift
-  if [ -z "${PROCESSOS_BIN:-}" ]; then
-    (cd "$here/../../processos" && cargo build -q --bin processos)
-    export PROCESSOS_BIN="$here/../../processos/target/debug/processos"
-  fi
   "$java" "${jvm_flags[@]}" -cp "$classes:$cp" io.nanobpm.traces.Harvest \
     "$here" "$src/zeebe/engine/target/test-classes" "$@"
   # Capture every scenario (hand-written + harvested) from the committed XML.

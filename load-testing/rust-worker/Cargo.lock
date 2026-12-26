@@ -99,9 +99,9 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "camunda-orchestration-api-client"
-version = "10.1.0"
+version = "10.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5864ba129a908a759f02a50cd6f14919143790574ba2479463a7204422d42f"
+checksum = "cbf48de4c14c95953b977c926ea5295db9e6ebf41033759d3452cc3ba8e4415d"
 dependencies = [
  "chrono",
  "regex",
@@ -117,9 +117,9 @@ dependencies = [
 
 [[package]]
 name = "camunda-orchestration-sdk"
-version = "10.1.0"
+version = "10.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cbb66b439f14dc0c8ae3c7cba1d0f11839d35390b1d03780c4c31416b99c841"
+checksum = "2a17b543d73b7da7f0032bae46c2fe901f0ff1aa945ab3eec500d492fa0b2803"
 dependencies = [
  "async-trait",
  "camunda-orchestration-api-client",
@@ -1176,9 +1176,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -1452,9 +1452,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",

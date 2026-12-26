@@ -53,7 +53,7 @@ This starts a single-node cluster on port `8080`. Open the web console at
 > `/console/app-view/{name}/…/api/hooks/{id}` (the app authenticates it).
 > A request carrying a forwarding header (`X-Forwarded-*`, `Forwarded`,
 > `X-Real-IP`) is never treated as local, so if you put a **same-host reverse
-> proxy** (`tailscale serve`, nginx) in front of the console, list its address
+> proxy** (nginx, Caddy) in front of the console, list its address
 > in `NANOBPM_TRUSTED_PROXIES` (comma-separated IPs, e.g. `127.0.0.1,::1`).
 > To open the console to remote peers entirely, set `NANOBPM_CONSOLE_REMOTE=on`.
 >

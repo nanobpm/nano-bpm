@@ -60,7 +60,7 @@ orchestration, where the ad-hoc container is an ordinary job worker and its
   completes only when the body reaches its end event, feeding the loop like any
   other tool (cancel tears the body down across the tool boundary; #872).
 - **Deferred:** the `BPMN_TASK` `activeElementsCollection` declarative variant
-  (v1.1); boundary events on tools; compensation inside ad-hoc; per-tool
+  (v1.1); compensation inside ad-hoc; per-tool
   retries/priority (currently defaulted).
 
 **Observability.** Every tool activation is a first-class **read-model element
@@ -809,7 +809,8 @@ Build: `0.0.3-stress` (commit `21d954a`), release profile.
 - Config per node: `NANOBPMN_NODES=<3 internal IPs>:8080`, `NANOBPMN_NODE_ID`,
   `NANOBPMN_RF=3`, `NANOBPMN_PARTITIONS=3`, `NANOBPMN_CLUSTER_SECRET` (the same
   shared secret on every node; multi-node boot fails closed without it), `NANOBPMN_DATA_DIR` on the SSD,
-  `PORT=8080`. Segmented multi-partition journal, snapshot/compaction every 60s.
+  `PORT=8080` (since v0.19.0 `/cluster` runs on the derived internal port 9080,
+  which must be open between the nodes; ADR 0070). Segmented multi-partition journal, snapshot/compaction every 60s.
 - **Load placement:** `loadgen` **co-located on each node**, hitting
   `localhost:8080`. This is the design-intended topology — every node is a
   gateway, so clients spread across gateways and each node activates jobs on its
@@ -2176,3 +2177,35 @@ Create/complete/timer durability is fully quorum-committed in every mode; only t
 activation lease is leader-local (covered by the digest on failover). The strict
 replicated lease remains available via `=1`/`quorum` for parity/testing, not recommended
 at scale. See ADR 0002 Part C.
+
+## Drain-stall guard tuning (`NANOBPMN_DRAIN_GUARD*`)
+
+The drain-stall guard (`server/crates/nano-server-runtime/src/drain_guard.rs`)
+protects against the create-flood wedge by pacing create admission to the
+completion rate once the active backlog enters a pressure band, and by halting
+creates when the drain stalls with a large backlog held. It acts **only while
+there is drain demand** — a job activation attempt or a completion within the
+last `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` monitor ticks (default 30, ~30 s).
+A pre-load with no workers connected is therefore bounded only by
+`NANOBPMN_ADMISSION_MAX_BACKLOG`, never paced to 0 (#2839).
+
+The servo also engages only while **intake is outrunning drain**: a tick counts
+toward engaging only if the backlog is in the band *and* grew since the last tick
+by at least `max(_ENGAGE_MIN_GROWTH, completes-in-the-same-tick × _ENGAGE_GROWTH_PCT / 100)`
+(#2865). A deep backlog that healthy workers are draining, or a flat steady state,
+is never paced — on 0.20.0 pacing it cost 20–30% of steady-state throughput.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NANOBPMN_DRAIN_GUARD` | on | `off` disables the guard entirely (pacing and hard valve). |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_PCT` | `75` | Servo engages at this % of the live backlog cap (1–100). |
+| `NANOBPMN_DRAIN_GUARD_RELEASE_PCT` | `50` | Servo releases below this % of the cap; forced strictly below the engage %. |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_MIN_GROWTH` | `100` | Minimum backlog growth per tick for the servo to engage; negative disables the growth gate (level only). |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_GROWTH_PCT` | `10` | Backlog growth per tick, as % of completions counted over the same tick (so a long tick cannot inflate it), required for the servo to engage. |
+| `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` | `30` | Ticks a demand observation stays valid. |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_BACKLOG`, `_BURST`, `_MINT_FLOOR_PERMILLE`, `_HALT_FLOOR`, `_RECOVER_RATE` | see `DrainGuardCfg` | Absolute band, token burst and hard-valve thresholds. |
+
+Every create the guard holds back (a metered credit grant cut short, or one
+withheld by the hard valve) increments `nanobpm_drain_guard_paced_total`; the
+hard valve also sheds REST creates with a `drain_halt` reason. A stall with every
+shed counter at 0 but this counter rising is the guard pacing intake.

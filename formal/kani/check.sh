@@ -46,16 +46,26 @@ ALL_HARNESSES=(
   definition_suspension_step_total_and_exact
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
+  exporting_phase_watermark_respects_hold
+  exporting_phase_aggregate_is_unanimous
+  exporting_phase_revision_is_monotonic
+  exporting_record_is_ordered
+  reseed_finish_never_reconciles_ahead_of_the_gate
+  exporting_record_adopts_only_legacy_pauses
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
+  install_stage_fragment_step_never_publishes_partial
   resource_deletion_step_total_and_exact
   resource_deletion_distributed_step_is_idempotent
   resource_deletion_successor_latest_is_max_of_rest
   resource_deletion_dispatched_start_exact
   resource_deletion_fence_step_exact
+  resource_deletion_finalize_step_exact
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
+  resource_deletion_deferred_cleanup_waits_for_drain
+  resource_deletion_release_step_tombstone_wins
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound
@@ -66,12 +76,37 @@ ALL_HARNESSES=(
   token_flow_complete_task_preserves_invariants
   step_guard_total_and_exact
   step_budget_bounds_activations
+  fanout_chunk_is_bounded_and_progresses
+  fanout_byte_cap_fits_the_budget
+  signal_output_chunk_fits_and_progresses
+  recipient_teardown_never_exceeds_the_budget
+  teardown_admission_is_bounded_and_progresses
+  scope_teardown_chunk_fits_the_budget
+  announcement_stage_fits_the_budget
+  teardown_start_metadata_fits_the_budget
+  fanout_capped_charge_matches_full_count
+  tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
+  listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
+  boundary_canceling_gate_decision_total_and_sound
+  boundary_canceling_last_deferred_chain_is_none_deferring
   mi_start_total_and_sound
+  compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  next_count_is_total_and_inverse
+  compensation_target_total_and_exact
+  interrupted_tool_picks_newest_dead_member
+  dead_tool_release_is_consistent
+  script_result_route_follows_scope_captures
+  seeded_result_scope_follows_scope_captures
+  handoff_has_outputs_is_exact
+  accept_copy_converges_to_newest
+  journal_fence_only_before_first_revisioned_record
   message_start_publish_decision_total_and_sound
+  deferred_drop_admission_is_bounded
+  live_start_admission_is_bounded
   start_message_guard_exact
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact
@@ -80,7 +115,43 @@ ALL_HARNESSES=(
   start_dispatch_below_latch_journals_nothing_new
   start_dispatch_exactly_once_with_in_flight_copies
   start_dispatch_dedup_kernels_total
+  start_admission_shed_never_starts_nor_loses_dispatch
+  chain_decide_first_non_abstain
+  authorizer_decide_sound_and_complete
+  engine_authz_decide_sound_and_complete
+  policy_transition_rolls_forward_only
+  policy_guard_refuses_only_lockout
+  identity_revision_admission_never_rewinds
+  cluster_tls_select_mode_is_fail_closed
+  cluster_tls_scalar_check_is_sound
+  cluster_tls_expiry_is_total
+  cluster_channel_never_public
+  cluster_tls_signature_cap_is_sound
+  cluster_tls_leaf_decision_bounds_signatures
+  cluster_tls_handshake_bucket_is_bounded
+  cluster_tls_pq_node_trusts_no_classical_ca_by_default
+  offheap_recheck_decision_fails_closed
+  takeover_never_two_leaders
+  decide_takeover_planned_needs_fence_proof
 )
+# Harnesses outside engine-core, mapped to their crate dir (relative to the
+# repo root). Every other harness runs in engine-core. A `server/` workspace
+# member needs the gitignored codegen crates for `cargo metadata`, so those run
+# under scripts/with-fmt-stubs.sh (parse-only stubs; the crate does not
+# depend on them).
+harness_crate() {
+  case "$1" in
+    chain_decide_first_non_abstain | authorizer_decide_sound_and_complete | \
+      cluster_tls_select_mode_is_fail_closed | cluster_tls_scalar_check_is_sound | \
+      cluster_tls_expiry_is_total | cluster_tls_signature_cap_is_sound | \
+      cluster_tls_leaf_decision_bounds_signatures | \
+      cluster_tls_handshake_bucket_is_bounded | \
+      cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
+    offheap_recheck_decision_fails_closed) echo server/crates/nano-server-storage ;;
+    takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof) echo server/crates/nano-server-runtime ;;
+    *) echo engine-core ;;
+  esac
+}
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.
 if [[ "${1:-}" == --list ]]; then
@@ -99,25 +170,47 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=formal/kani/oom.sh
 source "$here/oom.sh"
+# shellcheck source=formal/kani/net-retry.sh
+source "$here/net-retry.sh"
 root="$(cd "$here/../.." && pwd)"
 # Linux-only by design: the hard cap needs /proc/meminfo and util-linux setsid
 # (memguard.sh). Fail closed rather than run a harness with no memory cap.
-[[ -n "$mem_total_kb" ]] || { echo "check.sh: cannot read MemTotal from /proc/meminfo; check.sh is Linux-only (the memory cap needs it)" >&2; exit 2; }
-command -v setsid >/dev/null || { echo "check.sh: setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)" >&2; exit 2; }
+# Any failure before a harness starts is a setup failure (#2437): record it as
+# `error <harness> setup-failed` so the nightly report never blames the
+# harness bound for a host, install or toolchain problem.
+setup_failed() { # message
+  echo "check.sh: $1" >&2
+  local who="all"
+  [[ ${#HARNESSES[@]} -eq 1 ]] && who="${HARNESSES[0]}"
+  fail error "$who" setup-failed
+  exit 2
+}
+[[ -n "$mem_total_kb" ]] || setup_failed "cannot read MemTotal from /proc/meminfo; check.sh is Linux-only (the memory cap needs it)"
+command -v setsid >/dev/null || setup_failed "setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)"
 cap_kb=$(( mem_total_kb * MAX_RSS_PCT / 100 ))
 if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
-  cargo install --locked kani-verifier --version "$KANI_VERSION"
+  # `cargo kani --version` can itself trigger first-time setup; a failed
+  # download leaves a partial ~/.kani that the directory check below would
+  # trust. Clear it so the explicit, retried setup always runs (#2916).
+  rm -rf "$HOME/.kani"
+  net_retry 4 5 cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
 fi
 # Kani's backing Rust toolchain lives under ~/.rustup and is only symlinked
 # from ~/.kani, so a restored ~/.kani cache can hold dangling links. Re-run
 # setup whenever the install is absent or any link in it is broken.
 if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit)" ]]; then
   rm -rf "$HOME/.kani"
-  cargo kani setup
+  # The bundle download is a single curl; retry a transient reset (#2916),
+  # clearing any half-written install between attempts.
+  # shellcheck disable=SC2016 # expanded at retry time, by eval
+  NET_RETRY_BEFORE='rm -rf "$HOME/.kani"' net_retry 4 5 cargo kani setup || setup_failed "cargo kani setup failed"
 fi
 
-cd "$root/engine-core"
 for h in "${HARNESSES[@]}"; do
+  crate="$(harness_crate "$h")"
+  cd "$root/$crate"
+  wrap=()
+  [[ "$crate" == server/* ]] && wrap=("$root/scripts/with-fmt-stubs.sh")
   echo "::group::kani $h"
   start=$(date +%s)
   log="$(mktemp)"
@@ -133,7 +226,7 @@ for h in "${HARNESSES[@]}"; do
   # `memory` record instead of taking the runner down unreported.
   peakfile="$(mktemp)"
   "$here/memguard.sh" "$cap_kb" "$peakfile" -- \
-    timeout "$HARNESS_TIMEOUT" "${timer[@]}" cargo kani "${UNWIND_ARGS[@]}" --harness "$h" 2>&1 | tee "$log" || rc=$?
+    timeout "$HARNESS_TIMEOUT" "${timer[@]}" "${wrap[@]}" cargo kani "${UNWIND_ARGS[@]}" --harness "$h" 2>&1 | tee "$log" || rc=$?
   sampled_kb="$(cat "$peakfile" 2>/dev/null || echo 0)"
   rm -f "$peakfile"
   # A kernel-limit refusal (RLIMIT_DATA -> ENOMEM) exits with the tool's own
@@ -169,7 +262,7 @@ for h in "${HARNESSES[@]}"; do
     (( sampled_kb > 0 )) && peak_kb="$sampled_kb"
   fi
   if [[ -z "$peak_kb" && "$REQUIRE_RSS" == 1 && $rc -eq 0 ]]; then
-    echo "::error::kani $h: peak RSS not measured (/usr/bin/time missing)"
+    echo "::error::kani $h: peak RSS not measured (neither memguard sample nor /usr/bin/time)"
     fail error "$h" "no-rss"
     exit 1
   fi

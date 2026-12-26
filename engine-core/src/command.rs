@@ -167,6 +167,18 @@ pub enum Command {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         delete_history: bool,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -197,6 +209,18 @@ pub enum Command {
         release: bool,
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
         attempt: u64,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// Opens a new resource-deletion attempt on the deployment partition
     /// (#2447), before any other partition is fenced. Mints the attempt (one
@@ -209,7 +233,21 @@ pub enum Command {
     /// partition holds the tombstone. The attempt ends with the deciding
     /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
     /// `release: true` with the attempt, on this partition).
-    BeginResourceDeletion { resource_key: Key },
+    BeginResourceDeletion {
+        resource_key: Key,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
+    },
     /// Lifts, on this partition, every deletion fence of `resource_key` up to
     /// and including attempt `through`, and raises the released high-water
     /// mark to it (#2447). The monotone release the deployment partition's
@@ -228,6 +266,27 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         tombstone: bool,
     },
+    /// Finalizes, on this partition, a deletion that is draining here
+    /// (#3209; Zeebe `finalizeDeletionIfDraining`): once no instance of the
+    /// process definition is live at this log position it emits the
+    /// partition's [`Event::ResourceDeleted`] (with the kind and
+    /// `deleteHistory` intent the [`Event::ResourceDeletionDraining`]
+    /// recorded); otherwise, and when nothing drains, it emits nothing. The
+    /// host proposes it through each partition's own log on a reconcile tick
+    /// and after a restart, so a partition whose last instance ended, or
+    /// that restored with no local instance left, finalizes. Live-instance
+    /// gated ([`Command::live_instance_gate`]), so a cold-spilled instance
+    /// blocks it on every replica alike. Idempotent.
+    FinalizeResourceDeletion { resource_key: Key },
+    /// Completes, on the deployment partition, the deferred `deleteHistory`
+    /// cleanup of a drain-stamped deletion (#3273) once every partition has
+    /// finalized the drain (`resource_deletion::deferred_cleanup_step`):
+    /// emits [`Event::HistoryCleanupDeferral`] `pending: false`. The host
+    /// proposes it only after it has scheduled the history batch, so a crash
+    /// in between re-drives the batch (idempotent) rather than losing it.
+    /// Emits nothing while the drain is still running somewhere, or when no
+    /// cleanup is deferred. Idempotent.
+    CompleteDeferredHistoryCleanup { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -243,6 +302,13 @@ pub enum Command {
         kind: crate::cluster_vars::ClusterVariableKind,
         metadata: std::collections::BTreeMap<String, Value>,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
     },
     /// Replace an existing cluster variable's value and metadata (its id and
     /// kind are preserved). Rejected with
@@ -263,6 +329,59 @@ pub enum Command {
         tenant_id: Option<String>,
         name: String,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Create a **global user-task listener** (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATE`). Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerAlreadyExists`] when one with
+    /// the id exists — unless `distributed`, which marks a fan-out copy of a
+    /// create/update already validated on the authoritative partition 0: it
+    /// then upserts the full record, idempotent under re-delivery.
+    CreateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+        distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Replace an existing global task listener (its `source` is preserved).
+    /// Rejected with [`crate::EngineError::GlobalTaskListenerNotFound`] when
+    /// absent. Only processed on the authoritative partition; the fan-out
+    /// carries the result as a `distributed` create upsert.
+    UpdateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// Delete a global task listener. Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerNotFound`] when absent — unless
+    /// `distributed` (a fan-out copy), which is then an idempotent no-op.
+    DeleteGlobalTaskListener {
+        id: String,
+        distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Acknowledge that every partition other than partition 0 holds the
+    /// copy of `target` at `revision` (#3606): clears partition 0's pending
+    /// distribution of it when `revision` covers it (a newer pending write
+    /// stays pending). A no-op when nothing is pending.
+    AcknowledgeDistribution {
+        target: crate::event::DistributionTarget,
+        revision: u64,
     },
     /// Evaluate a deployed decision on demand — the standalone EvaluateDecision
     /// API (Zeebe `DecisionEvaluation:EVALUATE`). Resolves the decision, evaluates
@@ -451,6 +570,15 @@ pub enum Command {
         /// Skipped when `0`, so commands without a backoff stay byte-identical.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
         retry_back_off: u64,
+        /// Variables to instantiate at the LOCAL scope of the job's element
+        /// instance (Camunda `JobFailRequest.variables`, #2614). Empty for a
+        /// failure without variables; skipped when empty, so those commands
+        /// stay byte-identical on the wire and in the journal.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        variables: BTreeMap<String, Value>,
         /// Authoritative terminal attribution resolved by the PROPOSING leader
         /// (#963). `None` = unstamped (a legacy/locally-applied command: the
         /// engine falls back to the live job). `Some(..)` is authoritative on
@@ -626,6 +754,19 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         deadline: Option<u64>,
+        /// The publication came from the synchronous `POST /messages/correlation`
+        /// endpoint (#3454), not `POST /messages/publication`. Changes only
+        /// the per-command authorization: a publication needs `MESSAGE:CREATE`,
+        /// a correlation needs `UPDATE_PROCESS_INSTANCE` on the process of each
+        /// subscription it matches (or `CREATE_PROCESS_INSTANCE` on each
+        /// definition it would start). `false` (and every command serialized
+        /// before the field existed) is a publication; omitted when `false`,
+        /// so a publication serializes byte-identically.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
+        synchronous_correlation: bool,
     },
     /// Broadcast a signal and correlate it to **every** open subscription whose
     /// signal name matches, across all instances. A signal intermediate catch
@@ -652,6 +793,20 @@ pub enum Command {
         )]
         signal_key: Option<Key>,
     },
+    /// Process the next chunk of a pending chunked fan-out (#2578; see
+    /// [`crate::state::FanoutContinuation`]). Internal: the leader's tick
+    /// proposes it for every entry of `State::pending_fanouts`. Unknown or
+    /// already-finished `key`s apply as a no-op, so a duplicate proposal
+    /// (e.g. across a leader change) never runs a chunk twice.
+    ContinueFanout { key: Key },
+    /// Move this partition to the #3455 enforcement-policy stamp and
+    /// snapshot format (#3597): records
+    /// [`crate::Event::EnforcementPolicyFenced`] once, when the partition
+    /// depends on the policy ([`crate::state::State::enforcement_policy_required`])
+    /// and is not fenced yet; otherwise a no-op. Internal: a Raft leader's
+    /// tick proposes it once every voter advertises
+    /// `authz-enforcement-policy-v3`. One-way.
+    FenceEnforcementPolicy,
     /// Evaluate root-level **conditional start events** (#932, Zeebe
     /// `ConditionalEvaluation:EVALUATE`, `POST /v2/conditionals/evaluation`).
     ///
@@ -707,6 +862,17 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// Deliver a correlation back to the **instance** partition: advance the token
     /// parked on an `Opening` subscription (the counterpart of a
@@ -917,6 +1083,49 @@ pub enum Command {
             serde(default, skip_serializing_if = "crate::InstallStage::is_publish")
         )]
         stage: crate::InstallStage,
+        /// A fragment of one deployment record (#2420): a marker-published
+        /// staged batch whose record fits a `Publish` batch but not the
+        /// staged envelope carries it in consecutive fragments, staged only
+        /// once the last one reassembles it. Additive: absent decodes as
+        /// `None` and is omitted when `None`, so every other batch keeps its
+        /// exact encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        fragment: Option<crate::InstallFragment>,
+    },
+    /// An identity mutation (ADR 0071, #2701): users, groups, roles,
+    /// tenants, mapping rules, authorizations and memberships, or the
+    /// first-start initialization. Routed to partition 0 (the identity
+    /// writer), validated as Camunda's identity processors do, and recorded
+    /// as [`crate::Event::IdentityChanged`] records, which every other
+    /// partition receives through [`Command::InstallDeployment`]. A rejection
+    /// is [`crate::EngineError::IdentityRejected`] and emits nothing. Additive
+    /// new variant.
+    Identity {
+        command: crate::identity::IdentityCommand,
+        /// Camunda's `isCamundaUsersEnabled`: when set, a user named as an
+        /// authorization owner or resource, or added as a member, must exist
+        /// in the engine (`AuthorizationEntityValidator`,
+        /// `*AddEntityProcessor`). The writer's config at command time, as in
+        /// Camunda; `false` (users may live in an identity provider) for
+        /// records written before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        local_users_enabled: bool,
+        /// Whether the records this command commits are stamped with
+        /// partition 0's identity revision (#2803). Decided once, by the
+        /// proposer, from whether every peer advertises
+        /// `identity-revision-v1`, and replicated with the command, so every
+        /// replica emits the same events (a replica deriving it would diverge
+        /// from a pre-revision peer's digest chain). `false` (unstamped) for
+        /// records written before the field existed; omitted when false so
+        /// those keep their encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        stamp_revisions: bool,
     },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
@@ -1239,6 +1448,22 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Set this partition's exporting phase (#3276, Zeebe `pauseExporting` /
+    /// `resumeExporting`): see [`crate::ExportingPhase`]. Proposed through
+    /// every partition's own replicated log, so every replica changes phase at
+    /// the same log index. Idempotent: emits
+    /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
+    /// rejected. Additive brand-new variant.
+    ///
+    /// `revision` (#3427) orders concurrent requests: a partition ignores a
+    /// revision older than the one it last applied (see
+    /// [`crate::engine::exporting_phase::applies`]), so a stale fan-out cannot
+    /// overwrite a newer one. `serde(default)`: an older record decodes at 0.
+    SetExportingPhase {
+        phase: crate::ExportingPhase,
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -1485,6 +1710,278 @@ impl UserTaskChangeset {
 }
 
 impl Command {
+    /// Clears the sequence-flow ids (#3241) of every process definition this
+    /// command newly deploys. The replication leader calls it while any
+    /// member predates the field (#4128), so the entry decodes to the same
+    /// definition on every replica and on replay.
+    ///
+    /// An install ([`Command::InstallDeployment`]) is deliberately left alone:
+    /// it copies a definition partition 0 already committed, whose ids record
+    /// that deployment's own decision. Stripping the copy when the gate
+    /// happens to be closed (an unreachable member) would give other
+    /// partitions an id-less version of a definition partition 0 holds with
+    /// ids. A copy of a deployment made while an old member was present
+    /// carries no ids already. Returns whether any id was present.
+    pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        let mut had = false;
+        match self {
+            Command::DeployProcess(process) => had = process.strip_sequence_flow_ids(),
+            Command::DeployResources(processes) => {
+                for process in processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            Command::DeployBundle(bundle) => {
+                for process in &mut bundle.processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            _ => {}
+        }
+        had
+    }
+
+    /// Whether this command carries the replicated authorization enforcement
+    /// policy (#2827): a [`crate::identity::IdentityCommand::SetEnforcementPolicy`],
+    /// or an install whose records (nested staged ones included) hold an
+    /// [`crate::identity::IdentityRecord`] that carries it. The single
+    /// derivation the transport stamps the enforcement-policy cluster version
+    /// and peer requirement from. A record fragment is never classified: the
+    /// policy rides its own small record ([`crate::identity::IdentityState::sync_records`]),
+    /// and a binary predating it fails closed on that unknown variant.
+    pub fn carries_enforcement_policy(&self) -> bool {
+        match self {
+            Command::Identity {
+                command:
+                    crate::identity::IdentityCommand::SetEnforcementPolicy(_)
+                    | crate::identity::IdentityCommand::SetEnforcementPolicyGuarded { .. },
+                ..
+            } => true,
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_enforcement_policy)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a deploy command, or an install whose
+    /// records hold one. A binary predating `adhoc-script-tools-v1` cannot
+    /// decode such a command, so the Raft host derives the peer requirement
+    /// and the pre-log refusal of an unmarked entry from it. A record
+    /// fragment is never classified (as for
+    /// [`Self::carries_enforcement_policy`]): its assembled record is staged
+    /// through a classified `DeploymentInstallStaged`, and a binary predating
+    /// the variant fails closed decoding it.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Command::DeployProcess(d) => d.has_adhoc_script_tools(),
+            Command::DeployResources(ds) => {
+                ds.iter().any(ProcessDefinition::has_adhoc_script_tools)
+            }
+            Command::DeployBundle(b) => b
+                .processes
+                .iter()
+                .any(ProcessDefinition::has_adhoc_script_tools),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_adhoc_script_tools)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries ordered configuration distribution
+    /// (#3606): an authoritative cluster-variable / global-listener write
+    /// (partition 0 stamps a revision and records a pending distribution), a
+    /// revisioned distributed copy (applied only when newer), or an
+    /// acknowledgement. A peer predating it applies these differently (or
+    /// cannot decode the acknowledgement), so its replica and digest chain
+    /// would diverge; the transport requires `config-distribution-v1` from
+    /// it. The single derivation.
+    pub fn carries_config_distribution(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. }
+            | Command::UpdateClusterVariable { .. }
+            | Command::UpdateGlobalTaskListener { .. } => true,
+            Command::CreateClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            } => !*distributed || *revision != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this is a configuration lifecycle command (#3733): a
+    /// cluster-variable / global-task-listener create, update or delete —
+    /// authoritative write or distributed copy, revision `0` included — or an
+    /// acknowledgement. The propose batcher marks EVERY such command for the
+    /// ordered semantics once the cluster supports them, so a revision-0 copy
+    /// proposed then cannot bypass the stale-copy check. The single
+    /// eligibility predicate for the mark.
+    pub fn is_config_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Command::AcknowledgeDistribution { .. }
+                | Command::CreateClusterVariable { .. }
+                | Command::UpdateClusterVariable { .. }
+                | Command::DeleteClusterVariable { .. }
+                | Command::CreateGlobalTaskListener { .. }
+                | Command::UpdateGlobalTaskListener { .. }
+                | Command::DeleteGlobalTaskListener { .. }
+        )
+    }
+
+    /// Whether this is an authoritative configuration write (#3733): a
+    /// non-distributed cluster-variable / global-task-listener create, update
+    /// or delete. Under the ordered semantics it records the pending
+    /// distribution that fans it out; unmarked it would record none, so the
+    /// propose batcher refuses it (retryably) while the cluster cannot run
+    /// the ordered semantics rather than commit a write nothing distributes.
+    pub fn is_authoritative_config_write(&self) -> bool {
+        match self {
+            Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => {
+                true
+            }
+            Command::CreateClusterVariable { distributed, .. }
+            | Command::DeleteClusterVariable { distributed, .. }
+            | Command::CreateGlobalTaskListener { distributed, .. }
+            | Command::DeleteGlobalTaskListener { distributed, .. } => !*distributed,
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries a *distribution* (#3606): a distributed
+    /// cluster-variable / global-listener copy stamped with an authoritative
+    /// revision, or an [`Command::AcknowledgeDistribution`]. A pre-#3606
+    /// binary decodes a revisioned copy by silently dropping the unknown
+    /// `revision` (applying it last-writer-wins) and cannot decode the
+    /// acknowledgement, so the transport stamps such an entry with the
+    /// config-distribution cluster version and an old decoder refuses it on
+    /// log reload. No legacy entry carries either shape, so retained legacy
+    /// logs keep their previous stamp. The single derivation.
+    pub fn carries_distribution_revision(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. } => true,
+            Command::CreateClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            } => *revision != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries partition 0's identity revisions
+    /// (#2803): an identity command that stamps them, or an install whose
+    /// records (nested staged ones included) hold a stamped
+    /// [`crate::Event::IdentityChanged`] or a whole-state sync carrying
+    /// revisions. A peer predating them drops the unknown fields and its
+    /// replica (and digest chain) diverges, so the transport requires
+    /// `identity-revision-v1` from it. The single derivation.
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            Command::Identity {
+                stamp_revisions, ..
+            } => *stamp_revisions,
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => {
+                fragment.as_ref().is_some_and(|f| f.revision)
+                    || events.iter().any(crate::Event::carries_identity_revision)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is a synchronous message correlation (#3454): a
+    /// [`Command::CorrelateMessage`] marked `synchronous_correlation`, whose
+    /// authorization a release without the flag would read as a plain
+    /// publication. The Raft layer stamps such an entry with its own cluster
+    /// version so an older binary refuses it on log reload.
+    pub fn carries_synchronous_correlation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessage {
+                synchronous_correlation: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this is an [`Command::OpenMessageSubscription`] carrying the
+    /// subscribing process id (#3595, #3927), which a release without
+    /// `subscription-process-id-v1` would drop on decode. The Raft batcher
+    /// sets the entry's `subscription_process_id` bit only when every member
+    /// advertises `subscription-process-id-envelope-v1`, and the transport's
+    /// `required_features_for` keeps such an entry from replicating to a peer
+    /// without that capability.
+    pub fn carries_subscription_process_id(&self) -> bool {
+        matches!(
+            self,
+            Command::OpenMessageSubscription {
+                process_id: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether this command carries a process definition holding an
+    /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a deploy command
+    /// whose processes hold one, or an install whose records (nested staged
+    /// ones included) do. A binary predating the variant cannot deserialize
+    /// such an entry, so this is the single derivation the transport stamps
+    /// the receive-task cluster version and peer requirement from. A record
+    /// fragment is never classified (it is an arbitrary byte slice); the
+    /// host refuses a receive-task deployment until every member advertises
+    /// the capability, and the partition latch re-requires it afterwards.
+    pub fn carries_receive_task(&self) -> bool {
+        match self {
+            Command::DeployProcess(process) => process.carries_receive_task(),
+            Command::DeployResources(processes) => processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::DeployBundle(bundle) => bundle
+                .processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_receive_task)
+            }
+            _ => false,
+        }
+    }
+
     /// The [`Command::OpenMessageSubscription`] a routed
     /// [`crate::Event::MessageSubscriptionOpening`] becomes on the message
     /// partition — the single canonical mapping (#2198), so a field added to
@@ -1502,6 +1999,7 @@ impl Command {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             } => Some(Command::OpenMessageSubscription {
                 subscription_key: *subscription_key,
                 instance_key: *instance_key,
@@ -1512,6 +2010,7 @@ impl Command {
                 kind: kind.clone(),
                 delivery_key: *delivery_key,
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
             }),
             _ => None,
         }
@@ -1527,17 +2026,34 @@ impl Command {
     /// command added here is routed everywhere at once.
     pub fn live_instance_gate(&self) -> Option<Key> {
         match self {
+            // #3209: a stamped (`drain`) process copy drains or deletes by
+            // the live count, and a finalize removes the definition only once
+            // none is live, so both read it too. A stamped begin or fence
+            // never reads it (live instances drain rather than reject); an
+            // unstamped (legacy) one rejects on it, as before #3209, and a
+            // legacy copy never reads it.
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
                 ..
             }
-            | Command::BeginResourceDeletion { resource_key }
+            | Command::DeleteResource {
+                resource_key,
+                distributed: Some(crate::engine::resource_deletion::DeletedResourceKind::Process),
+                drain: true,
+                ..
+            }
+            | Command::BeginResourceDeletion {
+                resource_key,
+                drain: false,
+            }
             | Command::FenceResourceDeletion {
                 resource_key,
                 release: false,
+                drain: false,
                 ..
-            } => Some(*resource_key),
+            }
+            | Command::FinalizeResourceDeletion { resource_key } => Some(*resource_key),
             _ => None,
         }
     }
@@ -1560,10 +2076,69 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::CancelInstance { .. }
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
+                | Command::FinalizeResourceDeletion { .. }
+                | Command::CompleteDeferredHistoryCleanup { .. }
+                // #3277: a distributed delete copy that finds its record
+                // already gone applies eventlessly; it restates the original
+                // fan-out delete, which may still be awaiting fsync.
+                | Command::DeleteGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                // PR #3702 review: a stale/equal distributed CREATE copy is
+                // a no-op too, restating a fan-out write that may still be
+                // awaiting fsync — so every distributed copy family waits.
+                | Command::CreateGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
+    }
+
+    /// Whether this command carries a payload routed from another partition's
+    /// already-journaled event (a durable continuation), rather than a
+    /// payload entering the cluster for the first time (#2390). A
+    /// `distributed` cluster-variable create is the fan-out copy of a write
+    /// already committed on the authoritative partition, so it is one too.
+    /// So is a KEYED publish or signal broadcast: the host carries the key
+    /// the first applied partition minted onto the rest of the fan-out, so a
+    /// keyed copy continues a publication another partition already accepted
+    /// (#2390 review). Refusing it once the gate opens mid-fan-out would
+    /// deliver the publication to only part of the cluster.
+    pub fn is_routed_continuation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessageSubscription { .. }
+                | Command::DispatchStartInstance { .. }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::CorrelateMessage {
+                    message_key: Some(_),
+                    ..
+                }
+                | Command::BroadcastSignal {
+                    signal_key: Some(_),
+                    ..
+                }
+        )
     }
 
     /// The routed-delivery identity (#1497) this command carries, when it is
@@ -1598,6 +2173,16 @@ impl Command {
         h.str(self.kind());
         match self {
             Command::DeployProcess(d) => h.str(&d.id),
+            Command::Identity { command, .. } => {
+                h.str(command.name());
+                for part in command.identity_parts() {
+                    h.str(part);
+                }
+                if let Some(key) = command.authorization_key() {
+                    h.key(key);
+                }
+            }
+            Command::ContinueFanout { key } => h.key(*key),
             Command::DeployResources(ds) => {
                 for d in ds {
                     h.str(&d.id);
@@ -1613,7 +2198,8 @@ impl Command {
             Command::DeployDecisionRequirements(_)
             | Command::DeployForms(_)
             | Command::DeployGenericResources(_)
-            | Command::EvaluateConditionalStartEvents { .. } => {}
+            | Command::EvaluateConditionalStartEvents { .. }
+            | Command::FenceEnforcementPolicy => {}
             Command::DeleteDecisionInstance {
                 instance_key,
                 decision_evaluation_key,
@@ -1629,8 +2215,13 @@ impl Command {
                 distributed,
                 attempt,
                 delete_history,
+                drain,
             } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Only when set, so a pre-#2280 command keeps its fingerprint.
                 if *delete_history {
                     h.str("delete_history");
@@ -1652,16 +2243,28 @@ impl Command {
                 resource_key,
                 release,
                 attempt,
+                drain,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Legacy (attempt 0) commands keep their pre-#2447 identity.
                 if *attempt != 0 {
                     h.key(*attempt);
                 }
             }
-            Command::BeginResourceDeletion { resource_key } => {
+            Command::BeginResourceDeletion {
+                resource_key,
+                drain,
+            } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
             }
             Command::ReleaseResourceDeletionFenceThrough {
                 resource_key,
@@ -1681,6 +2284,12 @@ impl Command {
                 h.key(*through);
                 h.str(if *tombstone { "tombstone" } else { "release" });
             }
+            Command::FinalizeResourceDeletion { resource_key } => {
+                h.key(*resource_key);
+            }
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
+                h.key(*resource_key);
+            }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
             }
@@ -1692,6 +2301,19 @@ impl Command {
             } => {
                 h.str(tenant_id.as_deref().unwrap_or(""));
                 h.str(name);
+            }
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => h.str(&listener.id),
+            Command::DeleteGlobalTaskListener { id, .. } => h.str(id),
+            Command::AcknowledgeDistribution { target, revision } => {
+                match target {
+                    crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => {
+                        h.str(tenant_id.as_deref().unwrap_or(""));
+                        h.str(name);
+                    }
+                    crate::event::DistributionTarget::GlobalTaskListener { id } => h.str(id),
+                }
+                h.key(*revision);
             }
             Command::EvaluateDecision { decision, .. } => match decision {
                 DecisionReference::Id(id) => h.str(id),
@@ -1844,7 +2466,11 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
-            Command::InstallDeployment { events, stage } => {
+            Command::InstallDeployment {
+                events,
+                stage,
+                fragment,
+            } => {
                 // #2387: only hashed when staged, so a pre-#2387 command
                 // keeps its identity.
                 match stage {
@@ -1863,6 +2489,32 @@ impl Command {
                         h.key(*unit);
                         h.key(*seq);
                     }
+                    // #2423: the marker-published family hashes apart from
+                    // the legacy one, so the two never share an identity.
+                    crate::InstallStage::MarkedBegin { unit } => {
+                        h.str("stage:marked-begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::MarkedContinue { unit, seq } => {
+                        h.str("stage:marked-continue");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                    crate::InstallStage::MarkedCommit { unit, seq } => {
+                        h.str("stage:marked-commit");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                }
+                // #2420: a fragment batch hashes its slice, so two fragments
+                // of one record never share an identity.
+                if let Some(fragment) = fragment {
+                    h.str(if fragment.last {
+                        "fragment:last"
+                    } else {
+                        "fragment"
+                    });
+                    h.str(&fragment.bytes);
                 }
                 for event in events {
                     h.key(event.max_key());
@@ -1874,6 +2526,17 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::SetExportingPhase { phase, revision } => {
+                h.str(match phase {
+                    crate::ExportingPhase::Exporting => "exporting",
+                    crate::ExportingPhase::Paused => "paused",
+                    crate::ExportingPhase::SoftPaused => "soft_paused",
+                });
+                // Revision 0 (legacy) keeps its pre-#3427 hash.
+                if *revision != 0 {
+                    h.key(*revision);
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
@@ -1982,9 +2645,15 @@ impl Command {
                 "release_resource_deletion_fence_through"
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
+            Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
+            Command::CompleteDeferredHistoryCleanup { .. } => "complete_deferred_history_cleanup",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
+            Command::CreateGlobalTaskListener { .. } => "create_global_task_listener",
+            Command::UpdateGlobalTaskListener { .. } => "update_global_task_listener",
+            Command::DeleteGlobalTaskListener { .. } => "delete_global_task_listener",
+            Command::AcknowledgeDistribution { .. } => "acknowledge_distribution",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
             Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
@@ -2006,6 +2675,8 @@ impl Command {
             Command::SetVariables { .. } => "set_variables",
             Command::CorrelateMessage { .. } => "correlate_message",
             Command::BroadcastSignal { .. } => "broadcast_signal",
+            Command::ContinueFanout { .. } => "continue_fanout",
+            Command::FenceEnforcementPolicy => "fence_enforcement_policy",
             Command::EvaluateConditionalStartEvents { .. } => "evaluate_conditional_start_events",
             Command::OpenMessageSubscription { .. } => "open_message_subscription",
             Command::CorrelateMessageSubscription { .. } => "correlate_message_subscription",
@@ -2019,6 +2690,7 @@ impl Command {
             Command::ResumeInstance { .. } => "resume_instance",
             Command::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
             Command::InstallDeployment { .. } => "install_deployment",
+            Command::Identity { .. } => "identity",
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
@@ -2034,9 +2706,163 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::SetExportingPhase { .. } => "set_exporting_phase",
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
+    }
+
+    /// Visits every runtime [`Value`] this command carries (variables,
+    /// instruction variables, cluster-variable values and metadata). The
+    /// match is exhaustive with no catch-all, so a new variant must decide
+    /// here whether it carries values — the input-bounds check
+    /// ([`Command::payload_value_too_deep`]) cannot silently miss it (#2390).
+    pub fn for_each_value(&self, f: &mut dyn FnMut(&Value)) {
+        let vars = |variables: &BTreeMap<String, Value>, f: &mut dyn FnMut(&Value)| {
+            for v in variables.values() {
+                f(v);
+            }
+        };
+        match self {
+            Command::CreateInstance { variables, .. }
+            | Command::EvaluateDecision { variables, .. }
+            | Command::CompleteUserTask { variables, .. }
+            | Command::ThrowJobError { variables, .. }
+            | Command::FailJob { variables, .. }
+            | Command::SetVariables { variables, .. }
+            | Command::CorrelateMessage { variables, .. }
+            | Command::BroadcastSignal { variables, .. }
+            | Command::EvaluateConditionalStartEvents { variables, .. }
+            | Command::CorrelateMessageSubscription { variables, .. }
+            | Command::DispatchStartInstance { variables, .. } => vars(variables, f),
+            // A job result also seeds ad-hoc tool activations, which are
+            // journaled like any other variables.
+            Command::CompleteJob {
+                variables,
+                adhoc_result,
+                ..
+            } => {
+                vars(variables, f);
+                for a in adhoc_result.iter().flat_map(|r| &r.activate_elements) {
+                    vars(&a.variables, f);
+                }
+            }
+            Command::CreateClusterVariable {
+                value, metadata, ..
+            }
+            | Command::UpdateClusterVariable {
+                value, metadata, ..
+            } => {
+                f(value);
+                vars(metadata, f);
+            }
+            Command::ModifyInstance {
+                activate_instructions,
+                move_instructions,
+                ..
+            } => {
+                for a in activate_instructions {
+                    vars(&a.variables, f);
+                    for vi in &a.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+                for m in move_instructions {
+                    for vi in &m.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+            }
+            Command::ActivateAdHocActivities {
+                activate_elements, ..
+            } => {
+                for a in activate_elements {
+                    vars(&a.variables, f);
+                }
+            }
+            // No runtime values: definitions and deployment records (bounded
+            // by the install frame cap), keys, names, flags and job/agent
+            // metadata.
+            Command::DeployProcess { .. }
+            | Command::DeployResources { .. }
+            | Command::DeployDecisionRequirements { .. }
+            | Command::DeployForms { .. }
+            | Command::DeployGenericResources { .. }
+            | Command::DeployBundle { .. }
+            | Command::DeleteDecisionInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
+            | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+            | Command::ExpireJobs { .. }
+            | Command::ExpireJobsByDurability { .. }
+            | Command::TriggerTimers { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJob { .. }
+            | Command::ResolveIncident { .. }
+            | Command::OpenMessageSubscription { .. }
+            | Command::AcknowledgeMessageCorrelation { .. }
+            | Command::ResumeMessageSubscription { .. }
+            | Command::ConfirmMessageSubscriptionResume { .. }
+            | Command::SettleMessageCorrelationReceipt { .. }
+            | Command::CloseMessageSubscription { .. }
+            | Command::CancelInstance { .. }
+            | Command::SuspendInstance { .. }
+            | Command::ResumeInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
+            | Command::MigrateInstance { .. }
+            | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
+            | Command::CreateAgentInstance { .. }
+            | Command::UpdateAgentInstance { .. }
+            | Command::CompleteAgentInstance { .. }
+            | Command::QuarantineOffheapOrphan { .. }
+            | Command::QuarantineColdOrphan { .. }
+            | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
+            | Command::ActivateDeploymentInstallStaging { .. }
+            | Command::RecoverStrandedCompletions { .. }
+            | Command::ContinueFanout { .. }
+            | Command::FenceEnforcementPolicy => {}
+        }
+    }
+
+    /// Whether any value this command carries nests deeper than
+    /// [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390).
+    pub fn payload_value_too_deep(&self) -> bool {
+        // A routed continuation re-delivers a payload this cluster already
+        // accepted and journaled (the routing event), possibly under an
+        // earlier `Legacy` entry. Refusing it here would strand its durable
+        // reservation or pending dispatch, which the sender keeps
+        // re-driving. The bound applies at client ingress, where the payload
+        // first enters, never to the continuation of an accepted one
+        // (#2390).
+        if self.is_routed_continuation() {
+            return false;
+        }
+        let mut too_deep = false;
+        self.for_each_value(&mut |v| {
+            too_deep = too_deep || v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH);
+        });
+        too_deep
     }
 
     /// A cheap upper-ish estimate of this command's serialized payload size in
@@ -2134,10 +2960,14 @@ impl Command {
             }
             // A deployment install carries whole definitions (#2284): count
             // their verbatim sources so the batcher's byte budget sees them.
-            Command::InstallDeployment { events, .. } => events
+            // A record fragment (#2420) carries a slice of a record's JSON.
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => events
                 .iter()
                 .map(crate::event::Event::install_record_approx_bytes)
-                .sum(),
+                .sum::<u64>()
+                .saturating_add(fragment.as_ref().map_or(0, |f| f.bytes.len() as u64)),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees
             // the real proposal size instead of the fixed base.
@@ -2165,6 +2995,18 @@ impl Command {
             Command::DeleteClusterVariable {
                 tenant_id, name, ..
             } => tenant_id.as_ref().map_or(0, |t| t.len() as u64) + name.len() as u64,
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => {
+                listener.id.len() as u64
+                    + listener.job_type.len() as u64
+                    + listener.event_types.len() as u64
+            }
+            Command::DeleteGlobalTaskListener { id, .. } => id.len() as u64,
+            // An initialization carries the whole initial config (#2701).
+            Command::Identity {
+                command: crate::identity::IdentityCommand::Initialize(init),
+                ..
+            } => init.approx_bytes(),
             // The stamp's strings are leader-resolved metadata of unbounded
             // length (#1574 review): count them so the batcher's byte budget
             // sees the real proposal size.
@@ -2372,7 +3214,26 @@ impl Command {
             retries,
             error_message: error_message.into(),
             retry_back_off: u64::try_from(retry_back_off).unwrap_or(0),
+            variables: BTreeMap::new(),
         }
+    }
+
+    /// Like [`Command::fail_job_with_backoff`], also instantiating `variables`
+    /// at the local scope of the job's element instance (Camunda
+    /// `JobFailRequest.variables`, #2614).
+    pub fn fail_job_with_variables(
+        job_key: Key,
+        retries: i32,
+        error_message: impl Into<String>,
+        retry_back_off: i64,
+        variables: BTreeMap<String, Value>,
+    ) -> Self {
+        let mut command =
+            Self::fail_job_with_backoff(job_key, retries, error_message, retry_back_off);
+        if let Command::FailJob { variables: v, .. } = &mut command {
+            *v = variables;
+        }
+        command
     }
 
     /// Convenience constructor for a `ThrowJobError`.
@@ -2569,6 +3430,7 @@ impl Command {
         correlation_key: impl Into<String>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables: BTreeMap::new(),
@@ -2588,6 +3450,7 @@ impl Command {
         variables: BTreeMap<String, Value>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables,
@@ -2780,6 +3643,7 @@ mod kind_tests {
                 kind: crate::cluster_vars::ClusterVariableKind::default(),
                 metadata: meta.clone(),
                 distributed,
+                revision: 0,
             };
             assert!(
                 c.approx_bytes() >= 62_000,
@@ -2797,6 +3661,7 @@ mod kind_tests {
             tenant_id: tenant,
             name,
             distributed: false,
+            revision: 0,
         };
         assert!(d.approx_bytes() >= 2_000);
     }

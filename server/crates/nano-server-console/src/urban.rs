@@ -270,14 +270,7 @@ pub(crate) fn toolkit_identity(urban: &Path) -> u64 {
 /// `package.json` win — never an unrelated app/pack manifest above a shim.
 pub(crate) fn toolkit_package_dir(real: &Path) -> Option<std::path::PathBuf> {
     let bin_dir = real.parent()?;
-    let mut shim_targets = Vec::new();
-    if bin_dir.file_name().is_some_and(|n| n == ".bin")
-        && let Some(nm) = bin_dir.parent()
-    {
-        shim_targets.push(nm.join("@nanobpm").join("urban"));
-    }
-    shim_targets.push(bin_dir.join("node_modules").join("@nanobpm").join("urban"));
-    if let Some(dir) = shim_targets
+    if let Some(dir) = npm_shim_targets(real)
         .into_iter()
         .find(|d| d.join("package.json").is_file())
     {
@@ -296,8 +289,25 @@ pub(crate) fn toolkit_package_dir(real: &Path) -> Option<std::path::PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The `@nanobpm/urban` package directories an npm shim at `launcher` would
+/// run: `node_modules/.bin/urban*` → `node_modules/@nanobpm/urban`, and a
+/// global `<prefix>/urban*` → `<prefix>/node_modules/@nanobpm/urban`.
+fn npm_shim_targets(launcher: &Path) -> Vec<std::path::PathBuf> {
+    let Some(bin_dir) = launcher.parent() else {
+        return Vec::new();
+    };
+    let mut shim_targets = Vec::new();
+    if bin_dir.file_name().is_some_and(|n| n == ".bin")
+        && let Some(nm) = bin_dir.parent()
+    {
+        shim_targets.push(nm.join("@nanobpm").join("urban"));
+    }
+    shim_targets.push(bin_dir.join("node_modules").join("@nanobpm").join("urban"));
+    shim_targets
+}
+
 /// Whether the resolved toolkit's `urban data` gateway has the long-lived
-/// `--serve` mode (@nanobpm/urban >= 0.100.0, #1836). A `data`-capable toolkit
+/// `--serve` mode (#1836). The version floor is [`urban_meets_data_min_version`]. A `data`-capable toolkit
 /// without it is rejected with an upgrade instruction (no fallback).
 pub(crate) async fn urban_supports_data_serve(urban: &Path) -> bool {
     urban_help_text(urban)
@@ -604,6 +614,187 @@ fn help_indicates_data(help: &str) -> bool {
     help.contains("urban data")
 }
 
+/// The minimum `@nanobpm/urban` release the console drives `urban data --serve`
+/// on (#3585): 0.107.6 is the first release carrying nano-ide#662's datasource
+/// hardening (root-confined SQLite paths, symlink-aware containment, and an
+/// authorizer denying ATTACH/DETACH/load_extension), at parity with the
+/// console's own `data_sdk.ts` (#2312). Older toolkits are rejected with an
+/// upgrade instruction rather than serving an unhardened datasource.
+pub(crate) const URBAN_DATA_MIN_VERSION: (u64, u64, u64) = (0, 107, 6);
+
+/// The toolkit's npm package name.
+const URBAN_PACKAGE_NAME: &str = "@nanobpm/urban";
+
+/// Pure predicate: is `version` (a `package.json` semver) at least `floor`?
+/// Build metadata (`+…`) is ignored; a pre-release (`-…`) ranks below its
+/// release per SemVer, so `0.107.6-rc.1` does not meet a `0.107.6` floor.
+/// `None` unless it is strict SemVer 2.0 (no leading zeros in numeric parts,
+/// non-empty `[0-9A-Za-z-]+` dot-separated pre-release/build identifiers).
+pub(crate) fn version_meets_floor(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
+    fn numeric(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+    fn idents_ok(s: &str, pre: bool) -> bool {
+        s.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !(pre && id.bytes().all(|b| b.is_ascii_digit()) && numeric(id).is_none())
+        })
+    }
+    let v = version.trim().trim_start_matches('v');
+    let v = match v.split_once('+') {
+        Some((head, build)) if idents_ok(build, false) => head,
+        Some(_) => return None,
+        None => v,
+    };
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) if idents_ok(p, true) => (c, true),
+        Some(_) => return None,
+        None => (v, false),
+    };
+    let mut parts = core.split('.');
+    let major = numeric(parts.next()?)?;
+    let minor = numeric(parts.next()?)?;
+    let patch = numeric(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let triple = (major, minor, patch);
+    Some(if pre { triple > floor } else { triple >= floor })
+}
+
+/// What a resolved `urban` launcher's package says about its version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ToolkitVersion {
+    /// Not inside a resolvable `@nanobpm/urban` install (standalone launcher).
+    Standalone,
+    /// A resolved package whose `package.json` is unreadable, malformed, or
+    /// lacks a string `version` — fails closed.
+    Invalid,
+    /// The package's `version` string.
+    Version(String),
+}
+
+/// The `version` of the npm package a resolved `urban` launcher runs, read
+/// from the same package directory [`toolkit_identity`] stamps.
+pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
+    let read_version = |dir: &Path| {
+        std::fs::read(dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    };
+    let version_of = |parsed: Option<serde_json::Value>| match parsed
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+    {
+        Some(v) => ToolkitVersion::Version(v.to_owned()),
+        None => ToolkitVersion::Invalid,
+    };
+    // An npm-installed (or `npm link`ed) toolkit is versioned ONLY by the
+    // manifest at its own package boundary: a missing or bad manifest there
+    // fails closed and never falls back to an enclosing workspace's (#3585).
+    if let Some(root) = npm_toolkit_root(urban) {
+        return version_of(read_version(&root));
+    }
+    let Some(dir) = std::fs::canonicalize(urban)
+        .ok()
+        .and_then(|real| toolkit_package_dir(&real))
+    else {
+        return ToolkitVersion::Standalone;
+    };
+    let parsed = read_version(&dir);
+    // Outside an npm install, an enclosing manifest counts only if it names
+    // itself `@nanobpm/urban`, so a wrapper script inside an app does not
+    // inherit the app's version.
+    let by_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        == Some(URBAN_PACKAGE_NAME);
+    if !by_name {
+        return ToolkitVersion::Standalone;
+    }
+    version_of(parsed)
+}
+
+/// The package boundary of the npm `@nanobpm/urban` install the launcher was
+/// reached through, canonicalized. An `npm link`ed toolkit canonicalizes into
+/// a checkout (e.g. `packages/urban`) whose path no longer names the package,
+/// so recognition considers the original launcher and every symlink hop; the
+/// boundary is the `node_modules/@nanobpm/urban` entry itself, never the
+/// nearest enclosing manifest (#3585). Bounded hop count guards symlink loops.
+fn npm_toolkit_root(urban: &Path) -> Option<std::path::PathBuf> {
+    let pkg = Path::new("@nanobpm").join("urban");
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // The file that actually executes. Every candidate boundary must contain
+    // it, so neither a stale sibling install nor an ancestor whose launcher
+    // links onward to a different toolkit can version it (#3585).
+    let real = std::fs::canonicalize(urban).ok()?;
+    let contains_real = |d: &Path| real.starts_with(canon(d));
+    // Hop paths are also viewed through a canonical parent, so a launcher
+    // reached via a symlinked parent directory is still recognised.
+    let views = |p: &Path| {
+        let mut v = vec![p.to_path_buf()];
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+            && let Ok(cp) = std::fs::canonicalize(parent)
+        {
+            v.push(cp.join(name));
+        }
+        v
+    };
+    let mut cur = urban.to_path_buf();
+    for _ in 0..16 {
+        // A regular-file shim runs no link target, so its adjacent package
+        // guess stands; a symlink hop's guess must contain what it runs.
+        let is_link = std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink());
+        for view in views(&cur).iter().chain(std::iter::once(&real)) {
+            if let Some(a) = view
+                .ancestors()
+                .find(|a| a.ends_with(&pkg) && contains_real(a))
+            {
+                return Some(canon(a));
+            }
+            if let Some(d) = npm_shim_targets(view)
+                .into_iter()
+                .find(|d| std::fs::symlink_metadata(d).is_ok() && (!is_link || contains_real(d)))
+            {
+                return Some(canon(&d));
+            }
+        }
+        let Ok(target) = std::fs::read_link(&cur) else {
+            return None;
+        };
+        cur = match cur.parent() {
+            Some(parent) if target.is_relative() => parent.join(target),
+            _ => target,
+        };
+    }
+    None
+}
+
+/// Whether the resolved toolkit is new enough for `urban data` (#3585). A
+/// resolvable package whose version is below [`URBAN_DATA_MIN_VERSION`], is
+/// unparseable, or whose manifest is unreadable/malformed/missing a string
+/// `version`, fails. A launcher with no resolvable package manifest (a bare
+/// binary on `PATH`, `NANOBPMN_URBAN_BIN` pointing at a standalone script) has
+/// no version to check and relies on the `--serve` help gate alone.
+pub(crate) fn urban_meets_data_min_version(urban: &Path) -> bool {
+    match urban_toolkit_version(urban) {
+        ToolkitVersion::Version(v) => {
+            version_meets_floor(&v, URBAN_DATA_MIN_VERSION).unwrap_or(false)
+        }
+        ToolkitVersion::Invalid => false,
+        ToolkitVersion::Standalone => true,
+    }
+}
+
 /// The serve mode is advertised on the `urban data` help line(s).
 fn help_indicates_data_serve(help: &str) -> bool {
     help.lines()
@@ -613,6 +804,174 @@ fn help_indicates_data_serve(help: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3585: the hardened-datasource floor is 0.107.6.
+    #[test]
+    fn version_meets_floor_compares_semver() {
+        let f = URBAN_DATA_MIN_VERSION;
+        assert_eq!(version_meets_floor("0.107.6", f), Some(true));
+        assert_eq!(version_meets_floor("0.108.0", f), Some(true));
+        assert_eq!(version_meets_floor("1.0.0", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.7-rc.1", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.5", f), Some(false));
+        assert_eq!(version_meets_floor("0.100.0", f), Some(false));
+        assert_eq!(version_meets_floor("0.99.99", f), Some(false));
+        assert_eq!(version_meets_floor("0.107.6-rc.1", f), Some(false));
+        assert_eq!(version_meets_floor("0.107.6+build.5", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.6-", f), None);
+        assert_eq!(version_meets_floor("garbage", f), None);
+        assert_eq!(version_meets_floor("0.107", f), None);
+        assert_eq!(version_meets_floor("0.107.6.1", f), None);
+        for bad in [
+            "0.107.6+",
+            "0.107.7-a..b",
+            "0.107.7-!!",
+            "0.107.7-01",
+            "0.107.7+a..b",
+            "00.107.6",
+        ] {
+            assert_eq!(version_meets_floor(bad, f), None, "{bad}");
+        }
+    }
+
+    /// #3585: an installed toolkit below the floor is refused; at/above passes;
+    /// a launcher without a package manifest is not version-gated.
+    #[cfg(unix)]
+    #[test]
+    fn urban_meets_data_min_version_reads_installed_package() {
+        let base = std::env::temp_dir().join(format!("urban-minver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pkg = base.join("node_modules").join("@nanobpm").join("urban");
+        let bin = base.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("urban");
+        std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        assert!(urban_meets_data_min_version(&shim));
+        std::fs::write(pkg.join("package.json"), r#"{"version":"nope"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        // Invalid metadata on a resolved package fails closed, never standalone.
+        for bad in [
+            "not json",
+            "{}",
+            r#"{"version":107}"#,
+            r#"{"version":null}"#,
+        ] {
+            std::fs::write(pkg.join("package.json"), bad).unwrap();
+            assert!(!urban_meets_data_min_version(&shim), "{bad}");
+        }
+        let lone_dir = base.join("standalone");
+        std::fs::create_dir_all(&lone_dir).unwrap();
+        let lone = lone_dir.join("lone-urban");
+        std::fs::write(&lone, "#!/bin/sh\n").unwrap();
+        assert!(urban_meets_data_min_version(&lone));
+        // A standalone wrapper inside an app never inherits the app's version.
+        let app = base.join("app");
+        let scripts = app.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"my-app","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let wrapper = scripts.join("urban");
+        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        assert!(urban_meets_data_min_version(&wrapper));
+        // ...but a launcher inside the toolkit's own package is version-gated.
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"@nanobpm/urban","version":"0.107.5"}"#,
+        )
+        .unwrap();
+        assert!(!urban_meets_data_min_version(&wrapper));
+        std::fs::write(app.join("package.json"), r#"{"name":"@nanobpm/urban"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&wrapper));
+        // An `npm link`ed toolkit canonicalizes into a checkout whose path does
+        // not name the package; bad metadata there still fails closed.
+        let checkout = base.join("checkout").join("packages").join("urban");
+        std::fs::create_dir_all(checkout.join("dist")).unwrap();
+        std::fs::write(checkout.join("dist").join("cli.js"), "#!/bin/sh\n").unwrap();
+        let linked_nm = base.join("linked").join("node_modules");
+        std::fs::create_dir_all(linked_nm.join("@nanobpm")).unwrap();
+        std::fs::create_dir_all(linked_nm.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(&checkout, linked_nm.join("@nanobpm").join("urban")).unwrap();
+        let linked_shim = linked_nm.join(".bin").join("urban");
+        std::os::unix::fs::symlink("../@nanobpm/urban/dist/cli.js", &linked_shim).unwrap();
+        for bad in ["not json", "{}", r#"{"version":107}"#] {
+            std::fs::write(checkout.join("package.json"), bad).unwrap();
+            assert!(!urban_meets_data_min_version(&linked_shim), "linked {bad}");
+        }
+        std::fs::write(checkout.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        std::fs::write(checkout.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        assert!(urban_meets_data_min_version(&linked_shim));
+        // A deleted manifest never demotes an install to standalone: both the
+        // symlinked (linked) and the regular-file shim fail closed.
+        std::fs::remove_file(checkout.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        // ...even when an enclosing workspace manifest carries a passing
+        // version: the toolkit's own package boundary is authoritative.
+        std::fs::write(
+            base.join("checkout").join("package.json"),
+            r#"{"name":"@nanobpm/urban","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        std::fs::remove_file(pkg.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        let global = base.join("global");
+        std::fs::create_dir_all(global.join("node_modules").join("@nanobpm").join("urban"))
+            .unwrap();
+        let global_shim = global.join("urban");
+        std::fs::write(&global_shim, "#!/bin/sh\n").unwrap();
+        assert!(!urban_meets_data_min_version(&global_shim));
+        // A symlink launcher next to a newer adjacent install is versioned by
+        // the install it actually links to, never the adjacent guess.
+        let old_pkg = base
+            .join("old")
+            .join("node_modules")
+            .join("@nanobpm")
+            .join("urban");
+        std::fs::create_dir_all(old_pkg.join("dist")).unwrap();
+        std::fs::write(old_pkg.join("dist").join("cli.js"), "#!/bin/sh\n").unwrap();
+        std::fs::write(old_pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        let two = base.join("two");
+        let new_pkg = two.join("node_modules").join("@nanobpm").join("urban");
+        std::fs::create_dir_all(&new_pkg).unwrap();
+        std::fs::write(new_pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        let link_launcher = two.join("urban");
+        std::os::unix::fs::symlink(old_pkg.join("dist").join("cli.js"), &link_launcher).unwrap();
+        assert!(!urban_meets_data_min_version(&link_launcher));
+        // Two hops: `.bin/urban` -> a 0.107.6 package's `dist/cli.js`, which
+        // itself links to the 0.107.5 install that actually runs.
+        let hop = base.join("hop").join("node_modules");
+        let hop_pkg = hop.join("@nanobpm").join("urban");
+        std::fs::create_dir_all(hop_pkg.join("dist")).unwrap();
+        std::fs::create_dir_all(hop.join(".bin")).unwrap();
+        std::fs::write(hop_pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        std::os::unix::fs::symlink(
+            old_pkg.join("dist").join("cli.js"),
+            hop_pkg.join("dist").join("cli.js"),
+        )
+        .unwrap();
+        let hop_shim = hop.join(".bin").join("urban");
+        std::os::unix::fs::symlink("../@nanobpm/urban/dist/cli.js", &hop_shim).unwrap();
+        assert!(!urban_meets_data_min_version(&hop_shim));
+        // A non-symlink launcher reached through a symlinked parent directory
+        // is still versioned by the npm package it lives in.
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&old_pkg, &alias).unwrap();
+        let via_alias = alias.join("dist").join("cli.js");
+        assert!(!urban_meets_data_min_version(&via_alias));
+        std::fs::write(old_pkg.join("package.json"), "not json").unwrap();
+        assert!(!urban_meets_data_min_version(&via_alias));
+        std::fs::remove_file(old_pkg.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&via_alias));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// #1836: npm shims (Windows `urban.cmd`, regular files) sit outside the
     /// package, so a toolkit-only update must change the identity in both the

@@ -23,6 +23,9 @@ on:
   # Validate changes to the harnesses before they reach the nightly run.
   # Non-required; never files issues.
   pull_request:
+    # Not `synchronize` (#3068): each push would rerun this suite and spend the
+    # shared GITHUB_TOKEN API quota. Open, reopen and mark-ready cover it.
+    types: [opened, reopened, ready_for_review]
     paths:
       - '.github/workflows/kani-nightly.yml'
       - 'formal/kani/**'
@@ -40,6 +43,8 @@ on:
       - 'engine-core/src/engine/token_flow/kani_proofs.rs'
       - 'engine-core/src/engine/stranded_completion.rs'
       - 'engine-core/src/engine/stranded_completion/kani_proofs.rs'
+      - 'server/crates/nano-server-net/src/security/chain.rs'
+      - 'server/crates/nano-server-storage/src/offheap_validation.rs'
 
 permissions:
   contents: read
@@ -58,7 +63,15 @@ jobs:
     outputs:
       list: ${{ steps.list.outputs.list }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A harness joins check.sh only with a measured peak RSS under the cap
+      # recorded in formal/kani/README.md (#3764).
+      - name: Harness cost guard
+        run: |
+          formal/kani/cost-guard-selftest.sh
+          # Name-check the grandfather list against main's: it only shrinks.
+          git fetch --depth=1 origin main
+          KANI_COST_BASE=FETCH_HEAD formal/kani/cost-guard.sh
       - id: list
         run: |
           list="$(formal/kani/check.sh --list | jq -Rnc '[inputs | select(length > 0)]')"
@@ -77,29 +90,28 @@ jobs:
         # harness's memory/time cannot starve another.
         harness: ${{ fromJSON(needs.harnesses.outputs.list) }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Resolve pinned Kani version
         id: kani
         run: echo "version=$(sed -n 's/^KANI_VERSION="\(.*\)"$/\1/p' formal/kani/check.sh)" >> "$GITHUB_OUTPUT"
       - name: Cache Kani toolchain
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
             ~/.kani
           key: kani-${{ steps.kani.outputs.version }}
-      # GNU time for peak RSS measurement. No bare apt (#1546): the
-      # build-tools action is the one place CI installs distro packages.
-      - name: Install GNU time (peak RSS measurement)
-        uses: ./.github/actions/build-tools
-        with:
-          apt: time
+      # No distro packages on the proof path (#2437): an apt mirror stall once
+      # hung this leg's GNU-time install until the job timeout, and the
+      # harness was filed as `no-result`. memguard.sh samples the peak RSS
+      # itself (KANI_REQUIRE_RSS is satisfied by it); GNU time is optional.
       # The hard memory cap must actually fire (#2040): a deliberately
       # oversized workload has to be killed with a clean, reported failure.
       - name: Memory cap self-check
         run: formal/kani/memguard-selftest.sh
       - name: Kani proof (timed, memory-bounded)
+        id: proof
         env:
           KANI_REQUIRE_RSS: '1'
           KANI_FAILURE_FILE: ${{ runner.temp }}/kani-failure
@@ -121,15 +133,10 @@ jobs:
         env:
           HARNESS: ${{ matrix.harness }}
           OUTCOME: ${{ job.status }}
+          PROOF_OUTCOME: ${{ steps.proof.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/outcome"
-          if [[ "$OUTCOME" == success ]]; then
-            echo pass > "$RUNNER_TEMP/outcome/record"
-          elif [[ -s "$RUNNER_TEMP/kani-failure" ]]; then
-            cp "$RUNNER_TEMP/kani-failure" "$RUNNER_TEMP/outcome/record"
-          else
-            echo "error $HARNESS no-result" > "$RUNNER_TEMP/outcome/record"
-          fi
+          FAILURE_FILE="$RUNNER_TEMP/kani-failure" formal/kani/record-outcome.sh > "$RUNNER_TEMP/outcome/record"
       - name: Upload outcome
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -153,8 +160,9 @@ jobs:
       contents: read
       issues: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download outcome records
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: kani-outcome-*
@@ -189,9 +197,7 @@ jobs:
             fi
             sig="$(printf '%s %s %s' "$class" "$harness" "$detail" | sha256sum | cut -c1-12)"
             marker="<!-- kani-signature:${sig} -->"
-            # shellcheck disable=SC2016 # backticks are literal Markdown
-            body="$(printf '%s\n\nNightly Kani harness `%s` failed: **%s** (`%s`).\n\nRun: %s\n\nRepro: `formal/kani/check.sh %s` (formal/kani/README.md). A harness that fails intermittently is a defect in its bound or in the code, not a flaky test (#1994).\n' \
-              "$marker" "$harness" "$class" "$detail" "$RUN_URL" "$harness")"
+            body="$(formal/kani/report-body.sh "$marker" "$harness" "$class" "$detail" "$RUN_URL")"
             existing="$(gh issue list --state open --search 'kani in:title' --limit 1000 --json number,body \
               | jq -r --arg m "$marker" '[.[] | select(.body | contains($m))][0].number // empty')"
             if [[ -n "$existing" ]]; then

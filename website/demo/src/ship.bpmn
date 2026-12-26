@@ -1,0 +1,275 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GENERATED from website/snippets/ship-sequence.ts by website/scripts/compile-demo-flows.mjs
+     (Nano Agent Graph Engine's compiler). Do not edit; re-run the script.
+     source-sha256: 5b8740add9e3a0635f7f17990b00b6cf5fdf9fb353032d9e1e543b640e63de4e
+     bpmn-sha256: 46ef0d29415d07f9bedb6211a51b556cb22713f55ab915e1f84588ab80f3ecca -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_ship" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="ship" name="ship" isExecutable="true">
+    <bpmn:startEvent id="Start">
+      <bpmn:outgoing>f_0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:parallelGateway id="Gw_0">
+      <bpmn:incoming>f_0</bpmn:incoming>
+      <bpmn:outgoing>f_1</bpmn:outgoing>
+      <bpmn:outgoing>f_4</bpmn:outgoing>
+    </bpmn:parallelGateway>
+    <bpmn:parallelGateway id="Gw_1">
+      <bpmn:incoming>f_3</bpmn:incoming>
+      <bpmn:incoming>f_6</bpmn:incoming>
+      <bpmn:outgoing>f_7</bpmn:outgoing>
+    </bpmn:parallelGateway>
+    <bpmn:serviceTask id="fix-parser" name="fix-parser">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:feature" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_1</bpmn:incoming>
+      <bpmn:outgoing>f_2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="parser-published" name="parser-published">
+      <bpmn:incoming>f_2</bpmn:incoming>
+      <bpmn:outgoing>f_3</bpmn:outgoing>
+      <bpmn:messageEventDefinition messageRef="Msg_parser-published" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="fix-renderer" name="fix-renderer">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:feature" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_4</bpmn:incoming>
+      <bpmn:outgoing>f_5</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="renderer-published" name="renderer-published">
+      <bpmn:incoming>f_5</bpmn:incoming>
+      <bpmn:outgoing>f_6</bpmn:outgoing>
+      <bpmn:messageEventDefinition messageRef="Msg_renderer-published" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:exclusiveGateway id="Loop_2">
+      <bpmn:incoming>f_7</bpmn:incoming>
+      <bpmn:incoming>f_15</bpmn:incoming>
+      <bpmn:outgoing>f_8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="integrate" name="integrate">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:feature" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_8</bpmn:incoming>
+      <bpmn:outgoing>f_9</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="app-published" name="app-published">
+      <bpmn:incoming>f_9</bpmn:incoming>
+      <bpmn:outgoing>f_10</bpmn:outgoing>
+      <bpmn:messageEventDefinition messageRef="Msg_app-published" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="perf-test" name="perf-test">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="ship:perf-test" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_10</bpmn:incoming>
+      <bpmn:outgoing>f_11</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="Gw_3" default="f_16">
+      <bpmn:incoming>f_11</bpmn:incoming>
+      <bpmn:outgoing>f_12</bpmn:outgoing>
+      <bpmn:outgoing>f_16</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:userTask id="review-regression" name="review-regression">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="regression" />
+        <zeebe:userTask />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_12</bpmn:incoming>
+      <bpmn:outgoing>f_13</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:exclusiveGateway id="Gw_4" name="decision" default="f_15">
+      <bpmn:incoming>f_13</bpmn:incoming>
+      <bpmn:outgoing>f_14</bpmn:outgoing>
+      <bpmn:outgoing>f_15</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="End">
+      <bpmn:incoming>f_14</bpmn:incoming>
+      <bpmn:incoming>f_16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_0" sourceRef="Start" targetRef="Gw_0" />
+    <bpmn:sequenceFlow id="f_1" sourceRef="Gw_0" targetRef="fix-parser" />
+    <bpmn:sequenceFlow id="f_2" sourceRef="fix-parser" targetRef="parser-published" />
+    <bpmn:sequenceFlow id="f_3" sourceRef="parser-published" targetRef="Gw_1" />
+    <bpmn:sequenceFlow id="f_4" sourceRef="Gw_0" targetRef="fix-renderer" />
+    <bpmn:sequenceFlow id="f_5" sourceRef="fix-renderer" targetRef="renderer-published" />
+    <bpmn:sequenceFlow id="f_6" sourceRef="renderer-published" targetRef="Gw_1" />
+    <bpmn:sequenceFlow id="f_7" sourceRef="Gw_1" targetRef="Loop_2" />
+    <bpmn:sequenceFlow id="f_8" sourceRef="Loop_2" targetRef="integrate" />
+    <bpmn:sequenceFlow id="f_9" sourceRef="integrate" targetRef="app-published" />
+    <bpmn:sequenceFlow id="f_10" sourceRef="app-published" targetRef="perf-test" />
+    <bpmn:sequenceFlow id="f_11" sourceRef="perf-test" targetRef="Gw_3" />
+    <bpmn:sequenceFlow id="f_12" name="then" sourceRef="Gw_3" targetRef="review-regression">
+      <bpmn:conditionExpression>=regressed</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_13" sourceRef="review-regression" targetRef="Gw_4" />
+    <bpmn:sequenceFlow id="f_14" name="ship" sourceRef="Gw_4" targetRef="End">
+      <bpmn:conditionExpression>=decision = "ship"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_15" name="default" sourceRef="Gw_4" targetRef="Loop_2" />
+    <bpmn:sequenceFlow id="f_16" name="else" sourceRef="Gw_3" targetRef="End" />
+  </bpmn:process>
+  <bpmn:message id="Msg_parser-published" name="ship:parser-published">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=parserIssue" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:message id="Msg_renderer-published" name="ship:renderer-published">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=rendererIssue" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:message id="Msg_app-published" name="ship:app-published">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=appIssue" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_ship">
+    <bpmndi:BPMNPlane id="BPMNPlane_ship" bpmnElement="ship">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_Gw_0" bpmnElement="Gw_0" isMarkerVisible="true">
+        <dc:Bounds x="216" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_Gw_1" bpmnElement="Gw_1" isMarkerVisible="true">
+        <dc:Bounds x="702" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fix-parser" bpmnElement="fix-parser">
+        <dc:Bounds x="366" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_parser-published" bpmnElement="parser-published">
+        <dc:Bounds x="566" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="540" y="143" width="88" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fix-renderer" bpmnElement="fix-renderer">
+        <dc:Bounds x="366" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_renderer-published" bpmnElement="renderer-published">
+        <dc:Bounds x="566" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="540" y="303" width="88" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_Loop_2" bpmnElement="Loop_2" isMarkerVisible="true">
+        <dc:Bounds x="852" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_integrate" bpmnElement="integrate">
+        <dc:Bounds x="1002" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_app-published" bpmnElement="app-published">
+        <dc:Bounds x="1202" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1176" y="143" width="88" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_perf-test" bpmnElement="perf-test">
+        <dc:Bounds x="1338" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_Gw_3" bpmnElement="Gw_3" isMarkerVisible="true">
+        <dc:Bounds x="1538" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_review-regression" bpmnElement="review-regression">
+        <dc:Bounds x="1688" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_Gw_4" bpmnElement="Gw_4" isMarkerVisible="true">
+        <dc:Bounds x="1888" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1943" y="273" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
+        <dc:Bounds x="2038" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_0" bpmnElement="f_0">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_1" bpmnElement="f_1">
+        <di:waypoint x="266" y="120" />
+        <di:waypoint x="366" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_2" bpmnElement="f_2">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="566" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_3" bpmnElement="f_3">
+        <di:waypoint x="602" y="120" />
+        <di:waypoint x="702" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_7" bpmnElement="f_7">
+        <di:waypoint x="752" y="120" />
+        <di:waypoint x="852" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_8" bpmnElement="f_8">
+        <di:waypoint x="902" y="120" />
+        <di:waypoint x="1002" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_9" bpmnElement="f_9">
+        <di:waypoint x="1102" y="120" />
+        <di:waypoint x="1202" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_10" bpmnElement="f_10">
+        <di:waypoint x="1238" y="120" />
+        <di:waypoint x="1338" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_11" bpmnElement="f_11">
+        <di:waypoint x="1438" y="120" />
+        <di:waypoint x="1538" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_16" bpmnElement="f_16">
+        <di:waypoint x="1588" y="120" />
+        <di:waypoint x="2038" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1735" y="98" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_15" bpmnElement="f_15">
+        <di:waypoint x="1913" y="305" />
+        <di:waypoint x="1913" y="340" />
+        <di:waypoint x="877" y="340" />
+        <di:waypoint x="877" y="145" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1369" y="318" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_4" bpmnElement="f_4">
+        <di:waypoint x="241" y="145" />
+        <di:waypoint x="241" y="280" />
+        <di:waypoint x="366" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_12" bpmnElement="f_12">
+        <di:waypoint x="1563" y="145" />
+        <di:waypoint x="1563" y="280" />
+        <di:waypoint x="1688" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1568" y="206" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_14" bpmnElement="f_14">
+        <di:waypoint x="1913" y="255" />
+        <di:waypoint x="1913" y="120" />
+        <di:waypoint x="2038" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1918" y="181" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_5" bpmnElement="f_5">
+        <di:waypoint x="466" y="280" />
+        <di:waypoint x="566" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_6" bpmnElement="f_6">
+        <di:waypoint x="602" y="280" />
+        <di:waypoint x="727" y="280" />
+        <di:waypoint x="727" y="145" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_13" bpmnElement="f_13">
+        <di:waypoint x="1788" y="280" />
+        <di:waypoint x="1888" y="280" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -31,6 +31,16 @@ import { PostUpdateProjectsDialog } from "../components/PostUpdateProjectsDialog
 import { registerFileTypesFromOverview } from "../lib/editorLang";
 import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
 import {
+  createMountGuard,
+  invalidateMarketplace,
+  marketplaceGeneration,
+  serialisedFetch,
+  settleMarketListing,
+  awaitSupersedingListing,
+  watchMarketplaceListing,
+} from "../lib/marketplaceQuery";
+import { useQueryClient } from "@tanstack/react-query";
+import {
   createMarketFetchGate,
   marketFetchBegin,
   marketFetchEnd,
@@ -127,6 +137,9 @@ export default function Extensions() {
   // dropped — the user asked to bypass the cache, so silently serving the
   // cached listing would be wrong.
   const marketGate = useRef(createMarketFetchGate());
+  // Ignore a listing that lands after this view unmounted (#3261).
+  const mounted = useRef(createMountGuard());
+  const queryClient = useQueryClient();
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -233,18 +246,63 @@ export default function Extensions() {
       return;
     }
     setMarketErr(null);
+    // Captured before the request is queued, so a listing that predates a
+    // later invalidation (e.g. a template update) never overwrites the
+    // badge's post-action refetch (#3261).
+    const startGen = marketplaceGeneration();
     try {
       // `force` is the explicit "check now": it bypasses the server's cache TTL
       // (still single-flight) so a freshly-published version surfaces at once.
-      setMarket(
+      const listing =
+        // Through the shared wire gate, so this GET never overlaps a badge
+        // refetch (e.g. one started by a post-unmount invalidation) (#1330).
         (
-          await getMarketplace({
-            throwOnError: true,
-            query: force ? { refresh: true } : undefined,
-          })
-        ).data.entries,
+          await serialisedFetch(() =>
+            getMarketplace({
+              throwOnError: true,
+              query: force ? { refresh: true } : undefined,
+            }),
+          )
+        ).data;
+      // Feed the shared `["marketplace"]` query, so the rail badge reflects
+      // this listing — including the post-install/update/remove reload — at
+      // once rather than on its next 5-minute poll (#3257). After unmount the
+      // listing is not published, but a post-mutation reload still refreshes
+      // the badge (#3261).
+      const settled = settleMarketListing(
+        queryClient,
+        mounted.current,
+        listing,
+        opts?.mutation ?? false,
+        startGen,
       );
+      // A superseded listing predates an invalidating action: render the
+      // shared query's post-action refetch instead (watchMarketplaceListing).
+      if (settled === "published") setMarket(listing.entries);
+      else if (settled === "superseded" && opts?.mutation) {
+        // Hold the mutation's caller (and its `busy` flag) until the
+        // replacement listing lands, so Install/Update is never re-enabled
+        // against the pre-action listing (#3261).
+        const replacement = await awaitSupersedingListing(queryClient);
+        if (!mounted.current.live) return;
+        if (replacement) setMarket(replacement.entries);
+        else {
+          // No successful post-action refresh (failed, or skipped while the
+          // badge query is disabled): drop the pre-action listing rather than
+          // re-enable Install/Update against it.
+          setMarket(null);
+          setMarketErr(
+            "Could not refresh the marketplace listing after the change. Use Check now to retry.",
+          );
+        }
+      }
     } catch (e) {
+      // A failed post-mutation reload after unmount must still refresh the
+      // badge: the mutation itself succeeded (#3261).
+      if (!mounted.current.live && opts?.mutation) {
+        void invalidateMarketplace(queryClient);
+        return;
+      }
       setMarketErr(String(e));
     } finally {
       const { runQueued } = marketFetchEnd(marketGate.current);
@@ -257,10 +315,18 @@ export default function Extensions() {
       }
     }
   };
+  useEffect(
+    () =>
+      watchMarketplaceListing(queryClient, (data) => setMarket(data.entries)),
+    [queryClient],
+  );
   useEffect(() => {
+    const guard = createMountGuard();
+    mounted.current = guard;
     void load();
     void loadMarket();
     void loadProjects();
+    return () => guard.unmount();
   }, []);
 
   // Poll the marketplace while this view is mounted so freshly published pack
@@ -268,7 +334,8 @@ export default function Extensions() {
   // surface without the user having to leave and come back. On a several-minute
   // cadence (not 30 s), never overlapping an unfinished poll — a tight cadence
   // across several tabs swap-thrashed a small host (#1330). The left-rail badge
-  // is refreshed on the same cadence from App.tsx.
+  // is fed from every listing fetched here (publishMarketplace) and
+  // polls on the same cadence from App.tsx.
   useEffect(() => {
     const id = window.setInterval(() => {
       if (!document.hidden) void loadMarket();

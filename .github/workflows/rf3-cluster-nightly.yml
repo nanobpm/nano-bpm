@@ -30,12 +30,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build tools
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - uses: ./.github/actions/cargo-tool
@@ -57,4 +57,4 @@ jobs:
         run: >-
           cargo nextest run --run-ignored only --test-threads 1
           -p nanobpm-gateway-rest-server -p nano-server-storage
-          -E 'test(/_rf3::/) or test(/torn_(tail|write)_inside_a_fenced_deletion_batch/)'
+          -E '(test(/_rf3::/) or test(/torn_(tail|write)_inside_a_fenced_deletion_batch/))'

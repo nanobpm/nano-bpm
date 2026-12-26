@@ -16,6 +16,8 @@
 // is installed once from `main.tsx` via `installApiErrorInterceptors`
 // (`apiClients.ts`).
 
+import { redirectToLoginOn401 } from "./consoleSession";
+
 /** A failed console/Camunda API request, normalised to a real `Error`. */
 export class ApiError extends Error {
   /** HTTP status, when the request got a response. */
@@ -123,9 +125,11 @@ export function installApiErrorInterceptor(
 ): void {
   if (installed.has(client)) return;
   installed.add(client);
-  client.interceptors.error.use((error, response) =>
-    toApiError(error, response ?? undefined),
-  );
+  client.interceptors.error.use((error, response) => {
+    // A 401 under console login means the session ended (#2706).
+    redirectToLoginOn401(response?.status);
+    return toApiError(error, response ?? undefined);
+  });
 }
 
 /** Whether `installApiErrorInterceptor` has run for this client. */

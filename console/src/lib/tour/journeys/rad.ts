@@ -20,6 +20,7 @@
 // that reads `window` or the network lives inside a function body, invoked only
 // in the browser.
 
+import { consoleFetch } from "../../consoleSession.ts";
 import { registerJourney } from "../registry.ts";
 import { registerContextSource } from "../context.ts";
 import { hasJsRuntime } from "../preconditions.ts";
@@ -102,6 +103,7 @@ async function probeServed(url: string): Promise<boolean> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);
     try {
+      // consoleFetch-guard: cross-origin — a no-cors reachability probe.
       await fetch(url, { mode: "no-cors", signal: controller.signal });
       return true;
     } finally {
@@ -118,7 +120,7 @@ async function anyInstance(): Promise<boolean> {
   // import-safe for the Node journey guards — a directory import of `../../gen`
   // breaks node --test's ESM loader. `/console/api` is the console client base.
   try {
-    const res = await fetch(
+    const res = await consoleFetch(
       `${currentOrigin()}/console/api/instances?pageSize=1`,
       {
         headers: { accept: "application/json" },

@@ -22,7 +22,7 @@ fn app() -> Router {
         ServerImpl,
         ServerImpl,
         (),
-        (),
+        crate::RestCaller,
     >(server))
 }
 
@@ -824,7 +824,7 @@ fn normalised_detail(problem: &serde_json::Value) -> String {
 #[ignore = "needs a disposable live Camunda 8: set CAMUNDA_PARITY_URL"]
 async fn live_camunda_error_corpus_differential() {
     let base = std::env::var("CAMUNDA_PARITY_URL").expect("CAMUNDA_PARITY_URL");
-    let client = reqwest::Client::new();
+    let client = nano_tls::reqwest_client();
     let app = app();
     let mut mismatches = Vec::new();
     let mut mismatch_keys: Vec<String> = Vec::new();

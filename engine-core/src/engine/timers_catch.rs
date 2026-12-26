@@ -51,9 +51,23 @@ impl Engine {
                 correlation_key,
                 kind,
                 start_message_key,
+                // The instance is local: authorization resolves it directly.
+                process_id: None,
             }
         } else {
             let delivery_key = self.mint_key();
+            // #3927: the id rides only under the leader's replicated
+            // decision (or the sticky latch it left), so every replica of a
+            // mixed-version group journals the same opening bytes.
+            let process_id = (self.subscription_process_id_envelope
+                || self.state.subscription_process_id_latched)
+                .then(|| {
+                    self.state
+                        .instances
+                        .get(&instance_key)
+                        .map(|i| i.process_id.clone())
+                })
+                .flatten();
             Event::MessageSubscriptionOpening {
                 subscription_key,
                 instance_key,
@@ -64,6 +78,7 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             }
         }
     }
@@ -118,19 +133,27 @@ impl Engine {
             state::TimerKind::InterruptingBoundary {
                 boundary_element_id,
             } => {
-                let scope = self.scope_of(instance_key, element_instance_key);
-                self.interrupt_activity_via_boundary(
-                    log,
+                // A resting user task with `canceling` listeners runs that
+                // chain first; its drain takes the boundary (#3277).
+                if let Some(events) = self.defer_boundary_for_canceling_listeners(
                     instance_key,
                     element_instance_key,
                     &element_id,
-                );
-                queue.push_back(Step::Activate {
-                    instance_key,
-                    element_id: boundary_element_id,
-                    scope,
-                    via: None,
-                });
+                    &boundary_element_id,
+                ) {
+                    for event in events {
+                        self.emit(log, event);
+                    }
+                } else {
+                    self.take_interrupting_boundary(
+                        log,
+                        queue,
+                        instance_key,
+                        element_instance_key,
+                        &element_id,
+                        boundary_element_id,
+                    );
+                }
             }
             // Non-interrupting boundary timer: leave the activity (and
             // its job) running and spawn a parallel token along the
@@ -294,7 +317,21 @@ impl Engine {
         let mut changed: BTreeMap<Key, BTreeMap<String, std::collections::BTreeSet<Key>>> =
             BTreeMap::new();
         let mut opened: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // #3611: a `SignalOutputCommitted` writes the variable records it
+        // staged, so they count as written where it is journaled.
+        let mut expanded: Vec<&Event> = Vec::new();
         for event in &log[cursor..scan_end] {
+            if let Event::SignalOutputCommitted {
+                subscription_key, ..
+            } = event
+            {
+                if let Some(records) = self.committed_signal_outputs.get(subscription_key) {
+                    expanded.extend(records.iter());
+                }
+            }
+            expanded.push(event);
+        }
+        for event in expanded {
             match event {
                 Event::VariablesUpdated {
                     instance_key,
@@ -345,12 +382,46 @@ impl Engine {
         // subscription and the write check is two hash lookups (no scan, no
         // clone), so a large unrelated update batch costs O(referenced vars) per
         // subscription, never O(subscriptions x references x changed variables).
-        let mut candidates: Vec<Key> = self
-            .state
-            .conditional_subscriptions
-            .values()
+        // While a byte-bounded signal chunk drains recipient by recipient
+        // (#2584), visit only the changed instances' subscriptions plus those
+        // opened since the index was built (r4908279999): a full scan per
+        // recipient would make a broadcast quadratic.
+        if self.conditional_index.is_none() && self.signal_delivery_pending() {
+            self.conditional_index = Some(Box::new(ConditionalIndex::build(
+                &self.state.conditional_subscriptions,
+            )));
+        }
+        // Fold subscriptions opened since the last evaluation into the index and
+        // advance the watermark, so each one enters the index exactly once: a
+        // fixed watermark would re-visit every drain-opened subscription for
+        // every later recipient, making signal -> conditional catch quadratic.
+        if let Some(index) = self.conditional_index.as_deref_mut() {
+            index.absorb_fresh(&self.state.conditional_subscriptions);
+        }
+        let scope: Option<Vec<Key>> = self.conditional_index.as_deref().map(|index| {
+            let mut keys: BTreeSet<Key> = opened.iter().copied().collect();
+            for instance_key in changed.keys() {
+                if let Some(subs) = index.by_instance.get(instance_key) {
+                    keys.extend(subs.iter().copied());
+                }
+            }
+            keys.into_iter().collect()
+        });
+        let subs: Box<dyn Iterator<Item = &state::ConditionalSubscription>> = match &scope {
+            Some(keys) => Box::new(
+                keys.iter()
+                    .filter_map(|k| self.state.conditional_subscriptions.get(k)),
+            ),
+            None => Box::new(self.state.conditional_subscriptions.values()),
+        };
+        let mut candidates: Vec<Key> = subs
             .filter(|s| {
+                #[cfg(test)]
+                super::resolve::note_conditional_candidate_visit();
                 s.state == state::MessageSubscriptionState::Open
+                    // #3559: a scope halted by a pending teardown does not
+                    // fire its conditions between chunks.
+                    && !self.scope_teardown_halts(s.instance_key, s.element_instance_key)
                     && (opened.contains(&s.key)
                         || changed.get(&s.instance_key).is_some_and(|writes| {
                             s.referenced_vars.iter().any(|v| {
@@ -583,6 +654,7 @@ impl Engine {
         for &entry in set.range((lower, Bound::Unbounded)) {
             #[cfg(test)]
             self.buffer_scan_count.set(self.buffer_scan_count.get() + 1);
+            self.count_entries_examined(1);
             if self.state.buffered_messages.get(&entry.1).is_some_and(|m| {
                 m.is_live_at(now)
                     && !m.correlated_instances.contains(&instance_key)
@@ -821,7 +893,8 @@ impl Engine {
         let message_key = message.key;
         let variables = message.variables.clone();
         if local
-            && (self.instance_is_suspended(instance_key)
+            && (self.element_is_halted(instance_key, element_instance_key)
+                || self.subscription_frozen(instance_key, element_instance_key)
                 || self
                     .state
                     .instances
@@ -924,7 +997,7 @@ impl Engine {
                 .is_some_and(|s| s.state == state::MessageSubscriptionState::Correlated),
             opening: subscription
                 .is_some_and(|s| s.state == state::MessageSubscriptionState::Opening),
-            instance_suspended: self.instance_is_suspended(ack.instance_key),
+            instance_suspended: self.instance_is_halted(ack.instance_key),
         };
         let outcome = ack_outcome::ack_outcome(facts);
         // The RESOLVED consumption element (#2037), read from this
@@ -1742,4 +1815,55 @@ pub(crate) fn event_gateway_race_index(
         }
     }
     EventGatewayRaceIndex { owners }
+}
+
+/// Open conditional subscription keys grouped by owning instance, snapshotted
+/// once per broadcast continuation chain (see `Engine::conditional_index`). Subscriptions minted
+/// later have keys above `watermark` and are found by a range scan; removed or
+/// settled ones are filtered by the caller's state re-check.
+#[derive(Debug)]
+pub(super) struct ConditionalIndex {
+    pub(super) watermark: Option<Key>,
+    pub(super) by_instance: BTreeMap<Key, Vec<Key>>,
+}
+
+impl ConditionalIndex {
+    pub(super) fn build(
+        subs: &crate::shared_map::SharedMap<Key, state::ConditionalSubscription>,
+    ) -> Self {
+        let mut by_instance: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        for (key, sub) in subs {
+            #[cfg(test)]
+            super::resolve::note_conditional_index_build_visit();
+            if sub.state == state::MessageSubscriptionState::Open {
+                by_instance.entry(sub.instance_key).or_default().push(*key);
+            }
+        }
+        Self {
+            watermark: subs.keys().next_back().copied(),
+            by_instance,
+        }
+    }
+
+    /// Index every subscription keyed above the watermark, then move the
+    /// watermark to the current maximum key. Keys are minted monotonically, so
+    /// each subscription is absorbed exactly once.
+    pub(super) fn absorb_fresh(
+        &mut self,
+        subs: &crate::shared_map::SharedMap<Key, state::ConditionalSubscription>,
+    ) {
+        let fresh = match self.watermark {
+            Some(w) => subs.range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)),
+            None => subs.range(..),
+        };
+        for (key, sub) in fresh {
+            if sub.state == state::MessageSubscriptionState::Open {
+                self.by_instance
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .push(*key);
+            }
+            self.watermark = Some(*key);
+        }
+    }
 }

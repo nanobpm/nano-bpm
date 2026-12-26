@@ -14,9 +14,13 @@
 //!
 //! The projection contract (idempotent, never-drop-a-batch, per-shard order) is
 //! documented on [`ProjectionSink`]; both sinks uphold it. Remote **delivery**
-//! is currently best-effort with respect to durability: the watermark advances
-//! once a batch is enqueued for the transport, not once the remote target has
-//! acknowledged it. Ack-gated advancement is a later milestone (#133).
+//! is **ack-gated** for [`RemoteSink`] (#2271): the compaction watermark
+//! advances only once the transport reports the batch acknowledged by the
+//! remote target (see [`AckTracker`]), and only through the contiguous prefix of
+//! acknowledged batches, so the journal never compacts past a batch the
+//! exporter has not durably accepted, except one it permanently rejected (a
+//! non-retryable 4xx), which is counted as dropped and resolved. [`TeeSink`] keeps its local sink as the
+//! watermark owner, so its remote mirror is not ack-gated.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -131,13 +135,18 @@ fn max_body_bytes() -> usize {
 /// event larger than `budget` is emitted alone (it cannot be split further — the
 /// exporter body limit must accommodate the largest single event). The
 /// concatenation of the chunks' element sequences equals the input order, so
-/// per-shard delivery order is preserved.
-fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<u8>>> {
+/// per-shard delivery order is preserved. Each chunk is paired with the number
+/// of events it carries (the unit the ack-gated watermark advances by).
+/// Each event is exported [`Event::redacted_for_export`]: one event out per
+/// event in, so counts and positions are unaffected.
+fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec<u8>, usize)>> {
     let mut chunks = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut count = 0usize;
     for &event in events {
-        let enc = serde_json::to_vec(event)?;
+        // The single point every remote export (live and recovery) is
+        // serialized through: secrets never leave the server (#2701).
+        let enc = serde_json::to_vec(event.redacted_for_export().as_ref())?;
         // Bytes added to the in-progress array by appending this element:
         // a separating comma when not the first element, plus the element.
         let add = enc.len() + usize::from(count > 0);
@@ -146,7 +155,7 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<
         // an oversized single event still goes out on its own.
         if count > 0 && cur.len() + add + 1 > budget {
             cur.push(b']');
-            chunks.push(std::mem::take(&mut cur));
+            chunks.push((std::mem::take(&mut cur), count));
             count = 0;
         }
         cur.push(if count == 0 { b'[' } else { b',' });
@@ -155,7 +164,7 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<
     }
     if count > 0 {
         cur.push(b']');
-        chunks.push(cur);
+        chunks.push((cur, count));
     }
     Ok(chunks)
 }
@@ -178,6 +187,57 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<
 #[derive(Default)]
 pub struct InflightIndex {
     active: Mutex<BTreeSet<Key>>,
+    /// Keys the reconcile sweep retired (#2634 review) whose terminal has not
+    /// been exported yet. A later exported terminal for one still reports the
+    /// key in `terminal_keys` (hot-state eviction, follower retirement) with a
+    /// zero gauge delta, then drops it. A key is kept while the engine still
+    /// holds the instance in ANY state, or while the exporter queue has not
+    /// been observed drained since the engine stopped holding it (snapshot
+    /// adoption evicts terminal shells whose completions are still queued).
+    /// Only then is its terminal either already exported or never coming, so
+    /// nothing leaks and no queued terminal loses its report.
+    retired: Mutex<BTreeSet<Key>>,
+    /// `true` while an applied batch created keys whose `+1` the exporter has
+    /// not yet added to the gauge (#2634 review). Read and written under the
+    /// `active` lock. While set, [`candidates`](Self::candidates) is empty, so
+    /// the sweep never retires (and decrements) a key whose increment is still
+    /// unpublished, e.g. while the export is blocked in the transport.
+    unpublished: std::sync::atomic::AtomicBool,
+    /// `true` from boot seeding until the boot tail has been redelivered
+    /// (#2634 review): while booting, the index may still hold instances the
+    /// tail completes but the post-tail gauge seed already excludes, so the
+    /// reconcile sweep must not see them as candidates.
+    booting: std::sync::atomic::AtomicBool,
+    /// The engine's recovered live set, when seeded through [`BootSeed`]
+    /// (#2775). The boot tail can recreate keys a snapshot adopted before the
+    /// crash already dropped (no terminal ever follows); the gauge is seeded
+    /// with the live count and never counted them, so
+    /// [`finish_boot`](Self::finish_boot) moves every Active key outside this
+    /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
+    /// the gauge seed.
+    boot_live: Mutex<Option<BTreeSet<Key>>>,
+}
+
+/// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
+/// set at the ack watermark plus the engine's recovered live set, derived from
+/// one `(live, tail)` pair so the two can never disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootSeed {
+    /// Active at the ack watermark (see [`active_at_watermark`]).
+    pub active: BTreeSet<Key>,
+    /// The engine's live set after full replay (the gauge seed).
+    pub live: BTreeSet<Key>,
+}
+
+impl BootSeed {
+    /// Derives the boot seed from the engine's recovered `live` set and the
+    /// unacknowledged `tail` about to be redelivered.
+    pub fn new(live: BTreeSet<Key>, tail: &[Event]) -> Self {
+        Self {
+            active: active_at_watermark(&live, tail),
+            live,
+        }
+    }
 }
 
 impl InflightIndex {
@@ -196,14 +256,25 @@ impl InflightIndex {
                 Event::ProcessInstanceCreated { instance_key, .. } => {
                     if active.insert(*instance_key) {
                         inflight_delta += 1;
+                        self.unpublished
+                            .store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key }
-                    if active.remove(instance_key) =>
-                {
-                    inflight_delta -= 1;
-                    terminal_keys.push(*instance_key);
+                | Event::ProcessInstanceTerminated { instance_key } => {
+                    if active.remove(instance_key) {
+                        inflight_delta -= 1;
+                        terminal_keys.push(*instance_key);
+                    } else if self
+                        .retired
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(instance_key)
+                    {
+                        // Retired by the reconcile sweep ahead of its queued
+                        // terminal: already uncounted, still report it.
+                        terminal_keys.push(*instance_key);
+                    }
                 }
                 _ => {}
             }
@@ -214,9 +285,257 @@ impl InflightIndex {
         }
     }
 
+    /// An index whose Active set starts at `seed` (#2634): boot recovery seeds
+    /// it with the instances that were Active as of the acknowledged prefix
+    /// (see [`active_at_watermark`]) so the redelivered tail's terminals are
+    /// recognised as genuine transitions (retired, gauge-exact) even when their
+    /// creation was acknowledged before the crash.
+    pub fn seeded(seed: BTreeSet<Key>) -> Self {
+        Self {
+            active: Mutex::new(seed),
+            retired: Mutex::new(BTreeSet::new()),
+            booting: std::sync::atomic::AtomicBool::new(true),
+            unpublished: std::sync::atomic::AtomicBool::new(false),
+            boot_live: Mutex::new(None),
+        }
+    }
+
+    /// An index seeded from a [`BootSeed`] (#2775): as [`seeded`](Self::seeded),
+    /// and [`finish_boot`](Self::finish_boot) then trims the Active set to the
+    /// recovered live set, so keys the boot tail recreated for instances the
+    /// engine already dropped are never decremented from the gauge.
+    pub fn seeded_for_boot(seed: BootSeed) -> Self {
+        let index = Self::seeded(seed.active);
+        *index.boot_live.lock().unwrap_or_else(|e| e.into_inner()) = Some(seed.live);
+        index
+    }
+
+    /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
+    /// With a [`BootSeed`], every Active key absent from the recovered live
+    /// set is moved to `retired` (no gauge change: the gauge seed never
+    /// counted it; a terminal that still arrives is reported with zero delta).
+    pub fn finish_boot(&self) {
+        if let Some(live) = self
+            .boot_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<Key> = active.difference(&live).copied().collect();
+            for key in gone {
+                active.remove(&key);
+                retired.insert(key);
+            }
+        }
+        self.booting
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Called by the exporter once the outcome of every applied batch has been
+    /// added to the in-flight gauge, re-enabling the reconcile sweep.
+    pub fn outcome_published(&self) {
+        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.unpublished
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of reconcile-retired keys still awaiting a possible terminal.
+    pub fn retired_count(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Number of instances currently tracked as Active.
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The keys currently tracked as Active (#2634 reconcile, step 1). Take
+    /// this BEFORE collecting the engine's live set, then pass it to
+    /// [`retire_absent`](Self::retire_absent).
+    /// Empty while the boot tail is still being redelivered.
+    pub fn candidates(&self) -> Vec<Key> {
+        if self.booting.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.unpublished.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        active.iter().copied().collect()
+    }
+
+    /// Retires every `candidate` absent from the engine's `live` set and still
+    /// tracked, returning how many were removed (the gauge decrement). Corrects
+    /// keys the engine dropped without exporting a terminal (e.g. a newer Raft
+    /// snapshot adopted at startup that no longer holds them, #2634).
+    ///
+    /// Race-safe when `candidates` was taken before `live` was collected: an
+    /// instance tracked before the live snapshot and absent from it has
+    /// terminated (instance keys never become live again), and an instance
+    /// created after the candidate snapshot is never a candidate. A later
+    /// exported terminal for a retired key finds it gone and contributes zero,
+    /// so nothing is counted twice.
+    ///
+    /// `resident` is every instance key the engine still holds in any state
+    /// (collected with `live`). Residency alone is NOT a fence for a queued
+    /// terminal: snapshot adoption evicts terminal shells while their
+    /// completions may still sit in the exporter queue. So every retired key
+    /// is kept, and one absent from `resident` is dropped only when
+    /// `exporter_drained` holds: the exporter queue was observed empty AFTER
+    /// `resident` was collected, so every terminal enqueued before has been
+    /// applied (and reported), and a non-resident instance emits no more.
+    /// Callers must pass `false` when the queue is not observable (a journal
+    /// whose exporter batches are not counted in the gauge): retired keys are
+    /// then kept rather than dropped on a meaningless zero reading.
+    ///
+    /// `in_scope` names the keys whose partition the sweep actually collected
+    /// (#3723): `resident` says nothing about any other partition, so a retired
+    /// key out of scope is always kept, never dropped as non-resident.
+    pub fn retire_absent(
+        &self,
+        candidates: &[Key],
+        live: &BTreeSet<Key>,
+        resident: &BTreeSet<Key>,
+        exporter_drained: bool,
+        in_scope: &dyn Fn(Key) -> bool,
+    ) -> usize {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if exporter_drained {
+            retired.retain(|key| resident.contains(key) || !in_scope(*key));
+        }
+        let mut removed = 0usize;
+        for key in candidates {
+            if !live.contains(key) && active.remove(key) {
+                if !exporter_drained || resident.contains(key) {
+                    retired.insert(*key);
+                }
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
+    }
+}
+
+/// Ack-gated advancement of a shard's compaction watermark (#2271).
+///
+/// Every batch handed to a [`BatchTransport`] is issued a sequence number and
+/// its event count. Acknowledgements may arrive out of order (pipelined
+/// delivery), but the watermark only ever advances through the *contiguous*
+/// prefix of acknowledged batches: batch `n` is committed only once every batch
+/// before it is acknowledged too. A batch whose [`Ack`] is dropped without
+/// being acknowledged (transport shut down) therefore holds the watermark back
+/// forever, which is the fail-safe direction: compaction stalls, nothing is
+/// lost.
+pub struct AckTracker {
+    state: Mutex<AckState>,
+    commit: Box<dyn Fn(usize) -> anyhow::Result<()> + Send + Sync>,
+}
+
+#[derive(Default)]
+struct AckState {
+    /// Next sequence number to issue.
+    next: u64,
+    /// Lowest sequence number not yet acknowledged.
+    floor: u64,
+    /// Acknowledged batches above `floor` (out-of-order acks), coalesced into
+    /// disjoint, non-adjacent ranges keyed by start: `start -> (end_exclusive,
+    /// events)`. Coalescing bounds the map by the number of *gaps* (batches
+    /// still unacknowledged), not by the number of acks behind a stalled batch.
+    early: std::collections::BTreeMap<u64, (u64, usize)>,
+    /// Events acknowledged contiguously but not yet committed (a commit failed).
+    uncommitted: usize,
+}
+
+impl AckTracker {
+    /// A tracker that commits contiguous acknowledged event counts through
+    /// `commit` (e.g. [`ReadStore::advance_exported`]).
+    pub fn new(commit: impl Fn(usize) -> anyhow::Result<()> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AckState::default()),
+            commit: Box::new(commit),
+        })
+    }
+
+    /// Issues the ack handle for the next batch, carrying `events` events.
+    pub fn issue(self: &Arc<Self>, events: usize) -> Ack {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = st.next;
+        st.next = st.next.saturating_add(1);
+        Ack {
+            inner: Some((self.clone(), seq, events)),
+        }
+    }
+
+    /// Batches issued but not yet committed to the watermark.
+    pub fn outstanding(&self) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.next.saturating_sub(st.floor)
+    }
+
+    fn acknowledge(&self, seq: u64, events: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if seq >= st.floor {
+            let mut start = seq;
+            let mut end = seq.saturating_add(1);
+            let mut n = events;
+            // Merge with the range ending exactly at `seq`.
+            let prev = st
+                .early
+                .range(..seq)
+                .next_back()
+                .map(|(s, (e, c))| (*s, *e, *c));
+            if let Some((ps, _, pc)) = prev.filter(|(_, pe, _)| *pe == seq) {
+                st.early.remove(&ps);
+                start = ps;
+                n = n.saturating_add(pc);
+            }
+            // Merge with the range starting right after `seq`.
+            if let Some((ne, nc)) = st.early.remove(&end) {
+                end = ne;
+                n = n.saturating_add(nc);
+            }
+            st.early.insert(start, (end, n));
+        }
+        let floor = st.floor;
+        if let Some((end, n)) = st.early.remove(&floor) {
+            st.uncommitted = st.uncommitted.saturating_add(n);
+            st.floor = end;
+        }
+        if st.uncommitted == 0 {
+            return;
+        }
+        // Committed under the lock so concurrent acks never reorder commits.
+        match (self.commit)(st.uncommitted) {
+            Ok(()) => st.uncommitted = 0,
+            // Kept and retried on the next ack; the watermark only lags.
+            Err(e) => tracing::warn!("remote exporter: watermark advance failed (will retry): {e}"),
+        }
+    }
+}
+
+/// Acknowledgement handle for one transported batch. Call [`Ack::ack`] once
+/// the remote target has durably accepted the batch. Dropping it unacked keeps
+/// the watermark from passing the batch.
+#[must_use = "an unacknowledged batch holds the compaction watermark back"]
+pub struct Ack {
+    inner: Option<(Arc<AckTracker>, u64, usize)>,
+}
+
+impl Ack {
+    /// An ack that gates nothing (a transport mirror whose watermark is owned
+    /// elsewhere, e.g. [`TeeSink`]).
+    pub fn detached() -> Self {
+        Self { inner: None }
+    }
+
+    /// Reports the batch acknowledged by the remote target.
+    pub fn ack(mut self) {
+        if let Some((tracker, seq, events)) = self.inner.take() {
+            tracker.acknowledge(seq, events);
+        }
     }
 }
 
@@ -226,8 +545,11 @@ impl InflightIndex {
 /// record stream must not lose a batch. `partition` is the shard's global
 /// partition id (the ordering/routing key downstream).
 pub trait BatchTransport: Send + Sync {
-    /// Enqueue one shard batch (already serialized) for delivery.
-    fn send(&self, partition: u64, payload: Vec<u8>);
+    /// Enqueue one shard batch (already serialized) for delivery. The
+    /// transport MUST call [`Ack::ack`] only once the remote target has
+    /// acknowledged the batch (or it was resolved as a counted permanent drop),
+    /// never on enqueue.
+    fn send(&self, partition: u64, payload: Vec<u8>, ack: Ack);
 
     /// Best-effort count of batches still buffered, for metrics/backpressure.
     /// Consumed by the remote-exporter metrics wiring (M3, issue #133).
@@ -239,16 +561,18 @@ pub trait BatchTransport: Send + Sync {
 
 /// A transport that discards batches — used when remote export is selected but
 /// no endpoint is configured (or in tests). Counts drops so misconfiguration is
-/// visible rather than silent.
+/// visible rather than silent. It acknowledges every batch (discarding is its
+/// explicit, logged contract), so the watermark does not wedge compaction.
 #[derive(Default)]
 pub struct NullTransport {
     dropped: std::sync::atomic::AtomicU64,
 }
 
 impl BatchTransport for NullTransport {
-    fn send(&self, _partition: u64, _payload: Vec<u8>) {
+    fn send(&self, _partition: u64, _payload: Vec<u8>, ack: Ack) {
         self.dropped
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ack.ack();
     }
 }
 
@@ -263,6 +587,7 @@ impl NullTransport {
 struct HttpBatch {
     partition: u64,
     payload: Vec<u8>,
+    ack: Ack,
 }
 
 /// Ships shard batches to a central exporter over HTTP `POST {endpoint}`.
@@ -284,9 +609,9 @@ struct HttpBatch {
 /// **Ordering.** With `concurrency > 1`, batches for this shard may be delivered
 /// out of order (and a retried batch may land after a later one). That is safe
 /// for the reference append-only target: each event is an independent document,
-/// and remote delivery is already best-effort — the journal-compaction watermark
-/// advances on *enqueue*, not on remote ack (ack-gated ordering is a later
-/// milestone, #133). `concurrency = 1` restores strictly-ordered, one-at-a-time
+/// and the journal-compaction watermark advances on remote *ack*, only through
+/// the contiguous acknowledged prefix ([`AckTracker`], #2271), so out-of-order
+/// delivery never lets compaction pass an unacknowledged batch. `concurrency = 1` restores strictly-ordered, one-at-a-time
 /// delivery for a future order-sensitive target. Failed POSTs (5xx / network)
 /// are retried with a capped backoff; a permanent 4xx (except 401/403, which are retried) is dropped (counted) so a
 /// poison batch cannot head-of-line-block the pipeline.
@@ -356,6 +681,12 @@ impl HttpBatchTransport {
                         let depth_task = depth_bg.clone();
                         tokio::spawn(async move {
                             deliver_batch(&client, &endpoint, secret.as_deref(), &batch).await;
+                            // The ack commits the watermark (a synchronous
+                            // SQLite write): run it on the blocking pool so it
+                            // never stalls this current-thread runtime's other
+                            // deliveries and retry timers.
+                            let ack = batch.ack;
+                            let _ = tokio::task::spawn_blocking(move || ack.ack()).await;
                             depth_task.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             drop(permit);
                         });
@@ -402,9 +733,9 @@ async fn deliver_batch(
                 // PERMANENT for this exact body: retrying the identical bytes can
                 // never succeed and would hold a delivery slot forever, throttling
                 // the pipeline (and, at concurrency 1, freezing it — the M2
-                // wedge). Drop it (loud), count it, and move on — remote delivery
-                // is best-effort (the compaction watermark already advanced on
-                // enqueue), so a poison batch must not wedge the node.
+                // wedge). Drop it (loud), count it, and resolve it as acked so
+                // the watermark (and journal compaction) is not wedged forever
+                // behind a body no retry can ever deliver.
                 tracing::error!(
                     "remote exporter: partition {} POST -> {} (permanent; dropping {}-byte batch)",
                     batch.partition,
@@ -431,8 +762,8 @@ async fn deliver_batch(
 
 /// The exporter HTTP client: redirects disabled so the batch and the
 /// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
-fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+pub(crate) fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
+    nano_tls::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
@@ -444,7 +775,7 @@ fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
 }
 
 impl BatchTransport for HttpBatchTransport {
-    fn send(&self, partition: u64, payload: Vec<u8>) {
+    fn send(&self, partition: u64, payload: Vec<u8>, ack: Ack) {
         self.depth
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Called from the exporter's plain OS thread (never inside a tokio
@@ -452,10 +783,15 @@ impl BatchTransport for HttpBatchTransport {
         // channel is full, which is the intended backpressure.
         if self
             .tx
-            .blocking_send(HttpBatch { partition, payload })
+            .blocking_send(HttpBatch {
+                partition,
+                payload,
+                ack,
+            })
             .is_err()
         {
-            // Receiver gone (shutdown): undo the depth bump.
+            // Receiver gone (shutdown): undo the depth bump. The ack is dropped
+            // unacknowledged, so the watermark never passes this batch.
             self.depth
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -466,17 +802,63 @@ impl BatchTransport for HttpBatchTransport {
     }
 }
 
+/// The instances Active as of the remote ack watermark on boot (#2634) —
+/// the seed for a recovering [`RemoteSink`]'s [`InflightIndex`].
+///
+/// `live` is the engine's authoritative live set for this shard after full
+/// journal replay (so it already reflects every event in `tail`), and `tail`
+/// is the log-ordered unacknowledged journal suffix about to be redelivered.
+/// Undoing the tail's effect on `live` yields the Active set at the watermark:
+///
+/// * a key created in the tail was not yet Active at the watermark (its
+///   creation is redelivered and counted then);
+/// * a key with a terminal in the tail but no creation in it was Active at the
+///   watermark (its creation was acknowledged before the crash), so its
+///   redelivered terminal is a genuine transition that retires it.
+///
+/// Applying `tail` to the result therefore ends exactly at `live`, and reports
+/// every instance the tail drives terminal. The function is pure and depends
+/// only on its inputs, so re-running boot recovery over the same
+/// unacknowledged tail (a second crash before the ack) is idempotent.
+pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key> {
+    let mut created_in_tail: BTreeSet<Key> = BTreeSet::new();
+    let mut seed: BTreeSet<Key> = BTreeSet::new();
+    for event in tail {
+        match event {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                created_in_tail.insert(*instance_key);
+            }
+            Event::ProcessInstanceCompleted { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key }
+                if !created_in_tail.contains(instance_key) =>
+            {
+                seed.insert(*instance_key);
+            }
+            _ => {}
+        }
+    }
+    seed.extend(
+        live.iter()
+            .filter(|k| !created_in_tail.contains(k))
+            .copied(),
+    );
+    seed
+}
+
 /// Remote-only projection sink: derive the engine-facing outcome locally from
-/// the in-flight index, hand the batch to the transport, and advance only the
-/// local shard's compaction watermark. See the module docs.
+/// the in-flight index, hand the batch to the transport, and advance the local
+/// shard's compaction watermark once the remote target acknowledges it
+/// (ack-gated, #2271). See the module docs.
 pub struct RemoteSink {
     partition: u64,
-    index: InflightIndex,
+    index: Arc<InflightIndex>,
     /// Local shard retained ONLY to persist `exported_position` (the journal
     /// compaction watermark). Never receives the projected payload — that is
     /// offloaded to the remote target — so its per-batch disk cost is a single
     /// integer `UPDATE`.
     watermark: Arc<ReadStore>,
+    /// Advances `watermark` through the contiguous acknowledged prefix.
+    acks: Arc<AckTracker>,
     transport: Arc<dyn BatchTransport>,
 }
 
@@ -486,12 +868,23 @@ impl RemoteSink {
         watermark: Arc<ReadStore>,
         transport: Arc<dyn BatchTransport>,
     ) -> Self {
+        let store = watermark.clone();
+        let acks = AckTracker::new(move |n| Ok(store.advance_exported(n)?));
         Self {
             partition,
-            index: InflightIndex::new(),
+            index: Arc::new(InflightIndex::new()),
             watermark,
+            acks,
             transport,
         }
+    }
+
+    /// Seeds the in-flight index with the instances Active at the ack
+    /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
+    /// the first export.
+    pub fn with_active_seed(mut self, seed: BootSeed) -> Self {
+        self.index = Arc::new(InflightIndex::seeded_for_boot(seed));
+        self
     }
 
     /// Currently in-flight instance count on this shard (from the index).
@@ -500,10 +893,61 @@ impl RemoteSink {
     pub fn active_count(&self) -> usize {
         self.index.active_count()
     }
+
+    /// Shared handle to the in-flight index, for the runtime reconcile sweep
+    /// (#2634) that retires keys the engine dropped without a terminal event.
+    pub fn index_handle(&self) -> Arc<InflightIndex> {
+        self.index.clone()
+    }
+
+    /// Batches shipped but not yet acknowledged into the watermark.
+    pub fn unacked_batches(&self) -> u64 {
+        self.acks.outstanding()
+    }
+
+    /// The shard store keeping the compaction watermark.
+    pub fn watermark_store(&self) -> &Arc<ReadStore> {
+        &self.watermark
+    }
 }
 
 impl ProjectionSink for RemoteSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.watermark.try_exporting_state().map_err(Into::into)
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        crate::readstore::record_store_exporting_phase(&self.watermark, phase, revision)
+    }
+
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        Some(self.watermark.exported_position() as u64)
+    }
+
+    fn boot_redelivered(&self) {
+        self.index.finish_boot();
+    }
+
+    fn export_drained(&self) -> bool {
+        self.acks.outstanding() == 0
+    }
+
+    fn outcome_published(&self) {
+        self.index.outcome_published();
+    }
+
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        // #3611: the remote target keeps no journal cursor here; its watermark
+        // advances by acknowledged event count, and the in-flight index is
+        // idempotent, so the batch is shipped whole. `base` only matters to a
+        // position-keeping sink (the local store of a tee).
+        let _ = base;
         // Engine-facing outcome first: this drives terminal eviction and the
         // in-flight gauge, and must be exact and synchronous regardless of the
         // remote target's state.
@@ -511,13 +955,14 @@ impl ProjectionSink for RemoteSink {
         // Serialize as one or more JSON arrays, each under the body budget, so a
         // large drained batch is split across several POSTs instead of being
         // rejected `413 Payload Too Large`. Order is preserved across chunks.
-        for chunk in serialize_chunks(events, max_body_bytes())? {
-            self.transport.send(self.partition, chunk);
+        // Each chunk's ack advances the compaction watermark by its event count
+        // once the remote target acknowledged it (never on enqueue), so the
+        // journal cannot compact past an undelivered batch. Cheap integer write
+        // — the payload never touches this shard.
+        for (chunk, n) in serialize_chunks(events, max_body_bytes())? {
+            self.transport
+                .send(self.partition, chunk, self.acks.issue(n));
         }
-        // Advance the compaction watermark by the batch's event count so the
-        // journal can still compact past a handed-off prefix. Cheap integer
-        // write — the payload never touches this shard.
-        self.watermark.advance_exported(events.len())?;
         Ok(outcome)
     }
 
@@ -553,16 +998,16 @@ impl TeeSink {
 }
 
 impl ProjectionSink for TeeSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // Local is authoritative: its result is what the engine acts on, and a
         // local failure must surface (retried by the exporter loop) so the
         // never-drop-a-batch invariant holds for the canonical read model. Only
         // mirror to the remote once the local projection succeeded.
-        let outcome = self.local.export(events)?;
+        let outcome = self.local.export_at(base, events)?;
         match serialize_chunks(events, max_body_bytes()) {
             Ok(chunks) => {
-                for chunk in chunks {
-                    self.transport.send(self.partition, chunk);
+                for (chunk, _) in chunks {
+                    self.transport.send(self.partition, chunk, Ack::detached());
                 }
             }
             Err(e) => {
@@ -581,6 +1026,39 @@ impl ProjectionSink for TeeSink {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
         self.local.prune_terminal(max_keep, max_delete)
+    }
+
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        self.local.disable_correlation_gc()
+    }
+
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        self.local.reseed_from_adopted_state(state)
+    }
+
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.local.exporting_state()
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        self.local.record_exporting_phase(phase, revision)
+    }
+
+    fn boot_redelivered(&self) {
+        self.local.boot_redelivered()
+    }
+
+    fn export_drained(&self) -> bool {
+        self.local.export_drained() && self.transport.queued() == 0
     }
 }
 
@@ -653,6 +1131,456 @@ mod tests {
 
     fn terminated(key: Key) -> Event {
         Event::ProcessInstanceTerminated { instance_key: key }
+    }
+
+    /// The engine's authoritative live set after replaying `journal`.
+    fn engine_live(journal: &[Event]) -> BTreeSet<Key> {
+        let mut live = BTreeSet::new();
+        for e in journal {
+            match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => {
+                    live.insert(*instance_key);
+                }
+                Event::ProcessInstanceCompleted { instance_key }
+                | Event::ProcessInstanceTerminated { instance_key } => {
+                    live.remove(instance_key);
+                }
+                _ => {}
+            }
+        }
+        live
+    }
+
+    /// One boot of a remote-mode node over `journal` (#2634): seed the index
+    /// from the engine's live set and the unacknowledged tail above the
+    /// persisted watermark, then redeliver that tail in `window`-sized
+    /// exports, exactly as `build_server` does. Returns the sink, the boot
+    /// gauge (seed + redelivery delta) and the merged outcome.
+    fn boot(
+        store: &Arc<ReadStore>,
+        base: usize,
+        journal: &[Event],
+        transport: Arc<HoldingTransport>,
+        window: usize,
+    ) -> (RemoteSink, usize, ExportOutcome) {
+        let live = engine_live(journal);
+        let tail = &journal[store.exported_position() - base..];
+        let seed = BootSeed::new(live.clone(), tail);
+        let gauge_base = seed.active.len();
+        let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
+        let mut total = ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        };
+        for chunk in tail.chunks(window) {
+            let o = sink
+                .export_at(None, &chunk.iter().collect::<Vec<_>>())
+                .unwrap();
+            total.inflight_delta += o.inflight_delta;
+            total.terminal_keys.extend(o.terminal_keys);
+        }
+        let gauge = (gauge_base as i64 + total.inflight_delta) as usize;
+        assert_eq!(
+            gauge,
+            live.len(),
+            "boot gauge lands on the engine live count"
+        );
+        (sink, gauge, total)
+    }
+
+    /// Runs the pre-crash node: exports `journal`, acknowledging only the
+    /// first `acked` batches (one event each), then "crashes".
+    fn pre_crash(store: &Arc<ReadStore>, journal: &[Event], acked: usize) {
+        let transport = Arc::new(HoldingTransport::default());
+        let sink = RemoteSink::new(0, store.clone(), transport.clone());
+        for e in journal {
+            sink.export_at(None, &[e]).unwrap();
+        }
+        let held = std::mem::take(&mut *transport.held.lock().unwrap());
+        for (i, ack) in held.into_iter().enumerate() {
+            if i < acked {
+                ack.ack();
+            }
+        }
+    }
+
+    /// c1 c2 c3 | done1 c4 term2 — the first three were acknowledged before
+    /// the crash; 1 and 2 complete in the unacknowledged tail although their
+    /// creations were acknowledged; 4 is created in the tail.
+    fn crash_journal() -> Vec<Event> {
+        vec![
+            created(1),
+            created(2),
+            created(3),
+            completed(1),
+            created(4),
+            terminated(2),
+        ]
+    }
+
+    /// #2634 review: a newer Raft snapshot adopted at startup drops a live key
+    /// without exporting its terminal. The reconcile sweep must retire it from
+    /// the seeded index exactly once, never retire a still-live key, and a later
+    /// exported terminal for the retired key must not decrement again.
+    #[test]
+    fn retire_absent_drops_snapshot_removed_keys_once() {
+        let index = InflightIndex::seeded([1, 2, 3].into_iter().collect());
+        index.finish_boot();
+        let candidates = index.candidates();
+        // Snapshot adoption removed key 2; key 4 was created after the
+        // candidate snapshot (live, but not a candidate).
+        let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
+        // Key 2's terminal is still queued, so its shell is resident.
+        let resident: BTreeSet<Key> = [1, 2, 3, 4].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &resident, true, &|_| true),
+            1
+        );
+        assert_eq!(index.active_count(), 2);
+        // Idempotent: a second sweep retires nothing more.
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &resident, true, &|_| true),
+            0
+        );
+        // A late terminal for the retired key contributes zero to the gauge
+        // but is still reported once, so eviction/retirement still happen.
+        let late = completed(2);
+        let o = index.apply(&[&late]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![2]));
+        let again = index.apply(&[&late]);
+        assert_eq!((again.inflight_delta, again.terminal_keys), (0, vec![]));
+    }
+
+    /// #2634 review: a retired key whose terminal is never exported (dropped by
+    /// snapshot adoption, so the engine no longer holds it) is not kept.
+    #[test]
+    fn retired_key_no_longer_resident_is_dropped() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        index.finish_boot();
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
+            1
+        );
+        assert_eq!(index.retired_count(), 0);
+        let late = completed(2);
+        let o = index.apply(&[&late]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![]));
+    }
+
+    /// #3723 review: an already-retired key whose partition the sweep did NOT
+    /// collect is absent from `resident` only because nothing was gathered for
+    /// it; a drained sweep must keep it so its later terminal is still reported.
+    #[test]
+    fn retired_key_of_uncollected_partition_survives_drained_sweep() {
+        let index = InflightIndex::seeded([2].into_iter().collect());
+        index.finish_boot();
+        let resident: BTreeSet<Key> = [2].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(
+                &index.candidates(),
+                &BTreeSet::new(),
+                &resident,
+                true,
+                &|_| true
+            ),
+            1
+        );
+        assert_eq!(index.retired_count(), 1);
+        let empty = BTreeSet::new();
+        index.retire_absent(&[], &empty, &empty, true, &|k| k != 2);
+        assert_eq!(index.retired_count(), 1);
+        assert_eq!(index.apply(&[&completed(2)]).terminal_keys, vec![2]);
+    }
+
+    /// #2634 review: a terminal queued behind a saturated transport keeps its
+    /// shell resident, so its retired key survives any number of sweeps and
+    /// the terminal is still reported; once the shell is gone it is dropped.
+    #[test]
+    fn queued_terminal_reported_after_many_sweeps() {
+        let index = InflightIndex::seeded([2].into_iter().collect());
+        index.finish_boot();
+        let live = BTreeSet::new();
+        let resident: BTreeSet<Key> = [2].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true),
+            1
+        );
+        for _ in 0..5 {
+            index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true);
+        }
+        assert_eq!(index.retired_count(), 1);
+        let late = completed(2);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![2]);
+        assert_eq!(index.retired_count(), 0);
+        // A retired key whose shell later vanishes is forgotten by the sweep.
+        let index = InflightIndex::seeded([3].into_iter().collect());
+        index.finish_boot();
+        let resident: BTreeSet<Key> = [3].into_iter().collect();
+        index.retire_absent(&index.candidates(), &live, &resident, true, &|_| true);
+        assert_eq!(index.retired_count(), 1);
+        index.retire_absent(&index.candidates(), &live, &BTreeSet::new(), true, &|_| {
+            true
+        });
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: snapshot adoption evicts a terminal shell while its
+    /// completion is still queued behind a blocked export. Until the exporter
+    /// queue is observed drained, the retired key is kept even though the
+    /// engine no longer holds it, so the late terminal is still reported.
+    #[test]
+    fn queued_terminal_survives_snapshot_eviction_until_exporter_drains() {
+        let index = InflightIndex::seeded([5, 6].into_iter().collect());
+        index.finish_boot();
+        let none = BTreeSet::new();
+        // Key 5 retired while its shell was already evicted, queue busy.
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &none, &none, false, &|_| true),
+            2
+        );
+        assert_eq!(index.retired_count(), 2);
+        // Further busy sweeps never drop them.
+        index.retire_absent(&index.candidates(), &none, &none, false, &|_| true);
+        assert_eq!(index.retired_count(), 2);
+        let late = completed(5);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![5]);
+        // Once drained, the non-resident remainder is forgotten.
+        index.retire_absent(&index.candidates(), &none, &none, true, &|_| true);
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: while an export's +1 is not yet in the gauge (e.g. the
+    /// send is blocked in transport) its key must not be retired, or the
+    /// decrement saturates at zero and the late +1 inflates the gauge.
+    #[test]
+    fn unpublished_create_is_not_a_reconcile_candidate() {
+        let index = InflightIndex::new();
+        let c = created(9);
+        assert_eq!(index.apply(&[&c]).inflight_delta, 1);
+        assert!(index.candidates().is_empty());
+        let empty = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &empty, &empty, true, &|_| true),
+            0
+        );
+        assert_eq!(index.active_count(), 1);
+        index.outcome_published();
+        assert_eq!(index.candidates(), vec![9]);
+    }
+
+    /// The remote sink forwards `outcome_published` to its index.
+    #[test]
+    fn remote_sink_outcome_published_enables_candidates() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
+        let c = created(4);
+        sink.export_at(None, &[&c]).expect("export");
+        assert!(sink.index_handle().candidates().is_empty());
+        sink.outcome_published();
+        assert_eq!(sink.index_handle().candidates(), vec![4]);
+    }
+
+    /// #2634 review: reconciliation overtaking a queued completion (already
+    /// absent from the engine's live set) must not suppress the terminal's
+    /// report when the completion is exported afterwards.
+    #[test]
+    fn reconcile_overtaking_queued_completion_still_reports_terminal() {
+        let index = InflightIndex::new();
+        let c = created(5);
+        index.apply(&[&c]);
+        index.outcome_published();
+        let candidates = index.candidates();
+        let resident: BTreeSet<Key> = [5].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&candidates, &BTreeSet::new(), &resident, true, &|_| true),
+            1
+        );
+        let done = completed(5);
+        let o = index.apply(&[&done]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![5]));
+    }
+
+    /// #2634 review: while the boot tail is still being redelivered the seeded
+    /// index may hold instances the tail completes (already excluded from the
+    /// gauge seed); the sweep must see no candidates until boot finishes.
+    #[test]
+    fn boot_in_progress_index_exposes_no_candidates() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        let live: BTreeSet<Key> = [2].into_iter().collect();
+        assert!(index.candidates().is_empty());
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
+            0
+        );
+        let done = completed(1);
+        assert_eq!(index.apply(&[&done]).inflight_delta, -1);
+        index.finish_boot();
+        assert_eq!(index.candidates(), vec![2]);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
+            0
+        );
+    }
+
+    /// The remote sink finishes its index's boot when told the tail landed.
+    #[test]
+    fn remote_sink_boot_redelivered_enables_reconcile() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default())).with_active_seed(
+            BootSeed {
+                active: [1].into_iter().collect(),
+                live: [1].into_iter().collect(),
+            },
+        );
+        assert!(sink.index_handle().candidates().is_empty());
+        sink.boot_redelivered();
+        assert_eq!(sink.index_handle().candidates(), vec![1]);
+    }
+
+    /// A key created after the candidate snapshot is never retired, even if it
+    /// is absent from a live set collected before its creation.
+    #[test]
+    fn retire_absent_ignores_keys_created_after_candidates() {
+        let index = InflightIndex::new();
+        let candidates = index.candidates();
+        let created_late = created(7);
+        assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
+        assert_eq!(
+            index.retire_absent(
+                &candidates,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                true,
+                &|_| true
+            ),
+            0
+        );
+        assert_eq!(index.active_count(), 1);
+    }
+
+    /// #2634 (1): crash after some acks, restart, exports stall. The boot
+    /// in-flight count is the engine's true count, the recovered index agrees
+    /// with it, the watermark holds while stalled and catches up exactly once
+    /// exports resume.
+    #[test]
+    fn boot_after_partial_ack_with_stalled_exports_keeps_inflight_exact() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        assert_eq!(store.exported_position(), base + 3);
+
+        let transport = Arc::new(HoldingTransport::default());
+        let (sink, gauge, boot) = boot(&store, base, &journal, transport.clone(), 2);
+        // Stalled: nothing acknowledged, the watermark holds.
+        assert_eq!(store.exported_position(), base + 3);
+        assert_eq!(gauge, 2, "in-flight = {{3, 4}}, the engine's live set");
+        assert_eq!(sink.active_count(), gauge, "index agrees with the gauge");
+        // Exact accounting: seed {{1,2,3}} + tail delta = live set.
+        assert_eq!(3 + boot.inflight_delta, gauge as i64);
+        // Exports resume: the watermark reaches the journal end, no further.
+        for ack in std::mem::take(&mut *transport.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+        // Post-boot traffic stays exact: a pre-crash instance completing now
+        // is a genuine terminal, and a new create counts.
+        let o = outcome_of(&sink.index, &[created(5), completed(3)]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![3]));
+        assert_eq!(sink.active_count(), 2);
+    }
+
+    /// #2634 (2): an instance completed before the crash whose creation was
+    /// already acknowledged is retired by the boot redelivery.
+    #[test]
+    fn boot_retires_instance_whose_creation_was_acked_before_crash() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        let (_, _, boot) = boot(
+            &store,
+            base,
+            &journal,
+            Arc::new(HoldingTransport::default()),
+            1,
+        );
+        assert_eq!(boot.terminal_keys, vec![1, 2]);
+    }
+
+    /// #2634 (3): restarting twice in a row before any ack lands is
+    /// idempotent: the same tail, the same accounting, the same retirements,
+    /// and the watermark advances exactly once to the journal end.
+    #[test]
+    fn boot_redelivery_restart_twice_is_idempotent() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        // First restart stalls and crashes again: its acks never land.
+        let first_t = Arc::new(HoldingTransport::default());
+        let (first, g1, o1) = boot(&store, base, &journal, first_t.clone(), 2);
+        let first_count = first.active_count();
+        drop(std::mem::take(&mut *first_t.held.lock().unwrap()));
+        drop(first);
+        assert_eq!(store.exported_position(), base + 3);
+        // Second restart over the same watermark.
+        let second_t = Arc::new(HoldingTransport::default());
+        let (second, g2, o2) = boot(&store, base, &journal, second_t.clone(), 2);
+        assert_eq!((g1, first_count), (g2, second.active_count()));
+        assert_eq!(o1.inflight_delta, o2.inflight_delta);
+        assert_eq!(o1.terminal_keys, o2.terminal_keys);
+        for ack in std::mem::take(&mut *second_t.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+    }
+
+    /// The seed kernel over every small create/terminal interleaving: the tail
+    /// applied to the seed always lands on the live set, and reports exactly
+    /// the keys the tail drives terminal that were not already terminal.
+    #[test]
+    fn active_at_watermark_replays_to_the_live_set() {
+        // Three keys, each: never created / created only / created+terminal;
+        // every split point of the resulting journal is a possible watermark.
+        let shapes = [0u8, 1, 2];
+        for a in shapes {
+            for b in shapes {
+                for c in shapes {
+                    let mut journal = Vec::new();
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s >= 1 {
+                            journal.push(created(k));
+                        }
+                    }
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s == 2 {
+                            journal.push(completed(k));
+                        }
+                    }
+                    let live = engine_live(&journal);
+                    for w in 0..=journal.len() {
+                        let tail = &journal[w..];
+                        let idx = InflightIndex::seeded(active_at_watermark(&live, tail));
+                        let o = outcome_of(&idx, tail);
+                        let before = engine_live(&journal[..w]);
+                        assert_eq!(idx.active.lock().unwrap().clone(), live);
+                        assert_eq!(before.len() as i64 + o.inflight_delta, live.len() as i64);
+                        let want: Vec<Key> = tail
+                            .iter()
+                            .filter_map(|e| match e {
+                                Event::ProcessInstanceCompleted { instance_key } => {
+                                    Some(*instance_key)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(o.terminal_keys, want);
+                    }
+                }
+            }
+        }
     }
 
     fn outcome_of(idx: &InflightIndex, evs: &[Event]) -> ExportOutcome {
@@ -748,12 +1676,168 @@ mod tests {
         let start = store.exported_position();
         let evs = [created(1), created(2), completed(1)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = sink.export(&refs).expect("remote export");
+        let o = sink.export_at(None, &refs).expect("remote export");
         assert_eq!(o.inflight_delta, 1);
         assert_eq!(o.terminal_keys, vec![1]);
         // Watermark advanced by event count; one batch shipped to transport.
         assert_eq!(store.exported_position(), start + 3);
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// A transport that holds every batch's ack until the test releases it.
+    #[derive(Default)]
+    struct HoldingTransport {
+        held: Mutex<Vec<Ack>>,
+    }
+
+    impl BatchTransport for HoldingTransport {
+        fn send(&self, _partition: u64, _payload: Vec<u8>, ack: Ack) {
+            self.held.lock().unwrap().push(ack);
+        }
+    }
+
+    #[test]
+    fn remote_sink_watermark_waits_for_remote_ack() {
+        // #2271: the watermark advanced on enqueue, so a crash could compact the
+        // journal past a batch the exporter never accepted.
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let transport = Arc::new(HoldingTransport::default());
+        let sink = RemoteSink::new(0, store.clone(), transport.clone());
+        let start = store.exported_position();
+        let a = [created(1), created(2)];
+        let b = [completed(1)];
+        sink.export_at(None, &a.iter().collect::<Vec<_>>()).unwrap();
+        sink.export_at(None, &b.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.exported_position(), start, "nothing acked yet");
+        assert_eq!(sink.unacked_batches(), 2);
+        let mut held = std::mem::take(&mut *transport.held.lock().unwrap());
+        let second = held.pop().unwrap();
+        let first = held.pop().unwrap();
+        // Out-of-order ack: the later batch alone must not move the watermark.
+        second.ack();
+        assert_eq!(store.exported_position(), start);
+        first.ack();
+        assert_eq!(store.exported_position(), start + 3);
+        assert_eq!(sink.unacked_batches(), 0);
+    }
+
+    #[test]
+    fn acks_behind_a_stalled_batch_coalesce_into_bounded_state() {
+        let committed = Arc::new(Mutex::new(0usize));
+        let c = committed.clone();
+        let tracker = AckTracker::new(move |n| {
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        let stalled = tracker.issue(1);
+        // Ack later batches in a scrambled order behind the stalled one.
+        let mut later: Vec<Ack> = (0..1000).map(|_| tracker.issue(2)).collect();
+        let mut odd = Vec::new();
+        let mut i = 0;
+        while let Some(a) = later.pop() {
+            if i % 2 == 0 {
+                a.ack();
+            } else {
+                odd.push(a);
+            }
+            i += 1;
+        }
+        for a in odd {
+            a.ack();
+        }
+        assert_eq!(tracker.state.lock().unwrap().early.len(), 1);
+        assert_eq!(*committed.lock().unwrap(), 0);
+        stalled.ack();
+        assert_eq!(*committed.lock().unwrap(), 2001);
+        assert_eq!(tracker.outstanding(), 0);
+        assert!(tracker.state.lock().unwrap().early.is_empty());
+    }
+
+    #[test]
+    fn dropped_ack_holds_the_watermark_forever() {
+        let committed = Arc::new(Mutex::new(0usize));
+        let c = committed.clone();
+        let tracker = AckTracker::new(move |n| {
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        let lost = tracker.issue(5);
+        let later = tracker.issue(7);
+        drop(lost);
+        later.ack();
+        assert_eq!(*committed.lock().unwrap(), 0);
+        assert_eq!(tracker.outstanding(), 2);
+    }
+
+    #[test]
+    fn failed_commit_is_retried_on_the_next_ack() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let committed = Arc::new(Mutex::new(0usize));
+        let (f, c) = (fail.clone(), committed.clone());
+        let tracker = AckTracker::new(move |n| {
+            if f.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected");
+            }
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        tracker.issue(2).ack();
+        assert_eq!(*committed.lock().unwrap(), 0);
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracker.issue(3).ack();
+        assert_eq!(*committed.lock().unwrap(), 5);
+    }
+
+    #[test]
+    fn http_transport_acks_only_after_a_2xx() {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = spawn_status_then_ok(
+            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let committed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_at_commit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (c, h, seen) = (committed.clone(), hits.clone(), hits_at_commit.clone());
+        let tracker = AckTracker::new(move |n| {
+            seen.store(h.load(Ordering::SeqCst), Ordering::SeqCst);
+            c.fetch_add(n, Ordering::SeqCst);
+            Ok(())
+        });
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(1, b"[]".to_vec(), tracker.issue(4));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while committed.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(committed.load(Ordering::SeqCst), 4);
+        // The first POST was refused (503): acking before the retry succeeded
+        // would be the enqueue-time advance this guards against.
+        assert!(
+            hits_at_commit.load(Ordering::SeqCst) >= 2,
+            "acked only after the retried POST succeeded"
+        );
+    }
+
+    /// The watermark commit is a synchronous SQLite write; run on the sender's
+    /// current-thread runtime it would stall every other in-flight delivery and
+    /// retry timer, so it must run off that thread.
+    #[test]
+    fn http_transport_commits_off_the_sender_runtime_thread() {
+        let (addr, _hits) = spawn_status_then_ok(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let tx = std::sync::Mutex::new(tx);
+        let tracker = AckTracker::new(move |_| {
+            let name = std::thread::current().name().map(str::to_owned);
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(name);
+            Ok(())
+        });
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(1, b"[]".to_vec(), tracker.issue(1));
+        let name = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("commit ran");
+        assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
     #[test]
@@ -767,12 +1851,31 @@ mod tests {
         );
         let evs = [created(5)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = tee.export(&refs).expect("tee export");
+        let o = tee.export_at(None, &refs).expect("tee export");
         assert_eq!(o.inflight_delta, 1);
         // Local projected (watermark advanced exactly once — no double count).
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #3611: the tee hands the batch's journal position to its local store,
+    /// so a re-shipped overlapping prefix is skipped there and the local
+    /// cursor does not move past journal events that were never delivered.
+    #[test]
+    fn tee_passes_the_batch_position_to_the_local_store() {
+        let local = Arc::new(ReadStore::open(None).unwrap());
+        let transport = Arc::new(NullTransport::default());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            transport.clone(),
+        );
+        let evs = [created(5), created(6)];
+        let refs: Vec<&Event> = evs.iter().collect();
+        tee.export_at(Some(0), &refs).expect("tee export");
+        tee.export_at(Some(0), &refs).expect("overlap re-export");
+        assert_eq!(local.exported_position(), 2, "the overlap is skipped");
     }
 
     #[test]
@@ -782,7 +1885,7 @@ mod tests {
         let chunks = serialize_chunks(&refs, 4 * 1024 * 1024).unwrap();
         assert_eq!(chunks.len(), 1);
         // Round-trips as a JSON array of exactly the input events, in order.
-        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0]).unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0].0).unwrap();
         assert_eq!(parsed.len(), 3);
     }
 
@@ -798,9 +1901,10 @@ mod tests {
         let chunks = serialize_chunks(&refs, budget).unwrap();
         assert!(chunks.len() > 1, "expected the batch to split");
         let mut total = 0usize;
-        for chunk in &chunks {
+        for (chunk, n) in &chunks {
             let parsed: Vec<serde_json::Value> = serde_json::from_slice(chunk).unwrap();
             assert!(!parsed.is_empty());
+            assert_eq!(*n, parsed.len(), "chunk event count matches its payload");
             total += parsed.len();
             // A multi-element chunk must respect the budget.
             if parsed.len() > 1 {
@@ -825,8 +1929,46 @@ mod tests {
         let refs: Vec<&Event> = evs.iter().collect();
         let chunks = serialize_chunks(&refs, 1).unwrap();
         assert_eq!(chunks.len(), 1);
-        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0]).unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0].0).unwrap();
         assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn serialize_chunks_redacts_password_hashes_keeping_counts() {
+        use nanobpmn_engine_core::identity::{IdentityRecord, User};
+        let secret = "$argon2id$v=19$m=19456,t=2,p=1$U0VDUkVU$SECRETHASH";
+        let user = Event::IdentityChanged {
+            revision: 0,
+            record: IdentityRecord::UserCreated(User {
+                key: 7,
+                username: "alice".into(),
+                name: String::new(),
+                email: String::new(),
+                password_hash: secret.into(),
+            }),
+        };
+        let staged = Event::DeploymentInstallStaged {
+            records: vec![user.clone()],
+            unit: 1,
+            seq: 0,
+            marked: true,
+        };
+        let fragment = Event::DeploymentInstallFragmentStaged {
+            unit: 1,
+            seq: 1,
+            bytes: format!("{{\"password_hash\":\"{secret}"),
+            identity: true,
+            model_capabilities: Vec::new(),
+            revision: false,
+        };
+        let events = [&user, &staged, &fragment];
+        let chunks = serialize_chunks(&events, 4 * 1024 * 1024).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].1, 3, "one exported event per event");
+        let body = String::from_utf8(chunks[0].0.clone()).unwrap();
+        assert!(!body.contains("SECRETHASH"), "{body}");
+        let decoded: Vec<Event> = serde_json::from_str(&body).unwrap();
+        assert_eq!(decoded.len(), 3);
     }
 
     #[test]
@@ -890,7 +2032,7 @@ mod tests {
         let endpoint = format!("http://{addr}/ingest");
         let transport = HttpBatchTransport::new(endpoint, None, 64, 4);
         for i in 0..8u64 {
-            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
+            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes(), Ack::detached());
         }
         // Serial (concurrency 1) would take ~8*150ms=1.2s; concurrency 4 ~300ms.
         // Poll for full delivery AND drain with generous slack for CI scheduling.
@@ -922,7 +2064,7 @@ mod tests {
         let endpoint = format!("http://{addr}/ingest");
         let transport = HttpBatchTransport::new(endpoint, None, 64, 1);
         for i in 0..5u64 {
-            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
+            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes(), Ack::detached());
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while delivered.load(Ordering::SeqCst) < 5 && std::time::Instant::now() < deadline {
@@ -1002,7 +2144,7 @@ mod tests {
             4,
             1,
         );
-        transport.send(7, b"[]".to_vec());
+        transport.send(7, b"[]".to_vec(), Ack::detached());
         let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(
             req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
@@ -1094,7 +2236,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, hits) = spawn_status_then_ok(first);
         let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
-        transport.send(3, b"[]".to_vec());
+        transport.send(3, b"[]".to_vec(), Ack::detached());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (hits.load(Ordering::SeqCst) < 2 || transport.queued() != 0)
             && std::time::Instant::now() < deadline
@@ -1128,5 +2270,29 @@ mod tests {
         assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    /// #2775: the boot tail recreates a key a snapshot adopted before the
+    /// crash already dropped (no terminal follows). The gauge is seeded with
+    /// the live count and never counted it, so finishing boot must take it out
+    /// of the Active set without the sweep decrementing the gauge for it.
+    #[test]
+    fn boot_tail_recreating_a_dropped_key_is_not_decremented() {
+        let tail = vec![created(7), created(8)];
+        // Key 7 was dropped by an adopted snapshot: not live.
+        let live: BTreeSet<Key> = [8].into_iter().collect();
+        let index = InflightIndex::seeded_for_boot(BootSeed::new(live.clone(), &tail));
+        let refs: Vec<&Event> = tail.iter().collect();
+        index.apply(&refs);
+        index.outcome_published();
+        index.finish_boot();
+        assert_eq!(index.active_count(), live.len());
+        let candidates = index.candidates();
+        assert_eq!(
+            index.retire_absent(&candidates, &live, &live, true, &|_| true),
+            0,
+            "a dropped key replayed at boot was decremented from the gauge"
+        );
+        assert_eq!(index.active_count(), live.len());
     }
 }

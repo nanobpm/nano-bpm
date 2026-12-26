@@ -39,9 +39,10 @@ struct ColdFacets {
     /// (message name, correlation key) of each *open* subscription, for
     /// `CorrelateMessage`.
     messages: Vec<(String, String)>,
-    /// Signal name of each *open* signal subscription, for `BroadcastSignal`
-    /// (#2126).
-    signals: Vec<String>,
+    /// (signal name, subscription key) of each *open* signal subscription,
+    /// for `BroadcastSignal` (#2126) and its windowed continuation chunks
+    /// (#2578).
+    signals: Vec<(String, Key)>,
     /// `due_at` of each *armed* (`Created`) timer, for `TriggerTimers`.
     timers: Vec<u64>,
     /// Keys of every user task the instance owns, for user-task commands.
@@ -82,7 +83,10 @@ pub struct ColdIndex {
     by_job: BTreeMap<Key, Key>,
     by_job_type: BTreeMap<String, BTreeSet<Key>>,
     by_message: BTreeMap<(String, String), BTreeSet<Key>>,
-    by_signal: BTreeMap<String, BTreeSet<Key>>,
+    /// Signal name -> instance key -> its open subscription keys. The
+    /// subscription keys let a `ContinueFanout` chunk page in only the
+    /// subscribers left in its `(cursor, watermark]` window (#2578 review).
+    by_signal: BTreeMap<String, BTreeMap<Key, BTreeSet<Key>>>,
     by_timer: BTreeMap<u64, BTreeSet<Key>>,
     by_user_task: BTreeMap<Key, Key>,
     by_incident: BTreeMap<Key, Key>,
@@ -142,8 +146,10 @@ impl ColdIndex {
                 self.by_signal
                     .entry(sub.signal_name.clone())
                     .or_default()
-                    .insert(key);
-                facets.signals.push(sub.signal_name.clone());
+                    .entry(key)
+                    .or_default()
+                    .insert(sub.key);
+                facets.signals.push((sub.signal_name.clone(), sub.key));
             }
         }
         for timer in &snapshot.timers {
@@ -226,7 +232,7 @@ impl ColdIndex {
                 }
             }
         }
-        for name in facets.signals {
+        for (name, _) in facets.signals {
             if let Some(set) = self.by_signal.get_mut(&name) {
                 set.remove(&key);
                 if set.is_empty() {
@@ -438,8 +444,9 @@ impl ColdIndex {
         // or unreadable the deletion fails closed (retryable) and the
         // next attempt picks the next witness.
         // Every live-instance-gated command (`Command::live_instance_gate`:
-        // the deciding deletion, its begin and an installing fence, #2447)
-        // routes here, so no gated command is judged against spill residency.
+        // the deciding deletion, a process copy and the finalize, #2447,
+        // #3209) routes here, so no gated command is judged against spill
+        // residency.
         if let Some(resource_key) = command.live_instance_gate() {
             targets.extend(
                 self.by_definition
@@ -579,9 +586,33 @@ impl ColdIndex {
     /// (#2126), ascending — the ones a `BroadcastSignal` must rehydrate.
     pub fn instances_for_signal(&self, signal_name: &str) -> Vec<Key> {
         match self.by_signal.get(signal_name) {
-            Some(set) => set.iter().copied().collect(),
+            Some(set) => set.keys().copied().collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Cold instances holding an open `signal_name` subscription whose key
+    /// lies in `(cursor, watermark]`, ascending — the only ones a windowed
+    /// signal `ContinueFanout` chunk can deliver to (#2578 review). A
+    /// subscriber at or below `cursor` was already delivered (a persistent
+    /// one, e.g. a non-interrupting event sub-process, stays open), and one
+    /// above `watermark` was created after the broadcast.
+    pub fn instances_for_signal_window(
+        &self,
+        signal_name: &str,
+        cursor: Key,
+        watermark: Key,
+    ) -> Vec<Key> {
+        let Some(set) = self.by_signal.get(signal_name) else {
+            return Vec::new();
+        };
+        if cursor >= watermark {
+            return Vec::new();
+        }
+        set.iter()
+            .filter(|(_, subs)| subs.range(cursor + 1..=watermark).next().is_some())
+            .map(|(inst, _)| *inst)
+            .collect()
     }
 
     /// Cold instances holding an armed timer due at or before `now` — the ones a
@@ -674,6 +705,7 @@ mod tests {
             compensation_waits: BTreeMap::new(),
             agent_instances: BTreeMap::new(),
             agent_history: BTreeMap::new(),
+            migrations: Vec::new(),
         }
     }
 
@@ -879,6 +911,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         });
         idx.insert(&on_message);
         let mut on_signal = idle(20);
@@ -952,6 +985,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         };
         let idle = |key: Key| {
             let mut snap = snapshot_with_job(key, key + 1, "w");
@@ -1063,6 +1097,36 @@ mod tests {
         assert!(idx.by_signal.is_empty());
     }
 
+    /// #2578 review: a windowed signal chunk pages in only cold instances
+    /// with an open subscription keyed in `(cursor, watermark]`.
+    #[test]
+    fn signal_window_selects_by_subscription_key() {
+        use nanobpmn_engine_core::SignalSubscription;
+        let mut idx = ColdIndex::default();
+        for (inst, sub) in [(10, 12), (20, 22), (30, 32)] {
+            let mut snap = snapshot_with_job(inst, inst + 1, "w");
+            snap.signal_subscriptions.push(SignalSubscription {
+                key: sub,
+                instance_key: inst,
+                element_instance_key: 0,
+                element_id: "s".into(),
+                signal_name: "go".into(),
+                state: MessageSubscriptionState::Open,
+                kind: MessageSubscriptionKind::IntermediateCatch,
+            });
+            idx.insert(&snap);
+        }
+        assert_eq!(
+            idx.instances_for_signal_window("go", 0, 32),
+            vec![10, 20, 30]
+        );
+        // Delivered (<= cursor) and post-broadcast (> watermark) are excluded.
+        assert_eq!(idx.instances_for_signal_window("go", 12, 22), vec![20]);
+        assert!(idx.instances_for_signal_window("go", 32, 32).is_empty());
+        assert!(idx.instances_for_signal_window("go", 40, 10).is_empty());
+        assert!(idx.instances_for_signal_window("other", 0, 99).is_empty());
+    }
+
     #[test]
     fn routes_messages_and_due_timers() {
         let mut idx = ColdIndex::default();
@@ -1084,6 +1148,7 @@ mod tests {
             resume_generation: 0,
             deferred: false,
             last_answered_delivery: 0,
+            process_id: None,
         });
         snap.timers.push(Timer {
             key: 320,
@@ -1193,31 +1258,55 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         // One witness suffices to reject: never page the whole set in.
         assert_eq!(idx.command_targets(&delete(50)), vec![800]);
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert!(idx.command_targets(&delete(70)).is_empty());
-        // #2447 review: the begin and an installing fence are gated on the
-        // same live instances, so they route to the same witness; a release
-        // and a distributed copy are never gated.
+        // #3209: a process copy and the finalize are gated on the same live
+        // instances, so they route to the same witness; the begin, a fence
+        // (live instances drain, never reject) and a non-process copy are
+        // never gated.
         assert_eq!(
-            idx.command_targets(&Command::BeginResourceDeletion { resource_key: 50 }),
+            idx.command_targets(&Command::FinalizeResourceDeletion { resource_key: 50 }),
             vec![800]
         );
-        let fence = |release| Command::FenceResourceDeletion {
-            resource_key: 50,
-            release,
-            attempt: 3,
-        };
-        assert_eq!(idx.command_targets(&fence(false)), vec![800]);
-        assert!(idx.command_targets(&fence(true)).is_empty());
-        assert!(
+        assert_eq!(
             idx.command_targets(&Command::DeleteResource {
                 resource_key: 50,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
                 attempt: 0,
                 delete_history: false,
+                drain: true,
+            }),
+            vec![800]
+        );
+        assert!(
+            idx.command_targets(&Command::BeginResourceDeletion {
+                resource_key: 50,
+                drain: true
+            })
+            .is_empty()
+        );
+        for release in [false, true] {
+            assert!(
+                idx.command_targets(&Command::FenceResourceDeletion {
+                    resource_key: 50,
+                    release,
+                    attempt: 3,
+                    drain: true,
+                })
+                .is_empty()
+            );
+        }
+        assert!(
+            idx.command_targets(&Command::DeleteResource {
+                resource_key: 50,
+                distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
+                attempt: 0,
+                delete_history: false,
+                drain: true,
             })
             .is_empty()
         );

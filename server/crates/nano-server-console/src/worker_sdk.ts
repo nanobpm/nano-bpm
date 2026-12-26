@@ -26,6 +26,22 @@
 // them) or call one of job.complete/job.fail/job.error explicitly. Throwing
 // fails the job. npm libraries are available via `npm:` specifiers.
 
+/** Lower bound on a server-requested heartbeat cadence (ms). */
+export const HEARTBEAT_MIN_MS = 100;
+/** Upper bound on a server-requested heartbeat cadence (ms). */
+export const HEARTBEAT_MAX_MS = 10 * 60 * 1000;
+
+/**
+ * Bound the welcome frame's `heartbeatMs` before it drives a timer: non-positive
+ * or non-finite disables heartbeats; anything else is clamped to
+ * `[HEARTBEAT_MIN_MS, HEARTBEAT_MAX_MS]`.
+ */
+export function clampHeartbeatMs(ms: unknown): number {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(HEARTBEAT_MAX_MS, Math.max(HEARTBEAT_MIN_MS, Math.floor(n)));
+}
+
 /** A row from a datasource query. */
 export type WorkerRow = Record<string, unknown>;
 
@@ -451,7 +467,7 @@ export function defineWorker<
             timeout: timeoutMs,
             fetchVariable: opts.fetchVariables ?? null,
           });
-          const hbMs = Number(frame.heartbeatMs ?? 0);
+          const hbMs = clampHeartbeatMs(frame.heartbeatMs);
           if (hbMs > 0) {
             clearInterval(heartbeat);
             heartbeat = setInterval(() => send({ type: "heartbeat" }), hbMs);

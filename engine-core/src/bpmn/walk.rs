@@ -193,11 +193,26 @@ pub(crate) fn parse_with_captures(
     // (`expr_depth.rs`, which reads the built model) never judges it (#2377).
     // Documentation nested in an open expression stays part of its text.
     let mut ignored_depth: usize = 0;
+    // Stack of currently-open elements as `(local tag, nearest id)`, kept in
+    // lockstep with `flow_node_stack`. The attribute capture (#2710) uses it to
+    // attribute an anonymous element's attributes (an event definition rarely
+    // carries an `id`) to its nearest identified ancestor, and to record the
+    // parent tag a value rule may depend on (`waitForCompletion` is judged per
+    // owning throw/end event).
+    let mut attr_owner_stack: Vec<(std::sync::Arc<str>, std::sync::Arc<str>)> = Vec::new();
+    // Stack of the `xmlns`/`xmlns:p` bindings declared on each open element,
+    // kept in lockstep with `flow_node_stack`, so an element's prefix resolves
+    // to its namespace URI. Only BPMN-namespace `*EventDefinition` children
+    // count as event definitions (#2710): a `zeebe:`/`camunda:`/custom element
+    // with a matching local name is foreign metadata.
+    let mut ns_stack = super::ns_scope::NsScopes::default();
 
     for token in &tokens {
         match token {
             Token::Start {
-                name, self_closing, ..
+                name,
+                attrs,
+                self_closing,
             } => {
                 let expr_open = condition_text.is_some()
                     || event_condition_text.is_some()
@@ -206,8 +221,24 @@ pub(crate) fn parse_with_captures(
                     || date_text.is_some()
                     || completion_condition_text.is_some()
                     || flow_ref_text.is_some();
+                // A foreign event definition — vendor metadata under
+                // `<extensionElements>`, or a non-BPMN-namespace element whose
+                // local name ends in `EventDefinition` — is not an event
+                // definition (#2710). Its whole subtree (opening tag, children,
+                // text, end tag) is ignored, so a nested `<custom:timeDuration>`
+                // can never alter the real definition's fields.
+                let foreign_def = !expr_open
+                    && local_name(name).ends_with("EventDefinition")
+                    && (extension_depth > 0
+                        || !is_bpmn_element(name, &xmlns_bindings(attrs), &ns_stack));
                 if ignored_depth > 0
+                    || foreign_def
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
+                    // A non-executable process is skipped whole, before any of
+                    // its children are dispatched or validated (Zeebe parity,
+                    // #2771); a resource left with no executable process is
+                    // then rejected as `NoProcess`.
+                    || (local_name(name) == "process" && crate::xml::attr_is_xsd_false(attrs, "isExecutable"))
                 {
                     if !*self_closing {
                         ignored_depth += 1;
@@ -227,6 +258,8 @@ pub(crate) fn parse_with_captures(
         // the per-tag `Token::End` arm below stays a plain match on the tag name.
         if matches!(token, Token::End { .. }) {
             flow_node_stack.pop();
+            attr_owner_stack.pop();
+            ns_stack.pop();
         }
         match token {
             Token::Start {
@@ -237,6 +270,11 @@ pub(crate) fn parse_with_captures(
                 // Number of flow nodes before dispatching this start tag, so we
                 // can tell whether it opened a new one (see `flow_node_stack`).
                 let nodes_before = current.as_ref().map(|acc| acc.nodes.len());
+                let own_ns = xmlns_bindings(attrs);
+                let bpmn_ns = is_bpmn_element(name, &own_ns, &ns_stack);
+                if !self_closing {
+                    ns_stack.push(own_ns);
+                }
                 match local_name(name) {
                     "process" => {
                         let id = attr(attrs, "id").ok_or(ParseError::ProcessWithoutId)?;
@@ -317,10 +355,24 @@ pub(crate) fn parse_with_captures(
                         // repeated definition of the same type (which would
                         // otherwise overwrite its field) is still detected as
                         // an ambiguous trigger at build (#1555).
-                        if let (Some(idx), true) = (cur_start, tag.ends_with("EventDefinition")) {
+                        // Foreign event definitions (extension metadata or a
+                        // non-BPMN namespace) never reach here: their whole
+                        // subtree is ignored before dispatch (#2710).
+                        let is_event_def = tag.ends_with("EventDefinition");
+                        if let (Some(idx), true) = (cur_start, is_event_def) {
                             acc.nodes[idx].start_def_count += 1;
                             if tag == "conditionalEventDefinition" {
                                 acc.nodes[idx].has_conditional_def = true;
+                            }
+                        }
+                        // Likewise on an intermediate catch / boundary event
+                        // (#2710): build rejects a multi-definition trigger
+                        // rather than silently keep only one.
+                        if is_event_def {
+                            if let Some(idx) = cur_intermediate {
+                                acc.nodes[idx].catch_def_count += 1;
+                            } else if let Some(b) = cur_boundary.as_mut() {
+                                b.def_count += 1;
                             }
                         }
                         match tag {
@@ -332,8 +384,8 @@ pub(crate) fn parse_with_captures(
                                 // `true`). Recorded only as an explicit "false";
                                 // build applies the default (and rejects the
                                 // non-interrupting combinations Zeebe forbids).
-                                if let (Some(i), Some("false")) =
-                                    (idx, attr(attrs, "isInterrupting"))
+                                if let (Some(i), true) =
+                                    (idx, crate::xml::attr_is_false(attrs, "isInterrupting"))
                                 {
                                     acc.nodes[i].esp_interrupting = Some(false);
                                 }
@@ -497,7 +549,7 @@ pub(crate) fn parse_with_captures(
                                 // when the child finishes (see the `CallActivity`
                                 // arm of `Engine::run_activation_body`). Inline
                                 // expansion (ProcessDefinition::inline_call_activities)
-                                // is a legacy opt-in used by the processos harness,
+                                // is a legacy opt-in for external tooling,
                                 // not the default execution path.
                                 let idx = acc.add_node(attrs, NodeKind::Call);
                                 if let (Some(i), Some(c)) = (idx, attr(attrs, "calledElement")) {
@@ -528,10 +580,16 @@ pub(crate) fn parse_with_captures(
                                     // absent (left `None`) so the builder applies
                                     // the Zeebe `true` default, avoiding redundant
                                     // `Some(true)` values.
-                                    if attr(attrs, "propagateAllParentVariables") == Some("false") {
+                                    if crate::xml::attr_is_false(
+                                        attrs,
+                                        "propagateAllParentVariables",
+                                    ) {
                                         acc.nodes[idx].propagate_all_parent_variables = Some(false);
                                     }
-                                    if attr(attrs, "propagateAllChildVariables") == Some("false") {
+                                    if crate::xml::attr_is_false(
+                                        attrs,
+                                        "propagateAllChildVariables",
+                                    ) {
                                         acc.nodes[idx].propagate_all_child_variables = Some(false);
                                     }
                                 }
@@ -543,7 +601,7 @@ pub(crate) fn parse_with_captures(
                                 let idx = acc.add_node(attrs, NodeKind::SubProcess);
                                 if let Some(i) = idx {
                                     acc.nodes[i].is_event_subprocess =
-                                        attr(attrs, "triggeredByEvent") == Some("true");
+                                        crate::xml::attr_is_true(attrs, "triggeredByEvent");
                                 }
                                 if let Some(id) = attr(attrs, "id") {
                                     if !self_closing {
@@ -575,7 +633,10 @@ pub(crate) fn parse_with_captures(
                                     // BPMN `cancelRemainingInstances` defaults to
                                     // `true`; only an explicit "false" defers.
                                     acc.nodes[i].adhoc_cancel_remaining_instances =
-                                        attr(attrs, "cancelRemainingInstances") != Some("false");
+                                        !crate::xml::attr_is_false(
+                                            attrs,
+                                            "cancelRemainingInstances",
+                                        );
                                 }
                                 if !self_closing {
                                     cur_service_task = idx;
@@ -618,14 +679,17 @@ pub(crate) fn parse_with_captures(
                                             timer_repeating: false,
                                             timer_expr: None,
                                             message_ref: None,
-                                            interrupting: attr(attrs, "cancelActivity")
-                                                != Some("false"),
+                                            interrupting: !crate::xml::attr_is_false(
+                                                attrs,
+                                                "cancelActivity",
+                                            ),
                                             signal_ref: None,
                                             condition: None,
                                             compensation: false,
                                             escalation: false,
                                             escalation_ref: None,
                                             escalation_dup: false,
+                                            def_count: 0,
                                             start_listeners: Vec::new(),
                                             end_listeners: Vec::new(),
                                             properties: std::collections::BTreeMap::new(),
@@ -693,6 +757,30 @@ pub(crate) fn parse_with_captures(
                                         acc.nodes[idx].is_error_throw = true;
                                         acc.nodes[idx].error_ref =
                                             (!error_ref.is_empty()).then_some(error_ref);
+                                    } else if matches!(
+                                        acc.nodes[idx].kind,
+                                        NodeKind::IntermediateCatch
+                                    ) || (matches!(
+                                        acc.nodes[idx].kind,
+                                        NodeKind::IntermediateThrow
+                                    ) && error_ref.is_empty())
+                                    {
+                                        // (A throw WITH `errorRef` is already
+                                        // rejected by the attribute validator as
+                                        // `UnsupportedAttribute`; keep that more
+                                        // precise diagnostic.)
+                                        // An error intermediate catch/throw is not
+                                        // valid BPMN (errors are caught by boundary
+                                        // and start events, thrown by end events)
+                                        // and Zeebe rejects both. Never let it fall
+                                        // through to the zero-duration timer / none
+                                        // pass-through default: record it
+                                        // as unmodelled so deploy rejects it
+                                        // naming the element (#2710).
+                                        acc.unmodelled.push((
+                                            "errorEventDefinition".to_string(),
+                                            acc.nodes[idx].id.clone(),
+                                        ));
                                     }
                                 }
                             }
@@ -809,6 +897,13 @@ pub(crate) fn parse_with_captures(
                                         NodeKind::IntermediateThrow | NodeKind::End
                                     ) {
                                         acc.nodes[idx].is_compensation_throw = true;
+                                        // #2709: `activityRef` targets the
+                                        // throw at one activity (validated
+                                        // against Zeebe's rules at build).
+                                        acc.nodes[idx].compensation_activity_ref =
+                                            attr(attrs, "activityRef")
+                                                .filter(|r| !r.is_empty())
+                                                .map(str::to_string);
                                     } else {
                                         acc.unmodelled.push((
                                             "compensateEventDefinition".to_string(),
@@ -1218,8 +1313,21 @@ pub(crate) fn parse_with_captures(
                             // gate — otherwise its listeners would fall through to
                             // `io_stack.last()` and be dropped at process root or
                             // hoisted onto the enclosing sub-process (#1197).
+                            //
+                            // A receive task WITH a `messageRef` executes as a
+                            // message wait (#2751): `NodeKind::Receive`, built
+                            // into `ElementKind::ReceiveTask`.
                             "receiveTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::IntermediateThrow);
+                                let message_ref = attr(attrs, "messageRef").map(str::to_string);
+                                let kind = if message_ref.is_some() {
+                                    NodeKind::Receive
+                                } else {
+                                    NodeKind::IntermediateThrow
+                                };
+                                let idx = acc.add_node(attrs, kind);
+                                if let Some(i) = idx {
+                                    acc.nodes[i].message_ref = message_ref;
+                                }
                                 if !self_closing {
                                     cur_plain_task = idx;
                                     if let Some(i) = idx {
@@ -1287,14 +1395,15 @@ pub(crate) fn parse_with_captures(
                             // `<completionCondition>` FEEL text is captured below.
                             "multiInstanceLoopCharacteristics" => {
                                 if let Some(&idx) = io_stack.last() {
-                                    let sequential = attr(attrs, "isSequential")
-                                        .map(|v| v == "true")
-                                        .unwrap_or(false);
+                                    let sequential =
+                                        crate::xml::attr_is_true(attrs, "isSequential");
                                     // BPMN `cancelRemainingInstances` defaults to
                                     // `true`; only an explicit "false" defers the
                                     // body's completion until its children drain.
-                                    let cancel_remaining_instances =
-                                        attr(attrs, "cancelRemainingInstances") != Some("false");
+                                    let cancel_remaining_instances = !crate::xml::attr_is_false(
+                                        attrs,
+                                        "cancelRemainingInstances",
+                                    );
                                     acc.nodes[idx].multi_instance =
                                         Some(crate::model::MultiInstance {
                                             sequential,
@@ -1790,6 +1899,55 @@ pub(crate) fn parse_with_captures(
                     }
                     _ => {}
                 }
+                // Record every BPMN-namespace (unprefixed) attribute of an
+                // element inside a `<process>` so the attribute validator
+                // (#2710) can reject the ones Nano does not model instead of
+                // silently dropping them. Extension-element subtrees are vendor
+                // metadata, and prefixed attributes (`zeebe:*`, `xsi:type`,
+                // `xmlns:*`) are foreign-namespace metadata, so neither is
+                // recorded. A foreign-namespace element (a
+                // `custom:compensateEventDefinition`) is not BPMN either, so its
+                // attributes are not recorded. Which tags are judged lives in
+                // the validator's table, not here.
+                let tag = local_name(name);
+                // Names are shared (`Arc<str>`) between the owner stack and
+                // every recorded site, so an id inherited by many anonymous
+                // children is stored once, not copied per attribute.
+                let element_id: std::sync::Arc<str> = match attr(attrs, "id") {
+                    Some(id) => std::sync::Arc::from(id),
+                    None => attr_owner_stack
+                        .last()
+                        .map(|(_, id)| std::sync::Arc::clone(id))
+                        .unwrap_or_else(|| std::sync::Arc::from("")),
+                };
+                let tag_shared: std::sync::Arc<str> = std::sync::Arc::from(tag);
+                // Only tags the validator judges are recorded: an exempt tag's
+                // attributes would be skipped anyway, so capturing them only
+                // costs memory.
+                let judged = crate::validate::attributes::rule_for(tag, "id").is_some();
+                if extension_depth == 0 && bpmn_ns && judged {
+                    if let Some(acc) = current.as_mut() {
+                        let parent_tag = attr_owner_stack
+                            .last()
+                            .map(|(t, _)| std::sync::Arc::clone(t))
+                            .unwrap_or_else(|| std::sync::Arc::from(""));
+                        for (key, value) in attrs {
+                            if key.contains(':') || key == "xmlns" {
+                                continue;
+                            }
+                            acc.attributes.push(crate::validate::AttributeSite {
+                                tag: std::sync::Arc::clone(&tag_shared),
+                                parent_tag: std::sync::Arc::clone(&parent_tag),
+                                element_id: std::sync::Arc::clone(&element_id),
+                                attribute: key.clone(),
+                                value: value.clone(),
+                            });
+                        }
+                    }
+                }
+                if !self_closing {
+                    attr_owner_stack.push((tag_shared, element_id));
+                }
                 // Track the open-element stack for `<incoming>`/`<outgoing>`
                 // attribution. A self-closing tag never contains children, so it
                 // is not pushed (and the tokenizer emits no matching end tag).
@@ -1828,6 +1986,8 @@ pub(crate) fn parse_with_captures(
             }
             Token::End { name } => match local_name(name) {
                 "process" => {
+                    // Non-executable processes never reach here: their whole
+                    // subtree is ignored at the start tag (#2771).
                     if let Some(acc) = current.take() {
                         processes.push(acc);
                     }
@@ -2177,7 +2337,7 @@ pub(crate) fn parse_with_captures(
 
     processes
         .into_iter()
-        .map(|acc| {
+        .map(|mut acc| {
             // Snapshot the raw parse data for post-parse validation before the
             // builder consumes the accumulator.
             let capture = acc.capture(&errors, &messages, &signals, &escalations);
@@ -2202,4 +2362,53 @@ pub(crate) fn parse_with_captures(
             Ok((capture, def))
         })
         .collect()
+}
+
+/// The `xmlns` (default, keyed `""`) and `xmlns:p` bindings declared on one
+/// element, as `(prefix, uri)`.
+fn xmlns_bindings(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, value) in attrs {
+        if key == "xmlns" {
+            out.push((String::new(), value.clone()));
+        } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+            out.push((prefix.to_string(), value.clone()));
+        }
+    }
+    out
+}
+
+/// The BPMN 2.0 model namespace URI.
+const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
+
+/// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
+/// namespace, resolving its prefix against the element's own bindings and then
+/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix is treated as BPMN,
+/// keeping the parser lenient for namespace-less fragments; a prefix bound to
+/// any other URI is foreign.
+fn is_bpmn_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+) -> bool {
+    let prefix = match name.split_once(':') {
+        Some((p, _)) => p,
+        None => "",
+    };
+    // Borrow the bound URI: resolution only compares it, so no element ever
+    // copies a (possibly long) namespace URI.
+    fn lookup<'a>(bindings: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
+        bindings
+            .iter()
+            .find(|(p, _)| p == prefix)
+            .map(|(_, uri)| uri.as_str())
+    }
+    let uri: Option<&str> = match lookup(own, prefix) {
+        Some(u) => Some(u),
+        None => scopes.resolve(prefix),
+    };
+    match uri {
+        Some(uri) => uri == BPMN_MODEL_NS,
+        None => true,
+    }
 }

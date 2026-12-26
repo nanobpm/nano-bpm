@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "id": "agentic-bad",
+  "name": "Agentic Bad Mode",
+  "agentic": { "mode": "SECURE" }
+}

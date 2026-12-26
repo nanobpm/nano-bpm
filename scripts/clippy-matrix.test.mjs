@@ -55,8 +55,8 @@ test('xwin entries run `cargo xwin clippy --target <msvc>`', () => {
 
 test('the live matrix lints Windows-only code (no #1372 freeze left)', () => {
   // cfg(windows) / not(unix) code is compiled by a Windows-target entry in
-  // BOTH crates that ship Windows binaries, so it can no longer rot unseen.
-  for (const dir of ['processos', 'server']) {
+  // every crate that ships Windows binaries, so it can no longer rot unseen.
+  for (const dir of ['server']) {
     assert.ok(
       loadMatrix().entries.some((e) => e.dir === dir && e.target === 'x86_64-pc-windows-msvc'),
       `${dir} has a Windows clippy entry`,
@@ -320,6 +320,13 @@ test('unlintedCfg is an explicit, count-ratcheted allowlist (new sites and stale
   const two = `${lib}#[cfg(windows)]\nfn b() {}\n`;
   assert.match(gaps(fixture({ cargo: '', lib: two, entries: [{}], extra: allow(1) })).join('\n'), /occurs 2x/);
   assert.match(gaps(fixture({ cargo: '', lib: '', entries: [{}], extra: allow(1) })).join('\n'), /no longer exists/);
+});
+
+test('RED: a duplicate unlintedCfg record (same file + pred) fails instead of silently overriding', () => {
+  const lib = '#[cfg(windows)]\nfn a() {}\n';
+  const rec = { file: 'demo/src/lib.rs', pred: 'windows', count: 1, reason: 'r' };
+  const extra = { unlintedCfg: [rec, { ...rec, reason: 'r2' }] };
+  assert.match(gaps(fixture({ cargo: '', lib, entries: [{}], extra })).join('\n'), /duplicate unlintedCfg demo\/src\/lib\.rs/);
 });
 
 test('RED: a crate whose [lints.clippy] does not deny unwrap_used/expect_used', () => {

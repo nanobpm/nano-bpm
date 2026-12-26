@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -99,7 +99,7 @@ test("harness rejects an explicit straddling tag", () => {
 // scripts, a ledger with one boundary at 0.2.0, tag v0.1.0 lacking the feature
 // and tag v0.2.0 carrying it. Exercises cmd_old_ref's boundary filtering for
 // real instead of grepping its source.
-function harnessFixture() {
+function harnessFixture({ bigFeatureFile = false } = {}) {
   const dir = mkdtempSync(resolve(tmpdir(), "ub-repo-"));
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" });
   git("init", "-q");
@@ -108,7 +108,7 @@ function harnessFixture() {
   git("config", "commit.gpgsign", "false");
   git("config", "tag.gpgsign", "false");
   mkdirSync(resolve(dir, "scripts"));
-  for (const f of ["upgrade-harness.sh", "upgrade-boundary.mjs", "allowlist-version.mjs", "lib-cargo-target-dir.sh"]) {
+  for (const f of ["upgrade-harness.sh", "upgrade-boundary.mjs", "allowlist-version.mjs", "lib-cargo-target-dir.sh", "lib-require-bash.sh"]) {
     copyFileSync(resolve(root, "scripts", f), resolve(dir, "scripts", f));
   }
   const ledgerFile = resolve(dir, "engine-core/examples/determinism/upgrade-boundaries.json");
@@ -120,7 +120,10 @@ function harnessFixture() {
   git("add", "-A");
   git("commit", "-qm", "old");
   git("tag", "v0.1.0");
-  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n');
+  // bigFeatureFile: the feature name sits at the top of a file far larger than
+  // a pipe buffer, so a `git show | grep -q` probe dies of SIGPIPE (#2669).
+  const pad = bigFeatureFile ? "// pad\n".repeat(400_000) : "";
+  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
   git("commit", "-qam", "new");
   git("tag", "v0.2.0");
   const sh = resolve(dir, "scripts/upgrade-harness.sh");
@@ -138,6 +141,18 @@ test("old-ref returns a compatible feature-lacking tag", () => {
     const r = f.run(["old-ref"], "0.1.5");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim(), "v0.1.0");
+  } finally { f.cleanup(); }
+});
+
+test("old-ref never mistakes a feature-carrying tag for one lacking it (pipefail + grep -q SIGPIPE)", () => {
+  const f = harnessFixture({ bigFeatureFile: true });
+  try {
+    // v0.2.0 carries feat-x; v0.1.0 straddles the 0.2.0 boundary -> no candidate.
+    for (let i = 0; i < 5; i++) {
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "", "a tag carrying the feature must never be the old ref");
+    }
   } finally { f.cleanup(); }
 });
 
@@ -249,4 +264,71 @@ test("HEAD counts boundaries recorded ahead of the release bump (#2224)", () => 
 test("harness derives HEAD's version through the ledger, not Cargo.toml alone", () => {
   const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
   assert.match(sh, /upgrade-boundary\.mjs" head-version/);
+});
+
+test("a tag carrying the feature is never misread as lacking it (SIGPIPE under pipefail, #2691)", () => {
+  // `git show REF:FILE | grep -qF NAME` under `set -o pipefail`: grep -q exits
+  // on the first match, git show dies of SIGPIPE (exit 141) while still
+  // writing, the pipeline fails and `!` reads the tag as LACKING the feature.
+  // The harness then picked a build that already ships the latch as the "old"
+  // binary, and both latch scenarios failed together, intermittently. A large
+  // file with the name on line 1 makes the SIGPIPE deterministic.
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const feat = resolve(f.dir, "server/crates/nano-falcon-protocol/src/cluster_join.rs");
+    writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + "// filler\n".repeat(400_000));
+    git("commit", "-qam", "big");
+    git("tag", "v0.2.1");
+    for (let i = 0; i < 5; i++) {
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "", `a feature-carrying tag was chosen: ${r.stdout}`);
+    }
+  } finally { f.cleanup(); }
+});
+
+for (const what of ["blob", "tree"]) {
+  test(`an unreadable ${what} at a tag fails closed, never reads as "lacking the feature" (#2691)`, () => {
+    // `cat-file -e` fails for a corrupt/missing object as well as for an
+    // absent path; treating that as "absent" picked the tag as the old binary.
+    const f = harnessFixture();
+    try {
+      const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+      const featRel = "server/crates/nano-falcon-protocol/src/cluster_join.rs";
+      writeFileSync(resolve(f.dir, featRel), 'const F: &[&str] = &["feat-x"]; // unique\n');
+      git("commit", "-qam", "unique");
+      git("tag", "v0.2.1");
+      const oid = what === "blob"
+        ? git("rev-parse", `v0.2.1:${featRel}`).trim()
+        : git("rev-parse", `v0.2.1:${dirname(featRel)}`).trim();
+      rmSync(resolve(f.dir, ".git/objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.notEqual(r.status, 0, `unreadable ${what} accepted: ${r.stdout}`);
+      assert.doesNotMatch(r.stdout, /v0\.2\.1/);
+    } finally { f.cleanup(); }
+  });
+}
+
+test("no `producer | grep -q` in a pipefail shell script (SIGPIPE reads a match as failure, #2691)", () => {
+  // Defect class guard: under `set -o pipefail`, an early-exiting `grep -q`
+  // makes a still-writing producer die of SIGPIPE, so a MATCH can turn the
+  // pipeline's status into a failure. Use `grep -q PAT <<<"$(producer)"` (or
+  // a captured variable) instead.
+  const offenders = [];
+  for (const dir of ["scripts", ".githooks"]) {
+    const abs = resolve(root, dir);
+    if (!existsSync(abs)) continue;
+    for (const name of readdirSync(abs)) {
+      const path = resolve(abs, name);
+      if (!statSync(path).isFile()) continue;
+      const src = readFileSync(path, "utf8");
+      if (!/^#!.*\b(ba)?sh\b/.test(src) || !/pipefail/.test(src)) continue;
+      src.split("\n").forEach((line, i) => {
+        if (/^\s*#/.test(line)) return;
+        if (/\|\s*grep\s+(-[A-Za-z]*q|--quiet|--silent)/.test(line)) offenders.push(`${dir}/${name}:${i + 1}: ${line.trim()}`);
+      });
+    }
+  }
+  assert.deepEqual(offenders, []);
 });

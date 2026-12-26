@@ -1,7 +1,11 @@
 name: release-engine-testkit-npm
 
-# Triggered by tags of the form `engine-testkit-npm-v0.1.0`. Builds & publishes
-# @nanobpm/engine-testkit to the npm registry.
+# Triggered by the engine's `vX.Y.Z` release tag (the gateway train in
+# scripts/release-tags.mjs, #3833). Builds & publishes @nanobpm/engine-testkit
+# to the npm registry at the SAME version: `server vX.Y.Z` <=>
+# `@nanobpm/engine-testkit X.Y.Z`. It makes assertions over the engine-wasm
+# read model, so it ships with the engine. Its package.json carries only a
+# placeholder version; this workflow stamps the real one from server/Cargo.toml.
 #
 # Unlike release-nano-bernd-npm, this package is pure TypeScript with ZERO
 # runtime dependencies and no wasm — so there is no engine build / wasm sync
@@ -17,15 +21,37 @@ name: release-engine-testkit-npm
 on:
   push:
     tags:
-      - 'engine-testkit-npm-v*'
+      - 'v*'
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 jobs:
+  # Release security gate (#2673): open Dependabot (runtime, high+), secret
+  # scanning and code scanning alerts. Enforce mode (#2682): findings block
+  # the publish; see RELEASE.md "Security gate". Code scanning does not analyse
+  # tags, so the gate checks main at the tagged commit (assert-release-ref
+  # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
+  # if a publishing job stops needing it.
+  security-gate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: enforce
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
   publish:
-    if: startsWith(github.ref, 'refs/tags/engine-testkit-npm-v')
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: security-gate
     name: Publish @nanobpm/engine-testkit
     runs-on: ubuntu-24.04
     permissions:
@@ -34,14 +60,14 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
         with:
-          tag-pattern: '^engine-testkit-npm-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -55,16 +81,17 @@ jobs:
         working-directory: clients/engine-testkit
         run: npm ci
 
-      - name: Verify tag matches package version
+      - name: Stamp the engine version (tag must match server/Cargo.toml)
         working-directory: clients/engine-testkit
         run: |
-          pkg_version=$(node -p "require('./package.json').version")
-          tag_version="${GITHUB_REF_NAME#engine-testkit-npm-v}"
-          if [[ "$pkg_version" != "$tag_version" ]]; then
-            echo "::error::tag $tag_version does not match package.json version $pkg_version"
+          tag_version="${GITHUB_REF_NAME#v}"
+          engine_version=$(node --input-type=module -e "import { readFileSync } from 'node:fs'; import { cargoPackageVersion } from '../../scripts/release-tags.mjs'; console.log(cargoPackageVersion(readFileSync('../../server/Cargo.toml', 'utf8')))")
+          if [[ "$engine_version" != "$tag_version" ]]; then
+            echo "::error::tag $tag_version does not match the engine version $engine_version (server/Cargo.toml)"
             exit 1
           fi
-          echo "releasing @nanobpm/engine-testkit $pkg_version"
+          npm version "$engine_version" --no-git-tag-version --allow-same-version
+          echo "releasing @nanobpm/engine-testkit $engine_version"
 
       - name: Build
         working-directory: clients/engine-testkit
@@ -78,4 +105,7 @@ jobs:
         working-directory: clients/engine-testkit
         env:
           NPM_CONFIG_PROVENANCE: 'true'
-        run: npm publish --access public
+        # Explicit `--tag latest`: the engine version scheme (#3833) replaces
+        # the old independent 0.x line, and npm >= 11 refuses an implicit
+        # `latest` on a version lower than the current one.
+        run: npm publish --access public --tag latest

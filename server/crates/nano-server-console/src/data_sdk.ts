@@ -190,6 +190,24 @@ interface RawSource {
 interface ManifestData {
   default?: string;
   sources: Record<string, RawSource>;
+  /** Opt-in containment of sqlite datasource files to the project root
+   * (issue #2369). Also enabled by `NANOBPM_SQLITE_CONTAINED=1`. */
+  sqliteContained?: boolean;
+}
+
+/// The env var that opts every project into sqlite path containment (#2369).
+export const SQLITE_CONTAINED_ENV = "NANOBPM_SQLITE_CONTAINED";
+
+/// Whether sqlite datasource paths must stay inside the project root: the
+/// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set
+/// to `1`/`true`/`yes`/`on` (issue #2369). Off by default (legacy mode).
+export function sqliteContainedRequested(
+  data: ManifestData,
+  env: (k: string) => string | undefined,
+): boolean {
+  if (data.sqliteContained === true) return true;
+  const v = (env(SQLITE_CONTAINED_ENV) ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
 }
 
 export interface ResolvedSource {
@@ -253,14 +271,32 @@ export interface WorkerDecl {
   headerKeys?: string[];
 }
 
+function isNotFound(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  const name = (e as { name?: unknown } | null)?.name;
+  return code === "ENOENT" || code === "ENOTDIR" || name === "NotFound";
+}
+
 /// Walk up from `startDir` to the first directory containing `nano.app.json` and
 /// return that directory (the project root) plus its `data` block. Workers run
 /// with their cwd inside `workers/<name>/`, so the manifest sits above them.
 async function findManifest(startDir: string): Promise<ManifestLocation> {
   let dir = startDir.replace(/\/+$/, "");
   for (let i = 0; i < 12; i++) {
+    let text: string | undefined;
     try {
-      const text = await RT.readTextFile(`${dir}/nano.app.json`);
+      text = await RT.readTextFile(`${dir}/nano.app.json`);
+    } catch (e) {
+      // Only an ABSENT manifest means "keep walking up". Any other read error
+      // (EACCES, EISDIR, ...) under global containment fails closed: skipping
+      // it would select a parent project's manifest and database (#2574).
+      if (!isNotFound(e) && sqliteContainedRequested({ sources: {} }, (k) => RT.env(k))) {
+        throw new Error(
+          `cannot read ${dir}/nano.app.json under ${SQLITE_CONTAINED_ENV}=1: ${String(e)}`,
+        );
+      }
+    }
+    if (text !== undefined) try {
       const json = JSON.parse(text) as {
         data?: ManifestData;
         types?: Record<string, unknown>;
@@ -269,12 +305,27 @@ async function findManifest(startDir: string): Promise<ManifestLocation> {
       const data = json.data ?? { sources: {} };
       return {
         root: dir,
-        data: { default: data.default, sources: data.sources ?? {} },
+        data: {
+          // `default` is an env template like `driver`/`url` (and the console's
+          // Rust router resolves it the same way): resolve it once here so no
+          // consumer sees, or feeds back as a source name, the raw template.
+          default: typeof data.default === "string"
+            ? resolveEnvTemplate(data.default, (k) => RT.env(k)) || undefined
+            : undefined,
+          sources: data.sources ?? {},
+          sqliteContained: data.sqliteContained === true,
+        },
         types: json.types ?? {},
         workers: Array.isArray(json.workers) ? json.workers : [],
       };
-    } catch {
-      // not here — keep walking up
+    } catch (e) {
+      // A present-but-malformed manifest: under global containment fail
+      // closed rather than fall through to a parent manifest (#2574).
+      if (sqliteContainedRequested({ sources: {} }, (k) => RT.env(k))) {
+        throw new Error(
+          `malformed ${dir}/nano.app.json under ${SQLITE_CONTAINED_ENV}=1: ${String(e)}`,
+        );
+      }
     }
     const slash = dir.lastIndexOf("/");
     if (slash <= 0) break;
@@ -310,23 +361,117 @@ export async function manifestWorkers(
 /// or absolute path, or `:memory:`. Relative paths resolve against the project
 /// root so `file:./app.db` is the same file wherever the consumer's cwd is.
 ///
-/// Every form the previous release accepted still opens unchanged (issue
-/// #2299 review): the datasource URL is authored by the same principal that
-/// authors the project's executable code, so confining it adds no boundary,
-/// while refusing a working absolute or `..` path would strand existing
-/// databases. The connection-level lockdown below is what #2299 adds.
-export function sqlitePath(url: string, root: string): string {
-  let p = url.startsWith("file:") ? url.slice("file:".length) : url;
+/// In legacy mode (the default) every form the previous release accepted still
+/// opens unchanged (issue #2299 review): absolute and `..` paths are honoured,
+/// because refusing them would strand existing databases.
+///
+/// In contained mode (`opts.contained`, issue #2369 — see
+/// [`sqliteContainedRequested`]) the path must stay inside `root`: absolute
+/// paths, `..` segments and symlink escapes are refused with an error. The
+/// symlink check canonicalises the deepest existing ancestor of the target
+/// (as the console's `safe_project_path` does), so a not-yet-created file
+/// under a symlinked directory is refused too.
+export function sqlitePath(
+  url: string,
+  root: string,
+  opts?: { contained?: boolean },
+): string {
+  // Contained mode is how an Urban app reaches this gateway (issue #2369), so
+  // it normalises URLs the way the Urban toolkit's resolver does: strip a
+  // `sqlite:` or `file:` scheme and its optional `//`. Legacy mode keeps the
+  // historical `file:`-only stripping so existing embedded filenames open
+  // unchanged.
+  let p = opts?.contained
+    ? url.replace(/^(?:sqlite|file):(?:\/\/)?/, "")
+    : url.startsWith("file:")
+    ? url.slice("file:".length)
+    : url;
   if (p === "" || p === ":memory:") return ":memory:";
+  // Contained mode also normalises `\` to `/` like the Urban resolver, so a
+  // URL such as `file:db\app.db` opens `<root>/db/app.db` on every platform.
+  if (opts?.contained) p = p.replace(/\\/g, "/");
   while (p.startsWith("./")) p = p.slice(2);
+  if (opts?.contained) return containedSqlitePath(url, p, root);
   if (!p.startsWith("/")) p = `${root}/${p}`;
   return p;
+}
+
+function containedSqlitePath(url: string, rel: string, root: string): string {
+  const refuse = (why: string): never => {
+    throw new Error(
+      `sqlite datasource url "${url}" refused: ${why} (sqlite path containment is on via ` +
+        `nano.app.json data.sqliteContained or ${SQLITE_CONTAINED_ENV}=1; ` +
+        `the database must live inside the project directory ${root})`,
+    );
+  };
+  if (rel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rel) || rel.startsWith("\\")) {
+    refuse("absolute paths are not allowed");
+  }
+  if (rel.split(/[\\/]/).some((seg) => seg === "..")) {
+    refuse("'..' path segments are not allowed");
+  }
+  const full = nodePath.join(root, rel);
+  if (!pathStaysWithin(root, full)) {
+    refuse("the path resolves through a symlink to a location outside the project");
+  }
+  return full;
+}
+
+/// True when `path`, after resolving symlinks in its deepest existing
+/// ancestor, is inside `base` (also resolved). Mirrors the console's Rust
+/// `path_stays_within`: an unresolvable path is refused.
+function pathStaysWithin(base: string, path: string): boolean {
+  let canonBase: string;
+  try {
+    canonBase = realpathSync(base);
+  } catch {
+    return false;
+  }
+  let probe = path;
+  for (;;) {
+    let exists = false;
+    try {
+      lstatSync(probe);
+      exists = true;
+    } catch {
+      // not there yet: try the parent
+    }
+    if (exists) {
+      try {
+        const c = realpathSync(probe);
+        return isWithinResolved(canonBase, c);
+      } catch {
+        return false; // dangling symlink or unreadable ancestor
+      }
+    }
+    // Platform-aware parent: splits on `\\` as well as `/` on Windows, so
+    // an ancestor such as an outward-pointing junction is never skipped.
+    const parent = nodePath.dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
+  }
+}
+
+/// True when the already-resolved `child` equals or lies under the resolved
+/// `base`, using platform path semantics (`path` defaults to the host's; tests
+/// pass `path.win32` / `path.posix`). Exported for tests.
+export function isWithinResolved(
+  base: string,
+  child: string,
+  path: typeof nodePath.posix = nodePath,
+): boolean {
+  const r = path.relative(base, child);
+  if (r === "") return true;
+  if (path.isAbsolute(r)) return false; // different drive on Windows
+  return r !== ".." && !r.startsWith(`..${path.sep}`);
 }
 
 // --- SQLite driver (core) --------------------------------------------------
 
 import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
+import { lstatSync, realpathSync } from "node:fs";
+import * as nodePath from "node:path";
 
 /// Statements a datasource connection may never run (issue #2299): reaching
 /// another database file (`ATTACH`, which also backs `VACUUM INTO`) and
@@ -621,11 +766,14 @@ class SqliteDataSource implements DataSource {
 
   schema(): Promise<TableMeta[]> {
     // Exclude SQLite internals (`sqlite_%`) and Nano's own bookkeeping tables
-    // (`_nano_%`, e.g. the `_nano_migrations` ledger): neither is a user/domain
-    // table, so they must never surface in the domain model, DB Manager, or forms.
+    // (`_nano_%`, e.g. the `_nano_migrations` ledger) and the Urban runtime's
+    // (`_urban_%`, e.g. `_urban_migrations`, matching the toolkit gateway's
+    // exclusion — issue #2369): none is a user/domain table, so they must never
+    // surface in the domain model, DB Manager, or forms (editing a ledger could
+    // re-run migrations).
     const tables = this.#db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_nano\\_%' ESCAPE '\\' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_nano\\_%' ESCAPE '\\' AND name NOT LIKE '\\_urban\\_%' ESCAPE '\\' ORDER BY name",
       )
       .all() as Array<{ name: string }>;
     const out: TableMeta[] = [];
@@ -704,13 +852,17 @@ export async function openDataSource(
     );
   }
   const resolved = resolveSource(srcName, raw, (k) => RT.env(k));
-  const key = `${resolved.driver}::${resolved.url}`;
+  const contained = sqliteContainedRequested(data, (k) => RT.env(k));
+  const key = JSON.stringify([resolved.driver, resolved.url, root, contained]);
   const hit = CACHE.get(key);
   if (hit) return hit;
 
   let ds: DataSource;
   if (resolved.driver === "sqlite") {
-    ds = new SqliteDataSource(sqlitePath(resolved.url, root), () => CACHE.delete(key));
+    ds = new SqliteDataSource(
+      sqlitePath(resolved.url, root, { contained }),
+      () => CACHE.delete(key),
+    );
   } else {
     throw new Error(
       `datasource driver "${resolved.driver}" is not bundled; install a nano-ide-data-${resolved.driver} pack (ADR 0024 §3)`,

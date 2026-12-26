@@ -231,7 +231,7 @@ Cross-origin browser access stays off unless you set `NANOBPM_CORS_ORIGINS`.
 **Console.** The console API (`/console/api/**`) and the app-view proxy
 (`/console/app-view/**`) serve the local operator only; remote callers get
 `403`. `NANOBPM_CONSOLE_REMOTE=on` opens them to remote peers. A same-host
-reverse proxy (`tailscale serve`, nginx) must be listed in
+reverse proxy (nginx, Caddy) must be listed in
 `NANOBPM_TRUSTED_PROXIES` and must send the bearer token. The full
 reverse-proxy setup is in
 [`docs/getting-started.md`](docs/getting-started.md#2-start-nano).
@@ -275,12 +275,15 @@ engine, not settings, so every replica of a partition applies the same ones:
 **Resource deletion.** `POST /v2/resources/{resourceKey}/deletion` deletes a
 deployed process definition, decision requirements definition, form or
 generic resource. A process definition that still has running instances is
-rejected. With `{"deleteHistory": true}` the response carries a
-`batchOperation` that removes the definition's history: a
-`DELETE_PROCESS_INSTANCE` batch over a process definition's ended instances,
-or a `DELETE_DECISION_INSTANCE` batch over every decision instance evaluated
-from a decision requirements definition. `deleteHistory` is ignored for forms
-and generic resources.
+accepted and drains (Camunda 8.10): it refuses new instances and is removed
+once its last instance ends. With `{"deleteHistory": true}` on a decision
+requirements definition the response carries a `DELETE_DECISION_INSTANCE`
+`batchOperation` over every decision instance evaluated from it. On a process
+definition the history of its ended instances is deleted by a
+`DELETE_PROCESS_INSTANCE` batch once the drain has finished on every
+partition, so no batch is returned; re-triggering the deletion of a fully
+deleted definition with `deleteHistory` returns that batch at once.
+`deleteHistory` is ignored for forms and generic resources.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
@@ -622,7 +625,7 @@ behaviour.
 > topology variables below for you — `c8ctl nano start 3 --rf 3` brings up a
 > 3-node, Raft-replicated cluster on localhost. It passes your environment
 > through to every node, so export `NANOBPMN_CLUSTER_SECRET` first (see
-> [`docs/upgrading.md`](docs/upgrading.md#c8ctl-plugin-c8-nano-start)).
+> [`docs/upgrading/v0.15-to-v0.16.md`](docs/upgrading/v0.15-to-v0.16.md#c8ctl-plugin-c8-nano-start)).
 
 Two independent axes:
 
@@ -686,9 +689,11 @@ a transient outage, so no operator action is needed.
 | Variable | Effect |
 | --- | --- |
 | `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. |
+| `NANOBPMN_INTERNAL_ADDR=<ip:port>` | Multi-node only: overrides the **bind address** of the dedicated internal cluster listener. `/cluster` is never served on the client port; it is always on this node's `NANOBPMN_NODES` port + 1000 (e.g. 8080 → 9080), which must be open between nodes, and an override must use that port (ADR 0070). The default bind is loopback only, so a cluster with nodes on different hosts needs `--listen <ip>` / `NANOBPM_LISTEN` or this override set to a reachable address; a loopback-bound node with peers on other hosts warns at startup (see [Cluster security](docs/security/cluster.md#ports-the-internal-cluster-listener)). |
 | `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. |
 | `NANOBPMN_CLUSTER_SECRET=<secret>` | Shared secret peers present on the intra-cluster `/cluster` channel. **Required** for a multi-node topology: the node refuses to start without it. |
-| `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for peer TLS on `/cluster` (#2302). Cert + key: the internal listener (`NANOBPMN_INTERNAL_ADDR`, required) serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**: peers must present a certificate signed by it, and the uplink trusts only it. With TLS configured, a plaintext `http://` peer URL is refused. An incomplete configuration refuses to start. **The shared secret alone is not enough on an untrusted network**: on plain `ws://` it travels in the clear and can be replayed, so use (mutual) TLS anywhere the peer network is not private. |
+| `NANOBPMN_CLUSTER_TLS=auto\|files\|off` | Cluster transport mode (#2575, ADR 0068). **Default `auto`** on a node with peers: every node derives the same ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, issues itself a short-lived certificate in memory and speaks **mutual TLS** on `/cluster`, whatever the scheme of the `NANOBPMN_NODES` URLs (plaintext is refused). `files` uses the PEM files below; `off` is plaintext with a startup warning (trusted networks only). `[cluster.mtls] mode` in the config file wins. See [`docs/security/cluster.md`](docs/security/cluster.md). |
+| `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for files-mode peer TLS on `/cluster` (#2302); setting them selects `files`. Generate P-384 material with `nanobpm-gateway-rest-server cluster-tls init/issue`. Cert + key: the internal cluster listener serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**. A P-256 CA refuses to start; an expired node certificate refuses to start. An incomplete configuration refuses to start. |
 | `NANOBPMN_RAFT=on` | Enable per-partition Raft replication. Off ⇒ the single-homed, byte-identical path. |
 | `NANOBPMN_RF=<k>` | Replication factor: nodes per partition. Default `1`. Clamped to `[1, num_nodes]`. Use an odd node count with `RF=num_nodes` for fault tolerance. |
 | `NANOBPMN_REPLICATE_ACTIVATION=<mode>` | How the job-activation lock is handled under Raft (RF>1). Default under `quorum` ⇒ **`auto`**: a zero-config alias for **leader-local + soft digest** (identical to `digest`) — validated healthy across the whole payload/throughput range (2,400/s @ 50 KB, ~36k/s @ negligible payload; see PERFORMANCE.md). `1`/`quorum` ⇒ always **replicated** (strict lease; a per-activation quorum commit that collapses throughput at scale — unsafe at any non-trivial load, kept only for parity/testing). `0`/`off` ⇒ **leader-local** (lease in the leader's RAM only; immediate redelivery on failover). `digest` ⇒ leader-local **plus** a best-effort lease broadcast that narrows the failover redelivery window. All modes are at-least-once. See [`docs/adr/0002-leader-local-activation-and-lease-digest.md`](docs/adr/0002-leader-local-activation-and-lease-digest.md). |
@@ -701,6 +706,65 @@ a transient outage, so no operator action is needed.
 
 See [`docs/distributed-scaling-design.md`](docs/distributed-scaling-design.md) for
 the full design rationale.
+
+## TLS and post-quantum key exchange
+
+Every TLS connection Nano makes or serves itself — native TLS on the public
+listener (when configured, see below), peer TLS on `/cluster`, the
+raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
+the optimization plane's model clients — uses one rustls provider, `aws-lc-rs`, built in one
+place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
+exchange **`X25519MLKEM768`** (X25519 + ML-KEM-768) by default, which protects
+recorded traffic against "harvest now, decrypt later".
+
+| Variable | Description |
+|---|---|
+| `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, then X25519, then P-384 (`secp384r1`) as classical fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: X25519, then P-384. No mode offers a P-256 (`secp256r1`) group, classical or hybrid. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
+
+- **Client-facing TLS (REST, Falcon `wss://`, MCP, console).** Off by default:
+  the public listener is plaintext and worker traffic is **not** encrypted (nor
+  post-quantum protected) unless you turn native TLS on, or terminate TLS in a
+  reverse proxy that does the hybrid (nginx on OpenSSL 3.5+, Caddy,
+  a same-host reverse proxy). Native TLS uses the same builder as the cluster listener,
+  so `NANOBPMN_TLS_PQ` applies to worker traffic too:
+
+  | Variable / `[server.tls]` key | Description |
+  |---|---|
+  | `NANOBPMN_TLS_CERT` / `cert` | PEM certificate chain served on the public port. Hot reloaded: rotate it in place, no restart. |
+  | `NANOBPMN_TLS_KEY` / `key` | Its PEM private key. A certificate without its key (or the reverse) refuses to start (exit 2). |
+  | `NANOBPMN_TLS_CLIENT_CA` / `client-ca` | Optional PEM CA bundle: client certificates are verified against it. |
+  | `NANOBPMN_TLS_CLIENT_AUTH` / `client-auth` | `optional` (default with a CA: a presented certificate must verify) or `required` (no valid client certificate = handshake refused). Mapping a certificate to a principal is not implemented yet; bearer-token auth still applies. |
+
+  One port serves HTTPS and `wss://`. A plaintext connection is still accepted
+  **from loopback only**, so in-process workers and console proxies that dial
+  `http://127.0.0.1:<port>` keep working; any other plaintext connection is
+  dropped. `[server.tls]` in the security config file wins over the variables.
+- **Secrets:** generate the API token, cluster secret and exporter secret with at
+  least 256 bits of entropy, e.g. `openssl rand -hex 32`. Symmetric keys of that
+  size and SHA-256 are already post-quantum safe.
+- **Clients:** use Node 24 or later for the c8ctl plugin and JS clients, so their
+  TLS stack offers `X25519MLKEM768` too.
+- **No P-256 key exchange.** Every mode drops classical P-256 ECDHE and the
+  `secp256r1MLKEM768` hybrid (`DENIED_GROUPS` in `nano-tls`), because traffic
+  recorded over a weakened P-256 could be decrypted later. As a consequence,
+  outbound HTTPS to a third-party server that supports *only* P-256 key
+  exchange fails the handshake. This should be very rare, since X25519 is
+  supported by every modern TLS stack.
+- **Post-quantum signatures on the cluster channel.** Cluster peers (auto
+  mode) authenticate each other with **ML-DSA-65** (FIPS 204) certificates
+  derived from the cluster secret by default (`NANOBPMN_CLUSTER_TLS_SIG`,
+  default `mldsa65`), so the peer channel is post-quantum for both key
+  exchange and authentication. `ecdsa-p384` remains available for classical
+  peers. The post-quantum authentication claim holds only when every node
+  runs `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is off: an `mldsa65`
+  node then trusts only the ML-DSA CA. To roll a cluster from P-384 to
+  ML-DSA, run each node with `mldsa65` and
+  `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then remove the flag once every
+  node has rotated. See
+  [`docs/security/cluster.md`](docs/security/cluster.md#rolling-to-ml-dsa).
+- **The public API listener stays classical.** Browsers and SDK TLS stacks
+  cannot verify ML-DSA certificates yet, so client-facing certificates (at
+  your reverse proxy) remain classical.
 
 ## Falcon protocol (WebSocket)
 
@@ -771,17 +835,17 @@ scales with concurrent sockets:
 | `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS=<n>` | Per-connection cap on distinct job-type subscriptions (default `256`); a further `subscribe` gets `429`. |
 | `NANOBPMN_FALCON_MAX_AWAITS=<n>` | Per-connection cap on in-flight `awaitInstance` / `awaitCompletion` waits (default `1024`); a further wait gets `429`. |
 
-**Stream durability: ack-before-fsync pipelining.** To maximize throughput, job
+**Stream durability: pipelined group commit.** To maximize throughput, job
 lifecycle commands (`completeJob` / `failJob` / `throwError`) use **pipelined
-commits**: the server applies the command to the engine (establishing order),
-then **replies `200` immediately** while fsync completes asynchronously (~5 ms
-later). This batches many connections' completions into one group-commit fsync,
+commits**: the server applies the command to the engine (establishing order) and
+frees the connection's read loop at once, while a detached task awaits the
+command's durability point and only then replies `200`. Many connections'
+completions are therefore in flight together and share one group-commit fsync,
 measured at **4× higher throughput** (2280 vs 572 writes/s) than awaiting fsync
-inline. The trade-off: a crash in the ~5 ms window re-activates the job after
-restart (its lock expires) — preserving **at-least-once** semantics (handlers must
-be idempotent, the standard BPMN worker contract). The REST API
-`/jobs/{key}/completion` endpoint still awaits fsync before replying; only the
-Falcon pipelines.
+inline on the read loop. A success reply always implies a journaled event: a
+write the journal writer never acknowledged is answered with a retryable `503`
+(#3189). The REST job commands (`/jobs/{key}/completion`, `/failure` and
+`/error`, on both the direct and the Raft path) hold the same rule.
 
 See [`docs/falcon-design.md`](docs/falcon-design.md) for the full
 design rationale,
@@ -1188,7 +1252,7 @@ GET /console/api/traces/{instanceKey}
 | `NANOBPMN_TRACE_FILE_FLUSH_MS` | 1000 | How often the writer thread flushes its buffer to the file, on an absolute deadline that does not move when new traces arrive. A crash can lose at most one flush interval of traces. |
 
 > **Roadmap:** beyond the Camunda-compatible engine, see
-> [`docs/process-optimization-design.md`](docs/process-optimization-design.md) for
+> [ProcessOS](https://github.com/nanobpm/processos), its own repository, for
 > the closed-loop **runtime process optimization** direction — execution trace
 > export, deterministic recorded-input replay, WASM-powered simulation, a cost/SLA
 > model, canary experiments, and an LLM-in-the-loop reasoning plane built on the

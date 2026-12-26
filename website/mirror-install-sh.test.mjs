@@ -34,9 +34,14 @@ test("committed pin is a full commit sha + sha256, never a branch", () => {
 });
 
 test("workflow mirrors through the pinned script, not a branch URL", () => {
+  // The site build lives in one composite action (#2592), shared by pages.yml
+  // and ci.yml's PR gate; the mirror step must be there, and no workflow that
+  // runs it may fetch install.sh from a branch URL.
+  const action = readFileSync(join(here, "..", ".github", "actions", "site-build", "action.yml"), "utf8");
   const wf = readFileSync(join(here, "..", ".github", "workflows", "pages.yml"), "utf8");
-  assert.match(wf, /website\/mirror-install-sh\.sh website\/_site/);
-  assert.doesNotMatch(wf, /nano-workforce\/main\/install\.sh/);
+  assert.match(action, /website\/mirror-install-sh\.sh website\/_site/);
+  assert.match(wf, /uses: \.\/\.github\/actions\/site-build/);
+  for (const src of [action, wf]) assert.doesNotMatch(src, /nano-workforce\/main\/install\.sh/);
 });
 
 test("matching checksum publishes install.sh and install.sh.sha256", () => {

@@ -33,6 +33,36 @@ impl Engine {
         self.state.incidents.get(&key)
     }
 
+    /// The process instance owning the entity `command` targets by key (a
+    /// user task, job, incident or variable scope), resolved from the current
+    /// state, or `None` when the command names none or the entity is unknown.
+    /// Lets a rejected command's audit entry (#2705) name its instance, so
+    /// the instance's history deletion removes it too.
+    pub fn command_target_instance(&self, command: &Command) -> Option<Key> {
+        match command {
+            Command::CompleteUserTask { user_task_key, .. }
+            | Command::AssignUserTask { user_task_key, .. }
+            | Command::UnassignUserTask { user_task_key }
+            | Command::UpdateUserTask { user_task_key, .. } => self
+                .state
+                .user_tasks
+                .get(user_task_key)
+                .map(|t| t.instance_key),
+            Command::UpdateJobRetries { job_key, .. }
+            | Command::UpdateJobTimeout { job_key, .. }
+            | Command::UpdateJob { job_key, .. } => {
+                self.state.jobs.get(job_key).map(|j| j.instance_key)
+            }
+            Command::ResolveIncident { incident_key } => self
+                .state
+                .incidents
+                .get(incident_key)
+                .map(|i| i.instance_key),
+            Command::SetVariables { scope_key, .. } => self.resolve_scope(*scope_key),
+            _ => None,
+        }
+    }
+
     /// All incidents ever raised, active and resolved (resolved records are
     /// retained as an audit trail). Filter by [`state::Incident::state`] for a
     /// specific lifecycle state.
@@ -129,6 +159,9 @@ impl Engine {
     pub fn command_may_cascade_soft_jobs(command: &Command) -> bool {
         match command {
             Command::CancelInstance { .. }
+            // #2578: a cancel chunk cancels jobs; a signal chunk can
+            // interrupt an activity like the broadcast's first chunk.
+            | Command::ContinueFanout { .. }
             | Command::ModifyInstance { .. }
             | Command::MigrateInstance { .. }
             | Command::CorrelateMessageSubscription { .. }
@@ -164,9 +197,15 @@ impl Engine {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -186,6 +225,7 @@ impl Engine {
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
             | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::AcknowledgeStartInstanceDispatch { .. }
@@ -196,7 +236,103 @@ impl Engine {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
-            | Command::ActivateDeploymentInstallStaging {} => false,
+            | Command::SetExportingPhase { .. }
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
+        }
+    }
+
+    /// Whether applying `command` can start a process instance on the
+    /// engine's own initiative (#2277) — a message start event, a timer start
+    /// event, or a routed start dispatch — i.e. the commands the host stamps
+    /// with the disk-pressure start-admission decision
+    /// ([`Engine::set_start_admission_shed`]). Exhaustive with no catch-all,
+    /// so a new `Command` variant (or a new start trigger such as signal
+    /// start events) must make a deliberate choice.
+    ///
+    /// Client creates (`CreateInstance`, `EvaluateConditionalStartEvents`) are
+    /// shed at the host's request edge instead. Deferred message starts
+    /// released when a holder instance ends were admitted at publish time and
+    /// are not withheld. `BroadcastSignal` starts nothing: the engine has no
+    /// signal start event.
+    pub fn command_may_start_instances(command: &Command) -> bool {
+        match command {
+            Command::CorrelateMessage { .. }
+            | Command::TriggerTimers { .. }
+            | Command::DispatchStartInstance { .. } => true,
+            Command::CancelInstance { .. }
+            | Command::ModifyInstance { .. }
+            | Command::MigrateInstance { .. }
+            | Command::CorrelateMessageSubscription { .. }
+            | Command::ActivateAdHocActivities { .. }
+            | Command::CompleteJob { .. }
+            | Command::RecoverStrandedCompletions { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::ResolveIncident { .. }
+            | Command::SetVariables { .. }
+            | Command::BroadcastSignal { .. }
+            // Continues a signal broadcast or a cancel (#2578): starts nothing.
+            | Command::ContinueFanout { .. }
+            | Command::ResumeInstance { .. }
+            | Command::DeployProcess(_)
+            | Command::DeployResources(_)
+            | Command::DeployDecisionRequirements(_)
+            | Command::DeployForms(_)
+            | Command::DeployGenericResources(_)
+            | Command::DeployBundle(_)
+            | Command::DeleteDecisionInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
+            | Command::CreateClusterVariable { .. }
+            | Command::UpdateClusterVariable { .. }
+            | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
+            | Command::EvaluateDecision { .. }
+            | Command::CreateInstance { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+            | Command::ExpireJobs { .. }
+            | Command::ExpireJobsByDurability { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJob { .. }
+            | Command::EvaluateConditionalStartEvents { .. }
+            | Command::OpenMessageSubscription { .. }
+            | Command::CloseMessageSubscription { .. }
+            | Command::AcknowledgeMessageCorrelation { .. }
+            | Command::ResumeMessageSubscription { .. }
+            | Command::ConfirmMessageSubscriptionResume { .. }
+            | Command::SettleMessageCorrelationReceipt { .. }
+            | Command::SuspendInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
+            | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
+            | Command::CreateAgentInstance { .. }
+            | Command::UpdateAgentInstance { .. }
+            | Command::CompleteAgentInstance { .. }
+            | Command::QuarantineOffheapOrphan { .. }
+            | Command::QuarantineColdOrphan { .. }
+            | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
         }
     }
 
@@ -242,6 +378,13 @@ impl Engine {
         command: &Command,
         cold: &dyn ColdTopology,
     ) -> BTreeMap<Key, u64> {
+        // #2578: a continuation chunk cascades like the command it continues.
+        if let Command::ContinueFanout { key } = command {
+            return self
+                .fanout_residency_proxy(*key)
+                .map(|proxy| self.resolve_cascade_terminal_deadlines_with(&proxy, cold))
+                .unwrap_or_default();
+        }
         if self.state.activated_jobs.is_empty() || !Self::command_may_cascade_soft_jobs(command) {
             return BTreeMap::new();
         }
@@ -508,7 +651,9 @@ impl Engine {
                     && (with_lease || job.lease_token.is_none())
                     // A suspended instance makes no progress: its jobs are
                     // not activatable until it is resumed (Camunda parity).
-                    && !self.instance_is_suspended(job.instance_key)
+                    && !self.element_is_halted(job.instance_key, job.element_instance_key)
+                    // Interrupted work under a deferred boundary (#3464).
+                    && !self.job_frozen_by_deferred_boundary(job)
             })
         };
         // Ready set: already in activation order, so its first `max_jobs`
@@ -830,22 +975,26 @@ impl Engine {
         now: u64,
         durable: Option<bool>,
     ) {
-        let mut expired: Vec<(Key, Key)> = self
+        let expired: Vec<(u64, Key)> = self
             .state
             .activated_jobs
             .iter()
             .filter_map(|key| {
                 let job = self.state.jobs.get(key)?;
+                let deadline = job.deadline.filter(|deadline| *deadline <= now)?;
                 (job.state == state::JobState::Activated
-                    && job.deadline.is_some_and(|deadline| deadline <= now)
                     && durable.is_none_or(|durable| {
                         durable == self.job_requires_durable_activation(*key)
                     }))
-                .then_some((job.key, job.instance_key))
+                .then_some((deadline, job.key))
             })
             .collect();
-        expired.sort_unstable();
-        for (job_key, instance_key) in expired {
+        // #2578: at most the fan-out cap expire per tick, oldest deadline
+        // first; the rest stays expired-but-locked for the next tick.
+        for job_key in self.earliest_first_within_cap(expired) {
+            let Some(instance_key) = self.state.jobs.get(&job_key).map(|j| j.instance_key) else {
+                continue;
+            };
             self.emit(
                 log,
                 Event::JobLockExpired {

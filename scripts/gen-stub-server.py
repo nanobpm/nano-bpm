@@ -63,6 +63,9 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("job", "update_job"): "self.update_job_impl(path_params, body).await",
     ("incident", "resolve_incident"): "self.resolve_incident_impl(path_params, body).await",
     ("incident", "get_incident"): "self.get_incident_impl(path_params).await",
+    ("audit_log", "get_audit_log"): "self.get_audit_log_impl(path_params).await",
+    ("audit_log", "search_audit_logs"): "self.search_audit_logs_impl(body).await",
+    ("user_task", "search_user_task_audit_logs"): "self.search_user_task_audit_logs_impl(path_params, body).await",
     ("incident", "search_incidents"): "self.search_incidents_impl(body).await",
     ("process_instance", "search_process_instances"): "self.search_process_instances_impl(body).await",
     ("process_definition", "search_process_definitions"): "self.search_process_definitions_impl(body).await",
@@ -78,6 +81,21 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("element_instance", "get_element_instance"): "self.get_element_instance_impl(path_params).await",
     ("element_instance", "search_element_instances"): "self.search_element_instances_impl(body).await",
     ("element_instance", "search_element_instance_incidents"): "self.search_element_instance_incidents_impl(path_params, body).await",
+    ("process_instance", "get_process_instance_sequence_flows"): "self.get_process_instance_sequence_flows_impl(path_params).await",
+    ("process_instance", "get_process_instance_wait_state_statistics"): "self.get_process_instance_wait_state_statistics_impl(path_params).await",
+    ("exporting", "get_exporting_status"): "self.get_exporting_status_impl().await",
+    ("system", "get_usage_metrics"): "self.get_usage_metrics_impl(query_params).await",
+    ("exporting", "pause_exporting"): "self.pause_exporting_impl(query_params).await",
+    ("exporting", "resume_exporting"): "self.resume_exporting_impl().await",
+    ("clock", "reset_clock"): "self.reset_clock_impl().await",
+    ("process_definition", "get_process_definition_statistics"): "self.get_process_definition_statistics_impl(path_params, body).await",
+    ("process_definition", "get_process_definition_instance_statistics"): "self.get_process_definition_instance_statistics_impl(body).await",
+    ("process_definition", "get_process_definition_instance_version_statistics"): "self.get_process_definition_instance_version_statistics_impl(body).await",
+    ("process_instance", "get_process_instance_statistics"): "self.get_process_instance_statistics_impl(path_params).await",
+    ("process_instance", "get_process_instance_call_hierarchy"): "self.get_process_instance_call_hierarchy_impl(path_params).await",
+    ("incident", "get_process_instance_statistics_by_definition"): "self.get_process_instance_statistics_by_definition_impl(body).await",
+    ("incident", "get_process_instance_statistics_by_error"): "self.get_process_instance_statistics_by_error_impl(body).await",
+    ("secret", "list_secrets"): "self.list_secrets_impl().await",
     ("element_instance", "search_element_instance_wait_states"): "self.search_element_instance_wait_states_impl(body).await",
     ("message", "publish_message"): "self.publish_message_impl(body).await",
     ("signal", "broadcast_signal"): "self.broadcast_signal_impl(body).await",
@@ -87,6 +105,9 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("variable", "search_variables"): "self.search_variables_impl(query_params, body).await",
     ("variable", "get_variable"): "self.get_variable_impl(path_params).await",
     ("cluster", "get_topology"): "self.get_topology_impl().await",
+    ("cluster", "get_status"): "self.get_status_impl().await",
+    ("license", "get_license"): "self.get_license_impl().await",
+    ("process_definition", "get_process_definition_message_subscription_statistics"): "self.get_process_definition_message_subscription_statistics_impl(body).await",
     ("user_task", "search_user_tasks"): "self.search_user_tasks_impl(body).await",
     ("user_task", "assign_user_task"): "self.assign_user_task_impl(path_params, body).await",
     ("user_task", "complete_user_task"): "self.complete_user_task_impl(path_params, body).await",
@@ -105,6 +126,9 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("process_instance", "delete_process_instances_batch_operation"): "self.delete_process_instances_batch_operation_impl(body).await",
     ("process_instance", "resolve_incidents_batch_operation"): "self.resolve_incidents_batch_operation_impl(body).await",
     ("process_instance", "migrate_process_instances_batch_operation"): "self.migrate_process_instances_batch_operation_impl(body).await",
+    ("process_instance", "suspend_process_instances_batch_operation"): "self.suspend_process_instances_batch_operation_impl(body).await",
+    ("process_instance", "resume_process_instances_batch_operation"): "self.resume_process_instances_batch_operation_impl(body).await",
+    ("decision_instance", "delete_decision_instances_batch_operation"): "self.delete_decision_instances_batch_operation_impl(body).await",
     ("process_instance", "modify_process_instances_batch_operation"): "self.modify_process_instances_batch_operation_impl(body).await",
     # --- END issue-905 batch-operations delegations ---
     # --- BEGIN issue-906 cluster-variables delegations ---
@@ -117,6 +141,12 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("cluster_variable", "delete_global_cluster_variable"): "self.delete_global_cluster_variable_impl(path_params).await",
     ("cluster_variable", "delete_tenant_cluster_variable"): "self.delete_tenant_cluster_variable_impl(path_params).await",
     ("cluster_variable", "search_cluster_variables"): "self.search_cluster_variables_impl(query_params, body).await",
+    # #3277: global user-task listeners (replicated engine state).
+    ("global_listener", "create_global_task_listener"): "self.create_global_task_listener_impl(body).await",
+    ("global_listener", "get_global_task_listener"): "self.get_global_task_listener_impl(path_params).await",
+    ("global_listener", "update_global_task_listener"): "self.update_global_task_listener_impl(path_params, body).await",
+    ("global_listener", "delete_global_task_listener"): "self.delete_global_task_listener_impl(path_params).await",
+    ("global_listener", "search_global_task_listeners"): "self.search_global_task_listeners_impl(body).await",
     # --- END issue-906 cluster-variables delegations ---
     # --- BEGIN issue-984 agent-instances (S5) delegations ---
     ("agent_instance", "create_agent_instance"): "self.create_agent_instance_impl(body).await",
@@ -140,7 +170,94 @@ OVERRIDES: dict[tuple[str, str], str] = {
     # --- BEGIN issue-909 ad-hoc activities delegations ---
     ("ad_hoc_sub_process", "activate_ad_hoc_sub_process_activities"): "self.activate_ad_hoc_sub_process_activities_impl(path_params, body).await",
     # --- END issue-909 ad-hoc activities delegations ---
+    # --- BEGIN issue-2905 documents delegations ---
+    ("document", "create_document"): "self.create_document_impl(query_params, body).await",
+    ("document", "create_documents"): "self.create_documents_impl(query_params, body).await",
+    ("document", "get_document"): "self.get_document_impl(path_params, query_params).await",
+    ("document", "delete_document"): "self.delete_document_impl(path_params, query_params).await",
+    ("document", "create_document_link"): "self.create_document_link_impl(host, path_params, query_params, body).await",
+    # --- END issue-2905 documents delegations ---
 }
+
+# #2702: every operation of the identity tags delegates to its hand-written
+# `<method>_impl` in `server/src/identity_api.rs`, which returns
+# `Result<Response, ProblemDetail>`; `respond` turns a problem into the
+# operation's own error variant (see `render_from_problem`). The delegation is
+# derived from the generated signature, so a new identity operation in the
+# spec fails to compile until its `_impl` exists, never silently 501s.
+IDENTITY_MODULES = (
+    "user",
+    "group",
+    "role",
+    "tenant",
+    "mapping_rule",
+    "authorization",
+    "authentication",
+)
+
+# The generated parameters an identity `_impl` receives, in order.
+IDENTITY_ARGS = ("claims", "path_params", "query_params", "body")
+
+
+def identity_override(module: str, name: str, params: str) -> str | None:
+    if module not in IDENTITY_MODULES:
+        return None
+    present = [a for a in IDENTITY_ARGS if re.search(rf"\b{a}\s*:", params)]
+    args = ", ".join(present)
+    return f"crate::identity_api::respond(self.{name}_impl({args}).await)"
+
+
+ENUM_RE = re.compile(r"pub enum (?P<name>\w+Response)\s*\{(?P<body>[\s\S]*?)\n\}")
+OK_VARIANT_RE = re.compile(
+    r"\n\s*(?P<variant>Status2\d\d_\w+)(?:\s*\(\s*(?P<payload>models::\w+)\s*\))?\s*(?:,|\Z)"
+)
+PROBLEM_VARIANT_RE = re.compile(r"\n\s*(?P<variant>Status(?P<status>\d{3})_\w+)\s*\(\s*models::ProblemDetail\s*\)")
+
+
+def render_from_problem(module: str, source: str) -> list[str]:
+    """`impl FromProblem` and `impl FromOk` for every response enum of the
+    module: a problem becomes the variant declared for its status, else the
+    declared 500, else `Err(())` (the server's 501); a success value becomes
+    the single 2xx variant. Derived from the generated enums, so the
+    status -> variant table cannot drift from the spec."""
+    out: list[str] = []
+    for m in ENUM_RE.finditer(source):
+        variants = {
+            v.group("status"): v.group("variant")
+            for v in PROBLEM_VARIANT_RE.finditer(m.group("body"))
+        }
+        arms = "".join(
+            f"            {status} => Ok(Self::{variant}(p)),\n"
+            for status, variant in sorted(variants.items())
+        )
+        fallback = (
+            f"Ok(Self::{variants['500']}(p))" if "500" in variants else "Err(())"
+        )
+        out.append(
+            f"impl crate::identity_api::FromProblem for apis::{module}::{m.group('name')} {{\n"
+            f"    fn from_problem(p: models::ProblemDetail) -> Result<Self, ()> {{\n"
+            f"        match p.status {{\n"
+            f"{arms}"
+            f"            _ => {fallback},\n"
+            f"        }}\n"
+            f"    }}\n"
+            f"}}\n"
+        )
+        ok = OK_VARIANT_RE.search(m.group("body"))
+        if ok is None:
+            raise SystemExit(f"{module}::{m.group('name')}: no 2xx variant")
+        payload = ok.group("payload")
+        ctor = f"Self::{ok.group('variant')}" + ("(v)" if payload else "")
+        out.append(
+            f"impl crate::identity_api::FromOk for apis::{module}::{m.group('name')} {{\n"
+            f"    type Ok = {payload or '()'};\n"
+            f"    fn from_ok({'v' if payload else '_'}: Self::Ok) -> Self {{\n"
+            f"        {ctor}\n"
+            f"    }}\n"
+            f"}}\n"
+        )
+    return out
+
 
 HEADER = """// @generated by gateway-rust/scripts/gen-stub-server.py - DO NOT EDIT.
 //
@@ -162,6 +279,17 @@ use crate::ServerImpl;
 """
 
 
+def observed_search(name: str, body: str) -> str:
+    """Wraps every hand-written search route in `search::observe_route`, which
+    logs a slow one with its wait time apart from its query time (#4392). Done
+    here so a new search route cannot be left out."""
+    if not name.startswith("search_") or not body.startswith("self.") or not body.endswith(".await"):
+        return body
+    head, *rest = name.split("_")
+    route = head + "".join(w.capitalize() for w in rest)
+    return f'crate::search::observe_route("{route}", {body.removesuffix(".await")}).await'
+
+
 def render_trait_impl(module: str, source: str) -> str | None:
     trait_match = TRAIT_RE.search(source)
     if not trait_match:
@@ -174,7 +302,8 @@ def render_trait_impl(module: str, source: str) -> str | None:
         name = m.group("name")
         params = m.group("params").rstrip()
         resp = m.group("resp")
-        body = OVERRIDES.get((module, name), "Err(())")
+        body = OVERRIDES.get((module, name)) or identity_override(module, name, params) or "Err(())"
+        body = observed_search(name, body)
         methods.append(
             f"    async fn {name}({params}\n"
             f"    ) -> Result<apis::{module}::{resp}, ()> {{\n"
@@ -186,11 +315,19 @@ def render_trait_impl(module: str, source: str) -> str | None:
         return None
 
     body = "\n".join(methods)
-    claims = "    type Claims = ();\n\n" if has_claims else ""
+    from_problem = (
+        "\n" + "\n".join(render_from_problem(module, source))
+        if module in IDENTITY_MODULES
+        else ""
+    )
+    # #2700: the generated handlers' claims are the request's authenticated
+    # caller (`crate::RestCaller`), never a hardcoded `()`.
+    claims = "    type Claims = crate::RestCaller;\n\n" if has_claims else ""
     return (
         f"#[async_trait]\n"
         f"impl apis::{module}::{trait}<()> for ServerImpl {{\n"
         f"{claims}{body}}}\n"
+        f"{from_problem}"
     )
 
 

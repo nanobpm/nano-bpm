@@ -10,6 +10,8 @@ import {
   getInstance,
   getTrace,
   listInstances,
+  listProcessDefinitions,
+  listProcessDefinitionVersions,
   resolveIncident,
   resumeInstance,
   setInstanceVariables,
@@ -24,6 +26,7 @@ import type {
   AgentInstanceResult,
 } from "../gen-c8/types.gen";
 import { fetchProcessXml } from "./api.ts";
+import { deleteProcessDefinitionVersion } from "./definitionDeletion.ts";
 import { subscribeToReadModel } from "./liveStream.ts";
 
 // The engine's page ceiling (spec/search-models.yaml LimitPagination.maximum).
@@ -32,6 +35,17 @@ const PAGE_LIMIT = 10_000;
 export const consoleExplorerSource: ExplorerDataSource = {
   listInstances: async (query) =>
     (await listInstances({ query, throwOnError: true })).data,
+  // The console API filters instances by definition with the same matcher as
+  // POST /v2/process-instances/search, and lists processes grouped and paged.
+  definitions: {
+    listProcesses: async (query) =>
+      (await listProcessDefinitions({ query, throwOnError: true })).data,
+    listVersions: async (query) =>
+      (await listProcessDefinitionVersions({ query, throwOnError: true })).data,
+    // One version and its finished instances (#2875). The console has no
+    // batch-operation view, so the batch key is shown without a link.
+    deleteVersion: deleteProcessDefinitionVersion,
+  },
   getInstance: async (key) =>
     (await getInstance({ path: { key }, throwOnError: true })).data,
   // The trace is folded from a bounded in-memory ring, so it may be absent

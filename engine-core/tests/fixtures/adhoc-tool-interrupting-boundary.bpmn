@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+                  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+                  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                  id="adhoc-tool-interrupting-boundary"
+                  targetNamespace="http://nanobpm.io/fixtures">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="agent-worker" />
+        <zeebe:adHoc outputCollection="results" outputElement="=result" />
+      </bpmn:extensionElements>
+      <bpmn:subProcess id="review">
+        <bpmn:startEvent id="r_s" />
+        <bpmn:userTask id="ask"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>
+        <bpmn:endEvent id="r_e" />
+        <bpmn:sequenceFlow id="rf1" sourceRef="r_s" targetRef="ask" />
+        <bpmn:sequenceFlow id="rf2" sourceRef="ask" targetRef="r_e" />
+      </bpmn:subProcess>
+      <bpmn:boundaryEvent id="tmo" attachedToRef="review">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d">
+    <bpmndi:BPMNPlane id="pl" bpmnElement="p">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="200" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="agent_di" bpmnElement="agent" isExpanded="true"><dc:Bounds x="200" y="80" width="560" height="280" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review" isExpanded="true"><dc:Bounds x="240" y="120" width="440" height="180" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="r_s_di" bpmnElement="r_s"><dc:Bounds x="280" y="190" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_di" bpmnElement="ask"><dc:Bounds x="400" y="168" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="r_e_di" bpmnElement="r_e"><dc:Bounds x="590" y="190" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="tmo_di" bpmnElement="tmo"><dc:Bounds x="442" y="282" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="840" y="200" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="rf1_di" bpmnElement="rf1"><di:waypoint x="316" y="208" /><di:waypoint x="400" y="208" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="rf2_di" bpmnElement="rf2"><di:waypoint x="500" y="208" /><di:waypoint x="590" y="208" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="218" /><di:waypoint x="200" y="218" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="760" y="218" /><di:waypoint x="840" y="218" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

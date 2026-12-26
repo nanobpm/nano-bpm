@@ -43,6 +43,12 @@
         "call-tree-activation-budget (#2370)",
         "resource-deletion-attempts (#2447)"
       ]
+    },
+    {
+      "version": "0.19.0",
+      "entries": [
+        "dedicated-internal-cluster-listener (#2674)"
+      ]
     }
   ]
 }

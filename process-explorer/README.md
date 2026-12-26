@@ -30,8 +30,27 @@ when its method is absent:
   `setVariables` drive the action buttons and the variable editor.
 - `subscribe(onChange)` pushes "something changed" so open views refetch.
   Without it, views refresh only on navigation or reload.
+- `definitions.awaitBatchOperation(key)` (optional) resolves when a deletion's
+  history batch finishes; the Explorer then refreshes its caches again.
 - `agents` (`listAgentInstances`, `getAgentHistory`) powers the agent-session
   badges and scrubber.
+- `definitions` (`listProcesses`, `listVersions`) powers the processes view
+  (`?view=processes`) and the process / version selectors on the instance list
+  (`?process=<bpmnProcessId>&version=<n>`). Providing it also declares that
+  `listInstances` honours `processDefinitionId` / `processDefinitionVersion`.
+  Without it the selectors and the view are hidden, and a `?process=` deep link
+  shows an error instead of an unfiltered list.
+- `definitions.deleteVersion(processDefinitionKey)` (optional) adds "Delete
+  process definition" beside a selected version: one version and all its
+  finished instances (`deleteHistory: true`). It is disabled while the version
+  has running instances (counted with `listInstances` and
+  `processDefinitionKey` + `state`), and a server rejection (409, 401/403) is
+  shown in the dialog. `definitions.batchOperationHref(key)` links the history
+  batch operation, when the host has a batch view. A deletion refreshes every
+  cached list, definition XML and instance detail itself, so a source without
+  `subscribe` shows no stale data. If you render `ProcessFilterControls` more
+  than once (e.g. per breakpoint), put one `DefinitionDeletionHost` above them so
+  an open delete dialog survives the controls unmounting; `Explorer` does this.
 
 The wire types are generated from `spec-console/console-api.yaml` and
 `spec/rest-api.yaml` into `src/gen` and `src/gen-c8`. This happens as part of

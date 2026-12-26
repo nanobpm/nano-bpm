@@ -2,12 +2,16 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 
 import {
+  clampHeartbeatMs,
   type ClientFrame,
   type CommandResultFrame,
+  type CreateInstanceFrame,
   type InstanceCompletedFrame,
   type JobFrame,
   type PressureFrame,
   type ServerFrame,
+  type SubscribeFrame,
+  type TenantFilter,
   type WelcomeFrame,
   encodeClientFrame,
   parseServerFrame,
@@ -90,12 +94,32 @@ interface PendingAwait {
 }
 
 /** A live job subscription, retained so it can be replayed after a reconnect. */
-interface JobSubscription {
+export interface JobSubscription {
   jobType: string;
   jobCredits: number;
   worker?: string | null;
   timeout?: number | null;
   fetchVariable?: string[] | null;
+  tenantIds?: string[] | null;
+  tenantFilter?: TenantFilter | null;
+}
+
+/**
+ * The single builder for a `subscribe` frame: both the initial subscribe and
+ * the reconnect replay go through it, so no subscription field can be sent on
+ * one path and dropped on the other.
+ */
+export function subscribeFrame(sub: JobSubscription): SubscribeFrame {
+  return {
+    type: 'subscribe',
+    jobType: sub.jobType,
+    jobCredits: sub.jobCredits,
+    worker: sub.worker ?? null,
+    timeout: sub.timeout ?? null,
+    fetchVariable: sub.fetchVariable ?? null,
+    tenantIds: sub.tenantIds ?? null,
+    tenantFilter: sub.tenantFilter ?? null,
+  };
 }
 
 /** Result of a `createInstance` (the immediate ack). */
@@ -105,7 +129,58 @@ export interface CreateInstanceResult {
   body: Record<string, unknown>;
 }
 
-export interface CreateInstanceRequest {
+/**
+ * The REST `createProcessInstance` fields a create carries beyond the stream
+ * fast-path ones (#2619). Derived from the wire frame so the two cannot drift.
+ */
+export const CREATE_INSTANCE_REST_FIELDS = [
+  'businessId',
+  'operationReference',
+  'processDefinitionVersion',
+  'processDefinitionVersionTag',
+  'tags',
+  'tenantId',
+  'startInstructions',
+  'runtimeInstructions',
+] as const satisfies readonly (keyof CreateInstanceFrame)[];
+
+export type CreateInstanceRestFields = Pick<
+  CreateInstanceFrame,
+  (typeof CREATE_INSTANCE_REST_FIELDS)[number]
+>;
+
+/**
+ * Builds the `createInstance` frame. The single builder for
+ * {@link FalconClient.createInstance} and {@link FalconClient.createInstanceAndAwait},
+ * so no request field can be sent on one path and dropped on the other. A
+ * REST-only field is sent only when the caller set it (an absent field keeps
+ * the server's stream fast path).
+ */
+export function createInstanceFrame(
+  corr: number,
+  req: CreateInstanceRequest,
+  await_?: AwaitOptions,
+): CreateInstanceFrame {
+  const frame: CreateInstanceFrame = {
+    type: 'createInstance',
+    corr,
+    processDefinitionId: req.processDefinitionId ?? null,
+    processDefinitionKey: req.processDefinitionKey ?? null,
+    variables: req.variables ?? null,
+  };
+  if (await_) {
+    frame.awaitCompletion = true;
+    frame.fetchVariables = await_.fetchVariables ?? null;
+    frame.requestTimeout = await_.requestTimeout ?? null;
+  }
+  const rest = frame as unknown as Record<string, unknown>;
+  for (const field of CREATE_INSTANCE_REST_FIELDS) {
+    if (req[field] !== undefined) rest[field] = req[field];
+  }
+  return frame;
+}
+
+export interface CreateInstanceRequest extends CreateInstanceRestFields {
   processDefinitionId?: string;
   processDefinitionKey?: string;
   variables?: Record<string, unknown>;
@@ -250,14 +325,7 @@ export class FalconClient extends EventEmitter {
       ws.on('open', () => {
         // Replay subscriptions on a reconnect so job push resumes.
         for (const sub of this.subscriptions.values()) {
-          this.sendRaw({
-            type: 'subscribe',
-            jobType: sub.jobType,
-            jobCredits: sub.jobCredits,
-            worker: sub.worker ?? null,
-            timeout: sub.timeout ?? null,
-            fetchVariable: sub.fetchVariable ?? null,
-          });
+          this.sendRaw(subscribeFrame(sub));
         }
       });
 
@@ -413,13 +481,7 @@ export class FalconClient extends EventEmitter {
   async createInstance(req: CreateInstanceRequest): Promise<CreateInstanceResult> {
     await this.acquireSubmissionCredit(this.resolveSubmitTimeout(req));
     const corr = this.nextCorr();
-    const body = await this.sendCommand(corr, {
-      type: 'createInstance',
-      corr,
-      processDefinitionId: req.processDefinitionId ?? null,
-      processDefinitionKey: req.processDefinitionKey ?? null,
-      variables: req.variables ?? null,
-    });
+    const body = await this.sendCommand(corr, createInstanceFrame(corr, req));
     return toCreateResult(body);
   }
 
@@ -435,16 +497,7 @@ export class FalconClient extends EventEmitter {
     await this.acquireSubmissionCredit(this.resolveSubmitTimeout(req));
     const corr = this.nextCorr();
     const completion = this.registerAwait(corr);
-    const body = await this.sendCommand(corr, {
-      type: 'createInstance',
-      corr,
-      processDefinitionId: req.processDefinitionId ?? null,
-      processDefinitionKey: req.processDefinitionKey ?? null,
-      variables: req.variables ?? null,
-      awaitCompletion: true,
-      fetchVariables: await_?.fetchVariables ?? null,
-      requestTimeout: await_?.requestTimeout ?? null,
-    });
+    const body = await this.sendCommand(corr, createInstanceFrame(corr, req, await_ ?? {}));
     return { ack: toCreateResult(body), completion: await completion };
   }
 
@@ -473,7 +526,7 @@ export class FalconClient extends EventEmitter {
   }
 
   /** Fails an activated job (unmetered). */
-  async failJob(jobKey: string, opts?: { retries?: number; errorMessage?: string }): Promise<void> {
+  async failJob(jobKey: string, opts?: { retries?: number; errorMessage?: string; variables?: Record<string, unknown> }): Promise<void> {
     const corr = this.nextCorr();
     await this.sendCommand(corr, {
       type: 'failJob',
@@ -481,6 +534,7 @@ export class FalconClient extends EventEmitter {
       jobKey,
       retries: opts?.retries ?? null,
       errorMessage: opts?.errorMessage ?? null,
+      ...(opts?.variables ? { variables: opts.variables } : {}),
     });
   }
 
@@ -509,7 +563,7 @@ export class FalconClient extends EventEmitter {
   }
 
   /** Fails an activated job without awaiting the ack. See {@link completeJobNoWait}. */
-  failJobNoWait(jobKey: string, opts?: { retries?: number; errorMessage?: string }): void {
+  failJobNoWait(jobKey: string, opts?: { retries?: number; errorMessage?: string; variables?: Record<string, unknown> }): void {
     const corr = this.nextCorr();
     this.sendCommandFireAndForget(corr, {
       type: 'failJob',
@@ -517,6 +571,7 @@ export class FalconClient extends EventEmitter {
       jobKey,
       retries: opts?.retries ?? null,
       errorMessage: opts?.errorMessage ?? null,
+      ...(opts?.variables ? { variables: opts.variables } : {}),
     });
   }
 
@@ -535,14 +590,7 @@ export class FalconClient extends EventEmitter {
   /** Subscribes to job push for `jobType`, granting `jobCredits` initial demand. */
   subscribe(sub: JobSubscription): void {
     this.subscriptions.set(sub.jobType, { ...sub });
-    this.sendRaw({
-      type: 'subscribe',
-      jobType: sub.jobType,
-      jobCredits: sub.jobCredits,
-      worker: sub.worker ?? null,
-      timeout: sub.timeout ?? null,
-      fetchVariable: sub.fetchVariable ?? null,
-    });
+    this.sendRaw(subscribeFrame(sub));
   }
 
   /** Replenishes job-delivery demand for `jobType`. */
@@ -632,9 +680,10 @@ export class FalconClient extends EventEmitter {
     while (this.submissionWaiters.length > 0) this.submissionWaiters.shift()?.();
   }
 
-  private startHeartbeat(ms: number): void {
+  private startHeartbeat(requestedMs: number): void {
     this.stopHeartbeat();
-    if (!ms || ms <= 0) return;
+    const ms = clampHeartbeatMs(requestedMs);
+    if (ms === 0) return;
     this.heartbeatTimer = setInterval(() => {
       try {
         this.sendRaw({ type: 'heartbeat' });
@@ -662,13 +711,20 @@ function toCreateResult(body: unknown): CreateInstanceResult {
   };
 }
 
+/** Drop trailing `/`s with a linear scan (no backtracking regex). */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x2f) end--;
+  return s.slice(0, end);
+}
+
 /**
  * Builds the `/falcon` WebSocket URL from a REST or WS base. Strips a
  * trailing `/v2` (the REST prefix) and maps http(s) → ws(s).
  */
 export function falconUrl(baseUrl: string, worker?: string): string {
-  let base = baseUrl.replace(/\/+$/, '');
-  base = base.replace(/\/v2$/, '');
+  let base = trimTrailingSlashes(baseUrl);
+  if (base.endsWith('/v2')) base = base.slice(0, -'/v2'.length);
   if (base.startsWith('http://')) base = `ws://${base.slice('http://'.length)}`;
   else if (base.startsWith('https://')) base = `wss://${base.slice('https://'.length)}`;
   const url = new URL(`${base}/falcon`);

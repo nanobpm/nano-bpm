@@ -1,6 +1,7 @@
 //! `impl Engine` methods: boundary concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::state::element_index::LiveOwned;
 
 /// A per-teardown element-instance → runtime-resource index (#1767).
 ///
@@ -27,8 +28,8 @@ pub(crate) struct TeardownIndex<'a> {
     /// process instance (lowest key wins), from the `children_by_parent` index.
     pub(crate) callee_of: BTreeMap<Key, Key>,
     /// Live resources of every callee in [`Self::callee_of`], keyed by callee
-    /// instance key — gathered in the same per-map pass, so tearing down N
-    /// call-activity children never rescans the global maps per callee (#1767).
+    /// instance key — read from the per-instance indexes (#3010), so tearing
+    /// down N call-activity children never scans the global maps (#1767).
     pub(crate) callee_resources: BTreeMap<Key, InstanceResources<'a>>,
 }
 
@@ -45,62 +46,55 @@ pub(crate) struct InstanceResources<'a> {
 }
 
 impl<'a> InstanceResources<'a> {
-    /// One pass over each resource map, bucketing the live resources of every
-    /// instance in `wanted` by instance key.
-    fn collect(st: &'a state::State, wanted: &BTreeSet<Key>) -> BTreeMap<Key, Self> {
-        let mut out: BTreeMap<Key, Self> = wanted.iter().map(|k| (*k, Self::default())).collect();
-        for j in st.jobs.values().filter(|j| job_in_play(j)) {
-            if let Some(r) = out.get_mut(&j.instance_key) {
-                r.jobs.push(j);
-            }
+    /// The live resources of every instance in `wanted`, read from the
+    /// per-instance indexes (#3010): `O(log n + the instance's own records)`
+    /// per instance, never a scan of a whole resource map. Returns the
+    /// gathered resources and the number of index entries examined.
+    fn collect(st: &'a state::State, wanted: &BTreeSet<Key>) -> (BTreeMap<Key, Self>, usize) {
+        let mut examined = 0usize;
+        let mut out = BTreeMap::new();
+        for &ik in wanted {
+            let r = Self {
+                jobs: live(st.jobs_of(ik), job_in_play, &mut examined),
+                timers: live(st.timers_of(ik), timer_live, &mut examined),
+                message_subscriptions: live(
+                    st.message_subscriptions_of(ik),
+                    message_sub_open,
+                    &mut examined,
+                ),
+                signal_subscriptions: live(
+                    st.signal_subscriptions_of(ik),
+                    signal_sub_open,
+                    &mut examined,
+                ),
+                conditional_subscriptions: live(
+                    st.conditional_subscriptions_of(ik),
+                    conditional_sub_open,
+                    &mut examined,
+                ),
+                user_tasks: live(st.user_tasks_of(ik), user_task_live, &mut examined),
+            };
+            out.insert(ik, r);
         }
-        for t in st
-            .timers
-            .values()
-            .filter(|t| t.state == state::TimerState::Created)
-        {
-            if let Some(r) = out.get_mut(&t.instance_key) {
-                r.timers.push(t);
-            }
-        }
-        for s in st
-            .message_subscriptions
-            .values()
-            .filter(|s| message_sub_open(s))
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.message_subscriptions.push(s);
-            }
-        }
-        for s in st
-            .signal_subscriptions
-            .values()
-            .filter(|s| s.state == state::MessageSubscriptionState::Open)
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.signal_subscriptions.push(s);
-            }
-        }
-        for s in st
-            .conditional_subscriptions
-            .values()
-            .filter(|s| s.state == state::MessageSubscriptionState::Open)
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.conditional_subscriptions.push(s);
-            }
-        }
-        for t in st
-            .user_tasks
-            .values()
-            .filter(|t| t.state == state::UserTaskState::Created)
-        {
-            if let Some(r) = out.get_mut(&t.instance_key) {
-                r.user_tasks.push(t);
-            }
-        }
-        out
+        (out, examined)
     }
+}
+
+/// The records of `items` passing `keep`, adding every record read to
+/// `examined` (the #3010 entries-examined probe).
+fn live<'a, T: 'a>(
+    items: impl Iterator<Item = &'a T>,
+    keep: fn(&T) -> bool,
+    examined: &mut usize,
+) -> Vec<&'a T> {
+    let mut v = Vec::new();
+    for item in items {
+        *examined = examined.saturating_add(1);
+        if keep(item) {
+            v.push(item);
+        }
+    }
+    v
 }
 
 impl TeardownIndex<'_> {
@@ -132,17 +126,70 @@ fn index_by<'a, T: 'a>(
 
 /// Live (cancellable) predicates — the single definition shared by the
 /// per-call scans and the [`TeardownIndex`] build.
-fn job_in_play(j: &state::Job) -> bool {
-    !matches!(
-        j.state,
-        state::JobState::Completed | state::JobState::Errored | state::JobState::Canceled
-    )
+pub(super) fn job_in_play(j: &state::Job) -> bool {
+    LiveOwned::is_live(j)
 }
-fn message_sub_open(s: &state::MessageSubscription) -> bool {
-    matches!(
-        s.state,
-        state::MessageSubscriptionState::Open | state::MessageSubscriptionState::Opening
-    )
+pub(super) fn message_sub_open(s: &state::MessageSubscription) -> bool {
+    LiveOwned::is_live(s)
+}
+pub(super) fn timer_live(t: &state::Timer) -> bool {
+    LiveOwned::is_live(t)
+}
+pub(super) fn signal_sub_open(s: &state::SignalSubscription) -> bool {
+    LiveOwned::is_live(s)
+}
+pub(super) fn conditional_sub_open(s: &state::ConditionalSubscription) -> bool {
+    LiveOwned::is_live(s)
+}
+pub(super) fn user_task_live(t: &state::UserTask) -> bool {
+    LiveOwned::is_live(t)
+}
+
+/// The teardown cancel record of each live resource — the single definition
+/// shared by the eager [`Engine::discard_instance_token_events`] and the lazy
+/// chunked-cancel descendant teardown (#2663). Message subscriptions use
+/// [`Engine::disarm_subscription_event`].
+pub(super) fn job_cancel_event(j: &state::Job, instance_key: Key, now: u64) -> Event {
+    Event::JobCanceled {
+        job_key: j.key,
+        instance_key,
+        canceled_at: now,
+        deadline: None, // stamped centrally in `emit` (#1440)
+    }
+}
+pub(super) fn timer_cancel_event(t: &state::Timer, instance_key: Key) -> Event {
+    Event::TimerCanceled {
+        timer_key: t.key,
+        instance_key,
+        element_instance_key: t.element_instance_key,
+        element_id: t.element_id.clone(),
+    }
+}
+pub(super) fn signal_cancel_event(s: &state::SignalSubscription, instance_key: Key) -> Event {
+    Event::SignalSubscriptionCanceled {
+        subscription_key: s.key,
+        instance_key,
+        element_instance_key: s.element_instance_key,
+        element_id: s.element_id.clone(),
+    }
+}
+pub(super) fn conditional_cancel_event(
+    s: &state::ConditionalSubscription,
+    instance_key: Key,
+) -> Event {
+    Event::ConditionalSubscriptionCanceled {
+        subscription_key: s.key,
+        instance_key,
+        element_instance_key: s.element_instance_key,
+        element_id: s.element_id.clone(),
+    }
+}
+pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key, now: u64) -> Event {
+    Event::UserTaskCanceled {
+        user_task_key: t.key,
+        instance_key,
+        canceled_at: now,
+    }
 }
 
 impl Engine {
@@ -241,6 +288,10 @@ impl Engine {
     /// * `consumed` — every subscription the trigger removes (boundary and
     ///   scope subscriptions alike).
     ///
+    /// With `activity_ref` (a targeted throw, #2709) only the referenced
+    /// activity's subscriptions in `scope` are triggered — see
+    /// [`select_targets`](super::compensation_target::select_targets).
+    ///
     /// A subscription already consumed by an earlier throw is gone from
     /// `compensable`, so it is never re-triggered (Zeebe's
     /// `notTriggeredSubscriptions` filter).
@@ -252,6 +303,7 @@ impl Engine {
         &mut self,
         instance_key: Key,
         scope: Key,
+        activity_ref: Option<&str>,
         handlers: &mut Vec<ElementId>,
         handler_keys: &mut Vec<Key>,
         handler_scopes: &mut Vec<Key>,
@@ -260,17 +312,107 @@ impl Engine {
         scope_sub_parents: &mut Vec<Key>,
         consumed: &mut Vec<Key>,
     ) {
-        // Index the instance's subscriptions by scope ONCE per throw (creation
-        // order preserved within each scope), so the recursive traversal is
-        // linear in the subscription count rather than re-filtering the whole
-        // `compensable` list per nested scope.
-        let mut by_scope: BTreeMap<Key, Vec<crate::state::CompensationSubscription>> =
-            BTreeMap::new();
-        if let Some(instance) = self.state.instances.get(&instance_key) {
-            for c in &instance.compensable {
-                by_scope.entry(c.scope).or_default().push(c.clone());
+        // The instance's subscriptions in creation order (Zeebe's record-key
+        // order). The trigger ORDER is decided by the pure kernel
+        // `compensation_order::trigger_order` (#2711) over dense parent
+        // indices; this collector only gathers and maps.
+        let subs: Vec<crate::state::CompensationSubscription> = self
+            .state
+            .instances
+            .get(&instance_key)
+            .map(|instance| instance.compensable.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut parent = compensation_parents(
+            subs.iter()
+                .map(|c| (c.scope, c.element_instance_key, c.scope_subscription)),
+            scope,
+        );
+        // #2709: which direct subscriptions of the throw scope this throw
+        // triggers. The collector gathers the per-subscription flags; the pure
+        // kernel (`compensation_target::select_targets`) decides, and the
+        // decision is applied to `parent` before the order kernel runs.
+        let n = subs.len();
+        let direct: Vec<usize> = (0..n).filter(|&i| parent.get(i) == Some(&n)).collect();
+        let matches: Vec<bool> = direct
+            .iter()
+            .map(|&i| activity_ref.is_some_and(|r| subs[i].element_id == r))
+            .collect();
+        // A referenced multi-instance activity's BODY subscription is
+        // identified from the flag recorded when it completed (falling back
+        // to the model's loop characteristics for older records), never from
+        // whether completed inner instances exist: an empty input collection
+        // completes zero instances, and its body subscription must then be
+        // consumed without running a handler (#2720 review) rather than
+        // falling back to `Trigger`. The recorded flag is authoritative, so a
+        // completed PLAIN activity migrated onto a multi-instance activity
+        // keeps running its own handler (#2720 review).
+        let process = self.process_of_instance(instance_key);
+        let has_instances: Vec<bool> = direct
+            .iter()
+            .map(|&i| {
+                let c = &subs[i];
+                !c.scope_subscription
+                    && activity_ref.is_some_and(|r| c.element_id == r)
+                    && match c.multi_instance_body {
+                        Some(body) => body,
+                        None => process.as_ref().is_some_and(|p| {
+                            p.elements
+                                .get(c.element_id.as_str())
+                                .is_some_and(|e| e.multi_instance.is_some())
+                        }),
+                    }
+            })
+            .collect();
+        let selections = super::compensation_target::select_targets(
+            activity_ref.is_some(),
+            &matches,
+            &has_instances,
+        );
+        // Inner-instance subscriptions indexed by their scope ONCE per throw,
+        // so expanding k bodies costs O(subscriptions), not O(k * subscriptions)
+        // (#2720 review).
+        let mut by_scope: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        if selections
+            .iter()
+            .any(|s| matches!(s, super::compensation_target::Selection::ExpandInstances))
+        {
+            for (j, inner) in subs.iter().enumerate() {
+                if !inner.scope_subscription {
+                    by_scope.entry(inner.scope).or_default().push(j);
+                }
             }
         }
+        for (&i, selection) in direct.iter().zip(selections) {
+            match selection {
+                super::compensation_target::Selection::Trigger => {}
+                super::compensation_target::Selection::Skip => parent[i] = usize::MAX,
+                super::compensation_target::Selection::ExpandInstances => {
+                    // The body's own subscription is consumed (it must never
+                    // run again) and every completed inner instance of the
+                    // referenced activity is triggered in its place, in the
+                    // throw's scope.
+                    parent[i] = usize::MAX;
+                    let body = &subs[i];
+                    consumed.push(body.element_instance_key);
+                    for &j in by_scope
+                        .get(&body.element_instance_key)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if subs
+                            .get(j)
+                            .is_some_and(|inner| inner.element_id == body.element_id)
+                        {
+                            if let Some(p) = parent.get_mut(j) {
+                                *p = n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_scope: Vec<bool> = subs.iter().map(|c| c.scope_subscription).collect();
+        let order = super::compensation_order::trigger_order(&parent, &is_scope);
         // Index the model's compensation boundary wiring ONCE per throw
         // (`attached_to` -> its `(boundary id, handler)` pairs in boundary-id
         // order, one entry per boundary OCCURRENCE), so resolving each
@@ -290,20 +432,18 @@ impl Engine {
         // (boundary-id order).
         let mut consumed_wiring: BTreeMap<(ElementId, Key), Vec<(ElementId, ElementId)>> =
             BTreeMap::new();
-        // Explicit stack (no recursion) so a deeply nested scope chain cannot
-        // overflow; LIFO of per-scope cursors reproduces depth-first order.
-        let mut stack: Vec<(
-            Key,
-            std::vec::IntoIter<crate::state::CompensationSubscription>,
-        )> = vec![(
-            scope,
-            by_scope.remove(&scope).unwrap_or_default().into_iter(),
-        )];
-        while let Some((current, iter)) = stack.last_mut() {
-            let current = *current;
-            let Some(target) = iter.next() else {
-                stack.pop();
+        let root = subs.len();
+        for (index, parent_index) in order {
+            let Some(target) = subs.get(index) else {
                 continue;
+            };
+            let current = if parent_index == root {
+                scope
+            } else {
+                match subs.get(parent_index) {
+                    Some(p) => p.element_instance_key,
+                    None => continue,
+                }
             };
             consumed.push(target.element_instance_key);
             if target.scope_subscription {
@@ -311,10 +451,6 @@ impl Engine {
                 // trigger out into the subscriptions nested inside it.
                 scope_subs.push(target.element_instance_key);
                 scope_sub_parents.push(current);
-                let nested = by_scope
-                    .remove(&target.element_instance_key)
-                    .unwrap_or_default();
-                stack.push((target.element_instance_key, nested.into_iter()));
             } else {
                 // Consume this subscription's boundary occurrence from its OWN
                 // activity instance's wiring (a per-instance copy of the shared
@@ -374,6 +510,11 @@ impl Engine {
         {
             return Vec::new();
         }
+        // Recorded from the instance's own history (#2720 review): a body is
+        // still a registered multi-instance at the point its completion
+        // records the subscription.
+        let multi_instance_body =
+            self.is_multi_instance_body_structural(instance_key, element_instance_key);
         let explicit: Vec<Event> = self
             .compensation_boundaries_for(instance_key, element_id)
             .into_iter()
@@ -386,6 +527,7 @@ impl Engine {
                     scope,
                     scope_subscription: false,
                     boundary_id,
+                    multi_instance_body: Some(multi_instance_body),
                 },
             )
             .collect();
@@ -443,6 +585,9 @@ impl Engine {
                 scope,
                 scope_subscription: true,
                 boundary_id: String::new(),
+                multi_instance_body: Some(
+                    self.is_multi_instance_body_structural(instance_key, element_instance_key),
+                ),
             })
         } else {
             None
@@ -1043,7 +1188,7 @@ impl Engine {
 
     /// Appends the [`Event::ScopedCompensationCleared`] for a scope teardown
     /// of `scope_eik` (see [`Self::scope_teardown_events`]).
-    fn push_scoped_compensation_cleared(
+    pub(crate) fn push_scoped_compensation_cleared(
         &self,
         events: &mut Vec<Event>,
         instance_key: Key,
@@ -1158,6 +1303,7 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
+                self.count_entries_examined(self.state.user_tasks.len());
                 let mut scanned: Vec<&state::UserTask> = self
                     .state
                     .user_tasks
@@ -1176,6 +1322,7 @@ impl Engine {
             .map(|t| Event::UserTaskCanceled {
                 user_task_key: t.key,
                 instance_key: t.instance_key,
+                canceled_at: self.now,
             })
             .collect()
     }
@@ -1212,7 +1359,7 @@ impl Engine {
         let incidents: Vec<&state::Incident> = match index {
             Some(index) => bucket(&index.incidents, element_instance_key),
             None => {
-                self.count_resource_scan();
+                self.count_resource_scan(self.state.incidents.len());
                 let mut v: Vec<&state::Incident> = self
                     .state
                     .incidents
@@ -1254,20 +1401,11 @@ impl Engine {
     ) -> Vec<Event> {
         let timers: Vec<&state::Timer> = match index {
             Some(index) => bucket(&index.timers, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::Timer> = self
-                    .state
-                    .timers
-                    .values()
-                    .filter(|t| {
-                        t.element_instance_key == element_instance_key
-                            && t.state == state::TimerState::Created
-                    })
-                    .collect();
-                v.sort_by_key(|t| t.key);
-                v
-            }
+            None => self
+                .state
+                .timers_on(element_instance_key)
+                .filter(|t| timer_live(t))
+                .collect(),
         };
         timers
             .into_iter()
@@ -1295,19 +1433,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::MessageSubscription> = match index {
             Some(index) => bucket(&index.message_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::MessageSubscription> = self
-                    .state
-                    .message_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key && message_sub_open(s)
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .message_subscriptions_on(element_instance_key)
+                .filter(|s| message_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(Self::disarm_subscription_event)
@@ -1367,24 +1497,22 @@ impl Engine {
                 .get(&element_instance_key)
                 .and_then(|b| b.first())
                 .map(|j| j.key),
-            None => {
-                self.count_resource_scan();
-                self.state
-                    .jobs
-                    .values()
-                    .find(|j| j.element_instance_key == element_instance_key && job_in_play(j))
-                    .map(|j| j.key)
-            }
+            None => self
+                .state
+                .jobs_on(element_instance_key)
+                .find(|j| job_in_play(j))
+                .map(|j| j.key),
         }
     }
 
-    /// The live resources of `instance_key`, gathered by one scan of each
-    /// resource map (counted by the #1767 probe).
+    /// The live resources of `instance_key`, read from the per-instance
+    /// resource indexes (#3010; counted by the #1767 / #3010 probes).
     pub(crate) fn instance_resources(&self, instance_key: Key) -> InstanceResources<'_> {
-        self.count_resource_scan();
-        InstanceResources::collect(&self.state, &BTreeSet::from([instance_key]))
-            .remove(&instance_key)
-            .unwrap_or_default()
+        let (mut out, examined) =
+            InstanceResources::collect(&self.state, &BTreeSet::from([instance_key]));
+        self.count_resource_scan(examined);
+        self.injected_backlog_scan();
+        out.remove(&instance_key).unwrap_or_default()
     }
 
     /// [`Self::call_activity_child_of`] answered from a per-teardown index
@@ -1400,83 +1528,91 @@ impl Engine {
         }
     }
 
-    /// Builds the [`TeardownIndex`] for `instance_key`: one pass over each
-    /// resource map, keeping only the instance's live resources (#1767).
+    /// Builds the [`TeardownIndex`] for `instance_key` from the per-instance
+    /// resource indexes (#3010), keeping only the instance's live resources
+    /// (#1767): its cost is the instance's own records, not the backlog.
     pub(crate) fn teardown_index(&self, instance_key: Key) -> TeardownIndex<'_> {
         #[cfg(test)]
         self.user_task_scan_count
             .set(self.user_task_scan_count.get() + 1);
-        self.count_resource_scan();
         let st = &self.state;
-        let mine = |ik: Key, eik: Key| (ik == instance_key).then_some(eik);
         let callee_of = self.live_callees_of_instance(instance_key);
-        let callees: BTreeSet<Key> = callee_of.values().copied().collect();
+        let mut wanted: BTreeSet<Key> = callee_of.values().copied().collect();
+        wanted.insert(instance_key);
+        let (mut all, mut examined) = InstanceResources::collect(st, &wanted);
+        let own = all.remove(&instance_key).unwrap_or_default();
+        let mut incident_list: Vec<&state::Incident> = Vec::new();
+        if let Some(instance) = st.instances.get(&instance_key) {
+            for key in &instance.incidents {
+                examined = examined.saturating_add(1);
+                if let Some(i) = st.incidents.get(key) {
+                    if i.instance_key == instance_key && i.state == state::IncidentState::Active {
+                        incident_list.push(i);
+                    }
+                }
+            }
+        }
+        incident_list.sort_by_key(|i| i.key);
+        incident_list.dedup_by_key(|i| i.key);
+        self.count_resource_scan(examined);
         TeardownIndex {
-            user_tasks: index_by(st.user_tasks.values(), |t| {
-                if t.state == state::UserTaskState::Created {
-                    mine(t.instance_key, t.element_instance_key)
-                } else {
-                    None
-                }
+            user_tasks: index_by(own.user_tasks.into_iter(), |t| Some(t.element_instance_key)),
+            jobs: index_by(own.jobs.into_iter(), |j| Some(j.element_instance_key)),
+            timers: index_by(own.timers.into_iter(), |t| Some(t.element_instance_key)),
+            message_subscriptions: index_by(own.message_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            jobs: index_by(st.jobs.values(), |j| {
-                if job_in_play(j) {
-                    mine(j.instance_key, j.element_instance_key)
-                } else {
-                    None
-                }
+            signal_subscriptions: index_by(own.signal_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            timers: index_by(st.timers.values(), |t| {
-                if t.state == state::TimerState::Created {
-                    mine(t.instance_key, t.element_instance_key)
-                } else {
-                    None
-                }
+            conditional_subscriptions: index_by(own.conditional_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            message_subscriptions: index_by(st.message_subscriptions.values(), |s| {
-                if message_sub_open(s) {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            signal_subscriptions: index_by(st.signal_subscriptions.values(), |s| {
-                if s.state == state::MessageSubscriptionState::Open {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            conditional_subscriptions: index_by(st.conditional_subscriptions.values(), |s| {
-                if s.state == state::MessageSubscriptionState::Open {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            incidents: index_by(st.incidents.values(), |i| {
-                if i.state == state::IncidentState::Active {
-                    mine(i.instance_key, i.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            callee_resources: if callees.is_empty() {
-                BTreeMap::new()
-            } else {
-                InstanceResources::collect(st, &callees)
-            },
+            incidents: index_by(incident_list.into_iter(), |i| Some(i.element_instance_key)),
+            callee_resources: all,
             callee_of,
         }
     }
 
-    /// Test-only probe hook (#1767): counts every full scan of a non-user-task
-    /// resource map a teardown performs (per-call fallbacks and index builds).
+    /// Test-only probe hook (#1767, #3010): counts one teardown resource
+    /// read (a per-call fallback or an index build) and the `examined`
+    /// entries it visited. A whole-map scan passes the map's length, so a
+    /// fixed number of `O(backlog)` scans still shows up as growth in
+    /// [`Engine::entries_examined`](super::Engine) (#3010).
     #[inline]
-    pub(crate) fn count_resource_scan(&self) {
+    pub(crate) fn count_resource_scan(&self, examined: usize) {
         #[cfg(test)]
-        self.resource_scan_count
-            .set(self.resource_scan_count.get() + 1);
+        {
+            self.resource_scan_count
+                .set(self.resource_scan_count.get() + 1);
+            self.count_entries_examined(examined);
+        }
+        #[cfg(not(test))]
+        let _ = examined;
+    }
+
+    /// Test-only fault injection (#3010): when
+    /// [`Engine::inject_backlog_scan`](super::Engine) is set, scans the whole
+    /// job map through the probe, standing in for an accidental
+    /// `O(backlog)` read on the command path.
+    #[inline]
+    pub(crate) fn injected_backlog_scan(&self) {
+        #[cfg(test)]
+        if self.inject_backlog_scan.get() {
+            self.count_resource_scan(self.state.jobs.values().count());
+        }
+    }
+
+    /// Test-only probe hook (#3010): adds `n` entries examined by a read on
+    /// the command path. Every scan probe feeds it, so the per-completion
+    /// cost ratchet sees the size of each scan, not just the number of scans.
+    #[inline]
+    pub(crate) fn count_entries_examined(&self, n: usize) {
+        #[cfg(test)]
+        self.entries_examined
+            .set(self.entries_examined.get().saturating_add(n));
+        #[cfg(not(test))]
+        let _ = n;
     }
 
     /// The boundary events of `def` attached to `activity_id` that arm a
@@ -1789,7 +1925,14 @@ impl Engine {
                     repetitions: None,
                 }]
             }
+            // A message receive task (#2751) waits exactly like a message
+            // catch event: same subscription, same `IntermediateCatch` kind
+            // (correlating completes the task itself).
             ElementKind::MessageIntermediateCatchEvent {
+                message_name,
+                correlation_key,
+            }
+            | ElementKind::ReceiveTask {
                 message_name,
                 correlation_key,
             } => {
@@ -1913,6 +2056,294 @@ impl Engine {
         !parent
             .and_then(|p| instance.active.get(&p))
             .is_some_and(|pe| pe == element_id)
+    }
+
+    /// Takes an interrupting boundary `boundary_element_id` on the activity:
+    /// interrupts it, then queues the boundary event's activation in the
+    /// activity's scope.
+    pub(super) fn take_interrupting_boundary(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        boundary_element_id: String,
+    ) {
+        let scope = self.scope_of(instance_key, element_instance_key);
+        self.interrupt_activity_via_boundary(log, instance_key, element_instance_key, element_id);
+        queue.push_back(Step::Activate {
+            instance_key,
+            element_id: boundary_element_id,
+            scope,
+            via: None,
+        });
+    }
+
+    /// The `canceling` task-listener gate of an interrupting timer boundary
+    /// (#3464), mirroring instance cancellation and the early multi-instance
+    /// body completion. Every `Created` user task with no other transition
+    /// pending that is the interrupted element itself or nested in it (a
+    /// sub-process or multi-instance body; not across a call activity), and
+    /// whose `canceling` listeners apply, starts that chain with the
+    /// boundary recorded on its pending transition; the element's other
+    /// boundaries, and every boundary nested under it, are disarmed. The LAST chain's drain cancels its task and
+    /// queues [`Step::InterruptViaBoundary`]. `None` when no chain must run,
+    /// or the `boundary-canceling-listeners-v1` capability is neither latched
+    /// nor enabled by the replicated envelope: the boundary interrupts
+    /// synchronously, byte-identical to before.
+    pub(super) fn defer_boundary_for_canceling_listeners(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        boundary_element_id: &str,
+    ) -> Option<Vec<Event>> {
+        // Neither latched nor enabled: the gate is synchronous whatever the
+        // chain count, so skip the collectors entirely (#3464 review).
+        if !self.state.boundary_canceling_listeners_latched
+            && !self.boundary_canceling_listeners_envelope
+        {
+            return None;
+        }
+        // Collector: the resting tasks under the element and their first
+        // `canceling` listener, walked from the instance-scoped live index so
+        // the cost follows the instance's live work, not partition history.
+        let resting: Vec<(Key, Key, String)> = self
+            .state
+            .live_user_tasks_of(instance_key)
+            .filter(|t| t.pending.is_none())
+            .map(|t| (t.key, t.element_instance_key, t.element_id.clone()))
+            .collect();
+        let mut starts = Vec::new();
+        for (user_task_key, task_eik, task_element_id) in resting {
+            if task_eik != element_instance_key
+                && !self.is_ancestor_element_instance(instance_key, element_instance_key, task_eik)
+            {
+                continue;
+            }
+            let Some(first) = self
+                .task_listeners_of(
+                    instance_key,
+                    &task_element_id,
+                    crate::model::TaskListenerEventType::Canceling,
+                )
+                .first()
+                .cloned()
+            else {
+                continue;
+            };
+            starts.push((user_task_key, task_eik, task_element_id, first));
+        }
+        // Chains already canceling a task nested in the element (an inner
+        // boundary deferred first, or an early multi-instance body
+        // completion): the element's interruption must wait for them too, so
+        // they are ADOPTED into this deferral without restarting them — the
+        // outer interruption tears the inner element down anyway.
+        let adopted: Vec<(Key, state::PendingUserTaskTransition)> = self
+            .state
+            .canceling_user_tasks_of(instance_key)
+            .filter_map(|t| {
+                let p = t.pending.as_ref()?;
+                (p.event_type == crate::model::TaskListenerEventType::Canceling
+                    && (t.element_instance_key == element_instance_key
+                        || self.is_ancestor_element_instance(
+                            instance_key,
+                            element_instance_key,
+                            t.element_instance_key,
+                        )))
+                .then(|| (t.key, p.clone()))
+            })
+            .collect();
+        let record_latch = match boundary_canceling_gate::boundary_gate_decision(
+            self.state.boundary_canceling_listeners_latched,
+            self.boundary_canceling_listeners_envelope,
+            starts.len().saturating_add(adopted.len()),
+        ) {
+            boundary_canceling_gate::BoundaryGateDecision::Synchronous => return None,
+            boundary_canceling_gate::BoundaryGateDecision::Defer { record_latch } => record_latch,
+        };
+        let mut events = Vec::new();
+        if record_latch {
+            events.push(Event::BoundaryCancelingListenersActivated {
+                partition: self.partition_id,
+            });
+        }
+        // Disarm the element's boundaries AND every boundary nested under it
+        // (a sub-process / multi-instance body): a descendant trigger firing
+        // while a canceling listener runs would interrupt a deferred task
+        // synchronously and lose the outer boundary's resumption.
+        // Event sub-process triggers on the element (when it is a scope) and
+        // its nested scopes are disarmed for the same reason: an interrupting
+        // one would cancel the running chains and drop the saved deferral.
+        events.extend(self.disarm_boundaries_on(element_instance_key));
+        events.extend(self.disarm_event_subprocess_events(instance_key, element_instance_key));
+        for descendant in self.scope_descendants(instance_key, element_instance_key) {
+            events.extend(self.disarm_boundaries_on(descendant));
+            events.extend(self.disarm_event_subprocess_events(instance_key, descendant));
+        }
+        let deferral = state::BoundaryInterruptDeferral {
+            boundary_element_id: boundary_element_id.to_string(),
+            element_instance_key,
+            element_id: element_id.to_string(),
+        };
+        for (user_task_key, mut pending) in adopted {
+            pending.interrupting_boundary = Some(deferral.clone());
+            events.push(Event::UserTaskTransitionDeferred {
+                user_task_key,
+                instance_key,
+                pending,
+            });
+        }
+        for (user_task_key, task_eik, task_element_id, first) in starts {
+            let pending = state::PendingUserTaskTransition {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                assignee: None,
+                update: None,
+                variables: BTreeMap::new(),
+                corrections: crate::model::UserTaskCorrections::default(),
+                chain: Vec::new(),
+                interrupting_boundary: Some(deferral.clone()),
+            };
+            events.extend(self.start_task_listener_chain(
+                user_task_key,
+                instance_key,
+                task_eik,
+                &task_element_id,
+                crate::model::TaskListenerEventType::Canceling,
+                pending,
+                &first,
+                None,
+            ));
+        }
+        Some(events)
+    }
+
+    /// Whether `job` is ordinary work frozen by a deferred interrupting
+    /// boundary (#3464): it sits in the boundary's frozen scope and is not a
+    /// `canceling` task-listener job (the only work that may advance there).
+    /// The single eligibility rule shared by job selection
+    /// (`select_activatable_job_keys`) and the replicated activation apply,
+    /// so a worker never leases interrupted work whose completion would be
+    /// rejected.
+    pub(crate) fn job_frozen_by_deferred_boundary(&self, job: &crate::state::Job) -> bool {
+        !matches!(
+            job.kind,
+            crate::state::JobKind::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                ..
+            }
+        ) && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key)
+    }
+
+    /// Rejects an externally-driven command that would advance ordinary work
+    /// inside a deferred interrupting boundary's scope (#3464). The boundary
+    /// already fired, so only its `canceling` task-listener chains may settle;
+    /// a job outcome (completion or a thrown error caught by a nested boundary)
+    /// or an ad-hoc activation turn (`cancelRemainingInstances`) there runs in
+    /// the command handler, before any step guard, and could tear a chain down
+    /// and discard the boundary's saved continuation. `None` until the latch is
+    /// recorded, so a cluster that never deferred pays nothing.
+    pub(crate) fn deferred_boundary_rejection(
+        &self,
+        command: &crate::Command,
+    ) -> Option<EngineError> {
+        use crate::Command as C;
+        if !self.state.boundary_canceling_listeners_latched {
+            return None;
+        }
+        match command {
+            C::CompleteJob { job_key, .. } | C::ThrowJobError { job_key, .. } => {
+                let job = self.state.jobs.get(job_key)?;
+                // An already-settled job (e.g. a listener that completed
+                // before the boundary deferred) falls through to the
+                // handler's idempotent-replay / conflict / not-found checks,
+                // so a retried settlement keeps its answer (#3464 review).
+                if !job.state.is_live() {
+                    return None;
+                }
+                // Only a `canceling` listener's *completion* advances its
+                // chain; a thrown error from it could tear down a nested
+                // error-boundary scope without advancing the chain.
+                let canceling_listener = matches!(command, C::CompleteJob { .. })
+                    && matches!(
+                        job.kind,
+                        crate::state::JobKind::TaskListener {
+                            event_type: crate::model::TaskListenerEventType::Canceling,
+                            ..
+                        }
+                    );
+                (!canceling_listener
+                    && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key))
+                .then_some(EngineError::JobNotActive { job_key: *job_key })
+            }
+            // A user-task completion / assignment / update inside the frozen
+            // scope would record interrupted work as completed (and propagate
+            // its variables) or mutate a task the boundary already interrupted.
+            // A task with its own `canceling` chain is already rejected by its
+            // pending transition; a sibling without one is rejected here.
+            C::CompleteUserTask { user_task_key, .. }
+            | C::AssignUserTask { user_task_key, .. }
+            | C::UnassignUserTask { user_task_key }
+            | C::UpdateUserTask { user_task_key, .. } => {
+                let task = self.state.user_tasks.get(user_task_key)?;
+                self.in_deferred_boundary_scope(task.instance_key, task.element_instance_key)
+                    .then_some(EngineError::UserTaskNotActive {
+                        user_task_key: *user_task_key,
+                    })
+            }
+            C::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                ..
+            } => self
+                .state
+                .instances
+                .iter()
+                .find(|(_, inst)| inst.adhoc_instances.contains_key(ad_hoc_instance_key))
+                .filter(|(ik, _)| self.in_deferred_boundary_scope(**ik, *ad_hoc_instance_key))
+                .map(|_| EngineError::AdHocSubProcessNotFound {
+                    ad_hoc_instance_key: *ad_hoc_instance_key,
+                }),
+            _ => None,
+        }
+    }
+
+    /// Whether a message/signal subscription held by `element_instance_key`
+    /// must take nothing because it sits in a deferred boundary's frozen scope
+    /// (#3464). The single gate every correlation path (local, buffered,
+    /// routed message delivery and signal broadcast) consults *before* any
+    /// payload merge, so a frozen catch can neither advance nor rewrite
+    /// process variables while `canceling` listeners run.
+    pub(crate) fn subscription_frozen(&self, instance_key: Key, element_instance_key: Key) -> bool {
+        self.in_deferred_boundary_scope(instance_key, element_instance_key)
+    }
+
+    /// Whether `scope` (an element instance of `instance_key`) is the element
+    /// of a deferred interrupting boundary (#3464), or nested in one. Such a
+    /// scope is frozen: the boundary already fired, so nothing but its
+    /// `canceling` listener chains may advance until the last one drains.
+    /// `false` until the `boundary-canceling-listeners-v1` latch is recorded,
+    /// so the check costs nothing on a cluster that never deferred.
+    pub(crate) fn in_deferred_boundary_scope(&self, instance_key: Key, scope: Key) -> bool {
+        if !self.state.boundary_canceling_listeners_latched || scope == 0 {
+            return false;
+        }
+        // A deferral always runs its task's `canceling` chain, so walk only
+        // the instance's indexed canceling tasks, never every retained task
+        // (#3464 review).
+        self.state.canceling_user_tasks_of(instance_key).any(|t| {
+            t.pending
+                .as_ref()
+                .and_then(|p| p.interrupting_boundary.as_ref())
+                .is_some_and(|d| {
+                    d.element_instance_key == scope
+                        || self.is_ancestor_element_instance(
+                            instance_key,
+                            d.element_instance_key,
+                            scope,
+                        )
+                })
+        })
     }
 
     /// Interrupts the activity `element_instance_key`/`element_id` because an
@@ -2039,6 +2470,13 @@ impl Engine {
                 },
             );
         }
+        // Withdraw the interrupted element's OWN message subscription — a
+        // message receive task (#2751) waits on one, keyed to itself — so a
+        // later message cannot correlate to the terminated task. An element
+        // that holds none yields nothing.
+        for ev in self.cancel_own_message_subscriptions_on(element_instance_key) {
+            self.emit(log, ev);
+        }
         // Cancel a resting user task on the interrupted element (#1535, Zeebe
         // parity: `USER_TASK CANCELED` precedes the task's TERMINATED). The
         // token removal alone leaves the task `Created` — still listed,
@@ -2080,19 +2518,29 @@ impl Engine {
         }
     }
 
+    /// Disarms every boundary event armed on `element_instance_key` — timers,
+    /// message, signal and conditional subscriptions — for an activity leaving
+    /// the flow normally. The one place that enumerates the four boundary
+    /// trigger kinds for a normal completion.
+    pub(crate) fn disarm_boundaries_on(&self, element_instance_key: Key) -> Vec<Event> {
+        let mut events = self.cancel_boundary_timers_on(element_instance_key);
+        events.extend(self.cancel_boundary_message_subscriptions_on(element_instance_key));
+        events.extend(self.cancel_boundary_signal_subscriptions_on(element_instance_key));
+        events.extend(self.cancel_boundary_conditional_subscriptions_on(element_instance_key));
+        events
+    }
+
     /// Cancels every armed (`Created`) boundary timer resting on
     /// `element_instance_key` (interrupting or non-interrupting), returning the
     /// `TimerCanceled` events. Called when the guarded activity leaves the flow
     /// another way (it completed normally or a different boundary interrupted
     /// it), so a stale timer never fires later.
     pub(crate) fn cancel_boundary_timers_on(&self, element_instance_key: Key) -> Vec<Event> {
-        let mut timers: Vec<&state::Timer> = self
+        let timers: Vec<&state::Timer> = self
             .state
-            .timers
-            .values()
+            .timers_on(element_instance_key)
             .filter(|t| {
-                t.element_instance_key == element_instance_key
-                    && t.state == state::TimerState::Created
+                t.state == state::TimerState::Created
                     && matches!(
                         t.kind,
                         state::TimerKind::InterruptingBoundary { .. }
@@ -2100,7 +2548,6 @@ impl Engine {
                     )
             })
             .collect();
-        timers.sort_by_key(|t| t.key);
         timers
             .into_iter()
             .map(|t| Event::TimerCanceled {
@@ -2121,25 +2568,45 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::MessageSubscription> = self
+        let subs: Vec<&state::MessageSubscription> = self
             .state
-            .message_subscriptions
-            .values()
+            .message_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && matches!(
-                        s.state,
-                        state::MessageSubscriptionState::Open
-                            | state::MessageSubscriptionState::Opening
-                    )
-                    && matches!(
-                        s.kind,
-                        state::MessageSubscriptionKind::InterruptingBoundary { .. }
-                            | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
-                    )
+                matches!(
+                    s.state,
+                    state::MessageSubscriptionState::Open
+                        | state::MessageSubscriptionState::Opening
+                ) && matches!(
+                    s.kind,
+                    state::MessageSubscriptionKind::InterruptingBoundary { .. }
+                        | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
+        subs.into_iter()
+            .map(Self::disarm_subscription_event)
+            .collect()
+    }
+
+    /// Cancels the open `IntermediateCatch` message subscription(s) owned by
+    /// `element_instance_key` itself (a message receive task's wait, #2751),
+    /// returning the disarm events. The boundary subscriptions on the same
+    /// key are left to [`Self::cancel_boundary_message_subscriptions_on`].
+    pub(crate) fn cancel_own_message_subscriptions_on(
+        &self,
+        element_instance_key: Key,
+    ) -> Vec<Event> {
+        let subs: Vec<&state::MessageSubscription> = self
+            .state
+            .message_subscriptions_on(element_instance_key)
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    state::MessageSubscriptionState::Open
+                        | state::MessageSubscriptionState::Opening
+                ) && s.kind == state::MessageSubscriptionKind::IntermediateCatch
+            })
+            .collect();
         subs.into_iter()
             .map(Self::disarm_subscription_event)
             .collect()
@@ -2152,13 +2619,11 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::SignalSubscription> = self
+        let subs: Vec<&state::SignalSubscription> = self
             .state
-            .signal_subscriptions
-            .values()
+            .signal_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && s.state == state::MessageSubscriptionState::Open
+                s.state == state::MessageSubscriptionState::Open
                     && matches!(
                         s.kind,
                         state::MessageSubscriptionKind::InterruptingBoundary { .. }
@@ -2166,7 +2631,6 @@ impl Engine {
                     )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(|s| Event::SignalSubscriptionCanceled {
                 subscription_key: s.key,
@@ -2184,13 +2648,11 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::ConditionalSubscription> = self
+        let subs: Vec<&state::ConditionalSubscription> = self
             .state
-            .conditional_subscriptions
-            .values()
+            .conditional_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && s.state == state::MessageSubscriptionState::Open
+                s.state == state::MessageSubscriptionState::Open
                     && matches!(
                         s.kind,
                         state::MessageSubscriptionKind::InterruptingBoundary { .. }
@@ -2198,7 +2660,6 @@ impl Engine {
                     )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(|s| Event::ConditionalSubscriptionCanceled {
                 subscription_key: s.key,
@@ -2227,20 +2688,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::SignalSubscription> = match index {
             Some(index) => bucket(&index.signal_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::SignalSubscription> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .signal_subscriptions_on(element_instance_key)
+                .filter(|s| signal_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(|s| Event::SignalSubscriptionCanceled {
@@ -2270,20 +2722,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::ConditionalSubscription> = match index {
             Some(index) => bucket(&index.conditional_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::ConditionalSubscription> = self
-                    .state
-                    .conditional_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .conditional_subscriptions_on(element_instance_key)
+                .filter(|s| conditional_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(|s| Event::ConditionalSubscriptionCanceled {
@@ -2370,6 +2813,7 @@ impl Engine {
                 Event::UserTaskCanceled {
                     user_task_key,
                     instance_key,
+                    canceled_at: self.now,
                 },
             );
         }
@@ -2451,4 +2895,32 @@ pub(crate) enum ThrowCatch {
         esp_id: ElementId,
         interrupting: bool,
     },
+}
+
+/// The collector half of the whole-scope compensation order (#2711): maps each
+/// subscription `(scope key, element instance key, is scope subscription)`, in
+/// creation order, to the dense parent index
+/// `compensation_order::trigger_order` takes — `n` (the subscription count)
+/// when it was recorded in the throw scope `root`, `j` when it was recorded
+/// inside the scope subscription `j` (the first one with that element instance
+/// key), and `usize::MAX` for a scope the throw does not reach.
+pub(crate) fn compensation_parents(
+    subs: impl ExactSizeIterator<Item = (Key, Key, bool)> + Clone,
+    root: Key,
+) -> Vec<usize> {
+    let n = subs.len();
+    let mut scope_index: BTreeMap<Key, usize> = BTreeMap::new();
+    for (j, (_, element_instance_key, is_scope)) in subs.clone().enumerate() {
+        if is_scope {
+            scope_index.entry(element_instance_key).or_insert(j);
+        }
+    }
+    subs.map(|(scope, _, _)| {
+        if scope == root {
+            n
+        } else {
+            scope_index.get(&scope).copied().unwrap_or(usize::MAX)
+        }
+    })
+    .collect()
 }

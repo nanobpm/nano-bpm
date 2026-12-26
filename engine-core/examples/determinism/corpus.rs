@@ -91,6 +91,8 @@ pub struct Gen {
     scenario: &'static str,
     /// Per recorded entry (parallel to `entries`): its scenario label.
     labels: Vec<&'static str>,
+    /// The runtime envelope this corpus is generated under.
+    runtime: Runtime,
 }
 
 impl Default for Gen {
@@ -113,6 +115,11 @@ impl Gen {
         // #2404: the post-latch corpus also latches the start-dispatch
         // acknowledgement protocol, exactly as the runner replays it.
         engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
+        // #3080: and names an identical redeployment's reused definition.
+        engine.set_deployment_reused_definition(runtime.event_gateway_runtime());
+        // #4222: and applies an ad-hoc sub-process's own output mappings.
+        engine.set_adhoc_container_outputs(runtime.event_gateway_runtime());
+        engine.set_boundary_canceling_listeners(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,
@@ -123,6 +130,7 @@ impl Gen {
             outcomes: Vec::new(),
             scenario: "setup",
             labels: Vec::new(),
+            runtime,
         }
     }
 
@@ -479,7 +487,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         .connect("calc", "e")
         .build()
         .expect("floats");
-    g.push(Command::DeployProcess(floats));
+    g.push(Command::DeployProcess(floats.clone()));
 
     let timers = ProcessBuilder::new("timers")
         .start_event("s")
@@ -760,6 +768,13 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "variables": {"receipt": {"Str": "r-1"}}
     }}));
     g.push_json(json!({"BroadcastSignal": {"signal_name": "go", "variables": {}}}));
+    // #2578: a broadcast this small finishes in one command, so the follow-up
+    // continuation finds nothing pending and applies as a no-op (a duplicate
+    // proposal after the chain cleared, e.g. across a leader change).
+    g.push_ok_json(json!({"ContinueFanout": {"key": 1}}));
+    // #3597: the corpus never enables the enforcement policy, so the leader's
+    // downgrade fence applies as a no-op.
+    g.push_ok_json(json!("FenceEnforcementPolicy"));
     g.push_json(json!({"CorrelateMessage": {
         "message_name": "kickoff", "correlation_key": "", "variables": {}
     }}));
@@ -884,15 +899,67 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::InstallDeployment {
         events: late_install.clone(),
         stage: nanobpmn_engine_core::InstallStage::Publish,
+        fragment: None,
     });
     // #2387: an over-limit unit stages its batches and publishes on commit.
     g.push(Command::InstallDeployment {
-        events: late_install,
+        events: late_install.clone(),
         stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+        fragment: None,
     });
     g.push(Command::InstallDeployment {
         events: Vec::new(),
         stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
+        fragment: None,
+    });
+    // #2423: a marker-published unit commits through one small
+    // `DeploymentInstallCommitted` instead of re-emitting its records.
+    g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedBegin { unit: 2 },
+        fragment: None,
+    });
+    g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 1 },
+        fragment: None,
+    });
+    // #2420: a near-limit record staged as fragments of its serialized JSON.
+    let near_limit = late_install
+        .first()
+        .and_then(|record| serde_json::to_string(record).ok())
+        .unwrap_or_default();
+    let cut = near_limit
+        .char_indices()
+        .nth(near_limit.chars().count() / 2)
+        .map_or(0, |(i, _)| i);
+    let (head, tail) = near_limit.split_at(cut);
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 2 },
+        fragment: Some(nanobpmn_engine_core::InstallFragment {
+            bytes: head.to_string(),
+            last: false,
+            identity: false,
+            model_capabilities: Vec::new(),
+            revision: false,
+        }),
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 3 },
+        fragment: Some(nanobpmn_engine_core::InstallFragment {
+            bytes: tail.to_string(),
+            last: true,
+            identity: false,
+            model_capabilities: Vec::new(),
+            revision: false,
+        }),
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedCommit { unit: 2, seq: 4 },
+        fragment: None,
     });
     let to_cancel = g.push(create(
         "messaging",
@@ -1297,6 +1364,20 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #3276: the replicated exporting phase (pause, then resume).
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Paused,
+        revision: 1,
+    });
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Exporting,
+        revision: 2,
+    });
+    // #3427: a stale revision is ignored.
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Paused,
+        revision: 1,
+    });
     // #2387: the staged-install upgrade latch (one-way, idempotent).
     g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(Command::ActivateDeploymentInstallStaging {});
@@ -1311,6 +1392,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         distributed: None,
         attempt: 0,
         delete_history: false,
+        drain: false,
     });
     // #2279: fence a resource deletion, then release the fence (the deletion
     // was rejected elsewhere), so both fence records are exercised.
@@ -1322,26 +1404,31 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         resource_key: fenced_key,
         release: false,
         attempt: 0,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
         attempt: 0,
+        drain: false,
     });
     // #2447: an attempt opened on the deployment partition, aborted, then a
     // delayed fence copy of the aborted attempt (stale: installs nothing).
     g.push(Command::BeginResourceDeletion {
         resource_key: fenced_key,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
         attempt: 1,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: false,
         attempt: 1,
+        drain: false,
     });
     // #2447 review: an attempt-bound deciding DeleteResource (nonzero
     // `attempt`), so the command-shape golden pins the persisted attempt
@@ -1352,12 +1439,14 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     let bound_key = find(&bound, "GenericResourceDeployed", "resource_key").unwrap_or(0);
     let begun = g.push(Command::BeginResourceDeletion {
         resource_key: bound_key,
+        drain: false,
     });
     g.push(Command::DeleteResource {
         resource_key: bound_key,
         distributed: None,
         attempt: find(&begun, "ResourceDeletionFenceChanged", "attempt").unwrap_or(1),
         delete_history: false,
+        drain: false,
     });
     // #2447: the monotone release through a watermark, and an outbox
     // acknowledgement (a no-op on a single partition: nothing was queued).
@@ -1371,12 +1460,70 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         through: 1,
         tombstone: false,
     });
+    // #3209: the drain-stamped (`drain: true`) begin, fence and deciding
+    // command, so the command-shape golden pins the persisted stamp.
+    let stamped = g.push_json(json!({"DeployGenericResources": [{
+        "resource_id": "det-stamped", "resource_name": "det-stamped.md", "content": "# stamped"
+    }]}));
+    let stamped_key = find(&stamped, "GenericResourceDeployed", "resource_key").unwrap_or(0);
+    let stamped_begun = g.push(Command::BeginResourceDeletion {
+        resource_key: stamped_key,
+        drain: true,
+    });
+    let stamped_attempt =
+        find(&stamped_begun, "ResourceDeletionFenceChanged", "attempt").unwrap_or(1);
+    g.push(Command::FenceResourceDeletion {
+        resource_key: stamped_key,
+        release: false,
+        attempt: stamped_attempt,
+        drain: true,
+    });
+    g.push(Command::DeleteResource {
+        resource_key: stamped_key,
+        distributed: None,
+        attempt: stamped_attempt,
+        delete_history: false,
+        drain: true,
+    });
+    // #3209: the per-partition finalize of a draining deletion (a no-op
+    // here: nothing drains).
+    g.push(Command::FinalizeResourceDeletion {
+        resource_key: fenced_key,
+    });
+    // #3273: completing a deferred `deleteHistory` cleanup (a no-op here:
+    // nothing is deferred).
+    g.push(Command::CompleteDeferredHistoryCleanup {
+        resource_key: fenced_key,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version
     // behaviour) is rejected and leaves it SUSPENDED; the capability-gated
     // `terminate_suspended` cancel (every member advertises
     // `cancel-suspended-instance-v1`) terminates it.
+    // #2701: identity as replicated state — the first-start initialization
+    // (default roles and grants), then an entity and a rejected duplicate.
+    g.push(Command::Identity {
+        command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default()),
+        local_users_enabled: false,
+        stamp_revisions: true,
+    });
+    let alice = || nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+        username: "alice".into(),
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        password_hash: "$argon2id$det".into(),
+    };
+    g.push(Command::Identity {
+        command: alice(),
+        local_users_enabled: false,
+        stamp_revisions: true,
+    });
+    g.push(Command::Identity {
+        command: alice(),
+        local_users_enabled: false,
+        stamp_revisions: true,
+    });
     g.scenario("suspend-then-cancel");
     let sc = g.push(create(
         "messaging",
@@ -1576,6 +1723,58 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
     }}));
 
+    // #3277: global user-task listener CRUD (replicated configuration).
+    g.scenario("global-task-listeners");
+    g.push_json(json!({"CreateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job", "eventTypes": ["all"],
+            "retries": 3, "afterNonGlobal": false, "priority": 5, "source": "API"},
+        "distributed": false
+    }}));
+    g.push_json(json!({"UpdateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+            "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
+    }}));
+    g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+    // #3606: the authoritative delete above is revision 3 and pending; a
+    // stale distributed copy (revision 2) is a no-op against the tombstone,
+    // and the acknowledgement clears the pending distribution. The stale
+    // create is post-latch only: the previous release ignores `revision` and
+    // would apply it, an intended divergence the same-release cells check.
+    // The acknowledgement stays in both corpora (variant coverage); the
+    // previous release cannot decode it, so compatibility filtering drops it.
+    if g.runtime == Runtime::PostLatch {
+        g.push_json(json!({"CreateGlobalTaskListener": {
+            "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+                "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"},
+            "distributed": true, "revision": 2
+        }}));
+    }
+    g.push_json(json!({"AcknowledgeDistribution": {
+        "target": {"GlobalTaskListener": {"id": "audit"}}, "revision": 3
+    }}));
+
+    // ---- Identical redeployment (#3080) -------------------------------------
+    // Redeploying the unchanged `floats` process (never revised) emits no `ProcessDeployed`.
+    // Under the replicated `deployment-reused-definition-v1` mark (the
+    // post-latch corpus) its `DeploymentCreated` names the reused definition;
+    // in the pre-latch corpus head journals exactly the previous release's
+    // record. Last in the corpus, so the key it mints shifts no other entry.
+    g.scenario("identical-redeployment");
+    let marked = g.engine.deployment_reused_definition();
+    let redeploy = g.push(Command::DeployProcess(floats));
+    if g.exclude.is_empty() {
+        let reused = find(
+            &redeploy,
+            "DeploymentCreated",
+            "reused_process_definition_key",
+        );
+        assert_eq!(
+            reused.is_some(),
+            marked,
+            "only a marked identical redeployment names its definition: {redeploy:?}"
+        );
+    }
+
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
     (g.into_entries(), outcomes, labels)
@@ -1613,6 +1812,9 @@ fn routed_protocol_entries() -> Vec<Command> {
         .expect("routed");
     let mut instance_partition = Engine::with_partition(0);
     instance_partition.set_num_partitions(NUM_PARTITIONS);
+    // #3927: the leader's replicated decision that every member records the
+    // subscribing process id, so the routed open carries it.
+    instance_partition.set_subscription_process_id(true);
     let mut message_partition = Engine::with_partition(1);
     message_partition.set_num_partitions(NUM_PARTITIONS);
     instance_partition

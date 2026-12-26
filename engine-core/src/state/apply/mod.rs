@@ -15,6 +15,7 @@
 
 mod element;
 mod instance;
+pub mod staged_output;
 pub(crate) use instance::settled_orphan_episode;
 mod job;
 mod process;
@@ -24,16 +25,115 @@ mod timer;
 mod user_task;
 
 use crate::event::Event;
+use crate::identity::IdentityApply;
 use crate::state::types::State;
+
+/// Empties the install staging buffer (#2387) and its bookkeeping.
+fn clear_staged_install(state: &mut State) {
+    state.staged_deployment_install.clear();
+    state.staged_deployment_install_unit = 0;
+    state.staged_deployment_install_seq = 0;
+    state.staged_deployment_install_bytes = 0;
+    state.staged_deployment_install_marked = false;
+    state.staged_deployment_install_fragment.clear();
+}
 
 /// Applies a single [`Event`] to [`State`]. This is the sole mutator of engine
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
+    let _ = apply_reporting(state, event);
+}
+
+/// [`apply`], reporting how an [`Event::IdentityChanged`] folded (#3053):
+/// [`IdentityApply::Incomplete`] for a whole-state sync that refused an
+/// entity, so an install can tell its deliverer the sync is still owed.
+/// Every other event reports [`IdentityApply::Applied`].
+pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
+    let mut outcome = IdentityApply::Applied;
+    // #2906: one-way script-tool fence, from a deployed OR staged record.
+    state.adhoc_script_tools_latched |= event.carries_adhoc_script_tools();
     match event {
-        Event::DeploymentCreated { .. }
-        | Event::ProcessDeployed { .. }
-        | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
+        Event::ProcessDeployed { process, .. } => {
+            // #2751: one-way, a deleted definition stays in retained data.
+            state.receive_task_latched |= process.carries_receive_task();
+            process::apply_process(state, event)
+        }
+        Event::DeploymentCreated { .. } | Event::ProcessDefinitionSuspensionChanged { .. } => {
+            process::apply_process(state, event)
+        }
         Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
+        Event::FanoutContinuationRecorded {
+            key, continuation, ..
+        } => {
+            // #3558: one-way fence for a forced teardown continuation,
+            // whose `forced` flag a pre-#3049 reader would drop, and for a
+            // deferred-start drain an older reader cannot decode (#3645).
+            state.fanout_teardown_latched |= continuation.requires_teardown_capability();
+            let previous = state.pending_fanouts.insert(*key, continuation.clone());
+            if let Some(previous) = &previous {
+                crate::state::types::index_scope_teardown(
+                    &mut state.scope_teardown_announced,
+                    previous,
+                    false,
+                );
+            }
+            crate::state::types::index_scope_teardown(
+                &mut state.scope_teardown_announced,
+                continuation,
+                true,
+            );
+            if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            }) = previous
+            {
+                state
+                    .deferred_start_drains
+                    .remove(&(process_id, correlation_key));
+            }
+            if let crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            } = continuation
+            {
+                state
+                    .deferred_start_drains
+                    .insert((process_id.clone(), correlation_key.clone()), *key);
+            }
+            state.fanout_continuations_latched = true;
+        }
+        Event::EnforcementPolicyFenced { .. } => {
+            state.enforcement_policy_fenced = true;
+        }
+        Event::ScopeTeardownStaged { .. } => {
+            state.scope_teardown_staged = true;
+        }
+        Event::FanoutTeardownForced { .. } => {
+            state.fanout_teardown_latched = true;
+            state.fanout_teardown_fenced = true;
+        }
+        Event::FanoutContinuationCleared { key, .. } => {
+            let removed = state.pending_fanouts.remove(key);
+            if let Some(removed) = &removed {
+                crate::state::types::index_scope_teardown(
+                    &mut state.scope_teardown_announced,
+                    removed,
+                    false,
+                );
+            }
+            if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            }) = removed
+            {
+                state
+                    .deferred_start_drains
+                    .remove(&(process_id, correlation_key));
+            }
+        }
         Event::ResourceDeletionFenceChanged {
             resource_key,
             fenced,
@@ -50,8 +150,16 @@ pub fn apply(state: &mut State, event: &Event) {
             target,
             through,
             tombstone,
+            drain,
             ..
-        } => resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone),
+        } => {
+            // #3209: a drain-stamped owed copy latches the drain requirement
+            // even where this partition deleted immediately.
+            if *drain {
+                state.resource_deletion_drain_used = true;
+            }
+            resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone)
+        }
         Event::ResourceDeletionReleaseAcked {
             resource_key,
             target,
@@ -59,6 +167,63 @@ pub fn apply(state: &mut State, event: &Event) {
             tombstone,
             ..
         } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
+        Event::HistoryCleanupDeferral {
+            resource_key,
+            pending,
+            operation_reference,
+            ..
+        } => {
+            state.resource_deletion_deferred_history_used = true;
+            if *pending {
+                state.deferred_history_cleanups.insert(*resource_key);
+                match operation_reference {
+                    Some(r) => {
+                        state
+                            .deferred_history_cleanup_references
+                            .insert(*resource_key, *r);
+                    }
+                    None => {
+                        state
+                            .deferred_history_cleanup_references
+                            .remove(resource_key);
+                    }
+                }
+            } else {
+                state.deferred_history_cleanups.remove(resource_key);
+                state
+                    .deferred_history_cleanup_references
+                    .remove(resource_key);
+            }
+        }
+        Event::ResourceDeletionDraining {
+            resource_key,
+            kind,
+            delete_history,
+            ..
+        } => {
+            // Zeebe `DRAINING` unsubscribes the definition's start events:
+            // a draining definition starts no instance by timer or message.
+            let key = *resource_key;
+            state
+                .start_timers
+                .retain(|_, t| t.process_definition_key != key);
+            state
+                .message_start_subscriptions
+                .retain(|_, s| s.process_definition_key != key);
+            state.resource_deletion_drain_used = true;
+            // The decided drain supersedes the attempt's start fence (it
+            // refuses new instances on its own), so no recovery ever aborts
+            // a decided deletion as an orphaned attempt.
+            state.deletion_fenced_resources.remove(&key);
+            state.deletion_fence_attempt.remove(&key);
+            state.draining_resource_deletions.insert(
+                *resource_key,
+                crate::engine::resource_deletion::DrainingDeletion {
+                    kind: *kind,
+                    delete_history: *delete_history,
+                },
+            );
+        }
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }
@@ -68,33 +233,182 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessInstanceHistoryDeleted { .. }
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
-        | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
+        | Event::ClusterVariableDeleted { .. }
+        | Event::GlobalTaskListenerCreated { .. }
+        | Event::GlobalTaskListenerUpdated { .. }
+        | Event::GlobalTaskListenerDeleted { .. }
+        | Event::DistributionAcknowledged { .. } => resource::apply_resource(state, event),
+        // A journal fence only (#3606): the requirement it marks is derived
+        // from the revision counters the next record advances.
+        Event::ConfigDistributionActivated { .. } => {}
+        Event::IdentityChanged { record, revision } => {
+            // Latch (#2701): a create-then-delete nets `identity` back to
+            // unused, but a snapshot retained in between still holds it.
+            state.staged_identity_ever_used = true;
+            // #2803: one-way revision fence for snapshot peers.
+            state.identity_revision_latched |= *revision != 0 || record.carries_identity_revision();
+            // #2827: one-way policy fence (the policy itself only joins).
+            state.enforcement_policy_latched |= record.carries_enforcement_policy();
+            outcome = state.identity.apply_outcome(record, *revision);
+        }
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}
+        // #2700: caller attribution changes no state.
+        Event::CallerAttributed { .. } => {}
         // Staged install records (#2387): buffered, not applied, until the
         // unit's commit batch publishes them as ordinary deployment events.
-        Event::DeploymentInstallStaged { records, unit, seq } => {
+        Event::DeploymentInstallStaged {
+            records,
+            unit,
+            seq,
+            marked,
+        } => {
             state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_marked = *marked;
+            state.staged_deployment_install_marker_ever_used |= *marked;
             state.staged_deployment_install_ever_used = true;
             state.staged_deployment_install_seq = *seq;
+            // A record completed from fragments (#2420) is staged here, so
+            // its pending fragments are spent.
+            state.staged_deployment_install_fragment.clear();
+            state.staged_identity_ever_used |= records
+                .iter()
+                .any(|r| matches!(r, Event::IdentityChanged { .. }));
+            // #2827: a staged policy record sits in every snapshot before its
+            // unit commits, so the policy fence latches from staging.
+            state.enforcement_policy_latched |=
+                records.iter().any(Event::carries_enforcement_policy);
+            // #2803: likewise a staged stamped identity record.
+            state.identity_revision_latched |= records.iter().any(Event::carries_identity_revision);
+            // #2751: a staged receive-task definition sits in every snapshot
+            // before its unit commits, so the latch sets from staging.
+            state.receive_task_latched |= records.iter().any(Event::carries_receive_task);
             for record in records {
+                // #2750: sticky, so a replacement unit clearing the buffer
+                // never drops a whole record's model-shape requirement from
+                // a snapshot that captured it.
+                state.latch_model_capabilities(record);
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
                     .saturating_add(record.install_record_frame_bytes());
             }
+            for record in records {
+                state.staged_deployment_install.push_back(record.clone());
+            }
+        }
+        // A leading record fragment (#2420): only marker-published units
+        // carry fragments.
+        Event::DeploymentInstallFragmentStaged {
+            unit,
+            seq,
+            bytes,
+            identity,
+            model_capabilities,
+            revision,
+        } => {
+            state.staged_identity_ever_used |= *identity;
+            state.identity_revision_latched |= *revision;
+            // #2750: sticky, so a restart mid-fragment (or a snapshot
+            // retained across it) keeps the model-shape peer requirement.
             state
-                .staged_deployment_install
-                .extend(records.iter().cloned());
+                .model_capabilities_ever_used
+                .extend(model_capabilities.iter().cloned());
+            state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_marked = true;
+            state.staged_deployment_install_marker_ever_used = true;
+            state.staged_deployment_install_ever_used = true;
+            state.staged_deployment_install_seq = *seq;
+            state.staged_deployment_install_fragment.push_str(bytes);
+            state.staged_deployment_install_fragment_ever_used = true;
         }
         Event::DeploymentInstallStagingActivated { .. } => {
             state.staged_deployment_install_ever_used = true;
         }
         Event::DeploymentInstallStagingCleared {} => {
-            state.staged_deployment_install.clear();
-            state.staged_deployment_install_unit = 0;
-            state.staged_deployment_install_seq = 0;
-            state.staged_deployment_install_bytes = 0;
+            clear_staged_install(state);
+        }
+        // The durable commit marker (#2423): publish every staged record in
+        // staged order, exactly as the legacy `Commit` did by re-emitting
+        // them after a `DeploymentInstallStagingCleared`, then empty the
+        // buffer. Taken out first so applying a record never observes it.
+        Event::DeploymentInstallCommitted { .. } => {
+            let staged = std::mem::take(&mut state.staged_deployment_install);
+            clear_staged_install(state);
+            for record in &staged {
+                apply(state, record);
+            }
+        }
+        // #3611: a staged signal recipient output is buffered, not applied,
+        // until its commit marker. A chunk of another generation (broadcast)
+        // replaces a stale buffer rather than mixing into it.
+        Event::SignalOutputStaged {
+            instance_key,
+            subscription_key,
+            signal_key,
+            seq,
+            now_ms,
+            rng_state,
+            tokens,
+        } => {
+            // #4052: one-way capability latch.
+            state.signal_output_staging_latched = true;
+            let fresh = || crate::state::StagedSignalOutput {
+                instance_key: *instance_key,
+                signal_key: *signal_key,
+                chunks: 0,
+                now_ms: *now_ms,
+                rng_state: *rng_state,
+                tokens: Vec::new(),
+            };
+            let staged = state
+                .staged_signal_outputs
+                .entry(*subscription_key)
+                .or_insert_with(fresh);
+            // Broadcast keys are monotonic: an OLDER generation's chunk
+            // (a replayed overlapping prefix) never clobbers a newer buffer.
+            if *signal_key >= staged.signal_key {
+                if staged.signal_key != *signal_key {
+                    *staged = fresh();
+                }
+                staged.chunks = seq.saturating_add(1);
+                staged.tokens.extend(tokens.iter().cloned());
+            }
+        }
+        // #3611: decode and apply the generation's staged records in order,
+        // then lift the halt. Removed first so applying a record never
+        // observes the buffer.
+        Event::SignalOutputCommitted {
+            subscription_key,
+            signal_key,
+            ..
+        } => {
+            if state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .is_some_and(|s| s.signal_key == *signal_key)
+            {
+                if let Some(staged) = state.staged_signal_outputs.remove(subscription_key) {
+                    for record in
+                        crate::state::staged_output::decode(&staged.tokens).unwrap_or_default()
+                    {
+                        apply(state, &record);
+                    }
+                }
+            }
+        }
+        Event::SignalOutputStagingCleared {
+            subscription_key,
+            signal_key,
+            ..
+        } => {
+            if state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .is_some_and(|s| s.signal_key == *signal_key)
+            {
+                state.staged_signal_outputs.remove(subscription_key);
+            }
         }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
@@ -204,8 +518,11 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::MessageCorrelationReceiptSettled { .. }
         | Event::RemoteBufferedDeliveryActivated { .. }
         | Event::EventGatewayRuntimeActivated { .. }
+        | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
+        | Event::AdhocContainerOutputsActivated { .. }
+        | Event::CapabilitiesActivated { .. }
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already
@@ -273,6 +590,20 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::LenientCompletionSet { lenient } => {
             state.lenient_completion |= *lenient;
         }
+        // Replicated exporting phase (#3276).
+        Event::ExportingPhaseSet { phase, revision } => {
+            // Preserve soft-pause evidence carried by the phase being
+            // overwritten (a pre-latch snapshot restored in `SoftPaused`).
+            if state.exporting_phase == crate::ExportingPhase::SoftPaused {
+                state.exporting_soft_pause_latched = true;
+            }
+            state.exporting_phase = *phase;
+            state.exporting_revision = *revision;
+            state.exporting_control_latched = true;
+            if *phase == crate::ExportingPhase::SoftPaused {
+                state.exporting_soft_pause_latched = true;
+            }
+        }
         // A retained call-activity release (#2118).
         Event::CallReleaseOutputsRetained {
             instance_key,
@@ -303,6 +634,7 @@ pub fn apply(state: &mut State, event: &Event) {
             }
         }
     }
+    outcome
 }
 
 #[cfg(all(test, feature = "serde"))]

@@ -7,6 +7,7 @@ use super::*;
 
 fn publish(name: &str, key: &str, ttl: Option<u64>, id: Option<&str>) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables: vars(&[("paid", Value::Bool(true))]),
@@ -562,6 +563,7 @@ fn publish_with(
     message_key: Option<Key>,
 ) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables,
@@ -1609,7 +1611,7 @@ fn opening_subscriptions_never_scan_unrelated_buffered_messages() {
         .state()
         .buffered_by_correlation
         .values()
-        .map(BTreeSet::len)
+        .map(crate::shared_map::SharedSet::len)
         .sum();
     assert_eq!(indexed, 501);
     engine.state().assert_buffered_message_id_index_consistent();
@@ -1961,6 +1963,43 @@ fn a_reserved_message_expires_only_after_its_ack() {
         .iter()
         .any(|e| matches!(e, Event::MessageExpired { .. })));
     assert!(rig.message.state().buffered_messages.is_empty());
+}
+
+/// #2578: the capped expiry sweep counts only messages that really expire.
+/// With the cap at 1 and the oldest expired message reserved by an
+/// in-flight delivery, a later unreserved expired message must still
+/// expire — the reserved one must not starve the sweep.
+#[test]
+fn a_reserved_message_does_not_starve_the_capped_expiry_sweep() {
+    let (mut rig, order) = Rig::new(non_interrupting_esp_process());
+    rig.message.set_fanout_cap(1);
+    let reserved = rig.publish_backlog(&order, 1);
+    let (_, _held) = rig.create_holding("ni", &order, 2_000, &is_delivery);
+    let other = rig.publish_named_backlog("unsubscribed", &order, 1);
+    let state = rig.message.state();
+    let first = state.buffered_messages[&reserved[0]].deadline;
+    let second = state.buffered_messages[&other[0]].deadline;
+    assert!(first <= second && reserved[0] < other[0]);
+    let now = second + 1;
+    assert!(rig.message.state().has_expired_buffered_message(now));
+    assert!(!rig.message.state().has_expired_buffered_message(first - 1));
+    let swept = rig.on_message(Command::TriggerTimers { now }, now);
+    let expired: Vec<Key> = swept
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageExpired { message_key, .. } => Some(*message_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expired, other, "{swept:?}");
+    assert!(rig
+        .message
+        .state()
+        .buffered_messages
+        .contains_key(&reserved[0]));
+    // Only the reserved message is left past its deadline: no further sweep
+    // is due, so the tick gate stops proposing one.
+    assert!(!rig.message.state().has_expired_buffered_message(now));
 }
 
 /// Copilot r4693719494 (#1949): draining N buffered messages to a remote
@@ -4220,6 +4259,7 @@ fn a_gate_opening_staged_install_commit_defers_the_backlog_to_the_next_command()
         Command::InstallDeployment {
             events: unit.clone(),
             stage: crate::InstallStage::Begin { unit: 7 },
+            fragment: None,
         },
         2_500,
     );
@@ -4229,6 +4269,7 @@ fn a_gate_opening_staged_install_commit_defers_the_backlog_to_the_next_command()
         Command::InstallDeployment {
             events: Vec::new(),
             stage: crate::InstallStage::Commit { unit: 7, seq: 1 },
+            fragment: None,
         },
         3_000,
     );
@@ -4272,6 +4313,7 @@ fn a_gate_opening_publish_install_still_delivers_the_backlog_in_its_own_frame() 
         Command::InstallDeployment {
             events: unit,
             stage: crate::InstallStage::Publish,
+            fragment: None,
         },
         3_000,
     );

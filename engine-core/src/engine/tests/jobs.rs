@@ -206,6 +206,48 @@ fn variable_spill_selects_only_job_parked_instances() {
 }
 
 #[test]
+fn rehydrate_merges_writes_made_while_spilled_newest_wins() {
+    // #3397: a write into a spilled instance's root (here `SetVariables`; in
+    // production a call-activity output mapping) lands in the empty spill
+    // placeholder. Rehydration must merge it over the restored payload — the
+    // newer value wins, untouched spilled variables survive — never replace it
+    // with the stale spilled set.
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("k".to_string(), Value::Int(7));
+    vars.insert("status".to_string(), Value::Null);
+    let key = engine
+        .apply_command(Command::create_instance_with("order", vars))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+
+    let payload = engine.spill_variables(key).expect("spillable");
+    let mut update = BTreeMap::new();
+    update.insert("status".to_string(), Value::Str("opened".to_string()));
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: key,
+            variables: update,
+            local: false,
+        })
+        .unwrap();
+
+    engine.rehydrate_variables(key, payload);
+    let restored = &engine.instance(key).unwrap().variables;
+    assert_eq!(
+        restored.get("status"),
+        Some(&Value::Str("opened".to_string())),
+        "the post-spill write wins over the stale spilled value"
+    );
+    assert_eq!(restored.get("k"), Some(&Value::Int(7)), "spilled set kept");
+}
+
+#[test]
 fn spilling_a_nested_scope_instance_preserves_the_merged_job_view() {
     // Regression (Part C spill): a variable spill sheds only the ROOT payload;
     // the sub-process scope-local map stays resident. After the host rehydrates
@@ -2982,6 +3024,7 @@ fn business_ids_outside_the_spec_range_are_rejected_on_every_command() {
     // Message publish / correlate.
     let err = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "k".into(),
             variables: BTreeMap::new(),
@@ -3983,4 +4026,61 @@ fn variable_spill_never_selects_a_signal_subscriber() {
     );
     assert_eq!(engine.resident_spillable_count(), 0);
     assert!(engine.instance(key).is_some());
+}
+
+/// #2614 — Camunda `JobFailRequest.variables` are instantiated at the LOCAL
+/// scope of the job's element instance, before the failure is recorded, and a
+/// variable-less failure stays byte-unchanged (no variable event).
+#[test]
+fn fail_job_with_variables_sets_them_on_the_jobs_local_scope() {
+    let mut engine = Engine::new();
+    let job_key = activated_payment_job(&mut engine);
+    let eik = engine.job(job_key).unwrap().element_instance_key;
+    let mut vars = BTreeMap::new();
+    vars.insert("attempt".to_string(), Value::Int(3));
+    let log = engine
+        .apply_command(Command::fail_job_with_variables(
+            job_key, 2, "flaky", 0, vars,
+        ))
+        .unwrap();
+    // The write lands on the task's OWN scope: a task without a registered
+    // scope gets one first, so the failure variables never collapse into —
+    // and overwrite — the enclosing (here: root) scope (#2614 review).
+    let created_at = log
+        .iter()
+        .position(
+            |e| matches!(e, Event::VariableScopeCreated { scope_key, .. } if *scope_key == eik),
+        )
+        .unwrap_or_else(|| panic!("task scope registered: {log:?}"));
+    let set_at = log
+        .iter()
+        .position(|e| {
+            matches!(e, Event::ScopedVariablesUpdated { scope_key, variables, .. }
+                if *scope_key == eik && variables.get("attempt") == Some(&Value::Int(3)))
+        })
+        .unwrap_or_else(|| panic!("task-local variable write expected: {log:?}"));
+    assert!(
+        created_at < set_at,
+        "scope registered before the write: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|e| matches!(e, Event::VariablesUpdated { .. })
+            || matches!(e, Event::ScopedVariablesUpdated { scope_key, .. } if *scope_key != eik)),
+        "no write outside the task scope: {log:?}"
+    );
+    let failed_at = log
+        .iter()
+        .position(|e| matches!(e, Event::JobFailed { .. }))
+        .unwrap();
+    assert!(set_at < failed_at, "variables precede JobFailed: {log:?}");
+
+    let mut engine = Engine::new();
+    let job_key = activated_payment_job(&mut engine);
+    let log = engine
+        .apply_command(Command::fail_job(job_key, 2, "flaky"))
+        .unwrap();
+    assert!(!log.iter().any(|e| matches!(
+        e,
+        Event::ScopedVariablesUpdated { .. } | Event::VariablesUpdated { .. }
+    )));
 }

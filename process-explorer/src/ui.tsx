@@ -7,6 +7,8 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -379,6 +381,51 @@ export function Badge({
   );
 }
 
+/** Escape a value for a double-quoted CSS attribute selector: quotes,
+ *  backslashes and every control character (newlines are valid in names). */
+export const attrEsc = (v: string) =>
+  typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(v)
+    : v.replace(/["\\]/g, "\\$&").replace(
+        // eslint-disable-next-line no-control-regex
+        /[\u0000-\u001f\u007f]/g,
+        (c) => `\\${c.charCodeAt(0).toString(16)} `,
+      );
+
+/** Return focus to the dialog's opener. When the opener has since unmounted
+ *  (e.g. responsive controls re-rendered across a breakpoint), focus its
+ *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
+ *  never falls to <body>; with no twin, focus the view's `data-focus-fallback`
+ *  control (the narrow detail view's "Instances" button), else the first item
+ *  of its `data-focus-list` (or that list, given `tabIndex={-1}`). The first match wins, so twins must carry a
+ *  unique key/label (the delete openers' labels include name + version). */
+export function restoreFocus(opener: HTMLElement | null): void {
+  if (!opener || typeof document === "undefined") return;
+  if (opener.isConnected) {
+    opener.focus?.();
+    return;
+  }
+  const key = opener.getAttribute?.("data-focus-key");
+  const label = opener.getAttribute?.("aria-label");
+  const sel = key
+    ? `[data-focus-key="${attrEsc(key)}"]`
+    : label
+      ? `${opener.tagName.toLowerCase()}[aria-label="${attrEsc(label)}"]`
+      : null;
+  const twin = sel ? document.querySelector<HTMLElement>(sel) : null;
+  // No twin (e.g. the layout switched to a view without the opener's control):
+  // fall back to the view's declared stable control, never <body>.
+  // With no declared control either (the list layout, after another client
+  // deleted the opener's target): the nearest item of the view's list
+  // (`data-focus-list`), or the list itself when it is empty (nano-bpm#3437).
+  const list = document.querySelector<HTMLElement>("[data-focus-list]");
+  const target =
+    twin ??
+    document.querySelector<HTMLElement>("[data-focus-fallback]") ??
+    (list ? (focusableIn(list)[0] ?? list) : null);
+  target?.focus?.();
+}
+
 /** The console's shared centered dialog: a backdrop that closes on click, a
  * raised panel that stops propagation, and a title over caller-supplied
  * content (including any footer buttons). Every simple confirmation/edit
@@ -394,20 +441,124 @@ export function Modal({
   children: ReactNode;
   onClose: () => void;
 }) {
+  const titleId = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  // Capture the opener during the first render — before commit, so before a
+  // descendant's `autoFocus` moves focus into the panel.
+  const [opener] = useState(() =>
+    typeof document !== "undefined"
+      ? (document.activeElement as HTMLElement | null)
+      : null,
+  );
+  // Move focus into the dialog on open (keeping a descendant's autoFocus)
+  // and restore it to the opener on close.
+  useEffect(() => {
+    const el = panel.current;
+    if (el && !el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+    return () => restoreFocus(opener);
+  }, [opener]);
+  // Content can change while the dialog stays open (a button disabled while a
+  // request runs, then replaced by a result view). The browser then drops
+  // focus to <body>, outside the panel, where Tab and Escape bypass the
+  // handler below — so after every render pull a lost focus back inside.
+  useEffect(() => {
+    const el = panel.current;
+    if (!el || typeof document === "undefined") return;
+    if (!el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+  });
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
       <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         className="w-full max-w-lg rounded-lg border border-edge bg-raised p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onClose();
+            return;
+          }
+          if (e.key !== "Tab" || !panel.current) return;
+          // Trap Tab inside the dialog so controls behind it stay unreachable.
+          const items = focusableIn(panel.current);
+          if (items.length === 0) {
+            e.preventDefault();
+            return;
+          }
+          const first = items[0]!;
+          const last = items[items.length - 1]!;
+          const active = document.activeElement;
+          if (e.shiftKey && (active === first || active === panel.current)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }}
       >
-        <h2 className="mb-4 text-lg font-semibold text-fg">{title}</h2>
+        <h2 id={titleId} className="mb-4 text-lg font-semibold text-fg">
+          {title}
+        </h2>
         {children}
       </div>
     </div>
   );
+}
+
+/** The Tab stops inside `root`, in DOM order: enabled focusable elements,
+ * with a named radio group reduced to its one native Tab stop. */
+function focusableIn(root: HTMLElement): HTMLElement[] {
+  const items = Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  const keep = tabStopIndices(
+    items.map((el) => {
+      const input = el as HTMLInputElement;
+      return input.tagName === "INPUT" && input.type === "radio" && input.name
+        ? { radioGroup: input.name, checked: input.checked }
+        : {};
+    }),
+  );
+  return keep.map((i) => items[i]!);
+}
+
+/** Which of the focusable candidates are native Tab stops. A radio in a named
+ * group is a Tab stop only when it is the group's checked member, or — when no
+ * member is checked — the group's first member. Everything else is kept. */
+export function tabStopIndices(
+  candidates: readonly { radioGroup?: string; checked?: boolean }[],
+): number[] {
+  const checkedGroups = new Set<string>();
+  for (const c of candidates) {
+    if (c.radioGroup !== undefined && c.checked)
+      checkedGroups.add(c.radioGroup);
+  }
+  const seen = new Set<string>();
+  const out: number[] = [];
+  candidates.forEach((c, i) => {
+    const g = c.radioGroup;
+    if (g === undefined) {
+      out.push(i);
+    } else if (checkedGroups.has(g) ? c.checked : !seen.has(g)) {
+      out.push(i);
+    }
+    if (g !== undefined) seen.add(g);
+  });
+  return out;
 }
 
 /** Shared text-input styling (also exported as a class string for selects /

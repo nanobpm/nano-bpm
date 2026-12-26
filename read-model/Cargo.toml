@@ -16,7 +16,7 @@ nanobpmn-engine-core = { path = "../engine-core", features = ["serde"] }
 # JSON serialisation for the projection: variable payloads, DMN decision
 # inputs/outputs and user-task group/user lists are stored as JSON strings and
 # reserialised on read, byte-for-byte as the server did before extraction.
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # The SQL driver. It is the shared query surface both backends speak and is used
 # unconditionally by `src/store.rs`, so it is a NON-optional hard dependency of
 # every build (unlike the backend-specific deps); only *how it is backed* differs
@@ -27,7 +27,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 # Keeping it non-optional means a no-backend misconfiguration fails fast with the
 # single `compile_error!` in `src/backend/mod.rs`, not a diffuse cascade of
 # "unresolved import `rusqlite`" errors from every downstream query.
-rusqlite = { version = "0.41", default-features = false, features = ["cache"] }
+rusqlite = { version = "0.41", default-features = false, features = ["cache", "hooks"] }
 # Diagnostics facade for the #831 non-destructive-migration/terminal-archive
 # recovery paths (schema migration falling back to a rebuild, an unwritable
 # archive). `default-features = false` links only the macro facade — no
@@ -43,7 +43,9 @@ tracing = { version = "0.1", default-features = false }
 # not try to compile a wasm32-only crate — the sibling's real build is
 # `--features wasm --target wasm32-unknown-unknown`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sqlite-wasm-rs = { version = "0.5", optional = true }
+# 0.6 moved the clock/RNG/sleep host hooks behind `wasm-bindgen`; without it the
+# final wasm link fails on undefined `rust_sqlite_wasm_host_*` symbols (#2481).
+sqlite-wasm-rs = { version = "0.6", optional = true, features = ["wasm-bindgen"] }
 # `wasm32-unknown-unknown` has no platform clock, so `std::time::SystemTime::now()`
 # panics there. The projection stamps element-instance timestamps via `now_ms()`,
 # which on wasm reads JS `Date.now()` through `js-sys` (the browser/node clock).
@@ -73,9 +75,12 @@ native = ["rusqlite/bundled"]
 # `sqlite-wasm-rs` on wasm32-unknown-unknown only via `ffi-sqlite-wasm-rs`;
 # without it rusqlite falls back to `libsqlite3-sys`, which is not a wasm32 dep.
 wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
+# Test-only: exposes `set_test_projection_clock`, a per-thread override of the
+# projection clock, so cross-crate parity tests compare stores deterministically.
+test-clock = []
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 
 [lib]
 name = "nanobpmn_read_model"

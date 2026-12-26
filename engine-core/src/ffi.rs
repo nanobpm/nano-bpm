@@ -558,6 +558,7 @@ pub unsafe extern "C" fn nbpmn_fail_job(
         retries,
         error_message,
         retry_back_off: 0,
+        variables: Default::default(),
     };
     match engine.apply_command(cmd) {
         Ok(_) => 0,

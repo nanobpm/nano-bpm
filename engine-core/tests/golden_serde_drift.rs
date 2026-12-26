@@ -73,6 +73,7 @@ mod determinism_compare;
 #[allow(dead_code)]
 mod determinism_corpus;
 
+use nanobpmn_engine_core::staged_output::StagedToken;
 use nanobpmn_engine_core::{
     ActivateElementInstruction, AncestorScopeInstruction, Command, Engine, EngineSnapshot, Event,
     ExecutionListener, IoMapping, ListenerEventType, Mapping, MessageStartCorrelation,
@@ -240,6 +241,26 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         engine
             .apply_command_at(Command::DeployProcess(review), T0)
             .expect("deploy review"),
+    );
+
+    // A receive-task witness process (#2751). Deployed but never instantiated:
+    // it embeds `ElementKind::ReceiveTask` (with its `message_name` and
+    // `correlation_key` fields) in the snapshot's persisted process definitions
+    // and in the journal's `ProcessDeployed` event, so the drift guard pins the
+    // variant's serialized tag and fields.
+    let receive: ProcessDefinition = ProcessBuilder::new("await-payment")
+        .start_event("s")
+        .receive_task("wait", "payment-received", "= orderId")
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("build receive-task process");
+
+    journal.extend(
+        engine
+            .apply_command_at(Command::DeployProcess(receive), T0)
+            .expect("deploy receive-task process"),
     );
 
     // An escalation witness process. Deployed but never instantiated: its only
@@ -902,6 +923,50 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         );
     }
 
+    // Terminal user-task witness (#3026 review): a user task created and then
+    // completed, so the snapshot's retained `user_tasks` entry carries the
+    // additive `terminal_at` instant. Without it every snapshot golden had an
+    // empty `user_tasks` map and the additive-field vocabulary never recorded
+    // `$.terminal_at`, so a previous-release comparison could not normalize it.
+    let approval: ProcessDefinition = ProcessBuilder::new("approval")
+        .start_event("s")
+        .user_task("review")
+        .end_event("e")
+        .connect("s", "review")
+        .connect("review", "e")
+        .build()
+        .expect("build approval process");
+    journal.extend(
+        engine
+            .apply_command_at(Command::DeployProcess(approval), T0 + 32)
+            .expect("deploy approval"),
+    );
+    let created_ut = engine
+        .apply_command_at(Command::create_instance("approval"), T0 + 33)
+        .expect("create approval instance");
+    let user_task_key = created_ut
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .expect("approval user task was created");
+    journal.extend(created_ut);
+    journal.extend(
+        engine
+            .apply_command_at(Command::complete_user_task(user_task_key), T0 + 34)
+            .expect("complete approval user task"),
+    );
+    assert!(
+        engine
+            .snapshot()
+            .state
+            .user_tasks
+            .values()
+            .any(|t| t.terminal_at.is_some()),
+        "the completed user task must be retained with its `terminal_at`"
+    );
+
     // Event sub-process held-payload witness (#1555): a non-interrupting
     // message event sub-process whose start event carries an output mapping and
     // whose CONTAINER has a `start` execution listener. The correlated payload is
@@ -961,6 +1026,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
     let correlated = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "esp-msg".into(),
                 correlation_key: "7".into(),
                 variables: payload,
@@ -996,6 +1062,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
                         Value::Str("ops".to_string()),
                     )]),
                     distributed: false,
+                    revision: 0,
                 },
                 T0 + 27,
             )
@@ -1169,8 +1236,53 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         "the snapshot must persist the subscription's starting message key"
     );
 
+    // #3429: a pause then resume leaves the phase `Exporting` but latches
+    // `exporting_control_latched`, so the drift guard pins the sticky latch.
+    for phase in [
+        nanobpmn_engine_core::ExportingPhase::Paused,
+        nanobpmn_engine_core::ExportingPhase::Exporting,
+    ] {
+        journal.extend(
+            engine
+                .apply_command_at(Command::SetExportingPhase { phase, revision: 0 }, T0)
+                .expect("set exporting phase"),
+        );
+    }
+    assert!(engine.exporting_control_required());
+
+    // #3927 review: a routed canonical subscription carrying the subscribing
+    // process id sets the sticky `subscription_process_id_latched`, so the
+    // golden records the field as added and the determinism comparator
+    // erases it against a v0.27.0 checkpoint that never wrote it. Its keys
+    // are the subscribing instance partition's (1), as a routed open's are.
+    journal.extend(
+        engine
+            .apply_command_at(
+                Command::OpenMessageSubscription {
+                    subscription_key: nanobpmn_engine_core::compose_key(1, 1),
+                    instance_key: nanobpmn_engine_core::compose_key(1, 2),
+                    element_instance_key: nanobpmn_engine_core::compose_key(1, 3),
+                    element_id: "await".into(),
+                    message_name: "payment-received".into(),
+                    correlation_key: "order-3927".into(),
+                    kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: Some("order".into()),
+                },
+                T0,
+            )
+            .expect("open routed subscription"),
+    );
+    assert!(engine.subscription_process_id_required());
+
     let snapshot = engine.snapshot();
     (snapshot, journal)
+}
+
+/// Decodes a #2578 fan-out continuation witness from its wire form.
+fn fanout_witness(json: &str) -> Event {
+    serde_json::from_str(json).expect("fan-out continuation witness decodes")
 }
 
 /// Serialized-shape witnesses for event frames / fields the executed corpus
@@ -1184,7 +1296,15 @@ fn build_event_witnesses() -> Vec<Event> {
         variables: vars.clone(),
         scope_id: Some("sub".to_string()),
     };
-    vec![
+    let mut out = vec![
+        // The #3026 user-task cancellation instant (#3047): the executed
+        // corpus never cancels a user task, so `canceled_at` is pinned here
+        // with a non-zero instant that a dropped/renamed field would lose.
+        Event::UserTaskCanceled {
+            user_task_key: 125,
+            instance_key: 122,
+            canceled_at: 1_700_000_000_042,
+        },
         // The #1555 event sub-process held payload (a correlated payload
         // parked until the container's start event activates).
         Event::EventSubProcessPayloadHeld {
@@ -1213,9 +1333,15 @@ fn build_event_witnesses() -> Vec<Event> {
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 50,
             start_message_key: Some(53),
+            process_id: Some("order-process".into()),
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },
+        // The #3276 replicated exporting-phase change (pause/resume exporting).
+        Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+            revision: 7,
+        },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.
         Event::CallReleaseOutputsRetained {
@@ -1433,14 +1559,81 @@ fn build_event_witnesses() -> Vec<Event> {
             generation: 2,
         },
         // #1949 activation latch record (additive variant).
+        // The #2700 caller attribution: a command's lead record. One
+        // witness with every claim set, so each member's wire name is pinned.
+        Event::CallerAttributed {
+            command: "cancel_instance".to_string(),
+            caller: nanobpmn_engine_core::CallerClaims {
+                authorized_username: Some("oidc:corp:alice".to_string()),
+                authorized_client_id: None,
+                authorized_anonymous_user: false,
+                authorized_tenants: vec!["t1".to_string()],
+                user_token_claims: BTreeMap::from([(
+                    "department".to_string(),
+                    "\"ops\"".to_string(),
+                )]),
+                user_groups_claims: vec!["admins".to_string()],
+                user_groups_claim_present: true,
+            },
+            records: 3,
+        },
         Event::RemoteBufferedDeliveryActivated { partition: 1 },
         // #2004 event-gateway-runtime-v1 latch record (additive variant).
         Event::EventGatewayRuntimeActivated { partition: 1 },
+        // #3464 boundary-canceling-listeners-v1 latch record (additive variant).
+        Event::BoundaryCancelingListenersActivated { partition: 1 },
         Event::MessageCorrelationAckV2Activated { partition: 1 },
         // #2387 staged-deployment-install latch record (additive variant).
         Event::DeploymentInstallStagingActivated { partition: 0 },
+        // #2423 marker-published staged install unit (additive variant and
+        // additive `marked` field, every field non-default).
+        Event::DeploymentInstallStaged {
+            records: Vec::new(),
+            unit: 3,
+            seq: 1,
+            marked: true,
+        },
+        Event::DeploymentInstallCommitted { unit: 3, seq: 2 },
+        // #2420 leading fragment of a near-limit staged record (additive
+        // variant).
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 1,
+            bytes: "{\"ProcessDeployed\":".to_string(),
+            identity: false,
+            model_capabilities: Vec::new(),
+            revision: false,
+        },
+        // #2701 a staged slice of an IdentityChanged record carries the
+        // typed identity flag (additive field).
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 1,
+            bytes: "{\"IdentityChanged\":".to_string(),
+            identity: true,
+            model_capabilities: Vec::new(),
+            revision: false,
+        },
+        // #2803 a staged slice of a stamped identity record carries the
+        // typed revision flag (additive field).
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 1,
+            bytes: "{\"IdentityChanged\":".to_string(),
+            identity: true,
+            revision: true,
+            model_capabilities: Vec::new(),
+        },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).
         Event::StartDispatchAckActivated { partition: 1 },
+        // #4222 adhoc-container-outputs-v1 latch record (additive variant).
+        Event::AdhocContainerOutputsActivated { partition: 1 },
+        // #4237 generic capability activation latch record (additive variant).
+        Event::CapabilitiesActivated {
+            partition: 1,
+            features: vec!["terminal-deadlines-v1".to_string()],
+            activated_at: Some(120_000),
+        },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,
@@ -1477,6 +1670,79 @@ fn build_event_witnesses() -> Vec<Event> {
             close_tombstone: false,
             awaiting_ack: true,
         },
+        // #2578 chunked fan-out continuation frames: the executed corpus
+        // never exceeds the fan-out cap, so both kinds are pinned here. The
+        // continuation payload type is not re-exported, so the witnesses are
+        // decoded from their wire form (which the golden then pins).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":40,"continuation":{"SignalBroadcast":{"signal_key":40,"signal_name":"go","variables":{},"watermark":48,"cursor":44,"operation_reference":7}}}}"#,
+        ),
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":41,"continuation":{"CancelInstance":{"instance_key":41,"operation_reference":null}}}}"#,
+        ),
+        // #3559 same-instance scope-teardown continuation (additive variant).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":42,"continuation":{"ScopeTeardown":{"instance_key":41,"scope_element_instance_key":43,"subscription_key":42,"signal_key":44,"operation_reference":null}}}}"#,
+        ),
+        // #3559 review: the announced containers (additive, serde default).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":42,"continuation":{"ScopeTeardown":{"instance_key":41,"scope_element_instance_key":43,"subscription_key":42,"signal_key":44,"operation_reference":null,"announced":[43,45]}}}}"#,
+        ),
+        Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 40,
+        },
+        // #3611: a staged signal recipient output (additive variants),
+        // written only when one recipient's output alone exceeds the budget.
+        Event::SignalOutputStaged {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+            seq: 0,
+            now_ms: 1_700_000_000_000,
+            rng_state: 7,
+            // Every token variant, so the stream's encoding is pinned too.
+            tokens: vec![
+                StagedToken::Record {
+                    instance_key: 41,
+                    scope_key: Some(42),
+                },
+                StagedToken::Str("res".to_owned()),
+                StagedToken::StrMore("ult".to_owned()),
+                StagedToken::MapStart,
+                StagedToken::Str("copy0".to_owned()),
+                StagedToken::ListStart,
+                StagedToken::Scalar(Value::Int(1)),
+                StagedToken::End,
+                StagedToken::End,
+            ],
+        },
+        Event::SignalOutputCommitted {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+        },
+        Event::SignalOutputStagingCleared {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+        },
+        // #3558: the forced-teardown replay fence, written only by a chunked
+        // forced teardown the executed corpus never exceeds the cap for.
+        Event::FanoutTeardownForced {
+            partition: 0,
+            key: 41,
+        },
+        // #3698: the staged scope-teardown replay fence, written once per
+        // partition by the first teardown recorded under the staged semantics.
+        Event::ScopeTeardownStaged {
+            partition: 0,
+            key: 41,
+        },
+        // #3597: the enforcement-policy downgrade fence, written once per
+        // partition by the Raft leader's fence command or inline on a single
+        // node; the executed corpus never enables the policy.
+        Event::EnforcementPolicyFenced { partition: 0 },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in
@@ -1612,6 +1878,7 @@ fn build_event_witnesses() -> Vec<Event> {
                 target_element_id: "c".to_string(),
                 target_handler: "undoC".to_string(),
                 target_boundary_id: "bC".to_string(),
+                multi_instance_body: Some(false),
             }],
             compensation_migrated: true,
         },
@@ -1650,6 +1917,8 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("EMEA".to_string()),
             kind: nanobpmn_engine_core::ClusterVariableKind::Json,
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(1))]),
+            revision: 4,
+            distributed: true,
         },
         Event::ClusterVariableUpdated {
             tenant_id: Some("t1".to_string()),
@@ -1657,11 +1926,68 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("APAC".to_string()),
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(2))]),
             kind: nanobpmn_engine_core::ClusterVariableKind::SecretReference,
+            revision: 5,
+            distributed: true,
         },
         Event::ClusterVariableDeleted {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
+            revision: 6,
+            distributed: true,
         },
+        // #3277 global user-task listener lifecycle (additive variants, no
+        // version bump), every field non-default.
+        Event::GlobalTaskListenerCreated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job".to_string(),
+                event_types: vec![
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Creating,
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Completing,
+                ],
+                retries: 5,
+                after_non_global: true,
+                priority: 7,
+                source: nanobpmn_engine_core::GlobalListenerSource::Configuration,
+            },
+            revision: 7,
+            distributed: true,
+        },
+        Event::GlobalTaskListenerUpdated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job-2".to_string(),
+                event_types: vec![nanobpmn_engine_core::GlobalTaskListenerEventType::All],
+                retries: 1,
+                after_non_global: true,
+                priority: -3,
+                source: nanobpmn_engine_core::GlobalListenerSource::Api,
+            },
+            revision: 8,
+            distributed: true,
+        },
+        Event::GlobalTaskListenerDeleted {
+            id: "audit".to_string(),
+            revision: 9,
+            distributed: true,
+        },
+        // #3606 distribution acknowledgements (additive variant, no version
+        // bump): partition 0 clears a pending distribution.
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::ClusterVariable {
+                tenant_id: Some("t1".to_string()),
+                name: "region".to_string(),
+            },
+            revision: 6,
+        },
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::GlobalTaskListener {
+                id: "audit".to_string(),
+            },
+            revision: 9,
+        },
+        // #3606 recipient journal fence (additive variant, no version bump).
+        Event::ConfigDistributionActivated { partition: 2 },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
         // single-partition executed corpus never does. Pinned here with
@@ -1673,6 +1999,16 @@ fn build_event_witnesses() -> Vec<Event> {
             target: 2,
             through: 29,
             tombstone: true,
+            drain: false,
+        },
+        // #3209: the drain-stamped owed copy (`drain` non-default).
+        Event::ResourceDeletionReleaseQueued {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
+            drain: true,
         },
         Event::ResourceDeletionReleaseAcked {
             partition: 1,
@@ -1681,7 +2017,169 @@ fn build_event_witnesses() -> Vec<Event> {
             through: 29,
             tombstone: true,
         },
-    ]
+        // #3209: a deletion draining on a partition with live instances.
+        Event::ResourceDeletionDraining {
+            partition: 1,
+            resource_key: 28,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: true,
+        },
+        // #3273: a deferred `deleteHistory` cleanup and its completion.
+        Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 28,
+            pending: true,
+            operation_reference: Some(77),
+        },
+        Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 28,
+            pending: false,
+            operation_reference: None,
+        },
+    ];
+    out.extend(identity_witnesses());
+    out
+}
+
+/// #2701 identity-record witnesses: every `IdentityRecord` variant (all fields
+/// non-default, every `ResourceMatcher` variant) wrapped in
+/// `Event::IdentityChanged`, plus a `Synced` carrying the populated
+/// `IdentityState` folded from them — the same type the engine snapshot's
+/// `identity` field persists. The shape-token golden skips payloads it reads
+/// as variable maps, so these byte-pinned witnesses are what make a rename of
+/// an identity variant or field fail the drift guard.
+fn identity_witnesses() -> Vec<Event> {
+    use nanobpmn_engine_core::identity::{
+        Authorization, AuthorizationResourceType, EntityType, IdentityRecord, IdentityState,
+        MappingRule, Membership, MembershipTarget, NamedEntity, OwnerType, PermissionType,
+        ResourceMatcher, User,
+    };
+    let user = User {
+        key: 40,
+        username: "demo".to_string(),
+        name: "Demo".to_string(),
+        email: "demo@example.com".to_string(),
+        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+            .to_string(),
+    };
+    let named = |key, id: &str| NamedEntity {
+        key,
+        id: id.to_string(),
+        name: format!("{id} name"),
+        description: format!("{id} description"),
+    };
+    let rule = MappingRule {
+        key: 44,
+        mapping_rule_id: "rule".to_string(),
+        name: "Rule".to_string(),
+        claim_name: "sub".to_string(),
+        claim_value: "demo".to_string(),
+    };
+    let auth = |key, resource| Authorization {
+        key,
+        owner_type: OwnerType::Role,
+        owner_id: "worker".to_string(),
+        resource_type: AuthorizationResourceType::UserTask,
+        resource,
+        permissions: [PermissionType::Read, PermissionType::Claim]
+            .into_iter()
+            .collect(),
+    };
+    let member = Membership {
+        target: MembershipTarget::Group,
+        target_id: "team".to_string(),
+        entity_type: EntityType::User,
+        entity_id: "demo".to_string(),
+    };
+    let records = vec![
+        IdentityRecord::UserCreated(user.clone()),
+        IdentityRecord::UserUpdated(user.clone()),
+        IdentityRecord::UserDeleted(user.clone()),
+        IdentityRecord::GroupCreated(named(41, "team")),
+        IdentityRecord::GroupUpdated(named(41, "team")),
+        IdentityRecord::GroupDeleted(named(41, "team")),
+        IdentityRecord::RoleCreated(named(42, "worker")),
+        IdentityRecord::RoleUpdated(named(42, "worker")),
+        IdentityRecord::RoleDeleted(named(42, "worker")),
+        IdentityRecord::TenantCreated(named(43, "acme")),
+        IdentityRecord::TenantUpdated(named(43, "acme")),
+        IdentityRecord::TenantDeleted(named(43, "acme")),
+        IdentityRecord::MappingRuleCreated(rule.clone()),
+        IdentityRecord::MappingRuleUpdated(rule.clone()),
+        IdentityRecord::MappingRuleDeleted(rule.clone()),
+        IdentityRecord::AuthorizationCreated(auth(45, ResourceMatcher::Any)),
+        IdentityRecord::AuthorizationUpdated(auth(45, ResourceMatcher::Id("task".to_string()))),
+        IdentityRecord::AuthorizationDeleted(auth(
+            45,
+            ResourceMatcher::Property("assignee".to_string()),
+        )),
+        IdentityRecord::MemberAdded(member.clone()),
+        IdentityRecord::MemberRemoved(member.clone()),
+        IdentityRecord::Initialized,
+    ];
+    // A populated state: one live entity of every kind (the `*Created`
+    // records), every membership, and `initialized`.
+    let mut state = IdentityState::default();
+    for r in [
+        IdentityRecord::UserCreated(user),
+        IdentityRecord::GroupCreated(named(41, "team")),
+        IdentityRecord::RoleCreated(named(42, "worker")),
+        IdentityRecord::TenantCreated(named(43, "acme")),
+        IdentityRecord::MappingRuleCreated(rule),
+        IdentityRecord::AuthorizationCreated(auth(
+            45,
+            ResourceMatcher::Property("assignee".to_string()),
+        )),
+        IdentityRecord::MemberAdded(member),
+        IdentityRecord::Initialized,
+    ] {
+        state.apply(&r, 0);
+    }
+    assert!(
+        !state.is_unused(),
+        "the Synced witness must carry a populated state"
+    );
+    let mut out: Vec<Event> = records
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect();
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Synced(Box::new(state.clone())),
+        revision: 0,
+    });
+    // #2803: a delta stamped with partition 0's revision, and a sync
+    // carrying the revision of the state it captured.
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Initialized,
+        revision: 7,
+    });
+    let mut revised = state;
+    revised.revision = 7;
+    // Pin the persisted tombstone map and full-sync baseline too, so a
+    // rename/removal of either field fails the drift guard.
+    revised
+        .entity_revisions
+        .insert("user:witness-deleted".to_string(), 5);
+    revised.sync_baseline = 6;
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Synced(Box::new(revised)),
+        revision: 0,
+    });
+    // #2827: the replicated enforcement policy record.
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::EnforcementPolicySet(
+            nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: false,
+            },
+        ),
+        revision: 0,
+    });
+    out
 }
 
 /// Pins the #1374 modify / migrate frame shapes (see [`build_event_witnesses`])
@@ -1738,6 +2236,25 @@ fn determinism_corpus_shapes_are_pinned_to_version() {
         &event_shapes_golden_name(),
         &canonical_json(&determinism_compare::shape_list(&events)),
     );
+}
+
+/// #2423: a pre-#2423 `DeploymentInstallStaged` (no `marked`) decodes as a
+/// legacy (unmarked) unit, and an unmarked record still serializes without
+/// the field, byte-identical to its pre-#2423 encoding.
+#[test]
+fn pre_2423_deployment_install_staged_decodes_as_legacy() {
+    let old = r#"{"DeploymentInstallStaged":{"records":[],"unit":4,"seq":1}}"#;
+    let decoded = nanobpmn_engine_core::decode_event_json(old).expect("decode old record");
+    assert_eq!(
+        decoded,
+        Event::DeploymentInstallStaged {
+            records: Vec::new(),
+            unit: 4,
+            seq: 1,
+            marked: false,
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded).expect("serialize"), old);
 }
 
 /// The #1300 additive `message_start` field defaults when absent: a pre-#1300
@@ -1836,6 +2353,46 @@ fn raft_entry_applied_without_cursor_decodes_with_default() {
             raft_state: "{}".to_string(),
             start_dispatch_rr: 0,
         }
+    );
+}
+
+/// The #3026 additive terminal instants default when absent (#3047): a
+/// pre-#3026 `UserTaskCompleted` / `UserTaskCanceled` record (written by a
+/// previous release, no `completed_at` / `canceled_at`) still decodes, with
+/// `0` (unknown), and a current record round-trips its instant.
+#[test]
+fn pre_3026_user_task_terminal_records_decode_with_zero_instant() {
+    let old_canceled = r#"{"UserTaskCanceled":{"user_task_key":5,"instance_key":4}}"#;
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(old_canceled).expect("decode old cancel"),
+        Event::UserTaskCanceled {
+            user_task_key: 5,
+            instance_key: 4,
+            canceled_at: 0
+        }
+    );
+    let old_completed = r#"{"UserTaskCompleted":{"user_task_key":5,"instance_key":4}}"#;
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(old_completed).expect("decode old completion"),
+        Event::UserTaskCompleted {
+            user_task_key: 5,
+            instance_key: 4,
+            completed_at: 0
+        }
+    );
+    let current = Event::UserTaskCanceled {
+        user_task_key: 5,
+        instance_key: 4,
+        canceled_at: 9,
+    };
+    let json = serde_json::to_string(&current).expect("encode");
+    assert!(
+        json.contains("\"canceled_at\":9"),
+        "canceled_at not serialized: {json}"
+    );
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(&json).expect("decode"),
+        current
     );
 }
 

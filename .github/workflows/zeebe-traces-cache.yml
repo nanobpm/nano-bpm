@@ -1,0 +1,142 @@
+# Warms the pinned Zeebe capture cache (#2693).
+#
+# formal/traces/capture.sh needs the pinned camunda checkout, its engine build
+# and the Maven repository its saved classpath points into. Building that cold
+# fetches from Maven Central; doing it inside a check made the check depend on
+# the network (a core-extension POM fetch failure turned
+# zeebe-conformance red, #2693 / #2286). So this workflow is the ONLY writer of
+# the `zeebe-traces-m2-<pin hash>` cache; the conformance/fuzz jobs only
+# restore it and run capture.sh with NANO_TRACES_OFFLINE=1, which fails with a
+# distinct "cache miss" message rather than building cold.
+#
+# Only main writes the persistent cache (#3087): a PR run's cache is scoped to
+# its merge ref and never reused. A PR still warms on a miss, because a PR
+# that changes the Zeebe pin must validate the NEW pin: off main the warmed
+# checkout + Maven repository are handed to the calling workflow's jobs as a
+# RUN-SCOPED artifact (output `artifact`), never saved as a cache entry.
+# Callers set NANO_TRACES_OFFLINE on a cache hit or when that artifact exists,
+# and fall back to a cold in-job build only if neither does.
+#
+# Maven bootstrap (#3749): Zeebe's `.mvn/extensions.xml` core extension
+# (com.soebes incremental-module-builder) is resolved from Central when Maven
+# starts, before any dependency cache helps. So the bootstrap closure is cached
+# under a key independent of the Zeebe pin, and capture.sh's cold build sets the
+# resolver's HTTP retry handler (a transport retry on a network fetch, not a
+# test retry) so a single Central hiccup does not fail the warm.
+#
+# No test retries: a failed warm is a visible failure of THIS workflow, not of a check.
+
+name: Zeebe traces cache (warm)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'formal/parity/zeebe-pin.json'
+      - 'formal/traces/capture.sh'
+      - '.github/workflows/zeebe-traces-cache.yml'
+  workflow_dispatch:
+  # zeebe-conformance-nightly.yml and zeebe-fuzz-nightly.yml call this as their
+  # first job (`needs: warm`), so a pin-bump PR or an evicted cache is warmed in
+  # this separately-named job, never inside the check itself.
+  workflow_call:
+    outputs:
+      artifact:
+        description: Run-scoped artifact holding the warmed capture cache (set only off main on a cache miss)
+        value: ${{ jobs.warm.outputs.artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    name: warm zeebe-traces cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      artifact: ${{ steps.pr-artifact.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/nano-zeebe-traces
+            ~/.m2/repository
+          key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
+      # Maven bootstrap closure (core extensions), keyed independently of the
+      # Zeebe pin so a pin bump does not re-fetch it from Central (#3749).
+      # Restored even on a full-cache hit, so a hit that finds it unseeded
+      # still seeds it below (the full restore supplies the pinned checkout).
+      - id: bootstrap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # A separate local repository holding exactly the closure, derived by
+          # formal/traces/maven-bootstrap.sh (never a hand-listed set of groups,
+          # #3758). Must match the save step below verbatim (guarded).
+          path: ~/.cache/nano-zeebe-maven-bootstrap
+          key: zeebe-maven-bootstrap-v3
+      - name: Install the cached Maven bootstrap closure
+        if: steps.bootstrap.outputs.cache-hit == 'true'
+        run: formal/traces/maven-bootstrap.sh install ~/.cache/nano-zeebe-maven-bootstrap
+      - name: Build the pinned Zeebe engine (cold path, network allowed)
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+        # `test` compiles and unit-tests the harness against the fresh build.
+        run: |
+          if ! formal/traces/capture.sh test; then
+            echo "::error title=Zeebe cold build failed::If the log shows ExtensionResolutionException, Maven Central could not serve Zeebe's bootstrap core extension even after retries (#3749)."
+            exit 1
+          fi
+      # Seed from the pinned extensions.xml into an empty repository, then
+      # prove it complete by resolving it again offline from that repository
+      # alone, before it is saved (#3758).
+      - name: Seed and verify the Maven bootstrap closure
+        if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          formal/traces/maven-bootstrap.sh seed ~/.cache/nano-zeebe-maven-bootstrap
+          formal/traces/maven-bootstrap.sh verify ~/.cache/nano-zeebe-maven-bootstrap
+      - if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Must match the restore step above verbatim (guarded).
+          path: ~/.cache/nano-zeebe-maven-bootstrap
+          key: zeebe-maven-bootstrap-v3
+      - name: The warmed cache satisfies an offline capture
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+          NANO_TRACES_OFFLINE: '1'
+        run: formal/traces/capture.sh test
+      # Persistent cache: main only.
+      - if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/nano-zeebe-traces
+            ~/.m2/repository
+          key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
+      # Off main: hand the warm-up to this run's consumer jobs (run-scoped).
+      - name: Pack the warmed cache for this run
+        if: steps.restore.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        run: tar -C "$HOME" -cf "$RUNNER_TEMP/zeebe-traces-warm.tar" .cache/nano-zeebe-traces .m2/repository
+      - if: steps.restore.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zeebe-traces-warm
+          path: ${{ runner.temp }}/zeebe-traces-warm.tar
+          retention-days: 1
+          if-no-files-found: error
+      - id: pr-artifact
+        if: steps.restore.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        run: echo "name=zeebe-traces-warm" >> "$GITHUB_OUTPUT"

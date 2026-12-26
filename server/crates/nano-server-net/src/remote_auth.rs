@@ -6,18 +6,20 @@
 //! ([`API_TOKEN_ENV`]); every request that does not come straight from a
 //! loopback peer must then present `Authorization: Bearer <token>`.
 //!
-//! The decision is pure ([`decide`]) so it is unit-tested without a socket;
-//! [`apply_remote_auth`] is the one axum layer every serving entry point (the
-//! gateway, the standalone console) installs, so they cannot drift.
+//! The decision is pure ([`decide`]) so it is unit-tested without a socket.
+//! Every serving entry point (the gateway and, since #2706, the standalone
+//! console) installs the pluggable security gate (`security::gate`), whose
+//! default chain is [`RemoteAuth::chain`]'s; there is no separate legacy
+//! layer to drift from it.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, header};
 
-use crate::PeerAddr;
+use crate::security::loopback::{ExemptPaths, LoopbackProvider};
+use crate::security::static_tokens::StaticTokensProvider;
+use crate::security::{AuthProvider, ChainOutcome, ProviderChain, RequestParts};
 
 /// The intra-cluster route: the only path the cluster secret authenticates.
 pub const CLUSTER_PATH: &str = "/cluster";
@@ -44,6 +46,28 @@ pub const FORWARDING_HEADERS: [&str; 7] = [
     "x-real-ip",
 ];
 
+/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
+/// headers are trusted (issue #2299 review). Unset (the default) means **no**
+/// proxy is trusted. Unparseable entries are ignored (they trust nothing).
+pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
+
+/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
+/// matches the IPv4 peer).
+pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
+}
+
+/// The process-wide trusted-proxy list, read once from [`TRUSTED_PROXIES_ENV`].
+pub fn trusted_proxies() -> &'static [std::net::IpAddr] {
+    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    TRUSTED.get_or_init(|| {
+        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
+    })
+}
+
 /// The one loopback predicate for IP addresses: any `127.0.0.0/8` address,
 /// `::1` in any spelling, and IPv4-mapped loopback (`::ffff:127.x.y.z`).
 /// Shared by the startup token decision, the peer check and the `Host` /
@@ -69,6 +93,22 @@ pub fn authority_is_loopback(authority: &str) -> bool {
 ///
 /// The error text names the env var but never echoes the token.
 pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<String>, String> {
+    let token = validate_api_token(env)?;
+    if token.is_none() && !ip_is_loopback(listen_ip) {
+        return Err(format!(
+            "listening on {listen_ip} exposes the gateway beyond this host; set \
+             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
+             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
+        ));
+    }
+    Ok(token)
+}
+
+/// THE single validator of a `NANOBPM_API_TOKEN` value (shared by
+/// [`resolve_api_token`] and the `static-tokens` provider): trimmed, blank =
+/// unset, shorter than [`MIN_API_TOKEN_LEN`] characters = error. The error
+/// names the env var but never echoes the token.
+pub fn validate_api_token(env: Option<&str>) -> Result<Option<String>, String> {
     let token = env.map(str::trim).filter(|t| !t.is_empty());
     if let Some(t) = token
         && t.chars().count() < MIN_API_TOKEN_LEN
@@ -77,18 +117,11 @@ pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<
             "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
         ));
     }
-    if token.is_none() && !ip_is_loopback(listen_ip) {
-        return Err(format!(
-            "listening on {listen_ip} exposes the gateway beyond this host; set \
-             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
-             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
-        ));
-    }
     Ok(token.map(str::to_string))
 }
 
 /// The `Authorization` value this node's own outbound calls to peer nodes
-/// (cluster dial, console peer probes) send, so a cluster whose members are
+/// (the cluster dial) send, so a cluster whose members are
 /// exposed beyond loopback keeps working: members share the token.
 pub fn outbound_authorization() -> Option<String> {
     std::env::var(API_TOKEN_ENV)
@@ -98,7 +131,7 @@ pub fn outbound_authorization() -> Option<String> {
         .map(|t| format!("Bearer {t}"))
 }
 
-/// Runtime configuration of the [`apply_remote_auth`] layer.
+/// The default (env-only) provider configuration; see [`RemoteAuth::chain`].
 #[derive(Clone)]
 pub struct RemoteAuth {
     /// The bearer token; `None` refuses every remote peer.
@@ -107,11 +140,12 @@ pub struct RemoteAuth {
     /// presents it is authenticated on [`CLUSTER_PATH`] only (it dials
     /// `/cluster` without a bearer). It never stands in for the API token on
     /// any other path.
-    pub cluster_secret: Option<(&'static str, Arc<str>)>,
-    /// Paths that authenticate themselves and stay reachable without the
-    /// bearer (the webhook ingresses, which carry their own secret, and the
+    pub cluster_secret: Option<(&'static str, Arc<crate::secret::SharedClusterSecrets>)>,
+    /// Requests that authenticate themselves and stay reachable without the
+    /// bearer (the webhook ingresses, which carry their own secret, an app's
+    /// agentic WebSocket upgrade, which the app authenticates, and the
     /// liveness probe).
-    pub exempt: fn(&str) -> bool,
+    pub exempt: fn(&RequestParts<'_>) -> bool,
     /// Browser origins the operator allowed cross-origin
     /// (`NANOBPM_CORS_ORIGINS`; `*` = any). A loopback request whose `Origin`
     /// is neither loopback nor listed is a foreign page in a local browser
@@ -160,8 +194,8 @@ fn authority_host(authority: &str) -> String {
 /// HTTP/2 carries the authority in the `:authority` pseudo-header (exposed as
 /// the request URI's authority), not `Host`: `uri_authority` is checked too,
 /// so a rebinding page cannot dodge the check by speaking HTTP/2.
-fn host_permits_loopback(
-    auth: &RemoteAuth,
+pub(crate) fn host_permits_loopback(
+    allowed_hosts: &[String],
     headers: &HeaderMap,
     uri_authority: Option<&str>,
 ) -> bool {
@@ -169,7 +203,7 @@ fn host_permits_loopback(
         let host = host.trim();
         authority_is_loopback(host) || {
             let name = authority_host(host);
-            auth.allowed_hosts.contains(&name)
+            allowed_hosts.contains(&name)
         }
     };
     if uri_authority.is_some_and(|a| !permitted(a)) {
@@ -186,7 +220,7 @@ fn host_permits_loopback(
 
 /// Whether the request's `Origin` (if any) may use the loopback exemption:
 /// absent (native clients), loopback, or explicitly allowed.
-fn origin_permits_loopback(auth: &RemoteAuth, headers: &HeaderMap) -> bool {
+pub(crate) fn origin_permits_loopback(allowed_origins: &[String], headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -195,7 +229,21 @@ fn origin_permits_loopback(auth: &RemoteAuth, headers: &HeaderMap) -> bool {
     };
     let origin = origin.trim().trim_end_matches('/');
     let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or(origin);
-    authority_is_loopback(authority) || auth.allowed_origins.iter().any(|o| o == "*" || o == origin)
+    authority_is_loopback(authority) || origin_is_allow_listed(allowed_origins, origin)
+}
+
+/// Whether a normalised `origin` (trimmed, no trailing `/`) is in the
+/// operator's CORS allow-list (`NANOBPM_CORS_ORIGINS`) as an EXPLICIT entry.
+/// Entries are compared trimmed and without a trailing `/`. A wildcard `*`
+/// (permissive CORS) names no app, so it is never a trust grant here: CORS
+/// does not protect WebSockets or simple POSTs, and honouring `*` would let
+/// any web page reach a credential-free path. The one matcher every provider
+/// uses, so the allow-list means the same thing everywhere.
+pub(crate) fn origin_is_allow_listed(allowed_origins: &[String], origin: &str) -> bool {
+    allowed_origins.iter().any(|o| {
+        let o = o.trim();
+        o != "*" && o.trim_end_matches('/') == origin
+    })
 }
 
 /// What [`decide`] concluded about one request.
@@ -228,88 +276,45 @@ pub fn decide_with_authority(
     headers: &HeaderMap,
     uri_authority: Option<&str>,
 ) -> Decision {
-    let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
-    // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
-    // dual-stack `::` listener) so they are judged like `127.0.0.1`.
-    if peer.is_some_and(ip_is_loopback)
-        && !proxied
-        && origin_permits_loopback(auth, headers)
-        && host_permits_loopback(auth, headers, uri_authority)
+    match auth
+        .chain()
+        .authenticate(&RequestParts::new(headers, peer, path, uri_authority))
     {
-        return Decision::Allow;
+        ChainOutcome::Authenticated(_) => Decision::Allow,
+        ChainOutcome::Rejected(_) | ChainOutcome::Unauthenticated => Decision::Unauthorized,
     }
-    if (auth.exempt)(path) {
-        return Decision::Allow;
-    }
-    if let Some(token) = auth.token.as_deref()
-        && let Some(presented) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(bearer)
-        && crate::secret_eq(presented.as_bytes(), token.as_bytes())
-    {
-        return Decision::Allow;
-    }
-    if path == CLUSTER_PATH
-        && let Some((name, secret)) = auth.cluster_secret.as_ref()
-        && let Some(presented) = headers.get(*name).and_then(|v| v.to_str().ok())
-        && crate::secret_eq(presented.as_bytes(), secret.as_bytes())
-    {
-        return Decision::Allow;
-    }
-    Decision::Unauthorized
-}
-
-/// The token of an `Authorization: Bearer <token>` value (scheme
-/// case-insensitive).
-fn bearer(value: &str) -> Option<&str> {
-    let (scheme, rest) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
 }
 
 /// The `401` body. Fixed text: it never echoes what was presented.
 pub const UNAUTHORIZED_DETAIL: &str = "requests from beyond this host must send \
      `Authorization: Bearer <token>` with the token configured in NANOBPM_API_TOKEN";
 
-async fn remote_auth_guard(
-    axum::extract::State(auth): axum::extract::State<Arc<RemoteAuth>>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<PeerAddr>>()
-        .map(|ConnectInfo(p)| p.0.ip());
-    match decide_with_authority(
-        &auth,
-        peer,
-        req.uri().path(),
-        req.headers(),
-        req.uri().authority().map(|a| a.as_str()),
-    ) {
-        Decision::Allow => next.run(req).await,
-        Decision::Unauthorized => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            axum::Json(serde_json::json!({
-                "error": "unauthorized",
-                "detail": UNAUTHORIZED_DETAIL,
-            })),
-        )
-            .into_response(),
+impl RemoteAuth {
+    /// The provider chain equivalent to this configuration (epic #2533), in
+    /// today's order: the loopback exemption, exempt paths, the cluster secret
+    /// on [`CLUSTER_PATH`], then the bearer token.
+    pub fn chain(&self) -> ProviderChain {
+        let mut providers: Vec<Arc<dyn AuthProvider>> = vec![
+            Arc::new(LoopbackProvider {
+                allowed_origins: self.allowed_origins.clone(),
+                allowed_hosts: self.allowed_hosts.clone(),
+            }),
+            Arc::new(ExemptPaths {
+                exempt: Box::new(self.exempt),
+            }),
+        ];
+        if let Some((header, secrets)) = &self.cluster_secret {
+            providers.push(Arc::new(crate::secret::ClusterSecretProvider {
+                header,
+                path: CLUSTER_PATH,
+                secrets: secrets.clone(),
+            }));
+        }
+        if let Some(token) = &self.token {
+            providers.push(Arc::new(StaticTokensProvider::single(token)));
+        }
+        ProviderChain::new(providers)
     }
-}
-
-/// Installs the remote-peer authentication layer. The router must be served
-/// with `ConnectInfo<PeerAddr>`; without it every request is treated as remote.
-pub fn apply_remote_auth<S>(router: axum::Router<S>, auth: RemoteAuth) -> axum::Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.layer(axum::middleware::from_fn_with_state(
-        Arc::new(auth),
-        remote_auth_guard,
-    ))
 }
 
 #[cfg(test)]
@@ -317,25 +322,41 @@ mod tests {
     use std::net::SocketAddr;
 
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
     use super::*;
+    use crate::PeerAddr;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    fn no_exempt(_: &str) -> bool {
+    fn no_exempt(_: &RequestParts<'_>) -> bool {
         false
     }
 
-    fn hooks_exempt(p: &str) -> bool {
-        p.starts_with("/hooks/")
+    fn hooks_exempt(r: &RequestParts<'_>) -> bool {
+        r.path.starts_with("/hooks/")
+    }
+
+    fn gated(router: axum::Router, auth: RemoteAuth) -> axum::Router {
+        crate::security::gate::apply_gate(
+            router,
+            Arc::new(crate::security::gate::ChainGate {
+                chain: auth.chain(),
+            }),
+        )
     }
 
     fn auth(token: Option<&str>) -> RemoteAuth {
         RemoteAuth {
             token: token.map(Arc::from),
-            cluster_secret: Some(("x-nano-cluster-secret", Arc::from("cluster-s3cret"))),
+            cluster_secret: Some((
+                "x-nano-cluster-secret",
+                Arc::new(crate::secret::SharedClusterSecrets::new(
+                    crate::secret::ClusterSecretSet::single("cluster-s3cret"),
+                )),
+            )),
             exempt: hooks_exempt,
             allowed_origins: vec!["http://ide.example:5173".to_string()],
             allowed_hosts: vec!["nano.internal".to_string()],
@@ -485,8 +506,29 @@ mod tests {
             ),
             Decision::Unauthorized
         );
-        // The cluster secret is not an alternative public API credential.
-        for path in ["/v2/topology", "/falcon", "/mcp", "/cluster/x", "/clusterx"] {
+        // The cluster secret also authenticates the read-only peer probes
+        // (the gates refuse a non-`GET` there, see `cluster_peer_verdict`) ...
+        for path in crate::secret::PEER_PROBE_PATHS {
+            assert_eq!(
+                decide(
+                    &a,
+                    peer,
+                    path,
+                    &headers(&[("x-nano-cluster-secret", "cluster-s3cret")])
+                ),
+                Decision::Allow,
+                "{path}"
+            );
+        }
+        // ... but is not an alternative public API credential.
+        for path in [
+            "/v2/process-instances",
+            "/falcon",
+            "/mcp",
+            "/cluster/x",
+            "/clusterx",
+            "/metricsx",
+        ] {
             assert_eq!(
                 decide(
                     &a,
@@ -512,7 +554,7 @@ mod tests {
     /// never echoes the presented or configured token.
     #[tokio::test]
     async fn layer_refuses_remote_peer_without_leaking_tokens() {
-        let app = apply_remote_auth(
+        let app = gated(
             axum::Router::new().route("/v2/x", axum::routing::get(|| async { "ok" })),
             auth(Some(TOKEN)),
         );
@@ -635,6 +677,27 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_cors_grants_no_loopback_exemption() {
+        let mut a = auth(Some(TOKEN));
+        a.allowed_origins = vec!["*".to_string()];
+        let lo = Some("127.0.0.1".parse().unwrap());
+        for h in [
+            headers(&[("origin", "https://evil.example")]),
+            headers(&[("origin", "https://evil.example"), ("upgrade", "websocket")]),
+        ] {
+            assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Unauthorized);
+        }
+        assert!(!origin_is_allow_listed(
+            &[" * ".to_string()],
+            "https://evil.example"
+        ));
+        assert!(origin_is_allow_listed(
+            &[" https://app.example/ ".to_string()],
+            "https://app.example"
+        ));
+    }
+
+    #[test]
     fn dns_rebinding_host_gets_no_loopback_exemption() {
         let a = auth(Some(TOKEN));
         let lo: Option<IpAddr> = Some("127.0.0.1".parse().unwrap());
@@ -703,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn layer_refuses_rebound_host_without_origin() {
-        let app = apply_remote_auth(
+        let app = gated(
             axum::Router::new().route("/v2/topology", axum::routing::get(|| async { "ok" })),
             auth(Some(TOKEN)),
         );

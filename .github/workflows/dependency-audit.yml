@@ -29,8 +29,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependency-audit-${{ github.ref }}
-  cancel-in-progress: true
+  # PR runs get one group per run (#2768): a duplicate run on the same head
+  # (e.g. `opened` then `ready_for_review`) never cancels the first, running or
+  # pending (GitHub keeps only one pending run per group and replaces it), so no
+  # CANCELLED check stays on the PR to block the merge.
+  group: ${{ github.event_name == 'pull_request' && format('dependency-audit-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || format('dependency-audit-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
 
 jobs:
   cargo-deny:
@@ -40,12 +44,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workspace: [engine-core, read-model, processos, engine-wasm, server]
+        workspace: [engine-core, read-model, engine-wasm, server]
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/cargo-tool
         with:
           tool: cargo-deny
@@ -60,7 +64,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
         name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
@@ -88,8 +92,8 @@ jobs:
         # tooling is excluded by --omit=dev.
         package: [console, clients/node-stream]
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: npm audit (runtime deps, high+)
@@ -100,6 +104,6 @@ jobs:
     name: vendored openraft == crates.io + patch
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify third_party/openraft-0.9.24
         run: ./scripts/check-vendored-openraft.sh

@@ -9,8 +9,9 @@ description = "Runtime/engine-glue layer of the nanobpm gateway server (ADR 0064
 # The storage layer this runtime layer journals through / records metrics into.
 nano-server-storage = { path = "../nano-server-storage" }
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
-# Only the single-writer `deepthi` actor's oneshot reply channels need tokio.
-tokio = { version = "1", features = ["sync"] }
+# The single-writer `deepthi` actor's oneshot reply channels need `sync`; `rt`
+# runs usage aggregation on a blocking worker, off the engine actor (#3357).
+tokio = { version = "1", features = ["sync", "rt"] }
 tracing = "0.1"
 # YAML for the optional runtime config file (`runtime_config.rs`, ADR 0035).
 serde_yaml = "0.9"
@@ -32,6 +33,9 @@ console = []
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
 # warning (unused code, deprecations, future-incompat lints, etc.).
 warnings = "deny"
+# `cfg(kani)` gates the bounded-model-checking harnesses (AGENTS.md "Write
+# Provable Code"); declare it so rustc's check-cfg does not warn.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 # Epic #1357: no panicking unwrap/expect in production code — fallible paths

@@ -752,7 +752,11 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
   const unlinted = new Map();
   for (const u of matrix.unlintedCfg ?? []) {
     if (!u.reason) gaps.push(`unlintedCfg ${u.file} #[cfg(${u.pred})] has no reason`);
-    unlinted.set(`${u.file}\0${u.pred}`, u);
+    const key = `${u.file}\0${u.pred}`;
+    // A duplicate record would silently override the earlier one (Map.set), so
+    // its count and reason would be ignored: fail closed instead.
+    if (unlinted.has(key)) gaps.push(`duplicate unlintedCfg ${u.file} #[cfg(${u.pred})]`);
+    unlinted.set(key, u);
   }
   const ids = new Set();
   const configs = [];

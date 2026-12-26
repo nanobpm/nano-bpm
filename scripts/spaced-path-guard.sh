@@ -47,7 +47,7 @@ fail() { echo "spaced-path-guard: FAIL: $*" >&2; exit 1; }
 # 	VAR := $(PROJECT_ROOT)/x            (make-level assignment, not a shell line)
 # 	target: $(GENERATED_DIR)/Cargo.toml (prerequisite list, not a shell line)
 # 	@echo "built: $(PROJECT_ROOT)/…"    (inside quotes)
-bad_vars='PROJECT_ROOT|GENERATED_DIR|CONSOLE_GENERATED_DIR|STUB_IMPLS|RESPONSE_CONTRACT|ENGINE_DIR|CONSOLE_DIR|PROCESSOS_DIR|WASM_DIR|READ_MODEL_DIR'
+bad_vars='PROJECT_ROOT|GENERATED_DIR|CONSOLE_GENERATED_DIR|STUB_IMPLS|RESPONSE_CONTRACT|ENGINE_DIR|CONSOLE_DIR|WASM_DIR|READ_MODEL_DIR'
 # Recipe lines only: TAB-indented, but not a make-level assignment (those are
 # often TAB-continued variable definitions, e.g. REST_SPEC_SRCS) and not a
 # make directive (ifeq/$(if)/… at line start are make-expanded, not shell).
@@ -69,7 +69,7 @@ offenders=$(printf '%s\n' "${in_recipe}" | perl -ne '
 			if ($c eq "\"") { $in_dq = !$in_dq; next; }
 			if (!$in_dq && $c eq "\$" && $i + 1 < @chars && $chars[$i+1] eq "(") {
 				my $rest = substr($line, $i);
-				if ($rest =~ /^\$\((PROJECT_ROOT|GENERATED_DIR|CONSOLE_GENERATED_DIR|STUB_IMPLS|RESPONSE_CONTRACT|ENGINE_DIR|CONSOLE_DIR|PROCESSOS_DIR|WASM_DIR|READ_MODEL_DIR)\)/) { $bad = 1; last; }
+				if ($rest =~ /^\$\((PROJECT_ROOT|GENERATED_DIR|CONSOLE_GENERATED_DIR|STUB_IMPLS|RESPONSE_CONTRACT|ENGINE_DIR|CONSOLE_DIR|WASM_DIR|READ_MODEL_DIR)\)/) { $bad = 1; last; }
 			}
 		}
 		print "$line\n" if $bad;
@@ -82,7 +82,7 @@ fi
 
 # The fmt/fmt-check loops iterate over $(FMT_CRATES) into $$d and cd into it;
 # that cd must be quoted too.
-if grep -nP '^\t' "${MAKEFILE}" | grep -qP '\bcd \$\$d\b'; then
+if grep -qP '\bcd \$\$d\b' <<<"$(grep -nP '^\t' "${MAKEFILE}")"; then
 	fail "fmt/fmt-check loop uses 'cd \$\$d' unquoted — quote it (cd \"\$\$d\") so a spaced FMT_CRATES entry survives (#1716)"
 fi
 
@@ -91,10 +91,10 @@ fi
 # $(abspath), $(dir …), and $(lastword $(MAKEFILE_LIST)) word-split a spaced
 # checkout path — guard against a regression to any of them.
 project_root_line=$(grep -nP '^PROJECT_ROOT\s*:?=' "${MAKEFILE}" || true)
-if printf '%s' "${project_root_line}" | grep -qP 'abspath|MAKEFILE_LIST|\$\(dir\b'; then
+if grep -qP 'abspath|MAKEFILE_LIST|\$\(dir\b' <<<"${project_root_line}"; then
 	fail "PROJECT_ROOT derives from \$(abspath)/\$(dir)/\$(MAKEFILE_LIST), which word-split a spaced checkout path (#1716) — use PROJECT_ROOT := \$(CURDIR) (make sets it with the spaced path intact)"
 fi
-if ! printf '%s' "${project_root_line}" | grep -qP 'CURDIR'; then
+if ! grep -qP 'CURDIR' <<<"${project_root_line}"; then
 	fail "PROJECT_ROOT is not \$(CURDIR) (#1716) — use PROJECT_ROOT := \$(CURDIR) so a spaced checkout path survives"
 fi
 
@@ -133,7 +133,7 @@ if [ "${NANOBPMN_SPACED_PROBE:-0}" = 1 ]; then
 	mkdir -p "${probe}/scripts"
 	# Every script the fmt/fmt-check recipes invoke must exist in the probe.
 	cp "${ROOT}/scripts/fmt-stub-codegen.sh" "${ROOT}/scripts/with-fmt-stubs.sh" "${probe}/scripts/"
-	for d in engine-core server processos engine-wasm read-model; do
+	for d in engine-core server engine-wasm read-model; do
 		mkdir -p "${probe}/${d}"
 		cp "${ROOT}/${d}/Cargo.toml" "${probe}/${d}/"
 		[ -f "${ROOT}/${d}/Cargo.lock" ] && cp "${ROOT}/${d}/Cargo.lock" "${probe}/${d}/" || true

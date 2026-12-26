@@ -5,11 +5,13 @@ import { renderToString } from "react-dom/server";
 import {
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   useQueryClient,
 } from "@tanstack/react-query";
 import {
   ExplorerDataProvider,
   createSourceQueryClient,
+  invalidateOnLiveEdge,
   type ExplorerDataSource,
 } from "./dataSource.tsx";
 
@@ -62,4 +64,88 @@ test("a source's cache inherits the host's default query options", () => {
   const c = createSourceQueryClient(outer);
   assert.equal(c.getDefaultOptions().queries?.retry, 1);
   assert.equal(c.getDefaultOptions().queries?.refetchOnWindowFocus, false);
+});
+
+// nano-bpm#3255: live edges arriving faster than a fetch resolves must not
+// cancel and restart it (the agent history sat on "Loading…" forever).
+test("live edges faster than the fetch do not livelock the query", async () => {
+  const qc = new QueryClient();
+  // Each fetch resolves only when the test says so: no timer ordering.
+  const pending: Array<() => void> = [];
+  let calls = 0;
+  const queryFn = () => {
+    calls++;
+    return new Promise<string[]>((r) => pending.push(() => r(["item"])));
+  };
+  // Invalidation refetches active queries only, so mount an observer (the
+  // open panel).
+  const obs = new QueryObserver(qc, {
+    queryKey: ["agent-history", "1"],
+    queryFn,
+  });
+  const unsub = obs.subscribe(() => {});
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  // Ten edges while the first fetch is still pending: none cancels/restarts it.
+  for (let i = 0; i < 10; i++) invalidateOnLiveEdge(qc, ["agent-history"]);
+  await Promise.resolve();
+  assert.equal(calls, 1, "an edge restarted the in-flight fetch");
+  pending.shift()!();
+  // The coalesced edges lead to exactly one follow-up fetch.
+  for (let i = 0; i < 20 && calls < 2; i++)
+    await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2);
+  pending.shift()!();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2);
+  assert.deepEqual(qc.getQueryData(["agent-history", "1"]), ["item"]);
+  unsub();
+  qc.clear();
+});
+
+test("a filtered-out query is not invalidated on a live edge", () => {
+  const qc = new QueryClient();
+  qc.setQueryData(["agent-history", "settled"], ["a"]);
+  qc.setQueryData(["agent-history", "live"], ["b"]);
+  invalidateOnLiveEdge(qc, ["agent-history"], (k) => k[1] !== "settled");
+  assert.equal(
+    qc.getQueryState(["agent-history", "settled"])!.isInvalidated,
+    false,
+  );
+  assert.equal(
+    qc.getQueryState(["agent-history", "live"])!.isInvalidated,
+    true,
+  );
+  qc.clear();
+});
+
+// An edge that lands mid-fetch must not be dropped: the running fetch may have
+// read the server before the change, and its success clears the invalidation.
+test("an edge during an in-flight fetch leads to a later fetch that sees the change", async () => {
+  const qc = new QueryClient();
+  let version = 0;
+  const queryFn = async () => {
+    const seen = version;
+    await new Promise((r) => setTimeout(r, 20));
+    return seen;
+  };
+  const obs = new QueryObserver(qc, {
+    queryKey: ["agent-history", "1"],
+    queryFn,
+  });
+  const unsub = obs.subscribe(() => {});
+  await new Promise((r) => setTimeout(r, 5)); // first fetch in flight, read v0
+  version = 1; // the change commits after that fetch read the server
+  invalidateOnLiveEdge(qc, ["agent-history"]);
+  // Afterwards the run settles: no later edge is admitted for this key.
+  for (
+    let i = 0;
+    i < 20 && qc.getQueryData(["agent-history", "1"]) !== 1;
+    i++
+  ) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(qc.getQueryData(["agent-history", "1"]), 1);
+  unsub();
+  qc.clear();
 });

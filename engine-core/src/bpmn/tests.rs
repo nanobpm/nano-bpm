@@ -828,6 +828,52 @@ fn should_parse_an_interrupting_escalation_boundary_by_default() {
     );
 }
 
+/// Default-`true` BPMN booleans follow Zeebe's `Boolean.parseBoolean`: any
+/// present value other than a case-insensitive `true` (e.g. `FALSE`, `False`)
+/// is false, while `TRUE`/`True` stay true.
+#[test]
+fn should_read_cancel_activity_case_insensitively() {
+    for (value, expected) in [
+        ("false", false),
+        ("FALSE", false),
+        ("False", false),
+        ("TRUE", true),
+        ("True", true),
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:escalation id="Esc" name="Overload" escalationCode="OVERLOAD" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:subProcess id="Sub">
+      <bpmn:startEvent id="ss" />
+      <bpmn:endEvent id="se" />
+      <bpmn:sequenceFlow id="if1" sourceRef="ss" targetRef="se" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="Bnd" attachedToRef="Sub" cancelActivity="{value}">
+      <bpmn:escalationEventDefinition escalationRef="Esc" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="Handler" />
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Sub" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Sub" targetRef="e" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Bnd" targetRef="Handler" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let def = &parse_bpmn(&xml).unwrap()[0];
+        assert_eq!(
+            def.element("Bnd").unwrap().kind,
+            ElementKind::EscalationBoundaryEvent {
+                attached_to: "Sub".to_string(),
+                escalation_code: "OVERLOAD".to_string(),
+                interrupting: expected,
+            },
+            "cancelActivity={value}"
+        );
+    }
+}
+
 #[test]
 fn should_parse_a_catch_all_escalation_boundary_without_a_ref() {
     // A boundary escalation carrier with no `escalationRef` is a catch-all
@@ -6791,8 +6837,10 @@ fn event_subprocess_rejects_a_start_event_with_multiple_definitions() {
     ));
     let err = parse_bpmn(&xml).expect_err("multi-definition esp start rejected");
     assert!(
-        matches!(err, ParseError::InvalidProcess { .. }),
-        "expected InvalidProcess, got {err:?}"
+        matches!(&err, ParseError::InvalidProcess { reason, .. }
+            if reason.starts_with("event sub-process ")
+                && reason.contains("more than one event definition")),
+        "expected the event-sub-process-specific rejection, got {err:?}"
     );
 }
 
@@ -6807,7 +6855,8 @@ fn event_subprocess_rejects_repeated_same_type_definitions() {
         let xml = esp_process(&esp_decl(defs, ""));
         let err = parse_bpmn(&xml).expect_err("same-type duplicate definitions rejected");
         assert!(
-            err.to_string().contains("more than one event definition"),
+            err.to_string().contains("more than one event definition")
+                && err.to_string().contains("event sub-process "),
             "{defs}: {err:?}"
         );
     }
@@ -7604,4 +7653,899 @@ fn depth_check_follows_walker_capture_not_xml_shape() {
         "{:?}",
         parse_bpmn(&process_level)
     );
+}
+
+#[test]
+fn should_reject_every_unsupported_event_definition_on_an_intermediate_catch() {
+    // Regression (#2710): an `intermediateCatchEvent` whose definition Nano
+    // does not execute (error is invalid BPMN there; escalation, compensation,
+    // terminate and cancel are unsupported) must be rejected at deploy naming
+    // the element, never fall through to the zero-duration timer default.
+    for def in [
+        r#"<bpmn:errorEventDefinition errorRef="Err" />"#,
+        "<bpmn:errorEventDefinition />",
+        r#"<bpmn:escalationEventDefinition escalationRef="Esc" />"#,
+        "<bpmn:compensateEventDefinition />",
+        "<bpmn:terminateEventDefinition />",
+        "<bpmn:cancelEventDefinition />",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:escalation id="Esc" escalationCode="X" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Bad">{def}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Bad" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let err = parse_bpmn(&xml).expect_err(&format!("{def}: catch must be rejected"));
+        assert!(
+            err.to_string().contains("Bad"),
+            "{def}: rejection must name the element, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn should_reject_an_error_intermediate_throw_event() {
+    // Regression (#2710): an `intermediateThrowEvent` with an
+    // `errorEventDefinition` (with or without `errorRef`) must be rejected at
+    // deploy naming the element, never built as a none pass-through that
+    // silently drops the error throw.
+    for def in [
+        r#"<bpmn:errorEventDefinition errorRef="Err" />"#,
+        "<bpmn:errorEventDefinition />",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateThrowEvent id="Bad">{def}</bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Bad" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let err = parse_bpmn(&xml).expect_err(&format!("{def}: throw must be rejected"));
+        assert!(
+            err.to_string().contains("Bad"),
+            "{def}: rejection must name the element, got {err:?}"
+        );
+    }
+}
+
+/// #2710 review: attribute capture must not copy an owner's id into every
+/// record (quadratic memory for a long id with many anonymous children), and
+/// must not record attributes of tags the validator does not judge.
+#[test]
+fn attribute_capture_shares_inherited_owner_id() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+         <bpmn:process id="p" isExecutable="true">
+           <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+           <bpmn:endEvent id="e"><bpmn:incoming>f1</bpmn:incoming>
+             <bpmn:terminateEventDefinition /></bpmn:endEvent>
+           <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="e">
+             <bpmn:conditionExpression language="feel">=true</bpmn:conditionExpression>
+           </bpmn:sequenceFlow>
+           <bpmn:textAnnotation id="a" textFormat="text/plain" />
+         </bpmn:process>
+       </bpmn:definitions>"#;
+    let capture = &parse_with_captures(xml).unwrap()[0].0;
+    assert!(
+        capture
+            .attributes
+            .iter()
+            .all(|s| &*s.tag != "textAnnotation"),
+        "unjudged tags must not be captured: {:?}",
+        capture
+            .attributes
+            .iter()
+            .map(|s| &*s.tag)
+            .collect::<Vec<_>>()
+    );
+    let flow: Vec<_> = capture
+        .attributes
+        .iter()
+        .filter(|s| &*s.tag == "sequenceFlow")
+        .collect();
+    let cond = capture
+        .attributes
+        .iter()
+        .find(|s| &*s.tag == "conditionExpression")
+        .expect("conditionExpression is judged and captured");
+    assert_eq!(&*cond.element_id, "f1");
+    assert!(
+        std::sync::Arc::ptr_eq(&flow[0].element_id, &cond.element_id),
+        "an inherited owner id must be shared, not copied"
+    );
+}
+
+/// A message intermediate throw without `zeebe:taskDefinition` is rejected
+/// even as a direct child (tool) of an ad-hoc sub-process: tools are pruned
+/// into the non-executable catalog, so the rejection must run before pruning
+/// (#2710).
+#[test]
+fn should_reject_message_throw_without_task_definition_inside_adhoc_subprocess() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="Agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="agent" />
+      </bpmn:extensionElements>
+      <bpmn:serviceTask id="tool">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="tool" />
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:intermediateThrowEvent id="Throw">
+        <bpmn:messageEventDefinition messageRef="Msg" />
+      </bpmn:intermediateThrowEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+    let err =
+        parse_bpmn(xml).expect_err("tool message throw without taskDefinition must be rejected");
+    assert!(
+        matches!(err, ParseError::InvalidMessageEvent { .. }),
+        "{err:?}"
+    );
+}
+
+/// Wraps `body` in a process `p` (start `s` → `body` → end `e`) with a signal
+/// and a message declared, for the #2710 multi-definition regressions.
+fn multi_def_xml(adhoc: bool, body: &str) -> String {
+    let inner = if adhoc {
+        format!(
+            r#"<bpmn:adHocSubProcess id="Agent">
+      <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+      <bpmn:serviceTask id="tool">
+        <bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      {body}
+    </bpmn:adHocSubProcess>"#
+        )
+    } else {
+        format!(
+            r#"<bpmn:serviceTask id="Agent">
+      <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    {body}"#
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                  xmlns:vendor="urn:vendor">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:signal id="Sig" name="sig" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    {inner}
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+const SIGNAL_PLUS_TIMER: &str = r#"<bpmn:signalEventDefinition signalRef="Sig" />
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+
+/// #2710 review: a multi-definition catch that is an ad-hoc tool is pruned,
+/// so the check must run before pruning.
+#[test]
+fn should_reject_a_multi_definition_catch_inside_an_adhoc_subprocess() {
+    let xml = multi_def_xml(
+        true,
+        &format!(
+            r#"<bpmn:intermediateCatchEvent id="Bad">{SIGNAL_PLUS_TIMER}</bpmn:intermediateCatchEvent>"#
+        ),
+    );
+    let err = parse_bpmn(&xml).expect_err("ad-hoc multi-definition catch is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidProcess { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: a multi-definition boundary on a pruned leaf tool must be
+/// rejected before pruning.
+#[test]
+fn should_reject_a_multi_definition_boundary_on_an_adhoc_leaf_tool() {
+    let xml = multi_def_xml(
+        true,
+        &format!(
+            r#"<bpmn:boundaryEvent id="Bad" attachedToRef="tool">{SIGNAL_PLUS_TIMER}</bpmn:boundaryEvent>"#
+        ),
+    );
+    let err = parse_bpmn(&xml).expect_err("leaf-tool multi-definition boundary is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidBoundaryEvent { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: a root-level message + timer start must not deploy as a
+/// message start with its timer silently dropped.
+#[test]
+fn should_reject_a_root_level_message_plus_timer_start() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="Bad" parallelMultiple="true">
+      <bpmn:messageEventDefinition messageRef="Msg" />
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let err = parse_bpmn(xml).expect_err("message + timer start is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidProcess { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: vendor metadata under `<extensionElements>` whose tag ends in
+/// `EventDefinition` is not an event definition and must not be counted.
+#[test]
+fn should_not_count_extension_metadata_as_event_definitions() {
+    let ext = r#"<bpmn:extensionElements><vendor:customEventDefinition /></bpmn:extensionElements>
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    let catch_xml = multi_def_xml(
+        false,
+        &format!(
+            r#"<bpmn:intermediateCatchEvent id="Wait">{ext}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e2" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Wait" targetRef="e2" />"#
+        ),
+    )
+    .replace(
+        r#"sourceRef="s" targetRef="Agent""#,
+        r#"sourceRef="s" targetRef="Wait""#,
+    )
+    .replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />"#,
+        "",
+    )
+    .replace(r#"<bpmn:endEvent id="e" />"#, "");
+    parse_bpmn(&catch_xml).expect("extension metadata does not make the catch multi-definition");
+    let boundary_xml = multi_def_xml(
+        false,
+        &format!(
+            r#"<bpmn:boundaryEvent id="Bnd" attachedToRef="Agent">{ext}</bpmn:boundaryEvent>
+    <bpmn:endEvent id="e2" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Bnd" targetRef="e2" />"#
+        ),
+    );
+    parse_bpmn(&boundary_xml)
+        .expect("extension metadata does not make the boundary multi-definition");
+}
+
+/// #2710 (human review): only BPMN-namespace `*EventDefinition` children of an
+/// event are event definitions. Extension metadata (`zeebe:`/`camunda:`/custom)
+/// whose local name matches a BPMN event definition, inside
+/// `<extensionElements>` or as a direct foreign-namespace child, must neither
+/// be counted, dispatched, nor reported unsupported.
+fn timer_catch_xml(extra: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                  xmlns:camunda="http://camunda.org/schema/1.0/bpmn"
+                  xmlns:custom="http://example.com/custom"
+                  id="d" targetNamespace="t">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Wait">
+      {extra}
+    </bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Wait" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn should_deploy_timer_catch_with_event_definition_named_extension_metadata() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    for meta in [
+        r#"<bpmn:extensionElements><zeebe:errorEventDefinition errorRef="Err" /></bpmn:extensionElements>"#,
+        r#"<bpmn:extensionElements><camunda:errorEventDefinition errorRef="Err" /><custom:messageEventDefinition /></bpmn:extensionElements>"#,
+        r#"<custom:errorEventDefinition errorRef="Err" />"#,
+        r#"<camunda:signalEventDefinition signalRef="x" />"#,
+    ] {
+        let xml = timer_catch_xml(&format!("{meta}{timer}"));
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{meta}: must deploy, got {e:?}"));
+    }
+}
+
+#[test]
+fn should_still_reject_an_error_ref_intermediate_catch_event() {
+    let xml = timer_catch_xml(r#"<bpmn:errorEventDefinition errorRef="Err" />"#);
+    assert!(
+        parse_bpmn(&xml).is_err(),
+        "an errorRef intermediate catch is unsupported"
+    );
+    // A default-namespace BPMN document is still BPMN.
+    let default_ns = xml.replace("bpmn:", "").replace("xmlns:bpmn=", "xmlns=");
+    assert!(parse_bpmn(&default_ns).is_err());
+}
+
+/// #2710: a foreign event definition's whole subtree is metadata. Its nested
+/// timer children (after or before the real definition, inside
+/// `<extensionElements>` or as a direct foreign child) must never alter the
+/// real timer's duration.
+#[test]
+fn should_ignore_the_subtree_of_a_foreign_event_definition() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    for meta in [
+        r#"<custom:timerEventDefinition><custom:timeDuration>PT99S</custom:timeDuration></custom:timerEventDefinition>"#,
+        r#"<custom:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></custom:timerEventDefinition>"#,
+        r#"<bpmn:extensionElements><zeebe:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></zeebe:timerEventDefinition></bpmn:extensionElements>"#,
+        r#"<bpmn:extensionElements><bpmn:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:extensionElements>"#,
+    ] {
+        for body in [format!("{timer}{meta}"), format!("{meta}{timer}")] {
+            let defs = parse_bpmn(&timer_catch_xml(&body))
+                .unwrap_or_else(|e| panic!("{body}: must deploy, got {e:?}"));
+            assert_eq!(
+                defs[0].element("Wait").unwrap().kind,
+                ElementKind::TimerIntermediateCatchEvent {
+                    duration_millis: 1_000
+                },
+                "{body}"
+            );
+        }
+    }
+}
+
+/// #2710: a foreign-namespace element whose local name is a judged BPMN tag
+/// is metadata: its attributes are never validated, while the same attribute
+/// on the BPMN-namespace element is still rejected.
+#[test]
+fn should_not_validate_attributes_of_a_foreign_event_definition() {
+    let throw_xml = |def: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:custom="http://example.com/custom" id="d" targetNamespace="t">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateThrowEvent id="T">{def}</bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="T" />
+    <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        )
+    };
+    for def in [
+        r#"<custom:compensateEventDefinition waitForCompletion="false" />"#,
+        r#"<custom:compensateEventDefinition waitForCompletion="false"></custom:compensateEventDefinition>"#,
+    ] {
+        parse_bpmn(&throw_xml(def)).unwrap_or_else(|e| panic!("{def}: must deploy, got {e:?}"));
+    }
+    assert!(
+        parse_bpmn(&throw_xml(
+            r#"<bpmn:compensateEventDefinition waitForCompletion="false" />"#
+        ))
+        .is_err(),
+        "the BPMN-namespace waitForCompletion=false is still rejected"
+    );
+}
+
+/// #2709: a targeted compensation throw (`activityRef`). `body` is the XML
+/// between the process tags.
+fn activity_ref_xml(body: &str) -> String {
+    format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="comp" isExecutable="true">{body}</bpmn:process>
+          </bpmn:definitions>"#
+    )
+}
+
+const ACTIVITY_REF_TASKS: &str = r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:serviceTask id="Plain"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:subProcess id="Sub"><bpmn:incoming>f3</bpmn:incoming><bpmn:outgoing>f4</bpmn:outgoing>
+    <bpmn:startEvent id="SubStart"><bpmn:outgoing>s1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="Inner"><bpmn:incoming>s1</bpmn:incoming><bpmn:outgoing>s2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:boundaryEvent id="InnerComp" attachedToRef="Inner"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+    <bpmn:serviceTask id="CancelInner" isForCompensation="true" />
+    <bpmn:association id="a2" sourceRef="InnerComp" targetRef="CancelInner" />
+    <bpmn:endEvent id="SubEnd"><bpmn:incoming>s2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="s1" sourceRef="SubStart" targetRef="Inner" />
+    <bpmn:sequenceFlow id="s2" sourceRef="Inner" targetRef="SubEnd" />
+  </bpmn:subProcess>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="Plain" />
+  <bpmn:sequenceFlow id="f3" sourceRef="Plain" targetRef="Sub" />
+  <bpmn:sequenceFlow id="f4" sourceRef="Sub" targetRef="Throw" />
+  <bpmn:sequenceFlow id="f5" sourceRef="Throw" targetRef="End" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f5</bpmn:incoming></bpmn:endEvent>
+"#;
+
+fn activity_ref_model(activity_ref: &str) -> String {
+    activity_ref_xml(&format!(
+        r#"{ACTIVITY_REF_TASKS}<bpmn:intermediateThrowEvent id="Throw"><bpmn:incoming>f4</bpmn:incoming><bpmn:outgoing>f5</bpmn:outgoing>
+             <bpmn:compensateEventDefinition activityRef="{activity_ref}" /></bpmn:intermediateThrowEvent>"#
+    ))
+}
+
+fn activity_ref_reason(activity_ref: &str) -> String {
+    match parse_bpmn(&activity_ref_model(activity_ref)) {
+        Err(ParseError::InvalidProcess { reason, .. }) => reason,
+        other => panic!("expected InvalidProcess for activityRef={activity_ref}, got {other:?}"),
+    }
+}
+
+#[test]
+fn should_parse_activity_ref_onto_a_targeted_compensation_throw() {
+    for target in ["Book", "Sub"] {
+        let defs = parse_bpmn(&activity_ref_model(target)).unwrap();
+        let throw = defs[0].elements.get(&ElementId::from("Throw")).unwrap();
+        assert_eq!(
+            throw.kind,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: target.to_string()
+            }
+        );
+    }
+}
+
+#[test]
+fn should_parse_activity_ref_on_a_compensation_end_event() {
+    let xml = activity_ref_xml(
+        r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f2</bpmn:incoming><bpmn:compensateEventDefinition activityRef="Book" /></bpmn:endEvent>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="End" />
+"#,
+    );
+    let defs = parse_bpmn(&xml).unwrap();
+    let end = defs[0].elements.get(&ElementId::from("End")).unwrap();
+    assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
+}
+
+#[test]
+fn should_treat_an_empty_activity_ref_as_a_whole_scope_throw() {
+    let defs = parse_bpmn(&activity_ref_model("")).unwrap();
+    let throw = defs[0].elements.get(&ElementId::from("Throw")).unwrap();
+    assert_eq!(throw.kind, ElementKind::CompensationThrowEvent);
+}
+
+#[test]
+fn should_reject_an_activity_ref_to_an_unknown_activity() {
+    assert_eq!(
+        activity_ref_reason("Nope"),
+        "The referenced compensation activity 'Nope' doesn't exist"
+    );
+}
+
+#[test]
+fn should_reject_an_activity_ref_without_compensation_boundary_or_subprocess() {
+    assert_eq!(
+        activity_ref_reason("Plain"),
+        "The referenced compensation activity 'Plain' must have either a compensation \
+         boundary event or be a subprocess"
+    );
+}
+
+#[test]
+fn should_reject_an_activity_ref_out_of_the_throw_scope() {
+    assert_eq!(
+        activity_ref_reason("Inner"),
+        "The referenced compensation activity 'Inner' must be in the same scope as the \
+         compensation throw event"
+    );
+}
+
+#[test]
+fn should_accept_an_event_subprocess_throw_referencing_its_enclosing_scope() {
+    let xml = activity_ref_xml(
+        r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="End" />
+  <bpmn:subProcess id="Esp" triggeredByEvent="true">
+    <bpmn:startEvent id="EspStart"><bpmn:outgoing>e1</bpmn:outgoing><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:startEvent>
+    <bpmn:endEvent id="EspEnd"><bpmn:incoming>e1</bpmn:incoming><bpmn:compensateEventDefinition activityRef="Book" /></bpmn:endEvent>
+    <bpmn:sequenceFlow id="e1" sourceRef="EspStart" targetRef="EspEnd" />
+  </bpmn:subProcess>
+"#,
+    );
+    let defs = parse_bpmn(&xml).unwrap();
+    let def = defs.iter().find(|d| d.id == "comp").unwrap();
+    let end = def.elements.get(&ElementId::from("EspEnd")).unwrap();
+    assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
+}
+
+/// An ad-hoc sub-process lowers to a job-backed task whose completion paths
+/// register no container (scope) subscription, so a boundaryless ad-hoc
+/// container can never reach its nested handlers: a targeted throw at it
+/// would silently compensate nothing. Reject it at deploy (#2720 review)
+/// until container subscriptions are supported for ad-hoc containers.
+#[test]
+fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="comp" isExecutable="true">
+    <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="Agent"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+      <bpmn:serviceTask id="Tool"><bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements></bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:intermediateThrowEvent id="Throw"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:compensateEventDefinition activityRef="Agent" /></bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="Throw" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="End" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    match parse_bpmn(xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => assert_eq!(
+            reason,
+            "The referenced compensation activity 'Agent' must have either a compensation \
+             boundary event or be a subprocess"
+        ),
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
+
+/// A prefixed foreign attribute with the same local name as a BPMN attribute
+/// must never shadow the unprefixed BPMN one, whatever the attribute order:
+/// the validator only sees unprefixed attributes, so the builder must read
+/// the same one.
+#[test]
+fn should_prefer_the_unprefixed_bpmn_attribute_over_a_prefixed_one() {
+    for attrs in [
+        r#"vendor:calledElement="WrongProcess" calledElement="RightProcess""#,
+        r#"calledElement="RightProcess" vendor:calledElement="WrongProcess""#,
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:vendor="http://example.com/vendor">
+            <bpmn:process id="p" isExecutable="true">
+              <bpmn:startEvent id="start" />
+              <bpmn:callActivity id="c" {attrs} />
+              <bpmn:endEvent id="end" />
+              <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="c" />
+              <bpmn:sequenceFlow id="f1" sourceRef="c" targetRef="end" />
+            </bpmn:process>
+          </bpmn:definitions>"#
+        );
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("c").unwrap().kind {
+            ElementKind::CallActivity {
+                called_process_id, ..
+            } => assert_eq!(called_process_id, "RightProcess", "{attrs}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// #2794: a large, wide document — thousands of sibling foreign event
+/// definitions, each redeclaring prefixes, under ancestors that declare many
+/// namespaces — still resolves namespaces correctly: shadowed bindings are
+/// restored on close, and the real BPMN timer wins.
+#[test]
+fn should_resolve_namespaces_in_a_large_wide_document() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    let mut body = String::new();
+    for i in 0..5_000 {
+        // Rebinds `bpmn` locally to a foreign URI: must be ignored, and must
+        // not leak to the following siblings.
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements xmlns:n{i}="urn:n{i}"><n{i}:messageEventDefinition /></bpmn:extensionElements><bpmn:timerEventDefinition xmlns:bpmn="urn:foreign{i}"><bpmn:timeDuration>PT99S</bpmn:timeDuration></bpmn:timerEventDefinition>"#
+        ));
+    }
+    body.push_str(timer);
+    let defs = parse_bpmn(&timer_catch_xml(&body)).expect("wide document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
+
+/// #2794: many bindings on a *shared ancestor* (the shape the old
+/// per-ancestor scanner was quadratic on), with the queried `bpmn` prefix
+/// declared last in that list, under a wide run of prefixed elements. The
+/// resolver must still find `bpmn` for every element, and a late-declared
+/// shadowing default namespace must not hide it.
+#[test]
+fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
+    let mut decls = String::new();
+    for i in 0..2_000 {
+        decls.push_str(&format!(r#" xmlns:a{i}="urn:a{i}""#));
+    }
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements><a{i}:messageEventDefinition /></bpmn:extensionElements>"#
+        ));
+    }
+    body.push_str(r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions{decls} xmlns="urn:not-bpmn" xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Wait">{body}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Wait" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    );
+    let defs = parse_bpmn(&xml).expect("shared-ancestor document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
+
+#[test]
+fn should_skip_a_non_executable_process() {
+    // given: a collaboration-style model whose second process is documentation
+    // only (`isExecutable="false"`) and would not even build (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="a" isExecutable="true">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="b" isExecutable="false"><task id="t" /></process>
+      <process id="c">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("executable processes deploy");
+
+    // then: only the executable (and unmarked) processes are returned
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+}
+
+#[test]
+fn should_reject_a_file_whose_processes_are_all_non_executable() {
+    // given
+    let xml = r#"<definitions xmlns="x">
+      <process id="b" isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="d" isExecutable=" FALSE " />
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
+}
+
+/// Pins the ad-hoc tool claims in `docs/camunda-compatibility.md` (#2759):
+/// script, business-rule and send-task tools are all classified as job-based
+/// `ServiceTask` tools (an inline `zeebe:script` is NOT evaluated in-engine
+/// inside an ad-hoc sub-process), so a boundary on them is retained and armed;
+/// only a boundary on an `Other` leaf tool (e.g. a `manualTask`) is dropped.
+#[test]
+fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="agent">
+      <bpmn:extensionElements>
+        <zeebe:adHoc activeElementsCollection="=tools" />
+      </bpmn:extensionElements>
+      <bpmn:scriptTask id="tool_script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=1 + 1" resultVariable="two" />
+        </bpmn:extensionElements>
+      </bpmn:scriptTask>
+      <bpmn:sendTask id="tool_send">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="send" />
+        </bpmn:extensionElements>
+      </bpmn:sendTask>
+      <bpmn:businessRuleTask id="tool_rule">
+        <bpmn:extensionElements>
+          <zeebe:calledDecision decisionId="d1" resultVariable="r" />
+        </bpmn:extensionElements>
+      </bpmn:businessRuleTask>
+      <bpmn:manualTask id="tool_manual" />
+      <bpmn:boundaryEvent id="b_rule" attachedToRef="tool_rule">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_script" attachedToRef="tool_script">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_send" attachedToRef="tool_send">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_manual" attachedToRef="tool_manual">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let def = &parse_bpmn(xml).unwrap()[0];
+    let kind_of = |id: &str| {
+        def.adhoc[0]
+            .tools
+            .iter()
+            .find(|t| t.element_id == id)
+            .map(|t| t.kind.clone())
+    };
+    assert_eq!(
+        kind_of("tool_script"),
+        Some(crate::model::AdHocToolKind::ScriptTask {
+            expression: "=1 + 1".to_string(),
+            result_variable: "two".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_send"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "send".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_rule"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_rule".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_manual"),
+        Some(crate::model::AdHocToolKind::Other)
+    );
+    assert!(def.element("b_script").is_some());
+    assert!(def.element("b_send").is_some());
+    assert!(def.element("b_rule").is_some());
+    assert!(def.element("b_manual").is_none());
+}
+
+#[test]
+fn should_treat_is_executable_zero_as_non_executable() {
+    // given: `0` is the other XML Schema spelling of boolean false (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="z" isExecutable="0">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
+}
+
+#[test]
+fn should_treat_true_spellings_of_is_executable_as_executable() {
+    // given: `1` and whitespace-padded `true` are XML Schema spellings of true;
+    // only a false spelling may skip the process (#2771)
+    for v in ["1", " true ", "TRUE", " 1 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+
+        // when / then
+        assert!(parse_bpmn(&xml).is_ok(), "isExecutable={v:?}");
+    }
+}
+
+#[test]
+fn should_treat_padded_false_spellings_as_non_executable() {
+    for v in [" false ", "FALSE", " 0 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+        assert_eq!(
+            parse_bpmn(&xml),
+            Err(ParseError::NoProcess),
+            "isExecutable={v:?}"
+        );
+    }
+}
+
+#[test]
+fn should_not_validate_children_of_a_non_executable_process() {
+    // given: the non-executable process holds a user task that would fail the
+    // parser's eager `MissingUserTaskFormId` check; it must be skipped whole,
+    // so the executable sibling still deploys (#2771)
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="doc" isExecutable="false">
+        <bpmn:userTask id="u">
+          <bpmn:extensionElements>
+            <zeebe:formDefinition bindingType="deployment" />
+          </bpmn:extensionElements>
+        </bpmn:userTask>
+      </bpmn:process>
+      <bpmn:process id="run" isExecutable="true">
+        <bpmn:startEvent id="s" /><bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("the executable process deploys");
+
+    // then
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["run"]
+    );
+}
+
+#[test]
+fn should_ignore_a_vendor_prefixed_is_executable_false() {
+    // given: only a foreign `vendor:isExecutable` is false; the BPMN attribute
+    // is absent, so the process is executable (#2771)
+    let xml = r#"<definitions xmlns="x" xmlns:vendor="urn:vendor">
+      <process id="v" vendor:isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert!(parse_bpmn(xml).is_ok());
 }

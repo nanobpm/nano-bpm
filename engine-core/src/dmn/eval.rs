@@ -26,6 +26,9 @@ use crate::model::Value;
 /// unary test (and the target of the DMN input marker `?`).
 const INPUT_VAR: &str = "__dmn_input__";
 
+/// The deepest chain of required decisions evaluated under `Bounded` (#2390).
+pub(crate) const MAX_REQUIREMENT_DEPTH: usize = 64;
+
 /// Evaluates the decision `decision_id` in `drg` against the variable context
 /// `input`, evaluating any required decisions first.
 ///
@@ -41,15 +44,22 @@ pub fn evaluate(
     let mut evaluated = Vec::new();
     let mut done = BTreeSet::new();
     let mut on_stack = BTreeSet::new();
+    let mut retained = Retained::default();
 
-    match eval_decision(
-        drg,
-        decision_id,
-        &mut ctx,
-        &mut evaluated,
-        &mut done,
-        &mut on_stack,
-    ) {
+    // One step and source budget for every FEEL expression of this
+    // evaluation, so its total work does not grow with the rule count (#2608).
+    let outcome = crate::feel::with_shared_budget(|| {
+        eval_decision(
+            drg,
+            decision_id,
+            &mut ctx,
+            &mut evaluated,
+            &mut done,
+            &mut on_stack,
+            &mut retained,
+        )
+    });
+    match outcome {
         Ok(output) => DecisionEvaluationResult {
             decision_id: decision_id.to_string(),
             decision_output: output,
@@ -65,6 +75,54 @@ pub fn evaluate(
     }
 }
 
+/// The bytes one decision evaluation retains across all its decisions (#2390):
+/// every FEEL expression gets a fresh FEEL budget, so the copies the DMN layer
+/// keeps (audit trail, per-rule outputs, hit-policy aggregation, context
+/// bindings) are charged here, against the same limit as one FEEL evaluation.
+/// Only `Bounded` environments enforce it; `Legacy` keeps the old behaviour.
+#[derive(Default)]
+struct Retained {
+    bytes: u64,
+}
+
+impl Retained {
+    /// Charges `bytes` raw bytes (copied ids, names and map keys).
+    fn charge_bytes(&mut self, bytes: u64, decision: &Decision) -> Result<(), EvaluationFailure> {
+        self.charge_raw(bytes, decision)
+    }
+
+    /// Charges `copies` copies of `v` before they are made.
+    fn charge(
+        &mut self,
+        v: &Value,
+        copies: u64,
+        decision: &Decision,
+    ) -> Result<(), EvaluationFailure> {
+        if !crate::feel::env::bounded() {
+            return Ok(());
+        }
+        self.charge_raw(v.approx_bytes().saturating_mul(copies), decision)
+    }
+
+    fn charge_raw(&mut self, bytes: u64, decision: &Decision) -> Result<(), EvaluationFailure> {
+        if !crate::feel::env::bounded() {
+            return Ok(());
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > crate::feel::MAX_EVAL_ELEMENTS {
+            return Err(EvaluationFailure {
+                message: format!(
+                    "evaluating decision '{}' exceeded the budget of {} retained bytes",
+                    decision.id,
+                    crate::feel::MAX_EVAL_ELEMENTS
+                ),
+                failed_decision_id: decision.id.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Recursively evaluates a decision and its requirements, binding each result
 /// into `ctx` under the decision's result name. Appends an [`EvaluatedDecision`]
 /// for every decision it evaluates (including a failing one).
@@ -75,6 +133,7 @@ fn eval_decision(
     evaluated: &mut Vec<EvaluatedDecision>,
     done: &mut BTreeSet<String>,
     on_stack: &mut BTreeSet<String>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     let decision = drg.decision(decision_id).ok_or_else(|| EvaluationFailure {
         message: format!("no decision found with id '{decision_id}'"),
@@ -87,6 +146,18 @@ fn eval_decision(
             .get(decision.result_name())
             .cloned()
             .unwrap_or(Value::Null));
+    }
+    // A long chain of required decisions recurses once per link; the chain can
+    // be built from sibling decisions in a shallow document, so XML nesting
+    // does not bound it. Cap it under `Bounded` (#2390).
+    if crate::feel::env::bounded() && on_stack.len() >= MAX_REQUIREMENT_DEPTH {
+        evaluated.push(failed_entry(decision));
+        return Err(EvaluationFailure {
+            message: format!(
+                "decision '{decision_id}' exceeds the maximum decision requirement depth of {MAX_REQUIREMENT_DEPTH}"
+            ),
+            failed_decision_id: decision_id.to_string(),
+        });
     }
     if !on_stack.insert(decision_id.to_string()) {
         // Audit the decision that closes the cycle so the trail ends with the
@@ -115,10 +186,30 @@ fn eval_decision(
             });
         }
         // A failing requirement has already audited itself as the last entry.
-        eval_decision(drg, required, ctx, evaluated, done, on_stack)?;
+        eval_decision(drg, required, ctx, evaluated, done, on_stack, retained)?;
     }
 
-    let result = eval_logic(decision, ctx, evaluated);
+    let result = eval_logic(decision, ctx, evaluated, retained).and_then(|output| {
+        // Hit-policy aggregation composes rule outputs into new nesting
+        // levels: bound the decision output the engine will store (#2390).
+        // Legacy entries keep the previous behaviour.
+        if crate::feel::env::bounded() && output.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH)
+        {
+            // eval_logic already audited this decision; replace that entry
+            // with the failed one pushed below.
+            evaluated.pop();
+            Err(EvaluationFailure {
+                message: format!(
+                    "the output of decision '{}' nests deeper than the maximum stored depth of {}",
+                    decision.id,
+                    crate::model::MAX_STORED_VALUE_DEPTH
+                ),
+                failed_decision_id: decision.id.clone(),
+            })
+        } else {
+            Ok(output)
+        }
+    });
     on_stack.remove(decision_id);
 
     match result {
@@ -159,6 +250,7 @@ fn eval_logic(
     decision: &Decision,
     ctx: &BTreeMap<String, Value>,
     evaluated: &mut Vec<EvaluatedDecision>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     match &decision.logic {
         DecisionLogic::LiteralExpression(text) => {
@@ -169,6 +261,8 @@ fn eval_logic(
                 ),
                 failed_decision_id: decision.id.clone(),
             })?;
+            // The audit copy and the context binding.
+            retained.charge(&output, 2, decision)?;
             evaluated.push(EvaluatedDecision {
                 decision_id: decision.id.clone(),
                 decision_name: decision.name.clone(),
@@ -181,7 +275,9 @@ fn eval_logic(
             });
             Ok(output)
         }
-        DecisionLogic::DecisionTable(table) => eval_table(decision, table, ctx, evaluated),
+        DecisionLogic::DecisionTable(table) => {
+            eval_table(decision, table, ctx, evaluated, retained)
+        }
         DecisionLogic::Unsupported(kind) => Err(EvaluationFailure {
             message: format!(
                 "decision '{}' has an unsupported decision type '{}'",
@@ -197,6 +293,7 @@ fn eval_table(
     table: &DecisionTable,
     ctx: &BTreeMap<String, Value>,
     evaluated: &mut Vec<EvaluatedDecision>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     let fail = |message: String| EvaluationFailure {
         message,
@@ -217,6 +314,8 @@ fn eval_table(
                 ))
             })?
         };
+        // The audit copy plus the matching copy.
+        retained.charge(&value, 2, decision)?;
         evaluated_inputs.push(EvaluatedInput {
             input_id: input.id.clone(),
             input_name: input.label.clone(),
@@ -257,6 +356,9 @@ fn eval_table(
                     ))
                 })?
             };
+            // The audit copy, the per-output copy and the row copy, charged
+            // before any of them is made.
+            retained.charge(&value, 3, decision)?;
             evaluated_outputs.push(EvaluatedOutput {
                 output_id: output.id.clone(),
                 output_name: output.name.clone(),
@@ -265,6 +367,16 @@ fn eval_table(
             per_output.push(value);
         }
 
+        // The copied rule id, output ids/names (audit) and row-map keys.
+        let mut meta = rule.id.len() as u64;
+        for output in &table.outputs {
+            let key = output.name.as_ref().map_or(output.id.len(), String::len);
+            meta = meta
+                .saturating_add(output.id.len() as u64)
+                .saturating_add(output.name.as_ref().map_or(0, String::len) as u64)
+                .saturating_add(key as u64);
+        }
+        retained.charge_bytes(meta, decision)?;
         matched.push(RuleMatch {
             rule_id: rule.id.clone(),
             rule_index,
@@ -275,7 +387,22 @@ fn eval_table(
     }
 
     // 3. Apply the hit policy.
-    let (output, selected) = apply_hit_policy(table, &matched, &fail)?;
+    let (output, selected) = apply_hit_policy(decision, table, &matched, &fail, retained)?;
+    // The aggregated output, its audit copy and the context binding.
+    retained.charge(&output, 3, decision)?;
+    // The selected rules' audit clones.
+    for &i in &selected {
+        if let Some(m) = matched.get(i) {
+            let mut bytes = m.rule_id.len() as u64;
+            for o in &m.evaluated_outputs {
+                bytes = bytes
+                    .saturating_add(o.output_id.len() as u64)
+                    .saturating_add(o.output_name.as_ref().map_or(0, String::len) as u64)
+                    .saturating_add(o.output_value.approx_bytes());
+            }
+            retained.charge_bytes(bytes, decision)?;
+        }
+    }
 
     evaluated.push(EvaluatedDecision {
         decision_id: decision.id.clone(),
@@ -331,9 +458,11 @@ fn row_value(outputs: &[OutputClause], per_output: &[Value]) -> Value {
 /// Applies the hit policy, returning the decision-table output and the indices
 /// (into `matched`) of the rules the policy selects, in result order.
 fn apply_hit_policy(
+    decision: &Decision,
     table: &DecisionTable,
     matched: &[RuleMatch],
     fail: &impl Fn(String) -> EvaluationFailure,
+    retained: &mut Retained,
 ) -> Result<(Value, Vec<usize>), EvaluationFailure> {
     let all: Vec<usize> = (0..matched.len()).collect();
     match table.hit_policy {
@@ -375,11 +504,10 @@ fn apply_hit_policy(
             }
         }
         HitPolicy::Priority => {
-            let priorities = output_priorities(&table.outputs);
-            let best = matched.iter().enumerate().min_by(|(_, a), (_, b)| {
-                priority_key(&a.per_output, &priorities)
-                    .cmp(&priority_key(&b.per_output, &priorities))
-            });
+            let priorities = output_priorities(decision, &table.outputs, fail, retained)?;
+            let keys = priority_keys(decision, matched, &priorities, fail)?;
+            let best = (0..matched.len()).min_by(|&a, &b| keys[a].cmp(&keys[b]));
+            let best = best.and_then(|i| matched.get(i).map(|m| (i, m)));
             match best {
                 Some((i, m)) => Ok((m.row_output.clone(), vec![i])),
                 None => Ok((Value::Null, vec![])),
@@ -397,12 +525,18 @@ fn apply_hit_policy(
             all,
         )),
         HitPolicy::OutputOrder => {
-            let priorities = output_priorities(&table.outputs);
+            let priorities = output_priorities(decision, &table.outputs, fail, retained)?;
+            let keys = priority_keys(decision, matched, &priorities, fail)?;
+            // Keys are computed once, so the sort itself only compares
+            // `Vec<usize>` keys: charge its `n log n` comparisons of
+            // `columns` entries each.
+            let n = matched.len() as u64;
+            let log = u64::from(u64::BITS - n.leading_zeros()).max(1);
+            let cols = (table.outputs.len() as u64).max(1);
+            crate::feel::charge_shared_steps(n.saturating_mul(log).saturating_mul(cols))
+                .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))?;
             let mut order: Vec<usize> = all;
-            order.sort_by(|&a, &b| {
-                priority_key(&matched[a].per_output, &priorities)
-                    .cmp(&priority_key(&matched[b].per_output, &priorities))
-            });
+            order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
             let list = Value::List(
                 order
                     .iter()
@@ -450,31 +584,158 @@ fn aggregate(
 
 /// The parsed `<outputValues>` of each output column, as [`Value`]s, defining
 /// priority order (earlier = higher priority).
-fn output_priorities(outputs: &[OutputClause]) -> Vec<Vec<Value>> {
-    outputs
-        .iter()
-        .map(|o| {
-            o.output_values
-                .iter()
-                .map(|t| feel::eval(t, &BTreeMap::new()).unwrap_or(Value::Null))
-                .collect()
-        })
-        .collect()
+///
+/// The lists are retained for the whole hit-policy pass, so they are charged
+/// to the decision's retained-bytes budget (#2608). A value that fails to
+/// evaluate keeps its old meaning (no priority), but a budget failure is
+/// terminal and is propagated, never folded into that fallback.
+fn output_priorities(
+    decision: &Decision,
+    outputs: &[OutputClause],
+    fail: &impl Fn(String) -> EvaluationFailure,
+    retained: &mut Retained,
+) -> Result<Vec<Vec<Value>>, EvaluationFailure> {
+    let mut all = Vec::with_capacity(outputs.len());
+    for o in outputs {
+        let mut list = Vec::with_capacity(o.output_values.len());
+        for t in &o.output_values {
+            let v = match feel::eval(t, &BTreeMap::new()) {
+                Ok(v) => v,
+                Err(e) if crate::feel::shared_budget_exhausted() => {
+                    return Err(fail(format!("in decision '{}': {}", decision.id, e.0)));
+                }
+                Err(_) => Value::Null,
+            };
+            // Charged only under the #2608 stamp: an older stamp keeps the
+            // previous release's (uncharged) priority lists.
+            if crate::feel::env::shared_eval_budget() {
+                retained.charge(&v, 1, decision)?;
+            }
+            list.push(v);
+        }
+        all.push(list);
+    }
+    Ok(all)
 }
 
-/// A comparable priority key for a rule's outputs: the index of each output value
-/// within its column's priority list (lower = higher priority; unknown = last).
-fn priority_key(per_output: &[Value], priorities: &[Vec<Value>]) -> Vec<usize> {
-    per_output
+/// The priority key of every matched rule, computed once: per output
+/// column, the index of the rule's value within that column's priority list
+/// (lower = higher priority; unknown = last).
+///
+/// Each comparison is structural, so just before making it the work it can
+/// do — the smaller operand's node count, which bounds `values_equal`'s scan —
+/// is charged to the decision's shared step budget (#2608). The scan stops at
+/// the first match, so only comparisons actually made are charged.
+fn priority_keys(
+    decision: &Decision,
+    matched: &[RuleMatch],
+    priorities: &[Vec<Value>],
+    fail: &impl Fn(String) -> EvaluationFailure,
+) -> Result<Vec<Vec<usize>>, EvaluationFailure> {
+    let charge = |n: u64| {
+        crate::feel::charge_shared_steps(n)
+            .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))
+    };
+    let sizes: Vec<Vec<u64>> = priorities
         .iter()
-        .enumerate()
-        .map(|(col, value)| {
-            priorities
-                .get(col)
-                .and_then(|list| list.iter().position(|v| values_equal(v, value)))
-                .unwrap_or(usize::MAX)
-        })
-        .collect()
+        .map(|list| list.iter().map(value_nodes).collect())
+        .collect();
+    let mut keys = Vec::with_capacity(matched.len());
+    for m in matched {
+        let mut key = Vec::with_capacity(m.per_output.len());
+        for (col, value) in m.per_output.iter().enumerate() {
+            let (Some(list), Some(list_sizes)) = (priorities.get(col), sizes.get(col)) else {
+                key.push(usize::MAX);
+                continue;
+            };
+            let own = value_nodes(value);
+            // Charge each comparison just before making it, so a lookup that
+            // stops at an early match pays only for the comparisons it made.
+            let mut found = usize::MAX;
+            for (i, (v, &s)) in list.iter().zip(list_sizes.iter()).enumerate() {
+                charge(s.min(own))?;
+                if values_equal(v, value) {
+                    found = i;
+                    break;
+                }
+            }
+            key.push(found);
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// The work one structural equality against `v` can do: one per node (the
+/// value itself plus every nested list item and map entry) plus every string
+/// and map-key byte, since equality scans those bytes too. Iterative, so a
+/// deep value cannot overflow the stack.
+fn value_nodes(v: &Value) -> u64 {
+    value_nodes_capped(v, u64::MAX)
+}
+
+/// [`value_nodes`], but stops walking once the count reaches `cap`, so
+/// sizing a large operand against a small one visits at most `cap` nodes
+/// (#2608). Returns a value `>= cap` when the walk was cut short.
+fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
+    value_nodes_capped_work(v, cap).0
+}
+
+/// [`value_nodes_capped`] plus the number of references it queued, so a
+/// test can pin that expansion work, not just the result, is bounded.
+fn value_nodes_capped_work(v: &Value, cap: u64) -> (u64, u64) {
+    let mut queued: u64 = 1;
+    let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut count: u64 = 0;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        if count >= cap {
+            break;
+        }
+        count = count.saturating_add(1);
+        // Every queued child costs at least one node, so queue no more than
+        // the remaining budget: expansion work stays bounded by `cap`, not
+        // by the container's width (#2608).
+        // Already-queued children count too, so nested lists cannot enqueue
+        // more references than the cap they are sized against.
+        let pending = u64::try_from(stack.len()).unwrap_or(u64::MAX);
+        let room = usize::try_from(cap.saturating_sub(count).saturating_sub(pending))
+            .unwrap_or(usize::MAX);
+        match cur {
+            Value::Str(s) => count = count.saturating_add(bytes(s.len())),
+            Value::List(items) => {
+                for item in items.iter().take(room) {
+                    queued = queued.saturating_add(1);
+                    stack.push(item);
+                }
+            }
+            Value::Map(m) => {
+                for (k, item) in m.iter().take(room) {
+                    count = count.saturating_add(bytes(k.len()));
+                    queued = queued.saturating_add(1);
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    (count, queued)
+}
+
+/// `min(value_nodes(a), value_nodes(b))`, walking each operand only up to a
+/// doubling bound, so the work is `O(min)` whichever side is large: neither a
+/// huge input nor a huge evaluated expression value is ever fully scanned to
+/// size a comparison against a small partner (#2608).
+fn min_value_nodes(a: &Value, b: &Value) -> u64 {
+    let mut cap: u64 = 1;
+    loop {
+        let na = value_nodes_capped(a, cap);
+        let nb = value_nodes_capped(b, cap);
+        if na < cap || nb < cap || cap == u64::MAX {
+            return na.min(nb);
+        }
+        cap = cap.saturating_mul(2);
+    }
 }
 
 /// Evaluates whether a decision-table input entry (a DMN unary test) matches the
@@ -485,6 +746,8 @@ fn unary_test_matches(
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
     let t = entry.trim();
+    // Trimmed whitespace is scanned but never lexed: charge it (#2608).
+    charge_unlexed(entry.len().saturating_sub(t.len()))?;
     // An empty entry or `-` is irrelevant: it always matches.
     if t.is_empty() || t == "-" {
         return Ok(true);
@@ -492,6 +755,8 @@ fn unary_test_matches(
 
     // `not( … )` negates a positive unary-test list.
     if let Some(inner) = strip_not(t) {
+        // The `not(` … `)` wrapper is scanned but never lexed (#2608).
+        charge_unlexed(t.len().saturating_sub(inner.len()))?;
         return Ok(!positive_list_matches(inner, input, ctx)?);
     }
 
@@ -505,12 +770,37 @@ fn positive_list_matches(
     input: &Value,
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
-    for test in split_top_level_commas(list) {
-        if subtest_matches(&test, input, ctx)? {
+    // The split copies the whole raw entry, so refuse one that cannot fit in
+    // the shared source budget before copying it; the fragments are charged
+    // as they are lexed (#2608).
+    crate::feel::check_shared_source_headroom(list.len()).map_err(|e| e.0)?;
+    // Splitting scans and copies the whole entry, but only the fragments
+    // actually tested are lexed (and so charged). When an earlier fragment
+    // matches, charge the skipped tail to the shared source budget, so the
+    // split work is accounted cumulatively without double-charging (#2608).
+    let fragments = split_top_level_commas(list);
+    // The split trims each fragment and drops the commas: those bytes are
+    // scanned and copied but never lexed, so charge them up front (#2608).
+    let mut kept: usize = 0;
+    for test in &fragments {
+        kept = kept.saturating_add(test.len());
+    }
+    charge_unlexed(list.len().saturating_sub(kept))?;
+    let mut tested: usize = 0;
+    for test in &fragments {
+        tested = tested.saturating_add(test.len());
+        if subtest_matches(test, input, ctx)? {
+            charge_unlexed(kept.saturating_sub(tested))?;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Charges `n` source bytes that were scanned or copied but will never be
+/// lexed (and so are not charged by the lexer) to the shared source budget.
+fn charge_unlexed(n: usize) -> Result<(), String> {
+    crate::feel::charge_shared_source(u64::try_from(n).unwrap_or(u64::MAX)).map_err(|e| e.0)
 }
 
 fn subtest_matches(
@@ -532,6 +822,8 @@ fn subtest_matches(
     // Comparison endpoints: `< e`, `<= e`, `> e`, `>= e`.
     for op in ["<=", ">=", "<", ">"] {
         if let Some(rest) = t.strip_prefix(op) {
+            // Whitespace trimmed off the endpoint is never lexed (#2608).
+            charge_unlexed(rest.len().saturating_sub(rest.trim().len()))?;
             let expr = format!("{INPUT_VAR} {op} ({})", rest.trim());
             return eval_bool_with_input(&expr, input, ctx);
         }
@@ -541,12 +833,24 @@ fn subtest_matches(
     if let Some((lo, lo_inc, hi, hi_inc)) = parse_interval(t) {
         let lo_op = if lo_inc { ">=" } else { ">" };
         let hi_op = if hi_inc { "<=" } else { "<" };
+        // Only the endpoints are lexed; the brackets, `..` and the trimmed
+        // whitespace are scanned but never lexed (#2608).
+        charge_unlexed(t.len().saturating_sub(lo.len().saturating_add(hi.len())))?;
         let expr = format!("{INPUT_VAR} {lo_op} ({lo}) and {INPUT_VAR} {hi_op} ({hi})");
         return eval_bool_with_input(&expr, input, ctx);
     }
 
     // Otherwise it is a value expression: the input matches if it equals the value.
     let value = feel::eval(t, ctx).map_err(|e| e.0)?;
+    // The comparison is structural: charge the work it can do (the smaller
+    // operand's node count) to the shared step budget, as priority lookups
+    // do (#2608). A no-op under older stamps.
+    // Size the evaluated value first and walk the input only up to that
+    // bound, so a huge input against many scalar rules is never fully
+    // re-scanned per rule; skip sizing entirely under older stamps.
+    if crate::feel::env::shared_eval_budget() {
+        crate::feel::charge_shared_steps(min_value_nodes(input, &value)).map_err(|e| e.0)?;
+    }
     Ok(values_equal(input, &value))
 }
 
@@ -557,9 +861,49 @@ fn eval_bool_with_input(
     input: &Value,
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
-    let mut c = ctx.clone();
-    c.insert(INPUT_VAR.to_string(), input.clone());
+    let c = input_context(expr, input, ctx)?;
     feel::eval_bool(expr, &c).map_err(|e| e.0)
+}
+
+/// Builds the context [`eval_bool_with_input`] evaluates against.
+///
+/// Under the #2608 shared budget only the variables `expr` mentions
+/// anywhere (conservatively, ignoring local bindings, so an outer name a
+/// subscript reads numerically is never dropped) are copied (an unused large variable is never cloned once per
+/// rule), and every copy made — those variables and the input — is charged
+/// to the shared step budget before it is made. Older stamps keep the
+/// previous whole-context copy.
+fn input_context(
+    expr: &str,
+    input: &Value,
+    ctx: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, String> {
+    if !crate::feel::env::shared_eval_budget() {
+        let mut c = ctx.clone();
+        c.insert(INPUT_VAR.to_string(), input.clone());
+        return Ok(c);
+    }
+    let mut c = BTreeMap::new();
+    for name in feel::referenced_variables(expr) {
+        if name == INPUT_VAR {
+            continue;
+        }
+        if let Some(v) = ctx.get(&name) {
+            crate::feel::charge_shared_steps(value_nodes_capped(
+                v,
+                crate::feel::shared_steps_remaining().saturating_add(1),
+            ))
+            .map_err(|e| e.0)?;
+            c.insert(name, v.clone());
+        }
+    }
+    crate::feel::charge_shared_steps(value_nodes_capped(
+        input,
+        crate::feel::shared_steps_remaining().saturating_add(1),
+    ))
+    .map_err(|e| e.0)?;
+    c.insert(INPUT_VAR.to_string(), input.clone());
+    Ok(c)
 }
 
 /// Strips a `not( … )` wrapper, returning its inner unary-test list.
@@ -648,5 +992,98 @@ fn number_value(n: f64) -> Value {
         Value::Int(n as i64)
     } else {
         Value::Double(n)
+    }
+}
+
+#[cfg(test)]
+mod value_nodes_capped_tests {
+    use super::*;
+
+    #[test]
+    fn capped_walk_stops_at_cap_on_asymmetric_operands() {
+        let big = Value::List((0..100_000).map(Value::Int).collect());
+        assert_eq!(value_nodes_capped(&big, 1), 1);
+        assert_eq!(value_nodes_capped(&big, 10), 10);
+        assert_eq!(value_nodes_capped(&big, u64::MAX), value_nodes(&big));
+        assert_eq!(value_nodes(&big), 100_001);
+        let wide = Value::List(
+            (0..100_000)
+                .map(|_| Value::List(vec![Value::Int(0)]))
+                .collect(),
+        );
+        assert_eq!(value_nodes_capped(&wide, 5), 5);
+        // Symmetric sizing: either side may be the large one (#2608).
+        let one = Value::Int(1);
+        assert_eq!(min_value_nodes(&wide, &one), 1);
+        assert_eq!(min_value_nodes(&one, &wide), 1);
+        assert_eq!(min_value_nodes(&wide, &wide), value_nodes(&wide));
+    }
+
+    /// #2608 review: an input-entry comparison copies only the variables its
+    /// expression references, so an unused large variable is never cloned
+    /// once per rule, and the copies it does make are charged.
+    #[test]
+    fn input_context_copies_only_referenced_variables() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert(
+            "unused".to_string(),
+            Value::List((0..100_000).map(Value::Int).collect()),
+        );
+        ctx.insert("limit".to_string(), Value::Int(5));
+        let expr = format!("{INPUT_VAR} < (limit)");
+        let c =
+            crate::feel::with_shared_budget(|| input_context(&expr, &Value::Int(1), &ctx)).unwrap();
+        assert!(!c.contains_key("unused"));
+        assert_eq!(c.get("limit"), Some(&Value::Int(5)));
+        assert_eq!(c.get(INPUT_VAR), Some(&Value::Int(1)));
+    }
+
+    /// #2608 adversarial review: deriving an input entry's free variables
+    /// must not charge its source to the shared pool — the evaluation charges
+    /// it once — so a table whose total source is just under the budget
+    /// still evaluates.
+    #[test]
+    fn input_entry_source_is_charged_once_under_shared_budget() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("limit".to_string(), Value::Int(5));
+        let expr = format!("{INPUT_VAR} < limit");
+        let len = u64::try_from(expr.len()).unwrap();
+        let r = crate::feel::with_shared_budget(|| {
+            crate::feel::charge_shared_source(crate::feel::MAX_EVAL_ELEMENTS - len).unwrap();
+            eval_bool_with_input(&expr, &Value::Int(1), &ctx)
+        });
+        assert_eq!(r, Ok(true));
+    }
+
+    /// #2608 review: a bare variable subscript (`orders[item]`) reads the
+    /// outer `item` as a numeric index, so the copied context must keep every
+    /// referenced name — a binding-aware "free variables" walk would drop it
+    /// and turn the index into a filter.
+    #[test]
+    fn input_context_keeps_outer_names_used_as_subscripts() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("orders".to_string(), Value::List(vec![Value::Int(5)]));
+        ctx.insert("item".to_string(), Value::Int(1));
+        let expr = format!("{INPUT_VAR} > orders[item]");
+        let r =
+            crate::feel::with_shared_budget(|| eval_bool_with_input(&expr, &Value::Int(10), &ctx));
+        assert_eq!(r, Ok(true));
+    }
+
+    /// Nested wide lists: queued children count against the cap, so the
+    /// references enqueued stay within `cap + 1` (#2608 review).
+    #[test]
+    fn capped_walk_bounds_enqueued_references_for_nested_lists() {
+        let mut v = Value::List((0..64).map(Value::Int).collect());
+        for _ in 0..47 {
+            let mut items: Vec<Value> = (0..63).map(Value::Int).collect();
+            items.push(v);
+            v = Value::List(items);
+        }
+        for cap in [1u64, 2, 8, 64, 1000] {
+            let (count, queued) = value_nodes_capped_work(&v, cap);
+            assert!(count >= cap.min(value_nodes(&v)));
+            assert!(queued <= cap + 1, "cap {cap}: queued {queued}");
+        }
     }
 }

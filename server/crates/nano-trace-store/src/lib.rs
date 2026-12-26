@@ -131,7 +131,7 @@ struct Inner {
     /// When true, fold an ordered per-instance *recorded-input* log — the external
     /// stimuli the engine consumed (job / user-task outputs, message variables,
     /// timer fires, set-variables deltas) — so a historical instance can be
-    /// replayed against a candidate model (ProcessOS T2). See
+    /// replayed against a candidate model (the optimization plane, T2). See
     /// `NANOBPMN_TRACE_STIMULI`. Same footprint/privacy caveats as `capture_vars`.
     capture_stimuli: bool,
     /// Byte cap applied to each captured variable snapshot.
@@ -162,6 +162,124 @@ struct Inner {
     /// being written to the sink (bounded by `sink.tail()`). Empty when no sink is
     /// configured or its tail is zero.
     finished_tail: VecDeque<u64>,
+    /// Staged signal recipient outputs (#3611), per subscription: the
+    /// broadcast (`signal_key`) generation and its token chunks by `seq`.
+    /// The engine applies them only on `SignalOutputCommitted`, so the trace
+    /// folds them then, through [`Inner::apply`], exactly as the unbounded
+    /// delivery's events. Keyed by `seq`, so an overlapping replay of a
+    /// chunk is idempotent, and stale generations are ignored (see
+    /// [`StagedSignal`]). Chunks are buffered only for retained traces with
+    /// variable capture on; entries are dropped with their instance's trace.
+    staged_signal: BTreeMap<u64, StagedSignal>,
+    /// The absolute, 1-based partition journal position of the event being
+    /// folded (see [`TraceStore::ingest_at`]).
+    /// A replayed event carries the position it had the first time, so
+    /// staged-output freshness is decided by it (#3611).
+    position: u64,
+    /// Per-partition journal cursor (the high-water mark of folded
+    /// positions). Positions are partition-local, so every partition's
+    /// exporter fences its own replays only: a single shared cursor would
+    /// discard another partition's fresh positions as replays (#3611).
+    cursors: BTreeMap<u64, u64>,
+}
+
+/// Re-joins the consecutive same-instance `VariablesUpdated` records a staged
+/// output was split into (#3611): staging flattens one output merge into
+/// per-variable records, and folding them one by one would log a separate
+/// `variablesSet` stimulus per variable where the unbounded delivery records
+/// one delta. Merging consecutive deltas in order is state-equivalent.
+fn coalesce_variable_updates(records: Vec<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::with_capacity(records.len());
+    for record in records {
+        if let Event::VariablesUpdated {
+            instance_key,
+            variables,
+        } = &record
+            && let Some(Event::VariablesUpdated {
+                instance_key: last_key,
+                variables: last,
+            }) = out.last_mut()
+            && last_key == instance_key
+        {
+            last.extend(variables.iter().map(|(k, v)| (k.clone(), v.clone())));
+            continue;
+        }
+        out.push(record);
+    }
+    out
+}
+
+/// One subscription's staged signal output generation (#3611).
+///
+/// `signal_key`s are NOT ordered across broadcasts (a broadcast carries the
+/// key of whichever partition minted it first), so freshness is decided by
+/// the recipient-local journal position, exactly as the read model's
+/// `staged_signal_generation` does: a stage, clear or commit folds only when
+/// its position is STRICTLY greater than the last one folded for the
+/// subscription. A replayed record therefore never clears the live buffer,
+/// replaces a newer generation, or re-applies a committed output, however
+/// many generations ago it was (no bounded identity cache to fall out of).
+/// A `SignalOutputStagingCleared` only drops the current attempt's chunks:
+/// the engine may restart staging under the same key, and those chunks and
+/// their commit still apply. The entry is dropped with its instance's trace.
+struct StagedSignal {
+    instance_key: u64,
+    signal_key: u64,
+    chunks: BTreeMap<u64, Vec<nanobpmn_engine_core::staged_output::StagedToken>>,
+    /// A chunk was not buffered (capture off, or the trace not retained):
+    /// the commit cannot reconstruct the output.
+    incomplete: bool,
+    /// The current generation committed.
+    finished: bool,
+    /// The current attempt was cleared and no chunk restaged since: a commit
+    /// now cannot be reconstructed (e.g. a replayed clear after a restart).
+    cleared: bool,
+    /// Journal position of the last stage, clear or commit folded.
+    position: u64,
+}
+
+impl StagedSignal {
+    fn new(instance_key: u64, signal_key: u64) -> Self {
+        StagedSignal {
+            instance_key,
+            signal_key,
+            chunks: BTreeMap::new(),
+            incomplete: false,
+            finished: false,
+            cleared: false,
+            position: 0,
+        }
+    }
+
+    /// Advances the replay fence to `position`; false when the record at
+    /// `position` was already folded (a replay), so it must be ignored.
+    fn advance(&mut self, position: u64) -> bool {
+        if position <= self.position {
+            return false;
+        }
+        self.position = position;
+        true
+    }
+
+    /// The buffered tokens when every chunk `0..n` is present.
+    fn tokens(&self) -> Option<Vec<nanobpmn_engine_core::staged_output::StagedToken>> {
+        if self.incomplete || self.cleared {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (expected, (seq, chunk)) in (0u64..).zip(&self.chunks) {
+            if *seq != expected {
+                return None;
+            }
+            out.extend(chunk.iter().cloned());
+        }
+        Some(out)
+    }
+
+    fn finish(&mut self) {
+        self.chunks.clear();
+        self.finished = true;
+    }
 }
 
 /// A job activation seen before its `JobCreated` reached the projection.
@@ -206,7 +324,7 @@ struct InstanceTrace {
     incidents: Vec<IncidentRec>,
     path: Vec<String>,
     /// The instance's creation inputs (`ProcessInstanceCreated.variables`), kept
-    /// only when variable capture is enabled. This is the signal ProcessOS T2
+    /// only when variable capture is enabled. This is the signal the optimization plane's T2
     /// replay needs (the original inputs, not the current merged state).
     creation_variables: Option<VarSnapshot>,
     /// Running merged instance variables, maintained only while capture is on so
@@ -369,6 +487,9 @@ impl TraceStore {
                 pending_acts: BTreeMap::new(),
                 sink,
                 finished_tail: VecDeque::new(),
+                staged_signal: BTreeMap::new(),
+                position: 0,
+                cursors: BTreeMap::new(),
             }),
         }
     }
@@ -416,13 +537,34 @@ impl TraceStore {
         )
     }
 
-    /// Folds one exporter batch into the trace store. `now` is the server's
+    /// Folds one exporter batch into the trace store, continuing the journal
+    /// position from the previous batch of partition 0. `now` is the server's
     /// observation time for this batch (ms since the Unix epoch).
     pub fn ingest(&self, events: &[&Event], now: u64) {
+        self.ingest_on(0, events, now);
+    }
+
+    /// Folds one unstamped exporter batch of `partition`, continuing that
+    /// partition's journal cursor.
+    pub fn ingest_on(&self, partition: u64, events: &[&Event], now: u64) {
+        // Read the cursor and fold under ONE lock acquisition: releasing it
+        // between the two lets a concurrent exporter's `ingest_at` move the
+        // cursor, so this batch would reset it from a stale base and fresh
+        // staged output would be fenced as a replay (#3611).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for ev in events {
-            inner.apply(ev, now);
-        }
+        let base = inner.cursors.get(&partition).copied().unwrap_or(0);
+        inner.fold_from(partition, events, base, now);
+    }
+
+    /// Folds one exporter batch of `partition` whose first event sits at
+    /// absolute, 1-based position `base + 1` of that partition's journal (the
+    /// exporter batch's stamped position), so a replayed event carries the
+    /// position it had the first time and its staged signal output is fenced
+    /// by it (#3611). Cursors are per partition: positions of different
+    /// partitions never fence each other.
+    pub fn ingest_at(&self, partition: u64, events: &[&Event], base: u64, now: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.fold_from(partition, events, base, now);
     }
 
     /// Records a batch of job activations — `(instance_key, job_key)` pairs all
@@ -517,6 +659,14 @@ impl TraceStore {
         // `stimuli ⇒ variables` always holds.
         if !vars {
             stim = false;
+            // #3611: buffered staged outputs are only kept for capture;
+            // drop them, marking each commit's output unavailable.
+            for staged in inner.staged_signal.values_mut() {
+                if !staged.finished {
+                    staged.chunks.clear();
+                    staged.incomplete = true;
+                }
+            }
         }
         inner.capture_vars = vars;
         inner.capture_stimuli = stim;
@@ -525,6 +675,30 @@ impl TraceStore {
 }
 
 impl Inner {
+    /// Folds `events` as journal positions `base + 1 ..`, under the caller's
+    /// lock, so cursor and fold can never interleave with another batch.
+    /// Positions at or below the high-water mark were already folded and are
+    /// skipped, and the cursor ends at the high-water mark: a replay that
+    /// overlaps already ingested positions never rewinds it, so a later
+    /// `ingest` cannot reuse an old position.
+    fn fold_from(&mut self, partition: u64, events: &[&Event], base: u64, now: u64) {
+        let high_water = self.cursors.get(&partition).copied().unwrap_or(0);
+        self.position = base;
+        for ev in events {
+            self.position = self.position.saturating_add(1);
+            // Fence EVERY already-folded position, not only staged records:
+            // re-applying an ordinary event (e.g. `ProcessInstanceCreated`)
+            // while its staged output stays fenced would rewind the trace
+            // to pre-commit state (#3611).
+            if self.position <= high_water {
+                continue;
+            }
+            self.apply(ev, now);
+        }
+        self.cursors
+            .insert(partition, self.position.max(high_water));
+    }
+
     fn config(&self) -> TraceConfigDto {
         // Saturating conversions: the OpenAPI model is signed `int32`/`int64`,
         // so clamp to the signed max to avoid both truncation and a panic on
@@ -544,6 +718,96 @@ impl Inner {
 
     fn apply(&mut self, ev: &Event, now: u64) {
         match ev {
+            // #3611: a staged signal output is invisible until its commit.
+            Event::SignalOutputStaged {
+                instance_key,
+                subscription_key,
+                signal_key,
+                seq,
+                tokens,
+                ..
+            } => {
+                // Buffer only what a commit can publish: a retained trace
+                // with variable capture on. Anything else marks the output
+                // unavailable, so it never costs memory outside the ring.
+                if !self.instances.contains_key(instance_key) {
+                    // No trace to publish into (never retained, or evicted).
+                    self.staged_signal.remove(subscription_key);
+                    return;
+                }
+                let retain = self.capture_vars;
+                let position = self.position;
+                let entry = self
+                    .staged_signal
+                    .entry(*subscription_key)
+                    .or_insert_with(|| StagedSignal::new(*instance_key, *signal_key));
+                if !entry.advance(position) {
+                    return;
+                }
+                // A fresh chunk of another generation replaces the current
+                // one, as the engine's applier does (keeping the fence).
+                if entry.signal_key != *signal_key || entry.finished {
+                    *entry = StagedSignal::new(*instance_key, *signal_key);
+                    entry.position = position;
+                }
+                entry.cleared = false;
+                if retain && !entry.incomplete {
+                    entry.chunks.entry(*seq).or_insert_with(|| tokens.clone());
+                } else {
+                    entry.chunks.clear();
+                    entry.incomplete = true;
+                }
+            }
+            Event::SignalOutputStagingCleared {
+                subscription_key,
+                signal_key,
+                ..
+            } => {
+                let position = self.position;
+                if let Some(entry) = self.staged_signal.get_mut(subscription_key)
+                    && entry.advance(position)
+                    && entry.signal_key == *signal_key
+                    && !entry.finished
+                {
+                    // Drop only this attempt: staging may restart under the
+                    // same key, and a fresh attempt is complete again.
+                    entry.chunks.clear();
+                    entry.incomplete = false;
+                    entry.cleared = true;
+                }
+            }
+            Event::SignalOutputCommitted {
+                instance_key,
+                subscription_key,
+                signal_key,
+            } => {
+                // A replayed commit, or another generation's, never touches
+                // the live buffer.
+                let position = self.position;
+                let Some(entry) = self.staged_signal.get_mut(subscription_key) else {
+                    return;
+                };
+                if !entry.advance(position) || entry.signal_key != *signal_key || entry.finished {
+                    return;
+                }
+                let tokens = entry.tokens();
+                entry.finish();
+                match tokens.and_then(|t| nanobpmn_engine_core::staged_output::decode(&t)) {
+                    Some(records) => {
+                        for record in &coalesce_variable_updates(records) {
+                            self.apply(record, now);
+                        }
+                    }
+                    // A skipped chunk or an undecodable stream: the
+                    // instance's running state is now incomplete, so never
+                    // publish a stale or partial snapshot (#1759).
+                    None => {
+                        if let Some(t) = self.instances.get_mut(instance_key) {
+                            t.current_variables = None;
+                        }
+                    }
+                }
+            }
             Event::ProcessDeployed {
                 version, process, ..
             } => {
@@ -985,6 +1249,7 @@ impl Inner {
             }
             if let Some(old) = self.order.pop_front() {
                 self.instances.remove(&old);
+                self.staged_signal.retain(|_, s| s.instance_key != old);
             }
         }
     }
@@ -1085,6 +1350,7 @@ impl Inner {
         if self.instances.remove(&key).is_some() {
             self.order.retain(|&k| k != key);
         }
+        self.staged_signal.retain(|_, s| s.instance_key != key);
     }
 
     /// Folds one job activation into its trace, or buffers it if the matching
@@ -2673,6 +2939,7 @@ mod tests {
         }
         fn correlate(&mut self, name: &str, vars: &[(&str, Value)]) {
             self.cmd(nanobpmn_engine_core::Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: name.into(),
                 correlation_key: "A".into(),
                 variables: vars
@@ -2849,5 +3116,495 @@ mod tests {
         store.ingest(&[&vars_updated(1, &[("y", Value::Int(2))])], 1010);
         store.ingest(&[&completed(1)], 1020);
         assert!(store.get(1).unwrap().terminal_variables.is_none());
+    }
+}
+
+/// #3611: a signal recipient's output can be staged in chunks
+/// (`SignalOutputStaged`) and applied only on its `SignalOutputCommitted`.
+/// The trace's variable snapshots must then equal the unbounded delivery's.
+#[cfg(test)]
+mod staged_signal_output_tests {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, IoMapping, Mapping, ProcessBuilder, Value};
+
+    use super::{InstanceTraceDto, TraceStore};
+
+    /// Runs one broadcast to completion under `budget`; `replay_twice`
+    /// re-ingests every batch (an overlapping exporter replay).
+    fn run(budget: u64, replay_twice: bool) -> (InstanceTraceDto, usize) {
+        run_with(budget, replay_twice, false)
+    }
+
+    /// As [`run`]; `replay_prefix` re-ingests the whole journal from
+    /// position 1 at the end (a full-prefix exporter replay).
+    fn run_with(budget: u64, replay_twice: bool, replay_prefix: bool) -> (InstanceTraceDto, usize) {
+        let mut journal: Vec<Event> = Vec::new();
+        let outputs = (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .with_io(
+                "await",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs,
+                },
+            )
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let store = TraceStore::with_capture(8, 4 << 20, 1024);
+        let mut staged = 0;
+        let mut feed = |evs: Vec<Event>, store: &TraceStore| {
+            staged += evs
+                .iter()
+                .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
+                .count();
+            let refs: Vec<&Event> = evs.iter().collect();
+            let base = cursor(store);
+            journal.extend(evs.iter().cloned());
+            store.ingest(&refs, 1);
+            if replay_twice {
+                // The replay carries the batch's original positions.
+                store.ingest_at(0, &refs, base, 1);
+            }
+        };
+        feed(
+            engine.apply_command(Command::DeployProcess(def)).unwrap(),
+            &store,
+        );
+        let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+        let created = engine
+            .apply_command(Command::create_instance_with("p", blob))
+            .unwrap();
+        let ik = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        feed(created, &store);
+        feed(
+            engine
+                .apply_command(Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                })
+                .unwrap(),
+            &store,
+        );
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            feed(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+                &store,
+            );
+        }
+        if replay_prefix {
+            let refs: Vec<&Event> = journal.iter().collect();
+            store.ingest_at(0, &refs, 0, 1);
+        }
+        (store.get(ik).unwrap(), staged)
+    }
+
+    fn terminal(t: &InstanceTraceDto) -> Option<serde_json::Value> {
+        t.terminal_variables.as_ref().and_then(|v| v.values.clone())
+    }
+
+    fn stimuli(t: &InstanceTraceDto) -> Vec<(&'static str, Option<serde_json::Value>)> {
+        t.stimuli
+            .iter()
+            .flatten()
+            .map(|s| (s.kind, s.variables.as_ref().and_then(|v| v.values.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn committed_staged_output_matches_the_unbounded_trace() {
+        let (baseline, none) = run(u64::MAX, false);
+        assert_eq!(none, 0, "the baseline is unstaged");
+        let terminal_base = terminal(&baseline);
+        assert!(
+            terminal_base
+                .as_ref()
+                .is_some_and(|v| v.get("copy11").is_some()),
+            "the baseline captures the outputs: {terminal_base:?}"
+        );
+        for replay_twice in [false, true] {
+            let (staged, chunks) = run(100_000, replay_twice);
+            assert!(chunks >= 2, "the output is staged in several chunks");
+            assert_eq!(terminal(&staged), terminal_base, "replay={replay_twice}");
+            assert_eq!(
+                stimuli(&staged),
+                stimuli(&baseline),
+                "replay={replay_twice}"
+            );
+            assert_eq!(staged.outcome, baseline.outcome);
+            assert_eq!(staged.path, baseline.path);
+        }
+    }
+
+    /// A full-prefix replay re-delivers `ProcessInstanceCreated` (variables
+    /// before the output) with the staged chunks and commit at their original
+    /// positions. Every already-folded position is fenced, not only the staged
+    /// ones, so the replayed creation cannot reset the committed variables.
+    #[test]
+    fn full_prefix_replay_keeps_the_committed_terminal_state() {
+        let (baseline, _) = run(u64::MAX, false);
+        for budget in [u64::MAX, 100_000] {
+            let (replayed, _) = run_with(budget, false, true);
+            assert_eq!(terminal(&replayed), terminal(&baseline), "budget={budget}");
+            assert_eq!(stimuli(&replayed), stimuli(&baseline), "budget={budget}");
+            assert_eq!(replayed.path, baseline.path, "budget={budget}");
+        }
+    }
+
+    /// A trace store holding one live instance, plus its key.
+    fn live_instance(capture: bool) -> (TraceStore, u64) {
+        let (store, _, ik) = live_instance_in(capture, 8);
+        (store, ik)
+    }
+
+    fn live_instance_in(capture: bool, capacity: usize) -> (TraceStore, Engine, u64) {
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let store = if capture {
+            TraceStore::with_capture(capacity, 4 << 20, 1024)
+        } else {
+            TraceStore::new(capacity)
+        };
+        let deployed = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        store.ingest(&deployed.iter().collect::<Vec<_>>(), 1);
+        let created = engine
+            .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+            .unwrap();
+        let ik = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        store.ingest(&created.iter().collect::<Vec<_>>(), 1);
+        (store, engine, ik)
+    }
+
+    const SUB: u64 = 9_000;
+
+    /// `value` for variable `v`, staged in two chunks of generation `gen`.
+    fn generation(ik: u64, generation: u64, value: &str) -> (Event, Event, Event) {
+        let record = Event::VariablesUpdated {
+            instance_key: ik,
+            variables: BTreeMap::from([("v".to_owned(), Value::Str(value.to_owned()))]),
+        };
+        let tokens = nanobpmn_engine_core::staged_output::encode(&[record], 4).unwrap();
+        let mid = tokens.len() / 2;
+        assert!(mid > 0, "the output spans two chunks");
+        let stage = |seq: u64, tokens: Vec<_>| Event::SignalOutputStaged {
+            instance_key: ik,
+            subscription_key: SUB,
+            signal_key: generation,
+            seq,
+            now_ms: 0,
+            rng_state: 0,
+            tokens,
+        };
+        (
+            stage(0, tokens[..mid].to_vec()),
+            stage(1, tokens[mid..].to_vec()),
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: SUB,
+                signal_key: generation,
+            },
+        )
+    }
+
+    fn current(store: &TraceStore, ik: u64) -> Option<BTreeMap<String, Value>> {
+        let inner = store.inner.lock().unwrap();
+        inner.instances.get(&ik).unwrap().current_variables.clone()
+    }
+
+    fn cursor(store: &TraceStore) -> u64 {
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .cursors
+            .get(&0)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn buffered(store: &TraceStore) -> usize {
+        let inner = store.inner.lock().unwrap();
+        inner.staged_signal.values().map(|s| s.chunks.len()).sum()
+    }
+
+    /// A replay of generation A's stage and commit, overlapping B's buffered
+    /// chunks, must neither discard B's suffix nor re-apply A's output.
+    #[test]
+    fn a_replayed_earlier_generation_never_touches_the_live_buffer() {
+        let (store, ik) = live_instance(true);
+        let (a0, a1, a_commit) = generation(ik, 10, "from-a");
+        let (b0, b1, b_commit) = generation(ik, 20, "from-b");
+        let base = cursor(&store);
+        store.ingest(&[&a0, &a1, &a_commit, &b0, &b1], 1);
+        // The overlapping replay: A's whole generation, then B's chunk 0.
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0], base, 1);
+        assert_eq!(buffered(&store), 2, "B's chunks survive the replay");
+        // B's commit follows the five originally folded records.
+        store.ingest_at(0, &[&b_commit], base + 5, 1);
+        let vars = current(&store, ik).expect("a complete output is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+        // A replayed commit after B's commit does not roll the value back.
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
+        let vars = current(&store, ik).unwrap();
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// Journal positions are partition-local: partition A folding positions
+    /// 1..n must not fence partition B's fresh positions 1..n as replays
+    /// (instance creation and staged output commits alike).
+    #[test]
+    fn partitions_keep_separate_journal_cursors() {
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .unwrap();
+        let store = TraceStore::with_capture(8, 4 << 20, 1024);
+        let fold = |partition: u64| {
+            let mut engine = Engine::with_partition(partition);
+            let mut evs = engine
+                .apply_command(Command::DeployProcess(def.clone()))
+                .unwrap();
+            evs.extend(
+                engine
+                    .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+                    .unwrap(),
+            );
+            let ik = evs
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                })
+                .unwrap();
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.ingest_at(partition, &refs, 0, 1);
+            (ik, evs.len() as u64)
+        };
+        let (ik1, n1) = fold(1);
+        let (ik2, n2) = fold(2);
+        assert_ne!(ik1, ik2);
+        assert!(
+            store.otel(ik1).is_some(),
+            "partition 1's instance is traced"
+        );
+        assert!(
+            store.otel(ik2).is_some(),
+            "partition 2's instance is traced"
+        );
+        // Interleave staged outputs: partition 1 first, at higher positions.
+        let (a0, a1, a_commit) = generation(ik1, 10, "from-1");
+        store.ingest_at(1, &[&a0, &a1, &a_commit], n1, 1);
+        // Subscription keys are global (partition-minted), so partition 2's
+        // subscription is a different one.
+        let resub = |mut e: Event| {
+            match &mut e {
+                Event::SignalOutputStaged {
+                    subscription_key, ..
+                }
+                | Event::SignalOutputCommitted {
+                    subscription_key, ..
+                } => *subscription_key = SUB + 1,
+                _ => {}
+            }
+            e
+        };
+        let (b0, b1, b_commit) = generation(ik2, 20, "from-2");
+        let (b0, b1, b_commit) = (resub(b0), resub(b1), resub(b_commit));
+        store.ingest_at(2, &[&b0, &b1, &b_commit], n2, 1);
+        assert_eq!(
+            current(&store, ik2).and_then(|v| v.get("v").cloned()),
+            Some(Value::Str("from-2".into())),
+            "partition 2's commit is not fenced by partition 1's cursor"
+        );
+        assert_eq!(
+            current(&store, ik1).and_then(|v| v.get("v").cloned()),
+            Some(Value::Str("from-1".into()))
+        );
+    }
+
+    /// An overlapping `ingest_at` replay must not rewind the cursor a later
+    /// `ingest` reads: the fresh commit keeps its own (new) position.
+    #[test]
+    fn an_overlapping_replay_never_rewinds_the_ingest_cursor() {
+        let (store, ik) = live_instance(true);
+        let (a0, a1, a_commit) = generation(ik, 10, "from-a");
+        let base = cursor(&store);
+        store.ingest(&[&a0, &a1], 1);
+        store.ingest_at(0, &[&a0], base, 1);
+        assert_eq!(
+            cursor(&store),
+            base + 2,
+            "the cursor keeps its high-water mark"
+        );
+        store.ingest(&[&a_commit], 1);
+        let vars = current(&store, ik).expect("the fresh commit is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-a".into())));
+    }
+
+    /// Signal keys are monotonic only per partition, so a later broadcast
+    /// can carry a smaller key: it must still be buffered and committed.
+    #[test]
+    fn a_later_broadcast_with_a_smaller_key_is_committed() {
+        let (store, ik) = live_instance(true);
+        let (a0, a1, a_commit) = generation(ik, 20, "from-a");
+        let (b0, b1, b_commit) = generation(ik, 10, "from-b");
+        let base = cursor(&store);
+        store.ingest(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], 1);
+        let vars = current(&store, ik).unwrap();
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+        // A replay of both committed generations changes nothing.
+        store.ingest_at(0, &[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
+        let vars = current(&store, ik).unwrap();
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// The engine may clear an inconsistent staged prefix and restart under
+    /// the same signal key: the restarted chunks and their commit apply.
+    #[test]
+    fn a_cleared_attempt_restarts_under_the_same_key() {
+        let (store, ik) = live_instance(true);
+        let (stale0, ..) = generation(ik, 10, "stale");
+        let (c0, c1, commit) = generation(ik, 10, "fresh");
+        let clear = Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: SUB,
+            signal_key: 10,
+        };
+        store.ingest(&[&stale0, &clear, &c0, &c1, &commit], 1);
+        let vars = current(&store, ik).expect("the restarted output is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
+    }
+
+    /// An overlapping-prefix replay of `stale0, clear, fresh0` after
+    /// `fresh1` was staged is rejected by position: the replayed clear never
+    /// drops `fresh1`, and the commit publishes the complete output.
+    #[test]
+    fn a_replayed_clear_never_drops_a_newer_same_key_attempt() {
+        let (store, ik) = live_instance(true);
+        let (stale0, ..) = generation(ik, 10, "stale");
+        let (fresh0, fresh1, commit) = generation(ik, 10, "fresh");
+        let clear = Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: SUB,
+            signal_key: 10,
+        };
+        let base = cursor(&store);
+        store.ingest(&[&stale0, &clear, &fresh0, &fresh1], 1);
+        store.ingest_at(0, &[&stale0, &clear, &fresh0], base, 1);
+        assert_eq!(buffered(&store), 2, "fresh0 and fresh1 survive the replay");
+        // The commit follows the four originally folded records.
+        store.ingest_at(0, &[&commit], base + 4, 1);
+        let vars = current(&store, ik).expect("the complete output is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
+    }
+
+    /// The fence is positional, not a bounded identity cache: after more
+    /// than 64 committed broadcasts on one retained subscription, a replay
+    /// of the first broadcast's stage and commit is still rejected.
+    #[test]
+    fn a_replayed_generation_is_rejected_after_many_commits() {
+        let (store, ik) = live_instance(true);
+        let (first0, first1, first_commit) = generation(ik, 1, "first");
+        let base = cursor(&store);
+        store.ingest(&[&first0, &first1, &first_commit], 1);
+        for signal in 2..=65 {
+            let (c0, c1, commit) = generation(ik, signal, &format!("gen-{signal}"));
+            store.ingest(&[&c0, &c1, &commit], 1);
+        }
+        let latest = Some(&Value::Str("gen-65".into()));
+        assert_eq!(current(&store, ik).unwrap().get("v"), latest);
+        store.ingest_at(0, &[&first0, &first1, &first_commit], base, 1);
+        assert_eq!(buffered(&store), 0, "the replayed stage is not buffered");
+        assert_eq!(
+            current(&store, ik).unwrap().get("v"),
+            latest,
+            "the replayed commit does not republish the first output"
+        );
+    }
+
+    /// With capture off nothing is buffered, and enabling capture mid-staging
+    /// publishes no partial snapshot.
+    #[test]
+    fn chunks_are_buffered_only_for_captured_retained_traces() {
+        let (store, ik) = live_instance(false);
+        let (c0, c1, commit) = generation(ik, 10, "x");
+        store.ingest(&[&c0], 1);
+        assert_eq!(buffered(&store), 0, "capture off buffers nothing");
+        store.set_capture(Some(true), None);
+        store.ingest(&[&c1, &commit], 1);
+        assert_eq!(
+            current(&store, ik),
+            None,
+            "the partial output is unavailable"
+        );
+
+        // Disabling capture mid-staging drops the buffer.
+        let (store, ik) = live_instance(true);
+        store.ingest(&[&c0], 1);
+        assert_eq!(buffered(&store), 1);
+        store.set_capture(Some(false), None);
+        assert_eq!(buffered(&store), 0);
+        store.set_capture(Some(true), None);
+        store.ingest(&[&c1, &commit], 1);
+        assert_eq!(current(&store, ik), None);
+
+        // A stage for an untraced instance buffers nothing.
+        let (store, ik) = live_instance(true);
+        let (o0, ..) = generation(ik + 1_000, 10, "x");
+        store.ingest(&[&o0], 1);
+        assert!(store.inner.lock().unwrap().staged_signal.is_empty());
+    }
+
+    /// Evicting a trace drops its staging buffers.
+    #[test]
+    fn eviction_drops_the_staging_buffer() {
+        let (store, mut engine, ik) = live_instance_in(true, 1);
+        let (c0, ..) = generation(ik, 10, "x");
+        store.ingest(&[&c0], 1);
+        assert_eq!(buffered(&store), 1);
+        let next = engine
+            .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+            .unwrap();
+        store.ingest(&next.iter().collect::<Vec<_>>(), 1);
+        assert!(store.get(ik).is_none(), "the first trace was evicted");
+        assert!(store.inner.lock().unwrap().staged_signal.is_empty());
     }
 }

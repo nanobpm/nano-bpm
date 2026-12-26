@@ -872,6 +872,25 @@ impl Engine {
                     },
                 )?;
             }
+            // A multi-instance child that is a message RECEIVE TASK (#2751)
+            // opens its own message subscription — the correlation key resolved
+            // against the child's scope (so `inputElement` can key each item) —
+            // and parks; correlating it completes this child back through
+            // `complete_mi_child`. Boundaries live on the body.
+            Some(ElementKind::ReceiveTask { .. }) => {
+                if let Some(element) = self
+                    .process_of_instance(instance_key)
+                    .and_then(|p| p.element(&element_id))
+                    .cloned()
+                {
+                    events.extend(self.arm_catch_event(
+                        instance_key,
+                        child_key,
+                        child_vars,
+                        &element,
+                    )?);
+                }
+            }
             _ => {
                 followups.push(Step::Complete {
                     instance_key,
@@ -1206,7 +1225,7 @@ impl Engine {
         // never a silent `null` slot (#1398). Resolution re-drives the child's
         // completion against the same preserved overlay.
         let output = match (output_element.as_deref(), &post_view) {
-            (Some(expr), Some(view)) => match expression::evaluate_feel(expr, view) {
+            (Some(expr), Some(view)) => match expression::evaluate_collection_element(expr, view) {
                 Ok(evaluated) => Some(evaluated.value),
                 Err(failure) => {
                     let event = self.expression_incident(
@@ -1824,7 +1843,7 @@ impl Engine {
             element_id,
             crate::model::TaskListenerEventType::Canceling,
         );
-        let first = listeners.first()?.clone();
+        let first = listeners.first().cloned();
         let mut in_flight = false;
         let mut starts: Vec<(Key, Key)> = Vec::new();
         for task in self.state.user_tasks.values() {
@@ -1840,6 +1859,12 @@ impl Engine {
                 None => starts.push((task.key, task.element_instance_key)),
             }
         }
+        // A pinned canceling chain already in flight must hold the body even
+        // when the live registry has since emptied (e.g. the sole global
+        // canceling listener was deleted): check it before bailing out.
+        let Some(first) = first else {
+            return in_flight.then(Vec::new);
+        };
         if starts.is_empty() {
             return in_flight.then(Vec::new);
         }
@@ -1851,6 +1876,8 @@ impl Engine {
                 update: None,
                 variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
+                chain: Vec::new(),
+                interrupting_boundary: None,
             };
             events.extend(self.start_task_listener_chain(
                 user_task_key,
@@ -1970,21 +1997,29 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
-                self.state
+                // Count the entries the `find` actually consumes (it stops at
+                // the first match), not the whole map (#3010 review).
+                let mut examined = 0usize;
+                let found = self
+                    .state
                     .user_tasks
                     .values()
+                    .inspect(|_| examined = examined.saturating_add(1))
                     .find(|t| {
                         t.instance_key == instance_key
                             && t.element_instance_key == child_eik
                             && t.state == state::UserTaskState::Created
                     })
-                    .map(|t| t.key)
+                    .map(|t| t.key);
+                self.count_entries_examined(examined);
+                found
             }
         };
         if let Some(user_task_key) = parked {
             events.push(Event::UserTaskCanceled {
                 user_task_key,
                 instance_key,
+                canceled_at: self.now,
             });
         }
         // Resolve any incident parked on the child ROOT itself before completing

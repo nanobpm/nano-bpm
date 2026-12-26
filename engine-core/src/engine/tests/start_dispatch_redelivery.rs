@@ -18,6 +18,7 @@ fn def() -> crate::model::ProcessDefinition {
 
 fn publish(key: &str) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: key.into(),
         variables: BTreeMap::new(),
@@ -68,6 +69,7 @@ fn dispatched_under_each(
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
             stage: Default::default(),
+            fragment: None,
         })
         .unwrap();
     for i in 0..4 {

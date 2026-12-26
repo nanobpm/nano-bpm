@@ -1,0 +1,296 @@
+use super::*;
+
+/// A sink that, like the HTTP transport's `blocking_send`, panics when
+/// called from inside a Tokio runtime context, and reports a fixed delta.
+struct BlockingSink {
+    delta: i64,
+}
+
+impl ProjectionSink for BlockingSink {
+    fn export_at(&self, _base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "boot redelivery ran inside an async context"
+        );
+        Ok(ExportOutcome {
+            terminal_keys: events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                    _ => None,
+                })
+                .collect(),
+            inflight_delta: self.delta,
+        })
+    }
+}
+
+fn tail() -> Vec<Event> {
+    vec![Event::ProcessInstanceCompleted { instance_key: 1 }]
+}
+
+/// #2634 review: boot redelivery runs on the exporter's plain OS thread,
+/// so a blocking sink works even when the server boots under
+/// `#[tokio::main]` (startup never runs the export itself).
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_redelivery_runs_off_the_async_context() {
+    let delta = std::thread::spawn(|| {
+        redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 1 }).inflight_delta
+    })
+    .join()
+    .unwrap();
+    assert_eq!(delta, 1);
+}
+
+/// A sink that is unavailable (like a 503-ing / saturated remote
+/// transport) for its first `failures` calls.
+struct FlakySink {
+    failures: usize,
+    calls: AtomicUsize,
+}
+
+impl ProjectionSink for FlakySink {
+    fn export_at(&self, _base: Option<u64>, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        if call < self.failures {
+            anyhow::bail!("remote sink unavailable");
+        }
+        Ok(ExportOutcome {
+            terminal_keys: vec![7],
+            inflight_delta: 0,
+        })
+    }
+}
+
+/// #2634 review: an unavailable remote sink must neither panic (boot-fatal)
+/// nor drop the tail — the redelivery retries until it lands, like a live
+/// batch on the exporter thread.
+#[test]
+fn boot_redelivery_retries_an_unavailable_sink() {
+    let sink = FlakySink {
+        failures: 2,
+        calls: AtomicUsize::new(0),
+    };
+    let outcome = redeliver_boot_tail(0, None, tail(), &sink);
+    assert_eq!(outcome.terminal_keys, vec![7]);
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 3);
+}
+
+/// #2634 review: the boot export's in-flight delta is returned so the
+/// gauge accounts for a recovered still-active instance; its later
+/// terminal then nets the gauge back to the new work only.
+#[test]
+fn boot_redelivery_delta_is_applied_to_inflight() {
+    let gauge = AtomicUsize::new(0);
+    inflight_saturating_add_signed(
+        &gauge,
+        redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 1 }).inflight_delta,
+    );
+    inflight_saturating_add_signed(&gauge, 1); // unrelated new create
+    inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
+    assert_eq!(gauge.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        redeliver_boot_tail(0, None, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
+        0
+    );
+}
+
+/// #2634 review: in remote mode the gauge is set to the recovered live
+/// count up front, so a redelivery that stalls mid-tail leaves it exact and
+/// the boot delta is never re-applied when it finally returns.
+#[test]
+fn remote_boot_delta_is_not_reapplied() {
+    let plan = boot_gauge_plan(true, 3); // recovered engine live count
+    assert_eq!(
+        plan,
+        BootGaugePlan {
+            seed: Some(3),
+            apply_boot_delta: false,
+            reconcile_adjusts_gauge: false,
+        }
+    );
+    let gauge = AtomicUsize::new(0);
+    if let Some(seed) = plan.seed {
+        gauge.store(seed, Ordering::Relaxed);
+    }
+    // Transport blocked mid-tail: nothing returned yet, gauge already exact.
+    assert_eq!(gauge.load(Ordering::Relaxed), 3);
+    let delta = redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 2 }).inflight_delta;
+    inflight_saturating_add_signed(&gauge, boot_inflight_delta(plan.apply_boot_delta, delta));
+    assert_eq!(gauge.load(Ordering::Relaxed), 3);
+}
+
+/// Local modes keep the shard-seeded gauge and apply the boot delta.
+#[test]
+fn local_boot_delta_is_applied() {
+    let plan = boot_gauge_plan(false, 7);
+    assert_eq!(
+        plan,
+        BootGaugePlan {
+            seed: None,
+            apply_boot_delta: true,
+            reconcile_adjusts_gauge: true,
+        }
+    );
+    assert_eq!(boot_inflight_delta(plan.apply_boot_delta, -4), -4);
+}
+
+/// #2634 review: after a remote-mode restart a retained local `Active` row
+/// whose instance completes is decremented once by the remote sink; the
+/// later orphan sweep retires that same local row and must not subtract
+/// again. Local modes still reconcile the gauge.
+#[test]
+fn remote_reconcile_does_not_double_decrement() {
+    let plan = boot_gauge_plan(true, 2);
+    let gauge = AtomicUsize::new(0);
+    if let Some(seed) = plan.seed {
+        gauge.store(seed, Ordering::Relaxed);
+    }
+    inflight_saturating_add_signed(&gauge, -1); // remote sink: completion
+    inflight_saturating_add_signed(
+        &gauge,
+        reconcile_inflight_delta(plan.reconcile_adjusts_gauge, 1), // stale local row
+    );
+    assert_eq!(gauge.load(Ordering::Relaxed), 1);
+    let local = boot_gauge_plan(false, 0);
+    assert_eq!(
+        reconcile_inflight_delta(local.reconcile_adjusts_gauge, 3),
+        -3
+    );
+}
+
+/// #2634 adversarial review: a journal that does not account exporter
+/// traffic in its gauge (non-shared path) reads 0 while terminals are still
+/// queued, so it must never count as drained; an accounted gauge does.
+#[test]
+fn unaccounted_exporter_gauge_never_reads_as_drained() {
+    let zero = Arc::new(AtomicU64::new(0));
+    assert!(!exporter_queue_drained(
+        drain_gauge(false, &zero).as_deref()
+    ));
+    assert!(exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
+    zero.store(42, Ordering::Relaxed);
+    assert!(!exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
+}
+
+/// #2634 adversarial review: a terminal in the recovered tail must reach
+/// the caller so it is evicted/retired like a live batch's terminal.
+#[test]
+fn boot_redelivery_returns_terminal_keys() {
+    let outcome = redeliver_boot_tail(0, None, tail(), &BlockingSink { delta: 0 });
+    assert_eq!(outcome.terminal_keys, vec![1]);
+    assert!(
+        redeliver_boot_tail(0, None, Vec::new(), &BlockingSink { delta: 0 })
+            .terminal_keys
+            .is_empty()
+    );
+}
+/// A sink recording every export call's batch (as instance keys).
+struct RecordingSink {
+    calls: std::sync::Mutex<Vec<Vec<u64>>>,
+    bases: std::sync::Mutex<Vec<Option<u64>>>,
+}
+
+impl ProjectionSink for RecordingSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.bases.lock().unwrap().push(base);
+        let keys: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                _ => None,
+            })
+            .collect();
+        self.calls.lock().unwrap().push(keys.clone());
+        Ok(ExportOutcome {
+            terminal_keys: keys,
+            inflight_delta: 1,
+        })
+    }
+}
+
+/// #2634 review: a large recovered tail is exported in bounded windows
+/// (bounding the serialized copy), in log order, with outcomes merged.
+#[test]
+fn boot_redelivery_exports_bounded_windows_in_order() {
+    let tail: Vec<Event> = (0..7)
+        .map(|k| Event::ProcessInstanceCompleted { instance_key: k })
+        .collect();
+    let sink = RecordingSink {
+        calls: std::sync::Mutex::new(Vec::new()),
+        bases: std::sync::Mutex::new(Vec::new()),
+    };
+    let outcome = redeliver_boot_tail_windowed(0, None, tail, &sink, 3);
+    let calls = sink.calls.lock().unwrap().clone();
+    assert_eq!(calls, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+    assert_eq!(outcome.terminal_keys, (0..7).collect::<Vec<u64>>());
+    assert_eq!(outcome.inflight_delta, 3);
+}
+
+/// #2756: draining a large recovered tail must not reallocate (and copy the
+/// remaining suffix) on every window. Simulates the drain loop against the
+/// shrink policy and bounds both the number of shrinks and the total elements
+/// copied by them, so redelivery stays linear in the tail length.
+#[test]
+fn boot_tail_shrink_is_geometric_not_per_window() {
+    let len0: usize = 1_000_000;
+    let window: usize = 1024;
+    let mut len = len0;
+    let mut cap = len0;
+    let mut shrinks = 0usize;
+    let mut copied = 0usize;
+    while len > 0 {
+        len -= window.min(len);
+        if let Some(target) = boot_tail_shrink_target(len, cap) {
+            assert!(target >= len && target < cap);
+            shrinks += 1;
+            copied += len;
+            cap = target;
+        }
+    }
+    // Geometric halving: O(log n) shrinks, total copy bounded by the tail.
+    assert!(shrinks <= 32, "shrank {shrinks} times");
+    assert!(copied <= len0, "copied {copied} elements for a {len0} tail");
+    // Memory is still released: an emptied tail holds no large buffer.
+    assert_eq!(boot_tail_shrink_target(0, 4096), Some(0));
+    assert_eq!(boot_tail_shrink_target(100, 4096), Some(200));
+    assert_eq!(boot_tail_shrink_target(1500, 4096), None);
+}
+
+/// #3611: a positioned boot tail exports each window at its own journal
+/// position, so a position-keeping sink can skip an overlapping prefix.
+#[test]
+fn boot_redelivery_windows_carry_their_journal_position() {
+    let tail: Vec<Event> = (0..7)
+        .map(|k| Event::ProcessInstanceCompleted { instance_key: k })
+        .collect();
+    let sink = RecordingSink {
+        calls: std::sync::Mutex::new(Vec::new()),
+        bases: std::sync::Mutex::new(Vec::new()),
+    };
+    redeliver_boot_tail_windowed(0, Some(40), tail, &sink, 3);
+    assert_eq!(
+        *sink.bases.lock().unwrap(),
+        vec![Some(40), Some(43), Some(46)]
+    );
+}
+
+/// #3611: the base of a drained run of exporter batches is derived from the
+/// journal's stamped end positions; unstamped or inconsistent runs fall back
+/// to appending at the cursor.
+#[test]
+fn export_batch_base_derives_the_run_start() {
+    use crate::export_batch_base;
+    assert_eq!(export_batch_base([(3, Some(13)), (2, Some(15))]), Some(10));
+    // An unstamped marker (fence) and an unstamped batch before the stamp.
+    assert_eq!(
+        export_batch_base([(0, None), (2, None), (3, Some(20))]),
+        Some(15)
+    );
+    assert_eq!(export_batch_base([(2, None), (3, None)]), None);
+    assert_eq!(export_batch_base(Vec::<(u64, Option<u64>)>::new()), None);
+    // Stamps that are not one consecutive run.
+    assert_eq!(export_batch_base([(3, Some(13)), (2, Some(30))]), None);
+    // A stamp smaller than the events before it.
+    assert_eq!(export_batch_base([(5, Some(2))]), None);
+}

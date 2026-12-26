@@ -61,7 +61,7 @@ function prevTagIn(setup) {
     const commit = (m) => git(dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', m);
     setup({ commit, tag: (t) => git(dir, 'tag', t) });
     spawnSync('mkdir', ['-p', join(dir, 'scripts')]);
-    for (const f of ['determinism-ci.sh', 'lib-cargo-target-dir.sh']) {
+    for (const f of ['determinism-ci.sh', 'lib-cargo-target-dir.sh', 'lib-require-bash.sh']) {
       writeFileSync(join(dir, 'scripts', f), readFileSync(join(dirname(script), f)));
     }
     const r = spawnSync('bash', [join(dir, 'scripts', 'determinism-ci.sh'), 'prev-tag'], { encoding: 'utf8' });

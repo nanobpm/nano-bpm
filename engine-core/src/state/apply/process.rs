@@ -21,6 +21,8 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
             process,
             ..
         } => {
+            // #2750: latch the definition's model-shape requirement.
+            state.latch_model_capabilities(event);
             let mut definition = process.clone();
             definition.normalize_legacy_agent_tasks();
             let deployed = DeployedProcess {
@@ -72,6 +74,11 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
                         || timer.process_definition_key == *process_definition_key
                 });
             }
+            // A legacy unpinned instance resolves its definition by id, so
+            // its cached cancel slots follow a new latest; an instance pinned
+            // to this version (a historical version restored after it fell
+            // back to the latest) now resolves it exactly (#3583 review).
+            state.resync_cancel_slots_of_process(&process.id, *process_definition_key);
         }
         Event::ProcessDefinitionSuspensionChanged {
             process_definition_key,

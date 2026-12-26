@@ -51,6 +51,7 @@ fn put_cluster_var(
             kind,
             metadata: Default::default(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
 }
@@ -239,6 +240,7 @@ fn provenance_is_fixed_at_mapping_time() {
             tenant_id: None,
             name: "apiCfg".to_string(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let job = engine.state.jobs.values().next().unwrap();
@@ -316,6 +318,15 @@ fn a_post_creation_variable_write_revokes_provenance() {
         );
         assert_eq!(prov, vec![site("payload.auth")]);
         let job = engine.state.jobs.values().next().unwrap().clone();
+        // #3562: the provenance index lists the job while it holds provenance.
+        assert_eq!(
+            engine
+                .state
+                .provenance_jobs_of(job.instance_key)
+                .collect::<Vec<_>>(),
+            vec![job.key]
+        );
+        engine.state.assert_element_resource_index_consistent();
         let scope = if local {
             job.element_instance_key
         } else {
@@ -332,6 +343,12 @@ fn a_post_creation_variable_write_revokes_provenance() {
             .unwrap();
         let job = engine.state.jobs.values().next().unwrap();
         assert!(job.secret_provenance.is_empty(), "local={local}");
+        assert_eq!(
+            engine.state.provenance_jobs_of(job.instance_key).count(),
+            0,
+            "revocation drops the job from the provenance index"
+        );
+        engine.state.assert_element_resource_index_consistent();
     }
 }
 
@@ -427,6 +444,9 @@ fn a_retype_is_a_command_ordered_against_evaluation() {
             kind: ClusterVariableKind::SecretReference,
             metadata: Default::default(),
             distributed: true,
+            // #3606: a copy applies only when newer than the stored
+            // revision; any revision past the seeded writes is.
+            revision: 1_000,
         })
         .unwrap();
     let after = engine

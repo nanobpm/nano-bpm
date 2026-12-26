@@ -18,6 +18,7 @@ import { registerJourney } from "../registry.ts";
 import { registerContextSource } from "../context.ts";
 import { hasTraces } from "../preconditions.ts";
 import { TOUR_ANCHOR, tourSelector } from "../tourAnchors.ts";
+import { consoleFetch } from "../../consoleSession.ts";
 import type { Journey, Predicate, TourContext } from "../types";
 
 export const LOCALDEV_JOURNEY_ID = "localdev";
@@ -157,7 +158,7 @@ let traceCountInflight: Promise<number> | null = null;
 async function fetchTraceCount(): Promise<number> {
   if (typeof fetch !== "function") return 0;
   try {
-    const res = await fetch("/console/api/traces?limit=1", {
+    const res = await consoleFetch("/console/api/traces?limit=1", {
       headers: { accept: "application/json" },
     });
     if (!res.ok) return 0;

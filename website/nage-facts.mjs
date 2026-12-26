@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PKG = "@nanobpm/nano-agent-graph-engine";
-const LOCK = join(dirname(fileURLToPath(import.meta.url)), "snippets", "package-lock.json");
+const LOCK = join(process.env.NANO_SITE_ROOT || dirname(fileURLToPath(import.meta.url)), "snippets", "package-lock.json");
 
 /** The published package's locked metadata; fails closed if any fact is missing. */
 export function publishedNage(lockPath = LOCK) {

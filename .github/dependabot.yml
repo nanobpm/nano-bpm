@@ -7,10 +7,28 @@
 # dependencies on the gitignored codegen crates (generated/, generated-console/,
 # produced by `make generate`), which Dependabot cannot build, so every update
 # job there would fail. Their lockfiles are still audited by cargo deny in CI.
+#
+# scripts/dependabot-coverage.test.mjs derives the directories that must be
+# listed here from the tracked lockfiles, pom.xml files, workflows and composite
+# actions, and fails CI when one is missing (#2686: six npm lockfiles went
+# stale with 80 open advisories). Deliberate exclusions live in its EXEMPT map.
 version: 2
 updates:
+  # Workflows (/) and every composite action: Dependabot does not descend
+  # into .github/actions/* from /.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/assert-release-ref
+      - /.github/actions/build-tools
+      - /.github/actions/cargo-tool
+      - /.github/actions/engine-wasm-pkg
+      - /.github/actions/openapi-generator-cache
+      - /.github/actions/rest-codegen
+      - /.github/actions/sccache
+      - /.github/actions/site-build
+      - /.github/actions/wasm-pack-cache
+      - /.github/actions/xwin-cache
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -34,14 +52,6 @@ updates:
       minor-and-patch:
         update-types: [minor, patch]
   - package-ecosystem: cargo
-    directory: /processos
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      minor-and-patch:
-        update-types: [minor, patch]
-  - package-ecosystem: cargo
     directory: /load-testing/rust-worker
     schedule:
       interval: weekly
@@ -54,6 +64,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -62,6 +76,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -70,6 +88,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -78,6 +100,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -86,6 +112,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -94,6 +124,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -102,6 +136,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -115,6 +153,22 @@ updates:
         update-types: [minor, patch]
   - package-ecosystem: npm
     directory: /spec-app
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /scripts
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /e2e/security-basic
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

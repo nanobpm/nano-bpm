@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 
-fn repo_root() -> PathBuf {
+pub(crate) fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("server/ has a parent")
@@ -239,7 +239,8 @@ fn served_request_fields() -> (BTreeSet<String>, BTreeSet<String>) {
 /// the request fields reachable from its body)`. Each operation is walked with
 /// its own `visited` set, so a schema shared by several operations is attributed
 /// to every one of them.
-fn served_request_fields_by_operation() -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+pub(crate) fn served_request_fields_by_operation()
+-> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
     let served = served_operations();
     let mut spec = Spec {
         dir: build_spec_dir(),
@@ -389,27 +390,71 @@ fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
             let rest = &main_rs[at..];
             let end = rest.find("query::paginate(").unwrap_or(rest.len());
             let mut window = rest[..end].to_string();
-            // Follow named `*_sort_val(` accessors the closure delegates to.
-            let accessors: BTreeSet<String> = window
-                .match_indices("_sort_val(")
-                .map(|(i, _)| {
-                    let head = &window[..i];
-                    let start = head
-                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .map_or(0, |p| p + 1);
-                    format!("{}_sort_val", &head[start..])
-                })
-                .collect();
-            for accessor in accessors {
-                if let Some(start) = main_rs.find(&format!("fn {accessor}(")) {
-                    let body = &main_rs[start..];
-                    let stop = body.find("\n}\n").unwrap_or(body.len());
-                    window.push_str(&body[..stop]);
+            // Follow, transitively, the named `*_sort_val` accessors the
+            // window calls or passes as a fn pointer (e.g. `job_sort_val`),
+            // and the shared-crate search fn it falls back to
+            // (`nanobpmn_search::<module>::<fn>(`), whose own dispatcher then
+            // supplies the arms a layer-only front window does not spell.
+            let mut followed = BTreeSet::new();
+            loop {
+                let pending: Vec<String> = delegated_fns(&window)
+                    .into_iter()
+                    .filter(|name| !followed.contains(name))
+                    .collect();
+                if pending.is_empty() {
+                    break;
+                }
+                for name in pending {
+                    let start = main_rs
+                        .find(&format!("fn {name}("))
+                        .or_else(|| main_rs.find(&format!("fn {name}<")));
+                    if let Some(start) = start {
+                        let body = &main_rs[start..];
+                        let stop = body.find("\n}\n").unwrap_or(body.len());
+                        window.push_str(&body[..stop]);
+                    }
+                    followed.insert(name);
                 }
             }
             window
         })
         .collect()
+}
+
+/// The fns a sort dispatcher window delegates to: every `*_sort_val`
+/// identifier (called or passed as a fn pointer) and every
+/// `nanobpmn_search::<module>::<fn>` it calls.
+fn delegated_fns(window: &str) -> BTreeSet<String> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let ident_before = |i: usize| {
+        let head = &window[..i];
+        let start = head.rfind(|c: char| !is_ident(c)).map_or(0, |p| p + 1);
+        head[start..].to_string()
+    };
+    let ident_after = |i: usize| {
+        let tail = &window[i..];
+        let end = tail.find(|c: char| !is_ident(c)).unwrap_or(tail.len());
+        tail[..end].to_string()
+    };
+    let mut names = BTreeSet::new();
+    for (i, _) in window.match_indices("_sort_val") {
+        let next = window[i + "_sort_val".len()..].chars().next();
+        if next.is_none_or(|c| !is_ident(c)) {
+            names.insert(format!("{}_sort_val", ident_before(i)));
+        }
+    }
+    for (i, m) in window.match_indices("nanobpmn_search::") {
+        let module = ident_after(i + m.len());
+        let after_module = i + m.len() + module.len();
+        if window[after_module..].starts_with("::") {
+            let name = ident_after(after_module + 2);
+            if window[after_module + 2 + name.len()..].starts_with('(') {
+                names.insert(name);
+            }
+        }
+    }
+    names.retain(|n| !n.is_empty() && n != "_sort_val");
+    names
 }
 
 /// Defect-class guard (#1298): a sort `field` value that the manifest marks as
@@ -431,8 +476,19 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
         .map(|e| e.expect("nano-search entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
+    // The per-family search handler modules (ADR 0073), also listed from
+    // disk so a family's dispatcher is scanned wherever it lives.
+    let family_dir = repo_root().join("server/src/search");
+    sources.extend(
+        std::fs::read_dir(&family_dir)
+            .expect("read server/src/search")
+            .map(|e| e.expect("server/src/search entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs")),
+    );
     sources.sort();
     sources.insert(0, repo_root().join("server/src/main.rs"));
+    // Handler modules that own their own sort dispatcher.
+    sources.push(repo_root().join("server/src/global_task_listeners.rs"));
     let main_rs = sources
         .iter()
         .map(|p| std::fs::read_to_string(p).expect("read sort dispatcher source"))
@@ -510,13 +566,23 @@ fn delegation_forwards_body_rejects_dropped_bodies() {
 /// The source of `fn <name>(` (through its closing `}` at the definition's
 /// indentation) in any `server/src/*.rs` file.
 fn fn_source(name: &str) -> Option<String> {
-    let dir = repo_root().join("server/src");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read server/src")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
+    // Recursive: handlers moved out of `main.rs` into area modules
+    // (`rest/`, `search/`, #3380) must stay visible to the guards.
+    let mut files = Vec::new();
+    let mut dirs = vec![repo_root().join("server/src")];
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(&dir)
+            .expect("read server/src")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+        {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
     files.sort();
     let needle = format!("fn {name}(");
     for file in files {
@@ -752,6 +818,62 @@ fn enclosing_is_forwarding(head: &str) -> bool {
     false
 }
 
+/// The `self.<callee>(body, …)` calls in `src` that hand the WHOLE request
+/// body on as the first argument (comments and literals stripped). A handler
+/// that is a thin wrapper (e.g. `create_process_instance_impl` →
+/// `create_process_instance_impl_placed`, #2619) forwards the
+/// `operationReference` iff its callee does.
+fn body_delegations(src: &str) -> Vec<String> {
+    let code = strip_rust_comments(src);
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("self.") {
+        let rest = &code[at + "self.".len()..];
+        let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let after = rest[name.len()..].trim_start();
+        let Some(args) = after.strip_prefix('(') else {
+            continue;
+        };
+        let args = args.trim_start();
+        let Some(tail) = args.strip_prefix("body") else {
+            continue;
+        };
+        if matches!(tail.trim_start().chars().next(), Some(',' | ')')) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether `handler` forwards the request's `operationReference`, either
+/// directly ([`forwards_operation_reference`]) or by handing the whole body
+/// to a callee that does (followed up to `depth` hops).
+fn handler_forwards_operation_reference(handler: &str, depth: usize) -> bool {
+    let Some(src) = fn_source(handler) else {
+        return false;
+    };
+    if forwards_operation_reference(&src) {
+        return true;
+    }
+    depth > 0
+        && body_delegations(&src).iter().any(|callee| {
+            callee != handler && handler_forwards_operation_reference(callee, depth - 1)
+        })
+}
+
+#[test]
+fn body_delegations_finds_only_whole_body_hand_offs() {
+    let wrapper = "fn h(&self, body: &B) {\n    self.h_placed(body, P::Cluster, \"rest\").await\n}";
+    assert_eq!(body_delegations(wrapper), vec!["h_placed".to_string()]);
+    let field_only = "fn h(&self, body: &B) {\n    self.h_placed(body.x, P::Cluster)\n}";
+    assert!(body_delegations(field_only).is_empty());
+    let commented = "fn h(&self, body: &B) {\n    // self.h_placed(body)\n    self.other(k)\n}";
+    assert!(body_delegations(commented).is_empty());
+}
+
 #[test]
 fn forwards_operation_reference_rejects_dropping_handlers() {
     let good = "fn h(body: &Option<B>) {\n    let operation_reference = body.as_ref().and_then(|b| b.operation_reference);\n    self.cancel_core(k, operation_reference)\n}";
@@ -833,7 +955,7 @@ fn honoured_operation_references_are_forwarded_by_their_handler() {
             ));
             continue;
         }
-        let forwards = fn_source(handler).is_some_and(|src| forwards_operation_reference(&src));
+        let forwards = handler_forwards_operation_reference(handler, 3);
         if !forwards {
             dropped.push(format!("{op} -> {handler}: drops {reaches:?}"));
         }
