@@ -542,6 +542,21 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
     sweep_across_restart_snapshot_install_and_rebuild(Sink::Local);
 }
 
+/// A stopped member's ports must still be free when it restarts: inside the
+/// ephemeral range, a peer's outgoing connection can take one meanwhile, and
+/// the member then refuses to boot.
+#[test]
+fn node_ports_are_never_ephemeral() {
+    for port in ports::reserve_node_ports::<8>() {
+        let internal = ports::internal_port(port);
+        let low = ports::ephemeral_low();
+        assert!(
+            port < low && internal < low,
+            "{port} / {internal} can be taken by an outgoing connection (ephemeral from {low})"
+        );
+    }
+}
+
 /// #4500: the same phases with the read model exported to a remote sink.
 #[test]
 fn remote_sink_backlog_stays_exact_across_restart_snapshot_install_and_rebuild() {
