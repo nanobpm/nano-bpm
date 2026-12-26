@@ -1444,11 +1444,12 @@ fn a_copy_holds_the_documents_at_its_position_and_the_tail_the_rest() {
         b"newest"
     );
 
-    tail.acknowledge(seq);
+    assert!(tail.acknowledge(seq));
     assert!(tail.covers(seq) && !tail.covers(seq - 1));
     let last = follow_into(tail, &files, seq);
     assert_eq!(document_dir(&files), document_dir(tmp.path()));
-    tail.acknowledge(last);
+    assert!(tail.acknowledge(last));
+    assert!(!tail.acknowledge(seq), "freed since");
     assert_eq!(tail.held_bytes(), 0);
     assert!(tail.covers(last));
     assert_eq!(tail.changes_after(last, 9).unwrap(), (last, vec![]));
@@ -1522,9 +1523,14 @@ fn held_documents_are_counted_until_the_hold_ends() {
     tail.end();
     assert_eq!(tail.held_bytes(), 0);
     assert!(!tail.covers(from) && tail.changes_after(from, 1).is_none());
-    // A log started again does not take up where the ended one stopped.
+    // A log started again does not take up where the ended one stopped, not
+    // even for a standby that had every recorded change: the store changed
+    // unrecorded since.
+    let last = from + 2;
+    put(&store, "unrecorded", b"x");
     let again = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
-    assert!(again > from && !tail.covers(from));
+    assert!(!tail.covers(last) && !tail.covers(from) && tail.covers(again));
+    assert!(tail.changes_after(last, 9).is_none());
 }
 
 /// A change that cannot be held never fails the client's write; the log is
@@ -1545,6 +1551,9 @@ fn a_change_that_cannot_be_held_gives_the_log_up() {
     assert_eq!(tail.held_bytes(), u64::MAX, "past every budget");
     assert!(!tail.covers(from));
     assert!(tail.replay_onto(tmp.path(), from, 0).is_err());
+    // Nor does the log that replaces it cover the lost change.
+    tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    assert!(!tail.covers(from + 1));
 }
 
 #[test]
@@ -1577,4 +1586,89 @@ fn a_standby_refuses_a_change_that_does_not_verify() {
     outside.id = "../a".into();
     assert!(document_tail::apply(&dst, &outside, b"good").is_err());
     assert!(document_dir(&dst).is_empty() && !tmp.path().join("a.bin").exists());
+}
+
+/// A replay needs neither the log's lock nor the log: the changes it took keep
+/// their content while clients write, a standby acknowledges and the log ends.
+#[test]
+fn a_replay_keeps_its_content_after_the_log_dropped_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let pinned = store.pin_for_copy(journal_at(&Arc::default())).unwrap();
+    let pinned = pinned.unwrap();
+    put(&store, "a", b"a");
+    put(&store, "b", b"b");
+    let at_b = document_dir(tmp.path());
+    let replay = tail.snapshot(pinned.from, 0).unwrap();
+    store.delete("a", Utc::now()).unwrap();
+    assert!(tail.acknowledge(pinned.from + 3));
+    assert!(tail.open_content(pinned.from + 1).is_err(), "freed");
+    tail.end();
+    let files = pinned.held.files();
+    assert_eq!(replay.onto(&files).unwrap(), pinned.from + 2);
+    assert_eq!(document_dir(&files), at_b);
+    // The last user removes the held files.
+    drop((replay, pinned));
+    let held = || {
+        std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| document_tail::is_held_dir(&e.path()))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while held() {
+        assert!(std::time::Instant::now() < deadline, "held files remain");
+        std::thread::yield_now();
+    }
+}
+
+/// An acknowledgement that races a read ends it with `None`, never with a
+/// silent gap.
+#[test]
+fn a_concurrent_acknowledgement_never_hides_a_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tail = DocumentTail::default();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    let asked = AtomicU64::new(from);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for seq in from + 1..from + 100_000 {
+                tail.record("a", None);
+                asked.store(seq - 1, Ordering::SeqCst);
+                assert!(tail.acknowledge(seq));
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        while !done.load(Ordering::SeqCst) {
+            let seq = asked.load(Ordering::SeqCst);
+            if let Some((head, changes)) = tail.changes_after(seq, 1)
+                && head > seq
+            {
+                assert_eq!(changes.first().map(|c| c.seq), Some(seq + 1));
+            }
+        }
+    });
+}
+
+/// The first document creates the directories it is in: each one's entry is
+/// synced, up to the data directory.
+#[test]
+fn applied_documents_are_synced_up_to_the_data_directory() {
+    let root = Path::new("data");
+    let synced = Mutex::new(Vec::new());
+    document_tail::sync_dirs_with(&root.join("external/documents"), root, &|d| {
+        synced.lock().unwrap().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        *synced.lock().unwrap(),
+        [
+            root.join("external/documents"),
+            root.join("external"),
+            root.to_path_buf()
+        ]
+    );
 }

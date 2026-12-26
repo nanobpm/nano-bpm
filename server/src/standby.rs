@@ -385,9 +385,17 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
                 .into(),
         ));
     }
-    // The copy holds these changes: free them.
-    if let (Some(tail), Some(seq)) = (documents::store().tail(), manifest.documents_seq) {
-        tail.acknowledge(seq);
+    // The copy holds these changes: free them. A standby that follows an older
+    // copy may have freed later ones meanwhile; this copy cannot be tailed then.
+    if let (Some(tail), Some(seq)) = (documents::store().tail(), manifest.documents_seq)
+        && !tail.acknowledge(seq)
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the document changes after the base copy are no longer held; \
+             attach again to take a new one\n"
+                .into(),
+        ));
     }
     *verified = Some(manifest.clone());
     Ok(manifest)
@@ -648,7 +656,7 @@ async fn tail(
             Some(h) => {
                 match (documents::store().tail(), docs_after) {
                     (None, None) => {}
-                    (Some(tail), Some(seq)) if tail.covers(seq) => tail.acknowledge(seq),
+                    (Some(tail), Some(seq)) if tail.acknowledge(seq) => {}
                     _ => {
                         // Not a release: a newer attach's hold may be fine.
                         return recopy("the source no longer has the standby's document position");
@@ -1535,7 +1543,7 @@ fn apply_documents(
         last = change.seq;
     }
     if !changes.is_empty() {
-        document_tail::sync_dir(&to).map_err(|e| other(&e))?;
+        document_tail::sync_dirs(&to, dir).map_err(|e| other(&e))?;
     }
     Ok(last)
 }

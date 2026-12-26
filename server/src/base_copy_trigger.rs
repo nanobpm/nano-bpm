@@ -237,6 +237,24 @@ impl Drop for EndUnheldDocuments {
     }
 }
 
+/// Runs `work` on a blocking thread, which owns `guard` until `work` is done
+/// and then hands it over. A caller cancelled meanwhile cannot stop `work`, so
+/// a guard of its own would clean up too early, before a late `work` started.
+async fn blocking_with_guard<G, T>(
+    guard: G,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, G), tokio::task::JoinError>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let guard = guard;
+        (work(), guard)
+    })
+    .await
+}
+
 /// Writes a base copy of this node into `dest` (the debug route above, and
 /// the standby source's outbox, #4330).
 pub(crate) async fn take(
@@ -252,8 +270,6 @@ pub(crate) async fn take(
             format!("base copy: {e}\n"),
         )
     };
-    // Recording document changes outlives this copy only for a standby.
-    let _unheld = EndUnheldDocuments;
     let journal = Arc::clone(&source.shared);
     let position = move || {
         journal
@@ -261,12 +277,13 @@ pub(crate) async fn take(
             .load(std::sync::atomic::Ordering::Acquire)
     };
     let head = position.clone();
-    let pinned = tokio::task::spawn_blocking(move || {
+    // Recording document changes outlives this copy only for a standby.
+    let (pinned, _unheld) = blocking_with_guard(EndUnheldDocuments, move || {
         crate::documents::store().pin_for_copy(Arc::new(position))
     })
     .await
-    .map_err(|e| internal(&e))?
-    .map_err(|e| internal(&e.detail()))?;
+    .map_err(|e| internal(&e))?;
+    let pinned = pinned.map_err(|e| internal(&e.detail()))?;
     // The links may hold changes made up to now, so the copy's position must
     // not be below it.
     let documents_at = if pinned.is_some() { head() } else { 0 };
@@ -385,5 +402,50 @@ pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
             eprintln!("nanobpm: refusing to start on {}: {e}", dir.display());
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::blocking_with_guard;
+
+    struct Guard(mpsc::Sender<&'static str>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.send("cleaned up");
+        }
+    }
+
+    /// A copy cancelled while its blocking part runs is cleaned up after that
+    /// part, not before it (#4454).
+    #[test]
+    fn a_cancelled_caller_is_cleaned_up_after_its_blocking_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (events, seen) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel();
+        let guard = Guard(events.clone());
+        rt.block_on(async {
+            let mut task = Box::pin(blocking_with_guard(guard, move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                events.send("worked").unwrap();
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(task.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            running.recv().unwrap();
+        });
+        assert!(seen.try_recv().is_err(), "nothing cleaned up yet");
+        go.send(()).unwrap();
+        assert_eq!(seen.recv().unwrap(), "worked");
+        assert_eq!(seen.recv().unwrap(), "cleaned up");
     }
 }

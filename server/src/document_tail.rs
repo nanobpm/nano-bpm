@@ -92,15 +92,50 @@ pub(crate) fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
 }
 
+/// The held content of one change. The file goes with its last user, so a
+/// replay can go on after the log dropped the change, or ended.
+struct Content {
+    path: PathBuf,
+    /// Keeps the directory while the file is used.
+    _dir: Arc<HeldDir>,
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A recorded change with the content it stored.
+#[derive(Clone)]
+struct Held {
+    change: DocumentChange,
+    content: Option<Arc<Content>>,
+}
+
 struct Active {
-    held: HeldDir,
+    held: Arc<HeldDir>,
     position: Position,
     /// Changes up to this one are acknowledged, and gone.
     floor: u64,
-    changes: VecDeque<DocumentChange>,
+    changes: VecDeque<Held>,
     bytes: u64,
     /// A change could not be held: the log has a gap and must be given up.
     broken: bool,
+}
+
+impl Active {
+    /// Whether every change after `seq` is held.
+    fn holds_after(&self, seq: u64) -> bool {
+        !self.broken && self.floor <= seq
+    }
+}
+
+/// Frees a log off this thread: a client's write may be what ended it.
+fn free(active: Option<Active>) {
+    if let Some(active) = active {
+        std::thread::spawn(move || drop(active));
+    }
 }
 
 struct Inner {
@@ -117,6 +152,15 @@ impl Default for Inner {
             head: uuid::Uuid::new_v4().as_u64_pair().1 >> 2,
             active: None,
         }
+    }
+}
+
+impl Inner {
+    /// The running log, when it holds every change after `seq`.
+    fn covering(&self, seq: u64) -> Option<&Active> {
+        self.active
+            .as_ref()
+            .filter(|a| a.holds_after(seq) && seq <= self.head)
     }
 }
 
@@ -142,28 +186,30 @@ impl DocumentTail {
     }
 
     /// Starts recording unless it already does; returns the newest change's
-    /// number. The caller holds the store's exclusive lock.
+    /// number. A new log starts at a number of its own: changes made since the
+    /// last one ended were not recorded, so no number from before may pass
+    /// [`Self::covers`]. The caller holds the store's exclusive lock.
     pub(crate) fn start(&self, store: &Path, position: Position) -> io::Result<u64> {
         let mut inner = self.inner();
         if inner.active.as_ref().is_none_or(|a| a.broken) {
-            inner.active = Some(Active {
-                held: HeldDir::create(store)?,
+            let held = Arc::new(HeldDir::create(store)?);
+            inner.head = inner.head.saturating_add(1);
+            let started = Active {
+                held,
                 position,
                 floor: inner.head,
                 changes: VecDeque::new(),
                 bytes: 0,
                 broken: false,
-            });
+            };
+            free(inner.active.replace(started));
         }
         Ok(inner.head)
     }
 
-    /// Stops recording and frees what is held, off this thread: a client's
-    /// write may be what ended the hold.
+    /// Stops recording and frees what is held.
     pub(crate) fn end(&self) {
-        if let Some(active) = self.inner().active.take() {
-            std::thread::spawn(move || drop(active));
-        }
+        free(self.inner().active.take());
     }
 
     /// Records a change made under the store's exclusive lock; `content` is
@@ -176,16 +222,21 @@ impl DocumentTail {
         let Some(active) = inner.active.as_mut() else {
             return false;
         };
-        let put = stored.map(|(meta, bin)| {
-            let to = active.held.files().join(content_name(seq));
-            link_or_copy(bin, &to)?;
-            Ok::<_, io::Error>(DocumentPut {
+        let stored = stored.map(|(meta, bin)| {
+            let content = Content {
+                path: active.held.files().join(content_name(seq)),
+                _dir: Arc::clone(&active.held),
+            };
+            link_or_copy(bin, &content.path)?;
+            let put = DocumentPut {
                 meta: String::from_utf8(meta.to_vec()).map_err(io::Error::other)?,
-                bytes: fs::metadata(&to)?.len(),
-            })
+                bytes: fs::metadata(&content.path)?.len(),
+            };
+            Ok::<_, io::Error>((put, Arc::new(content)))
         });
-        match put.transpose() {
-            Ok(put) => {
+        match stored.transpose() {
+            Ok(stored) => {
+                let (put, content) = stored.unzip();
                 let change = DocumentChange {
                     seq,
                     at: (active.position)(),
@@ -193,7 +244,7 @@ impl DocumentTail {
                     put,
                 };
                 active.bytes = active.bytes.saturating_add(weight(&change));
-                active.changes.push_back(change);
+                active.changes.push_back(Held { change, content });
             }
             Err(e) => {
                 tracing::warn!(id, error = %e, "document store: could not hold a change for the standby; it must take a new base copy");
@@ -214,44 +265,46 @@ impl DocumentTail {
 
     /// Whether every change after `seq` is still held.
     pub(crate) fn covers(&self, seq: u64) -> bool {
-        let inner = self.inner();
-        inner
-            .active
-            .as_ref()
-            .is_some_and(|a| !a.broken && a.floor <= seq && seq <= inner.head)
+        self.inner().covering(seq).is_some()
     }
 
     /// Frees every change up to `seq`, which the standby holds durably.
-    pub(crate) fn acknowledge(&self, seq: u64) {
+    /// Returns whether every later one is held; if not, nothing is freed. The
+    /// check and the release are one step.
+    #[must_use]
+    pub(crate) fn acknowledge(&self, seq: u64) -> bool {
+        // Freed after the lock is released.
+        let mut freed = Vec::new();
         let mut inner = self.inner();
-        let seq = seq.min(inner.head);
+        if inner.covering(seq).is_none() {
+            return false;
+        }
         let Some(active) = inner.active.as_mut() else {
-            return;
+            return false;
         };
-        active.floor = active.floor.max(seq);
-        while active.changes.front().is_some_and(|c| c.seq <= seq) {
-            if let Some(c) = active.changes.pop_front() {
-                active.bytes = active.bytes.saturating_sub(weight(&c));
-                if c.put.is_some() {
-                    let _ = fs::remove_file(active.held.files().join(content_name(c.seq)));
-                }
+        active.floor = seq;
+        while active.changes.front().is_some_and(|h| h.change.seq <= seq) {
+            if let Some(h) = active.changes.pop_front() {
+                active.bytes = active.bytes.saturating_sub(weight(&h.change));
+                freed.push(h);
             }
         }
+        drop(inner);
+        drop(freed);
+        true
     }
 
     /// The newest change's number and up to `limit` changes after `seq`;
-    /// `None` when they are not all held.
+    /// `None` when they are not all held. The check and the read are one
+    /// step: a change freed in between would be missing without a sign.
     pub(crate) fn changes_after(
         &self,
         seq: u64,
         limit: usize,
     ) -> Option<(u64, Vec<DocumentChange>)> {
-        if !self.covers(seq) {
-            return None;
-        }
         let inner = self.inner();
-        let active = inner.active.as_ref()?;
-        let from = active.changes.partition_point(|c| c.seq <= seq);
+        let active = inner.covering(seq)?;
+        let from = active.changes.partition_point(|h| h.change.seq <= seq);
         Some((
             inner.head,
             active
@@ -259,44 +312,72 @@ impl DocumentTail {
                 .iter()
                 .skip(from)
                 .take(limit)
-                .cloned()
+                .map(|h| h.change.clone())
                 .collect(),
         ))
     }
 
     /// Opens the content of the stored document of change `seq`.
     pub(crate) fn open_content(&self, seq: u64) -> io::Result<File> {
-        let inner = self.inner();
-        let active = inner.active.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        File::open(active.held.files().join(content_name(seq)))
+        let content = {
+            let inner = self.inner();
+            inner.active.as_ref().and_then(|a| {
+                let i = a.changes.binary_search_by_key(&seq, |h| h.change.seq);
+                i.ok().and_then(|i| a.changes.get(i)?.content.clone())
+            })
+        };
+        File::open(&content.ok_or(io::ErrorKind::NotFound)?.path)
     }
 
-    /// Replays the changes after `from` made at or below journal position
-    /// `upto` onto the linked documents in `dir`, and returns the last one's
-    /// number. The links may already hold some of them: replaying is
-    /// idempotent, and ends at the same documents.
-    pub(crate) fn replay_onto(&self, dir: &Path, from: u64, upto: u64) -> io::Result<u64> {
+    /// The changes after `from` made at or below journal position `upto`, with
+    /// their content kept, to replay without this log's lock: a client's write
+    /// waits for that lock while it holds the store's.
+    pub(crate) fn snapshot(&self, from: u64, upto: u64) -> io::Result<Replay> {
         let inner = self.inner();
-        let active = inner
-            .active
-            .as_ref()
-            .filter(|a| !a.broken && a.floor <= from)
-            .ok_or_else(|| {
-                io::Error::other("the document change log ended during the copy; retry the copy")
-            })?;
-        let mut last = from;
-        for c in active.changes.iter().filter(|c| c.seq > from) {
-            if c.at > upto {
-                break;
-            }
-            let (bin, json) = document_files(dir, &c.id);
+        let active = inner.covering(from).ok_or_else(|| {
+            io::Error::other("the document change log ended during the copy; retry the copy")
+        })?;
+        let first = active.changes.partition_point(|h| h.change.seq <= from);
+        Ok(Replay {
+            from,
+            changes: active
+                .changes
+                .iter()
+                .skip(first)
+                .take_while(|h| h.change.at <= upto)
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// Replays the changes of [`Self::snapshot`] onto the linked documents in
+    /// `dir`, and returns the last one's number.
+    pub(crate) fn replay_onto(&self, dir: &Path, from: u64, upto: u64) -> io::Result<u64> {
+        self.snapshot(from, upto)?.onto(dir)
+    }
+}
+
+/// Changes taken from the log ([`DocumentTail::snapshot`]).
+pub(crate) struct Replay {
+    from: u64,
+    changes: Vec<Held>,
+}
+
+impl Replay {
+    /// Replays the changes onto the linked documents in `dir`, and returns the
+    /// last one's number. The links may already hold some of them: replaying
+    /// is idempotent, and ends at the same documents.
+    pub(crate) fn onto(&self, dir: &Path) -> io::Result<u64> {
+        let mut last = self.from;
+        for Held { change, content } in &self.changes {
+            let (bin, json) = document_files(dir, &change.id);
             remove_if_present(&json)?;
             remove_if_present(&bin)?;
-            if let Some(put) = &c.put {
-                link_or_copy(&active.held.files().join(content_name(c.seq)), &bin)?;
+            if let (Some(put), Some(content)) = (&change.put, content) {
+                link_or_copy(&content.path, &bin)?;
                 fs::write(&json, &put.meta)?;
             }
-            last = c.seq;
+            last = change.seq;
         }
         Ok(last)
     }
@@ -319,7 +400,7 @@ pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 /// Applies one change of the source to the standby's documents in `dir`,
-/// durably except for the directory itself ([`sync_dir`]). Applying it again
+/// durably except for the directory itself ([`sync_dirs`]). Applying it again
 /// after a crash ends at the same documents.
 pub(crate) fn apply(dir: &Path, change: &DocumentChange, content: &[u8]) -> io::Result<()> {
     let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
@@ -354,8 +435,26 @@ fn write_durable(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Makes the applied changes' directory entries durable.
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+/// Makes the applied changes durable up to the data directory `root`: the
+/// entries in `dir`, and `dir` itself and every directory between them, which
+/// the first document may have created. Always all of them: a follower killed
+/// before this ran finds them already there.
+pub(crate) fn sync_dirs(dir: &Path, root: &Path) -> io::Result<()> {
+    sync_dirs_with(dir, root, &sync_dir)
+}
+
+pub(crate) fn sync_dirs_with(
+    dir: &Path,
+    root: &Path,
+    sync: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    for at in dir.ancestors().take_while(|d| d.starts_with(root)) {
+        sync(at)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
