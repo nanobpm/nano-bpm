@@ -605,7 +605,7 @@ pub fn lock_data_dir_for_serving(dest: &Path) -> io::Result<File> {
     let lock = lock_data_dir(dest)?;
     // The one place a node may become a data directory's leader: a fenced
     // source, or a standby without a completed go-live, never serves (#4333).
-    let record = crate::handover::load(dest)?;
+    let record = crate::handover::load_settled(dest)?;
     crate::handover::may_serve(record.as_ref(), dest.join(ATTACHED_NAME).exists())
         .map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
     match fs::remove_file(dest.join(ATTACHED_NAME)) {
@@ -626,6 +626,17 @@ pub fn finish_recovery(dest: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
+    write_atomic_with(dir, name, raw, || Ok(()))
+}
+
+/// [`write_atomic`]; `renamed` runs when the new file is visible but its name
+/// may not be on disk yet.
+pub(crate) fn write_atomic_with(
+    dir: &Path,
+    name: &str,
+    raw: &[u8],
+    renamed: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     {
         let mut f = File::create(&tmp)?;
@@ -633,6 +644,7 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()>
         f.sync_all()?;
     }
     fs::rename(&tmp, dir.join(name))?;
+    renamed()?;
     sync_dir(dir)
 }
 

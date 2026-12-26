@@ -655,6 +655,87 @@ fn source_killed_after_the_fence_before_the_reply() {
     crash("source-fenced", true, true);
 }
 
+/// The fence is visible, but its name may not be on disk yet.
+#[test]
+fn source_killed_before_the_fence_is_synced() {
+    crash("handover-renamed", true, true);
+}
+
+/// A restarted source that finds such a fence must not prove it before it is
+/// on disk: a power loss could still take it back, with the standby leading.
+#[test]
+fn a_fence_that_cannot_be_synced_is_not_proven() {
+    let pair = Pair::new("unsynced");
+    let mut source = pair.source(&[(CRASH, "handover-renamed")]);
+    let acked = create_n(source.port, 5);
+    pair.attach();
+    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+    let mut go_live = ServerGuard::new(
+        pair.command("go-live", &args, &[])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    source.died();
+    let internal = format!("127.0.0.1:{}", pair.internal);
+    let mut restarted = Node::spawn(
+        &pair.source_dir(),
+        &[
+            ("NANOBPMN_STANDBY_SOURCE", "1"),
+            ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
+            (CRASH, "handover-unsynced"),
+        ],
+    );
+    until("the source refuses to start", || {
+        restarted.exited().is_some()
+    });
+    assert_eq!(pair.leaders(), (false, false));
+    source = pair.source(&[]);
+    until("the go-live ends", || go_live.exited().is_some());
+    // It may have given up waiting for the source; then it is run again.
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(pair.leaders(), (false, true));
+    is_fenced(source.port);
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+/// Another source knows nothing of this standby's go-live: its answer must
+/// not end one whose own source is already fenced.
+#[test]
+fn a_go_live_asks_only_its_own_source() {
+    let mut pair = Pair::new("own-source");
+    let other = Pair::new("other-source");
+    let mut source = pair.source(&[(CRASH, "source-fenced")]);
+    let _other = other.source(&[]);
+    let acked = create_n(source.port, 5);
+    pair.attach();
+    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+    let go_live = ServerGuard::new(
+        pair.command("go-live", &args, &[])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    source.died();
+    drop(go_live);
+    let own = std::mem::replace(&mut pair.internal, other.internal);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("was attached to"), "{err}");
+    let record = pair.record(&pair.standby_dir());
+    assert!(matches!(record, Some(Record::Applied { .. })), "{record:?}");
+    pair.internal = own;
+    let _source = pair.source(&[]);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
 #[test]
 fn standby_killed_while_draining() {
     crash("standby-draining", false, false);
@@ -748,6 +829,9 @@ fn a_rollback_without_writes_returns_the_lead() {
     );
     rollback("rollback-release", &new, &[(CRASH, "rollback-released")]);
     assert_eq!(pair.leaders(), (false, false));
+    // A release that may not be on disk is not proven to the source.
+    let (code, ..) = rollback("rollback-release", &new, &[(CRASH, "handover-unsynced")]);
+    assert_eq!((code, proof.exists()), (1, false));
     let (code, _, err) = rollback("rollback-release", &new, &[]);
     assert_eq!(code, 0, "{err}");
     refuses_to_serve(&new);

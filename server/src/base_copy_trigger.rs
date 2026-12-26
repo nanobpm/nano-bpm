@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use nano_server_storage::basecopy::{self, BaseCopySources, CopyStage};
 use nano_server_storage::seglog::SegShared;
 
-pub(crate) const ENABLE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
+pub(crate) const ENABLE_ENV: &str = nano_server_storage::handover::DEBUG_ENV;
 /// Test hook: the read model as it stood at the barrier is written here.
 const REFERENCE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_REFERENCE";
 /// Test hook: once the copy has started writing, this file is created and
@@ -59,10 +59,7 @@ pub(crate) fn pin_store(name: &str, path: &Path) {
 }
 
 pub(crate) fn enabled() -> bool {
-    matches!(
-        std::env::var(ENABLE_ENV).ok().as_deref().map(str::trim),
-        Some("1") | Some("true")
-    )
+    nano_server_storage::handover::debug_enabled()
 }
 
 /// Registers the single-partition segmented journal the copy reads.

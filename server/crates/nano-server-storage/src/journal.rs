@@ -9525,6 +9525,33 @@ mod tests {
         assert_eq!(load(&dir).unwrap(), Some(leading(true)));
     }
 
+    /// #4333: a mark left by a failed write may not be on disk; it does not
+    /// count until it is written again.
+    #[test]
+    fn an_unsettled_activation_mark_hands_out_no_job() {
+        use crate::handover::{HANDOVER_NAME, Record, Ticket, store};
+        let dir = crate::basecopy::tests::temp_dir("handover-unsettled");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, _recovery) = Journal::open_segmented(&dir).unwrap();
+        deploy_and_create(&mut journal);
+        let marked = Record::Leading {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 1,
+                standby_id: "s".into(),
+            },
+            source_unreachable: false,
+            activated: true,
+        };
+        store(&dir, &marked).unwrap();
+        // No record can be written while its temporary name is a directory.
+        let blocked = dir.join(format!("{HANDOVER_NAME}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(journal.activate_jobs("demo-work", "w", 1, 10, 0).is_empty());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(journal.activate_jobs("demo-work", "w", 1, 10, 0).len(), 1);
+    }
+
     /// #2847: every job-lock expiry — the leader-local soft sweep and the
     /// journaled durable one — is counted in
     /// `nanobpm_job_lock_expirations_total`, so 404s on late completes can be

@@ -13,10 +13,26 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::basecopy_transfer::write_atomic;
+use crate::basecopy_transfer::write_atomic_with;
 
 /// The record's file name in the data directory.
 pub const HANDOVER_NAME: &str = "handover.json";
+
+/// Enables the test hooks of the base copy and the handover (`1` or `true`).
+pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
+/// Test hook, honoured only with [`DEBUG_ENV`]: the named point is where the
+/// process is killed, or where the named fault happens.
+pub const CRASH_ENV: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
+
+/// Whether [`DEBUG_ENV`] enables the test hooks.
+pub fn debug_enabled() -> bool {
+    std::env::var(DEBUG_ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
+/// Whether the test hook names the point `at`.
+pub fn hooked(at: &str) -> bool {
+    debug_enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at)
+}
 
 /// What both sides name when they speak of one drain: a random id that no
 /// other drain reuses, the fence position `F`, and the standby it is for.
@@ -111,11 +127,32 @@ pub fn load(dir: &Path) -> io::Result<Option<Record>> {
     }
 }
 
+/// [`load`] for a caller that acts on the record: a record that is read may
+/// still be in the page cache only (its writer died, or failed, between the
+/// rename and the directory sync), and a power loss would take it back. It is
+/// made durable first; an error means it must not be acted on. The caller
+/// holds the data-directory lock.
+pub fn load_settled(dir: &Path) -> io::Result<Option<Record>> {
+    let record = load(dir)?;
+    if let Some(record) = &record {
+        store(dir, record)?;
+    }
+    Ok(record)
+}
+
 /// Durably replaces the record in `dir`. After an error the old or the new
 /// record may be the one on disk: the caller must allow for both.
 pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
-    write_atomic(dir, HANDOVER_NAME, &raw)
+    write_atomic_with(dir, HANDOVER_NAME, &raw, || {
+        if hooked("handover-renamed") {
+            std::process::abort();
+        }
+        if hooked("handover-unsynced") {
+            return Err(io::Error::other("test hook: the directory sync failed"));
+        }
+        Ok(())
+    })
 }
 
 /// Durably notes on a leader after a go-live that it hands out jobs under
@@ -125,7 +162,7 @@ pub fn note_activation(dir: &Path) -> io::Result<()> {
         ticket,
         source_unreachable,
         activated: false,
-    }) = load(dir)?
+    }) = load_settled(dir)?
     {
         store(
             dir,

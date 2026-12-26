@@ -40,22 +40,15 @@ const NEW_LEADER_HEADER: &str = "x-nano-new-leader";
 /// How long the source pauses writes for one go-live before it resumes.
 const DRAIN_TIMEOUT_ENV: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Test hook (honoured only with `NANOBPMN_DEBUG_BASE_COPY=1`): the process
-/// is killed at the named point, or its journal stalls there.
-const CRASH_ENV: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 
 /// Lets the fence reply leave before the source restarts itself.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long the standby asks for the fence before it gives up for this run.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 
-fn hooked(at: &str) -> bool {
-    crate::base_copy_trigger::enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at)
-}
-
 fn crash_point(at: &str) {
-    if hooked(at) {
-        eprintln!("nanobpm: {CRASH_ENV}={at}");
+    if handover::hooked(at) {
+        eprintln!("nanobpm: {}={at}", handover::CRASH_ENV);
         #[cfg(unix)]
         // SAFETY: signals this process only; no memory is involved.
         unsafe {
@@ -238,7 +231,7 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
                 return Err(unavailable("the engine stopped"));
             }
         };
-        let commit = if hooked("source-journal-stalls") {
+        let commit = if handover::hooked("source-journal-stalls") {
             let (never, ack) = tokio::sync::oneshot::channel();
             std::mem::forget(never);
             commit.detach();
@@ -332,6 +325,12 @@ async fn fence(req: FenceRequest) -> Result<Record, Refusal> {
     // no longer knows its digest.
     if !state.in_doubt && digest != req.digest {
         resume(&mut state).await;
+        if req.digest.is_empty() {
+            return Err(conflict(
+                "the standby restarted before the fence; the source serves on, run \
+                 `standby go-live` again",
+            ));
+        }
         return Err(conflict(
             "the consistency check failed: the standby's engine state differs at the fence \
              position; the source serves on, take a new base copy",
@@ -378,11 +377,12 @@ fn restart_fenced() -> ! {
     std::process::exit(75);
 }
 
-/// Locks `dir` and reads its fence under the lock: a `rollback-resume` may have
-/// lifted the one seen before. `None`, with the lock released, when it did.
+/// Locks `dir`, and reads its fence and makes it durable under the lock: a
+/// `rollback-resume` may have lifted the one seen before, and a fence that a
+/// power loss could take back must not be proven to the standby. `None`, with the lock released, when it did.
 fn lock_fenced(dir: &Path) -> io::Result<Option<(std::fs::File, Ticket, String)>> {
     let lock = basecopy_transfer::lock_data_dir(dir)?;
-    Ok(match handover::load(dir)? {
+    Ok(match handover::load_settled(dir)? {
         Some(Record::Fenced { ticket, new_leader }) => Some((lock, ticket, new_leader)),
         _ => None,
     })
@@ -741,7 +741,7 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
         ));
     }
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
-    let record = handover::load(dir).map_err(failed)?;
+    let record = handover::load_settled(dir).map_err(failed)?;
     if let Some(r @ (Record::Fenced { .. } | Record::RolledBack { .. } | Record::Resumed { .. })) =
         &record
     {
@@ -761,6 +761,9 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
         }
         Some(Record::FenceProof { ticket }) => ticket,
         Some(Record::Applied { ticket, .. }) => {
+            // Another source knows nothing of this ticket, and its refusal
+            // would end a go-live whose own source may be fenced.
+            basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
             // The digest matched before this record was written, but only the
             // source knows whether it fenced; a fenced one does not compare.
             prove_fence(remote, handle, dir, ticket, String::new())?
@@ -996,7 +999,7 @@ fn answers(source: &str) -> Result<bool, Stop> {
 /// its journal still ends at `F`, and writes the release for the source.
 fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
-    let record = handover::load(dir).map_err(failed)?;
+    let record = handover::load_settled(dir).map_err(failed)?;
     let ticket = match &record {
         // Released before; only the proof may be missing.
         Some(Record::RolledBack { ticket }) => ticket.clone(),
@@ -1049,7 +1052,7 @@ fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
     let Ok(Record::RolledBack { ticket: released }) = serde_json::from_slice(&raw) else {
         return Err(failed(format!("{} is not a release", proof.display())));
     };
-    match handover::load(dir).map_err(failed)? {
+    match handover::load_settled(dir).map_err(failed)? {
         Some(Record::Resumed { ticket }) if ticket == released => {}
         Some(Record::Fenced { ticket, .. }) => {
             let resumed = SourceAction::Resume {
