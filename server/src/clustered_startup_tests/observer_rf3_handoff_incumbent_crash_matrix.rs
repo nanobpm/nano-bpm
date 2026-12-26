@@ -59,6 +59,8 @@ const REQUESTER: u64 = 1;
 const EPOCH: u64 = 5;
 const PAYLOADS: [&str; 3] = ["incumbent-a", "incumbent-b", "incumbent-c"];
 
+type DeployedProcessT = nanobpmn_engine_core::DeployedProcess;
+
 impl CrashPoint {
     /// Whether the vote has moved to the requester at this point.
     fn transferred(self) -> bool {
@@ -142,6 +144,19 @@ async fn boot_pair() -> Pair {
 /// alone. A directory holding a published snapshot resumes as a hand-off
 /// target (from that snapshot), as production does.
 async fn host(node: &ServerImpl, dir: &std::path::Path) -> Arc<crate::raft::RaftPartition> {
+    let part = host_isolated(node, dir).await;
+    node.raft_registry().insert(part.clone());
+    part
+}
+
+/// [`host`] without registering the core with the peer server: inbound Raft
+/// RPCs for `P` find no group on this node, and its own outbound RPCs reach a
+/// peer that has none registered either, so a recovered core is fenced from
+/// the other participant until [`ServerImpl::raft_registry`] registers it.
+async fn host_isolated(
+    node: &ServerImpl,
+    dir: &std::path::Path,
+) -> Arc<crate::raft::RaftPartition> {
     let me = u64::from(node.engine.topology().node_id);
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(P), P, None);
     let part = if me == REQUESTER && crate::raft::durable_snapshot_index(dir).is_some() {
@@ -165,9 +180,7 @@ async fn host(node: &ServerImpl, dir: &std::path::Path) -> Arc<crate::raft::Raft
         )
         .await
     };
-    let part = Arc::new(part.expect("host a durable member"));
-    node.raft_registry().insert(part.clone());
-    part
+    Arc::new(part.expect("host a durable member"))
 }
 
 fn applied_index(part: &crate::raft::RaftPartition) -> Option<u64> {
@@ -175,10 +188,40 @@ fn applied_index(part: &crate::raft::RaftPartition) -> Option<u64> {
 }
 
 async fn holds_payloads(part: &crate::raft::RaftPartition, ids: &[&str]) -> bool {
+    deployed(part, ids).await.iter().all(Option::is_some)
+}
+
+/// The full deployed definitions (key, version, deployment and the
+/// executable definition) of `ids` on `part`, in order.
+async fn deployed(
+    part: &crate::raft::RaftPartition,
+    ids: &[&str],
+) -> Vec<Option<DeployedProcessT>> {
     let ids: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
     part.sm_engine()
-        .with(move |j| ids.iter().all(|id| j.state().processes.contains_key(id)))
+        .with(move |j| {
+            ids.iter()
+                .map(|id| j.state().processes.get(id.as_str()).cloned())
+                .collect()
+        })
         .await
+}
+
+/// The committed payloads as originally applied: every definition is present
+/// and equals the one its `deploy_cmd` proposed.
+async fn original_payloads(part: &crate::raft::RaftPartition) -> Vec<Option<DeployedProcessT>> {
+    let originals = deployed(part, &PAYLOADS).await;
+    for (id, d) in PAYLOADS.iter().zip(&originals) {
+        let Command::DeployProcess(expected) = deploy_cmd(id) else {
+            unreachable!("deploy_cmd builds a deployment")
+        };
+        assert_eq!(
+            d.as_ref().map(|d| &d.definition),
+            Some(&expected),
+            "setup: {id} applied as proposed"
+        );
+    }
+    originals
 }
 
 fn formed_epoch(node: &ServerImpl) -> Option<u64> {
@@ -187,8 +230,8 @@ fn formed_epoch(node: &ServerImpl) -> Option<u64> {
 }
 
 /// Drives the hand-off up to and including `stop`; returns the incumbent's
-/// committed application index.
-async fn drive_to(pair: &Pair, stop: CrashPoint) -> u64 {
+/// committed application index and its committed payloads as applied.
+async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedProcessT>>) {
     let (incumbent, requester) = (&pair.nodes[0], &pair.nodes[1]);
     let inc = host(incumbent, pair.dirs[0].path()).await;
     let mut members = std::collections::BTreeMap::new();
@@ -205,16 +248,13 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> u64 {
         inc.propose(deploy_cmd(id), 1_000).await.expect("commit");
     }
     let committed = inc.compact_to_applied(10_000).await.expect("snapshot");
-    assert!(
-        holds_payloads(&inc, &PAYLOADS).await,
-        "setup: payloads applied"
-    );
+    let originals = original_payloads(&inc).await;
 
     requester
         .note_assigned_promotion_epoch(P, EPOCH)
         .expect("reserve");
     if stop == CrashPoint::Reservation {
-        return committed;
+        return (committed, originals);
     }
     let receiver = host(requester, pair.dirs[1].path()).await;
     assert!(receiver.has_durable_log(), "the receiver is durable");
@@ -223,13 +263,13 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> u64 {
         .await
         .expect("the receiver starts empty");
     if stop == CrashPoint::DurableRebuild {
-        return committed;
+        return (committed, originals);
     }
     inc.add_learner(REQUESTER, openraft::BasicNode::new(pair.urls[1].clone()))
         .await
         .expect("add the requester as a learner");
     if stop == CrashPoint::SnapshotInstalling {
-        return committed;
+        return (committed, originals);
     }
     assert!(
         eventually(|| applied_index(&receiver).is_some_and(|a| a >= committed)).await,
@@ -244,24 +284,25 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> u64 {
         crate::raft::durable_snapshot_index(pair.dirs[1].path()).is_some(),
         "the installed snapshot is durable"
     );
-    assert!(
-        holds_payloads(&receiver, &PAYLOADS).await,
+    assert_eq!(
+        deployed(&receiver, &PAYLOADS).await,
+        originals,
         "installed payloads"
     );
     if stop == CrashPoint::SnapshotInstalled {
-        return committed;
+        return (committed, originals);
     }
     incumbent
         .note_assigned_promotion_epoch(P, EPOCH)
         .expect("persist the hand-off epoch");
     if stop == CrashPoint::BeforeConfirmation {
-        return committed;
+        return (committed, originals);
     }
     inc.change_voters_to(vec![REQUESTER])
         .await
         .expect("transfer the vote");
     if stop == CrashPoint::Confirmation {
-        return committed;
+        return (committed, originals);
     }
     assert!(
         receiver
@@ -272,7 +313,7 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> u64 {
     requester
         .note_assigned_promotion_epoch(P, EPOCH)
         .expect("complete");
-    committed
+    (committed, originals)
 }
 
 /// Crashes both participants: every core stops and is dropped with its
@@ -288,13 +329,15 @@ async fn crash_both(pair: &Pair) {
 
 async fn crash_at(point: CrashPoint) {
     let pair = boot_pair().await;
-    let committed = drive_to(&pair, point).await;
+    let (committed, originals) = drive_to(&pair, point).await;
     crash_both(&pair).await;
 
-    // Recover both participants from disk.
-    let inc = host(&pair.nodes[0], pair.dirs[0].path()).await;
+    // Recover both participants from disk, fenced from each other until their
+    // disk-recovered roles and payloads are checked: a reconnect could
+    // otherwise repair a stale recovered membership before it is sampled.
+    let inc = host_isolated(&pair.nodes[0], pair.dirs[0].path()).await;
     let req = if point >= CrashPoint::DurableRebuild {
-        Some(host(&pair.nodes[1], pair.dirs[1].path()).await)
+        Some(host_isolated(&pair.nodes[1], pair.dirs[1].path()).await)
     } else {
         assert!(
             std::fs::read_dir(pair.dirs[1].path())
@@ -351,10 +394,17 @@ async fn crash_at(point: CrashPoint) {
         eventually(|| applied_index(&resumer).is_some_and(|a| a >= committed)).await,
         "{point:?}: the resumer re-applied the committed lineage"
     );
-    assert!(
-        holds_payloads(&resumer, &PAYLOADS).await,
+    assert_eq!(
+        deployed(&resumer, &PAYLOADS).await,
+        originals,
         "{point:?}: every committed payload is intact on the resumer"
     );
+
+    // Reconnect, then check the resumed lineage still replicates and commits.
+    pair.nodes[0].raft_registry().insert(inc.clone());
+    if let Some(r) = &req {
+        pair.nodes[1].raft_registry().insert(r.clone());
+    }
     resumer
         .propose(deploy_cmd("after-recovery"), 2_000)
         .await
