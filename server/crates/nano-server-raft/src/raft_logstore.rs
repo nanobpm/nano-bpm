@@ -689,10 +689,14 @@ impl FlusherStop {
     pub fn stop_and_join(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = handle {
+        // Hold the guard through `join()`: a concurrent caller then blocks
+        // until the flusher has exited instead of seeing `None` and returning
+        // while the old writer may still be persisting `state.json`.
+        let mut guard = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.take() {
             let _ = handle.join();
         }
+        drop(guard);
     }
 }
 
@@ -2222,6 +2226,43 @@ mod tests {
         // Idempotent.
         store.flusher_handle().stop_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: overlapping `stop_and_join` callers all wait for the flusher to
+    /// exit; none returns while the thread is still running.
+    #[test]
+    fn concurrent_stop_and_join_callers_all_wait_for_the_flusher() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(FlusherStop::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, d) = (stop.clone(), done.clone());
+        let handle = std::thread::spawn(move || {
+            while !s.is_stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Simulate a flush still in progress after the stop signal.
+            std::thread::sleep(Duration::from_millis(300));
+            d.store(true, Ordering::SeqCst);
+        });
+        *stop.thread.lock().unwrap() = Some(handle);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (s, d, b) = (stop.clone(), done.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    s.stop_and_join();
+                    d.load(Ordering::SeqCst)
+                })
+            })
+            .collect();
+        for c in callers {
+            assert!(
+                c.join().unwrap(),
+                "a caller returned before the flusher exited"
+            );
+        }
     }
 
     /// The sync-mode committed-marker deferral: OFF by default (every commit advance
