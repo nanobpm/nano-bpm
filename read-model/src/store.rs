@@ -1910,6 +1910,11 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
 /// capture statement, re-read the archive's schema and hot pages and rebuilt
 /// its WAL index: a fixed cost per batch, which lets the projection fall
 /// behind under a steady load of small batches.
+///
+/// Closing it never checkpoints: a hold discards it (after an error, or when
+/// the archive file was replaced) under the shard write lock, where copying
+/// back an archive WAL of any size would stall the projection. Only
+/// [`CaptureSlot`]'s drop, with no lock held by anyone, allows that.
 struct CaptureConnection {
     conn: Connection,
     /// The archive file attached to `conn` ([`file_identity`]).
@@ -1918,7 +1923,9 @@ struct CaptureConnection {
 
 impl CaptureConnection {
     fn open(path: &Path, archive: &Path) -> rusqlite::Result<Self> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = backend::open_connection(Some(path))?;
+        conn.set_db_config(NO_CKPT, true)?;
         attach_archive(&conn, archive)?;
         Ok(Self {
             conn,
@@ -1931,6 +1938,21 @@ impl CaptureConnection {
     /// be lost.
     fn is_current(&self, archive: &Path) -> bool {
         self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// The store's [`CaptureConnection`], `None` until the first capture and after
+/// a failed one.
+struct CaptureSlot(HeldMutex<Option<CaptureConnection>>);
+
+impl Drop for CaptureSlot {
+    /// The store is closing: let its capture connection checkpoint the archive
+    /// and remove its `-wal`/`-shm` files, as any last connection does.
+    fn drop(&mut self) {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
+        if let Some(c) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = c.conn.set_db_config(NO_CKPT, false);
+        }
     }
 }
 
@@ -7485,7 +7507,7 @@ pub struct ReadStore {
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
-    capture_conn: HeldMutex<Option<CaptureConnection>>,
+    capture_conn: CaptureSlot,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7627,7 +7649,7 @@ impl ReadStore {
             path: path.map(|p| p.to_path_buf()),
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
-            capture_conn: HeldMutex::new("terminal capture connection", None),
+            capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8509,7 +8531,11 @@ impl ReadStore {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
             };
-            let mut slot = self.capture_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self
+                .capture_conn
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let current = slot.take().filter(|c| c.is_current(archive));
             let capture = match current {
                 Some(c) => c,
@@ -46128,7 +46154,7 @@ mod terminal_capture_tests {
         let d = dir("grown-wal");
         let store = completed_large(&d.0.join("read-model.sqlite"));
         while store.drain_terminal_captures(8).unwrap() {}
-        assert!(store.capture_conn.lock().unwrap().is_some());
+        assert!(store.capture_conn.0.lock().unwrap().is_some());
         let archive = store.archive_path.clone().unwrap();
         let mut wal = archive.clone().into_os_string();
         wal.push("-wal");
@@ -46192,6 +46218,52 @@ mod terminal_capture_tests {
             .filter(|n| n.ends_with("-wal") || n.ends_with("-shm"))
             .collect();
         assert!(left.is_empty(), "left behind: {left:?}");
+    }
+
+    /// A failed hold discards the capture connection under the write lock.
+    /// That closes the archive's last connection, which must not copy the
+    /// archive's accumulated WAL back there (#4515).
+    #[test]
+    fn discarding_a_failed_capture_connection_never_checkpoints_the_archive() {
+        let d = dir("failed-hold");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        let archive = store.archive_path.clone().unwrap();
+        let mut wal = archive.clone().into_os_string();
+        wal.push("-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
+        let before = std::fs::read(&archive).unwrap();
+        store
+            .capture_conn
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        assert!(
+            store.capture_conn.0.lock().unwrap().is_none(),
+            "the injected failure did not discard the connection"
+        );
+        assert!(
+            std::fs::read(&archive).unwrap() == before,
+            "closing the failed connection checkpointed the archive"
+        );
+        // Nothing is lost: the next holds finish the capture.
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(archived_vars(&store), VARS);
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
     }
 
     /// A hold (its commits and its `DETACH`) never copies the archive's WAL
