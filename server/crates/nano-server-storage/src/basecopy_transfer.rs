@@ -133,6 +133,9 @@ pub fn listed<'a>(manifest: &'a Manifest, path: &str) -> Option<&'a ManifestFile
 }
 
 /// Pulls the source's base copy into `dest`, resuming a pull cut off before.
+/// The caller holds [`lock_data_dir`] on `dest` across the pull and the
+/// attach that follows, so no serving node or second attach validates or
+/// writes the same directory meanwhile.
 pub fn pull_base_copy(
     source: &mut dyn CopySource,
     dest: &Path,
@@ -188,7 +191,7 @@ pub fn pull_base_copy(
                     }
                     _ => return Err(PullError::DestinationNotEmpty(dest.to_path_buf())),
                 }
-            } else if fs::read_dir(dest)?.next().is_some() {
+            } else if dir_has_entries_besides_lock(dest)? {
                 return Err(PullError::DestinationNotEmpty(dest.to_path_buf()));
             } else {
                 start(dest, &remote)?;
@@ -609,6 +612,17 @@ fn make_private(dir: &Path) -> io::Result<()> {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Whether `dir` holds anything but the data-directory lock file (which a
+/// caller holding the lock across the pull has already created).
+fn dir_has_entries_besides_lock(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != DATA_DIR_LOCK_NAME {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Removes everything but the in-progress marker and the pull state.

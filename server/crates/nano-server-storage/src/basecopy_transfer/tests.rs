@@ -425,3 +425,17 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     drop(held);
     assert!(check_attached(&dest, "http://a.example.com").is_err());
 }
+
+#[test]
+fn an_attach_holds_the_lock_from_before_the_pull() {
+    let (_node, outbox, _) = source_copy("lock-before-pull");
+    let dest = temp_dir("lock-before-pull-dest");
+    fs::create_dir_all(&dest).unwrap();
+    // The attach takes the lock before the pull validates the empty
+    // directory, so a serving node starting meanwhile is refused.
+    let held = lock_data_dir(&dest).unwrap();
+    assert!(lock_data_dir_for_serving(&dest).is_err());
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    recover_pulled_copy(&dest, None).unwrap();
+    drop(held);
+}

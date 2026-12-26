@@ -42762,7 +42762,6 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
-    base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // The data directory is exclusive for the whole process: a running
     // `standby follow` (or another node) on it is refused (#4455 review).
     let _data_dir_lock = journal_path.as_deref().map(|p| {
@@ -42776,6 +42775,9 @@ async fn main() {
             std::process::exit(2);
         })
     });
+    // Validated under the lock, so a concurrent `standby attach` cannot
+    // start a pull here between the check and the lock (#4455 review).
+    base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
