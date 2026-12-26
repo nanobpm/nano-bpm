@@ -10696,6 +10696,93 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #4534 review: the pending-adoption boot path, on a store reset below
+    /// the compaction floor. The archive holds a completed copy of an instance
+    /// whose completion the truncated journal lost. The events past the fence
+    /// create that instance, so the replay alone rebuilds it, and its old
+    /// archived rows never return on a later rebuild. Instances archived below
+    /// the floor or before the fence are restored.
+    #[test]
+    fn a_pending_adoption_leaves_instances_created_past_its_fence_to_the_replay() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-adoption-truncated-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let variable = |name: &str| {
+            std::collections::BTreeMap::from([(
+                name.to_string(),
+                nanobpmn_engine_core::Value::Str("1".into()),
+            )])
+        };
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: variable("x"),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        // Floor 2, adoption fence 4; the journal lost everything from
+        // position 5 on.
+        let (floor, fence) = (2u64, 4u64);
+        let log = [
+            created(1),
+            completed(1),
+            created(2),
+            completed(2),
+            created(3),
+            Event::VariablesUpdated {
+                instance_key: 3,
+                variables: variable("late"),
+            },
+            completed(3),
+        ];
+        let surviving: Vec<&Event> = log[2..5].iter().collect();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        assert_eq!(store.instance_variables(3).len(), 2);
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(store.exported_position() as u64, fence);
+        catch_up_shard(&store, floor, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), 5);
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        for key in 1..=2 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+        }
+        assert_eq!(state(3), Some(ProcessInstanceState::Active));
+        assert_eq!(
+            store.instance_variables(3).len(),
+            1,
+            "no row of the lost events"
+        );
+
+        // It completes again and is archived again; a rebuild whose tail no
+        // longer creates it then restores only the new copy.
+        store.export(&[&completed(3)]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+        for key in 1..=3 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+            assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #3247: a below-floor reseed races a definition deletion that is
     /// committed (the engine state no longer holds the definition) but not yet
     /// projected (the shard still has it live). An instance of that definition
