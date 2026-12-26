@@ -17,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::query::testing::QueryShape;
 use crate::query::{
-    ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, ReadModelError, ResourceDecl, Value, compile,
+    ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError, ResourceDecl,
+    Value, compile, count_matching_capped_stats,
 };
 use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
 use crate::{ElementInstanceRow, ElementInstanceState};
@@ -459,36 +460,19 @@ pub fn count_sql(select: &str) -> String {
 /// single source for the handler and its benchmark probe.
 pub const COUNT_SCAN_CAP: usize = 10_000;
 
-/// [`count`] bounded to `cap`: SQLite stops after `cap + 1` matching index
-/// entries, so a broad pushed-down filter costs at most `cap + 1` steps.
-/// Returns `(min(n, cap), n <= cap)`; `false` means the total is a lower
-/// bound (`hasMoreTotalItems`).
+/// [`count`] bounded to `cap` matches and to the VM steps that many rows pay
+/// for, so neither a broad filter nor one no index can seek walks the table.
+/// Returns `(min(n, cap), complete, cost)`; `complete == false` means the
+/// total is a lower bound (`hasMoreTotalItems`).
 pub fn count_capped(
     conn: &Connection,
     spec: &QuerySpec,
     cap: usize,
-) -> Result<(u64, bool), ReadModelError> {
-    let spec = QuerySpec {
-        cursor: None,
-        sort: Vec::new(),
-        ..spec.clone()
-    };
-    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
-    let params = q
-        .params
-        .get(..q.params.len().saturating_sub(1))
-        .unwrap_or(&[]);
-    let from = q.sql.find(" FROM ").unwrap_or(0);
-    let end = q.sql.rfind(" ORDER BY ").unwrap_or(q.sql.len());
-    let limit = i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1);
-    let sql = format!(
-        "SELECT COUNT(*) FROM (SELECT 1{} LIMIT {limit})",
-        q.sql.get(from..end).unwrap_or("")
-    );
-    let n: i64 = conn.query_row(&sql, params_from_iter(params.iter()), |r| r.get(0))?;
-    let n = u64::try_from(n).unwrap_or(0);
+) -> Result<(u64, bool, QueryStats), ReadModelError> {
     let cap = u64::try_from(cap).unwrap_or(u64::MAX);
-    Ok((n.min(cap), n <= cap))
+    let (n, capped, stats) =
+        count_matching_capped_stats(conn, &ELEMENT_INSTANCES, &spec.predicates, cap)?;
+    Ok((n, !capped, stats))
 }
 
 /// Per-element counters of one process instance's element instances.
@@ -1004,6 +988,11 @@ mod tests {
         });
     }
 
+    fn capped(c: &Connection, spec: &QuerySpec, cap: usize) -> (u64, bool) {
+        let (n, complete, _) = count_capped(c, spec, cap).unwrap();
+        (n, complete)
+    }
+
     /// `count_capped` agrees with `count` below the cap and reports a lower
     /// bound (never more than `cap`) at or above it.
     #[test]
@@ -1012,10 +1001,10 @@ mod tests {
             let n = rows.len() as u64;
             assert!(n >= 2, "fixture too small");
             let spec = QuerySpec::default();
-            assert_eq!(count_capped(c, &spec, rows.len()).unwrap(), (n, true));
-            assert_eq!(count_capped(c, &spec, rows.len() + 5).unwrap(), (n, true));
-            assert_eq!(count_capped(c, &spec, 1).unwrap(), (1, false));
-            assert_eq!(count_capped(c, &spec, 0).unwrap(), (0, false));
+            assert_eq!(capped(c, &spec, rows.len()), (n, true));
+            assert_eq!(capped(c, &spec, rows.len() + 5), (n, true));
+            assert_eq!(capped(c, &spec, 1), (1, false));
+            assert_eq!(capped(c, &spec, 0), (0, false));
             for f in fields() {
                 for v in samples(f, rows) {
                     let spec = QuerySpec {
@@ -1023,7 +1012,7 @@ mod tests {
                         ..QuerySpec::default()
                     };
                     let exact = count(c, &spec).unwrap();
-                    assert_eq!(count_capped(c, &spec, 10_000).unwrap(), (exact, true));
+                    assert_eq!(capped(c, &spec, 10_000), (exact, true));
                 }
             }
         });
@@ -1137,5 +1126,109 @@ mod tests {
             .unwrap();
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Inserts `completed` finished rows with 60 active ones spread evenly
+    /// among them, all otherwise alike.
+    fn seed_history(c: &Connection, completed: i64) {
+        const ACTIVE: i64 = 60;
+        let alike = |key: i64, state| ElementInstanceRow {
+            element_instance_key: key as u64,
+            state,
+            ..row(1)
+        };
+        let gap = completed / ACTIVE;
+        let mut rows: Vec<ElementInstanceRow> = (0..completed)
+            .map(|i| alike(i * 2 + 1, ElementInstanceState::Completed))
+            .collect();
+        rows.extend((0..ACTIVE).map(|i| alike(i * gap * 2 + 2, ElementInstanceState::Active)));
+        insert(c, &rows);
+    }
+
+    /// The `state = ACTIVE` search, alone and with each broad filter the
+    /// handler pushes beside it.
+    fn active_specs() -> Vec<QuerySpec> {
+        let active = || Predicate::new("state", Op::Eq, vec![Value::Int(0)]);
+        let mut out = vec![vec![active()]];
+        for f in [
+            "processDefinitionKey",
+            "processDefinitionId",
+            "type",
+            "tenantId",
+        ] {
+            out.push(vec![
+                Predicate::new(f, Op::Eq, vec![field_value(&row(1), f)]),
+                active(),
+            ]);
+        }
+        out.into_iter()
+            .map(|predicates| QuerySpec {
+                predicates,
+                limit: 1,
+                ..QuerySpec::default()
+            })
+            .collect()
+    }
+
+    /// #4485: the active-state page and its count both seek a state index.
+    #[test]
+    fn active_state_search_and_count_seek_a_state_index() {
+        with_rows(|c, _| {
+            for spec in active_specs() {
+                let page = explain_spec(c, &ELEMENT_INSTANCES, &spec).unwrap();
+                let (filter, params) =
+                    crate::query::read::exact_where(&ELEMENT_INSTANCES, &spec.predicates).unwrap();
+                let sql = format!("SELECT 1 FROM element_instances{filter} LIMIT 100");
+                let count = explain(c, &sql, &params).unwrap();
+                for plan in [page, count] {
+                    assert!(
+                        plan.iter()
+                            .any(|l| l.contains(&format!("INDEX {IDX_STATE}"))
+                                && l.contains("(state=?)")),
+                        "{:?}: {plan:?}",
+                        spec.predicates
+                    );
+                }
+            }
+        });
+    }
+
+    /// #4485: neither the page nor the count grows with completed history.
+    #[test]
+    fn active_state_search_reads_only_active_rows() {
+        for spec in active_specs() {
+            let cost = |completed| {
+                let store = ReadStore::open(None).unwrap();
+                store
+                    .with_read_conn(|c| {
+                        seed_history(c, completed);
+                        let opts = crate::query::ReadOptions {
+                            budget: crate::query::RowBudget(1_000),
+                            explain: false,
+                        };
+                        let (page, stats) = crate::query::select_page(
+                            c,
+                            &ELEMENT_INSTANCES,
+                            &spec,
+                            opts,
+                            |_, _, _| Ok(true),
+                            fetch,
+                        )?;
+                        assert_eq!(page.items.len(), 1);
+                        assert!(stats.rows_scanned <= 2, "{stats:?}");
+                        let (n, complete, counted) = count_capped(c, &spec, COUNT_SCAN_CAP)?;
+                        assert_eq!((n, complete, counted.rows_scanned), (60, true, 60));
+                        assert!(stats.vm_steps > 0 && counted.vm_steps > 0);
+                        Ok(stats.vm_steps + counted.vm_steps)
+                    })
+                    .unwrap()
+            };
+            let (small, large) = (cost(600), cost(6_000));
+            assert!(
+                large <= small + small / 10,
+                "{:?}: {small} steps at 600 completed, {large} at 6000",
+                spec.predicates
+            );
+        }
     }
 }

@@ -178,7 +178,8 @@ is a binary-only package, so neither the test nor the bench imports the router:
 - Handlers report each query through `crate::search::observe_query(operation_id, &QueryStats,
   elapsed)`: metrics `nanobpm_search_rows_scanned_total`, `nanobpm_search_rows_returned_total` and
   `nanobpm_search_query_seconds`, labelled `route`, plus a WARN with route and plan at or above
-  `NANOBPMN_SLOW_QUERY_WARN_MS` (default 500 ms).
+  `NANOBPMN_SLOW_QUERY_WARN_MS` (default 500 ms). `searchElementInstances` reports its
+  total count and its in-memory fallback too, not just the page read (#4485).
 
 ### Handler-to-family table (as moved out of `server/src/main.rs`)
 
