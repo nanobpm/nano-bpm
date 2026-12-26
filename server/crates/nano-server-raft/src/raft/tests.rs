@@ -5945,6 +5945,115 @@ async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4303 review: the hand-off target probe discards ONLY a positively
+/// unseeded directory; unreadable, corrupt or ambiguous state is an error,
+/// never "unseeded" (the infallible `durable_snapshot_index` folds all of
+/// these into `None`).
+#[test]
+fn handoff_target_probe_fails_closed_on_unclassifiable_state() {
+    let dir = unique_log_dir("4303-probe");
+    // Missing and empty directories are unseeded.
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("missing"),
+        HandoffTargetDir::Unseeded
+    );
+    std::fs::create_dir_all(dir.join("snapshots")).expect("mkdir");
+    std::fs::write(dir.join("vote.json"), b"").expect("vote");
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":null,"committed":null}"#,
+    )
+    .expect("state");
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("empty"),
+        HandoffTargetDir::Unseeded
+    );
+    // A commit marker without a published snapshot is ambiguous.
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":null,"committed":{"leader_id":{"term":1,"node_id":1},"index":3}}"#,
+    )
+    .expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    std::fs::write(dir.join("state.json"), b"{not json").expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    // A purge marker is recorded history too, even with no commit.
+    std::fs::write(
+        dir.join("state.json"),
+        br#"{"last_purged":{"leader_id":{"term":1,"node_id":1},"index":2},"committed":null}"#,
+    )
+    .expect("state");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    // Valid JSON that is not an object is unclassifiable.
+    for non_object in [&b"[]"[..], b"null", b"1", b"\"x\""] {
+        std::fs::write(dir.join("state.json"), non_object).expect("state");
+        assert!(probe_handoff_target_dir(&dir).is_err());
+    }
+    std::fs::remove_file(dir.join("state.json")).expect("rm");
+    // Replicated entries without a published snapshot are ambiguous.
+    std::fs::write(dir.join("seg-00000000000000000001.ndjson"), b"{}\n").expect("seg");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    std::fs::remove_file(dir.join("seg-00000000000000000001.ndjson")).expect("rm");
+    // A malformed pointer is corrupt, not unseeded.
+    let ptr = dir.join("snapshots").join("current-snapshot.json");
+    std::fs::write(&ptr, b"garbage").expect("ptr");
+    assert!(probe_handoff_target_dir(&dir).is_err());
+    assert_eq!(
+        durable_snapshot_index(&dir),
+        None,
+        "the infallible probe folds it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4303 review: a published pointer whose body is present classifies as
+/// seeded at its index; the same pointer naming a missing body is an error.
+#[tokio::test]
+async fn handoff_target_probe_classifies_a_published_snapshot() {
+    let dir = unique_log_dir("4303-probe-seeded");
+    let snap_dir = dir.join("snapshots");
+    let engine = durable_engine(&dir.join("journal"));
+    let mut sm = Arc::new(
+        PartitionStateMachine::new(
+            engine.clone(),
+            0,
+            snap_dir.clone(),
+            None,
+            0,
+            false,
+            Arc::new(AtomicU64::new(u64::MAX)),
+        )
+        .expect("sm"),
+    );
+    apply_entry(
+        &sm,
+        1,
+        vec![ReplicatedCommand::new(wait_process_command(), 1)],
+    )
+    .await
+    .expect("1");
+    let mut builder = sm.get_snapshot_builder().await;
+    let _ = builder.build_snapshot().await.expect("snapshot at 1");
+    drop(builder);
+    drop(sm);
+    shutdown_engine(engine).await;
+    assert_eq!(
+        probe_handoff_target_dir(&dir).expect("seeded"),
+        HandoffTargetDir::Seeded(1)
+    );
+    for entry in std::fs::read_dir(&snap_dir).expect("ls") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|e| e == "bin") {
+            std::fs::remove_file(path).expect("rm body");
+        }
+    }
+    assert!(
+        probe_handoff_target_dir(&dir).is_err(),
+        "a pointer naming a missing body"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Boot-state selection (#1405): a durable journal AHEAD of the Raft
 /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
 /// engine would discard the journaled suffix and make openraft re-execute
@@ -13310,6 +13419,18 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     );
     drop(f);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4303 review: the member-directory barrier syncs the directory and its
+/// parent, and fails closed when the directory is missing.
+#[test]
+fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
+    let dir = unique_log_dir("4303-dir-barrier");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    assert!(sync_member_dir_barrier(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    assert!(sync_member_dir_barrier(&dir).is_err());
 }
 
 /// The pointer's directory barrier propagates its failure instead of

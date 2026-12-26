@@ -2213,10 +2213,48 @@ jobs:
           path: e2e/security-basic/junit-results/
           retention-days: 7
 
+  read-model-test:
+    # The read-model crate is its own workspace (outside `server/`), so the
+    # server archive never ran its ~750 native lib tests and a failing test
+    # sat on main unnoticed (#4457). A member of the required aggregate
+    # `server (clippy + test)`, on the same filter (`code` covers
+    # `read-model/**`, `engine-core/**` and `**/Cargo.toml`).
+    name: read-model (test)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *console_tls_gate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: read-model
+      - name: Install mold linker
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Test read-model (native, --all-features)
+        working-directory: read-model
+        timeout-minutes: 40
+        # nextest runs each test in its own process, in parallel (the plain
+        # libtest lib run took ~10 min on a loaded 8-job host).
+        run: node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --all-features --no-fail-fast
+
   server:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
-    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e]
+    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e, read-model-test]
     # always(): a failed/cancelled/skipped member must FAIL this required check,
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
@@ -2234,7 +2272,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test
 
   console:
     name: console (typecheck + test)

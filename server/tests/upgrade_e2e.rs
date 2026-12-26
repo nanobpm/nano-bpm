@@ -97,6 +97,7 @@ fn envelope_field() -> &'static str {
         SCOPE_TEARDOWN_FEATURE => "scope_teardown_stages",
         "signal-output-staging-v1" => "signal_output_staging",
         "adhoc-container-outputs-v1" => "adhoc_container_outputs",
+        ACTIVATION_FEATURE => "activate_capabilities",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -628,7 +629,12 @@ fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
         for item in normal["items"].as_array().into_iter().flatten() {
             out.push(LoggedItem {
                 index,
-                stamped: item[envelope_field()].as_bool() == Some(true),
+                // A mark is `true`, or a non-empty list of capability names
+                // (`activate_capabilities`).
+                stamped: match &item[envelope_field()] {
+                    serde_json::Value::Array(names) => !names.is_empty(),
+                    mark => mark.as_bool() == Some(true),
+                },
                 payload: item.to_string(),
                 batch: batch.clone(),
             });
@@ -3515,6 +3521,210 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+/// The capability of cluster version 23 (#4237): the generic one-way latch
+/// that keeps capability gates open while a member is down.
+const ACTIVATION_FEATURE: &str = "capability-activation-latch-v1";
+/// The activating entry's field and stamp, as serialized in a Raft log item.
+const ACTIVATION_MARK: &str = "\"activate_capabilities\"";
+const VERSION_23_STAMP: &str = "\"cluster_version\":23";
+/// The record a partition journals when it applies an activating entry.
+const ACTIVATED_RECORD: &str = "\"CapabilitiesActivated\"";
+
+/// #4237 (RELEASE.md section 1e2): the capability activation latch
+/// (`capability-activation-latch-v1`, cluster version 23) on a real 3-node,
+/// RF=3 cluster rolled from the previous release onto HEAD. The generic latch
+/// scenario above covers the restarts from a snapshot and the join refusal;
+/// this one adds what is specific to version 23:
+///
+/// 1. **mixed cluster**: with one old member left and an upgraded partition-0
+///    leader, no member logs an activating (version-23) entry or journals an
+///    activation, and nothing diverges;
+/// 2. **fully upgraded**: every partition logs an activating entry on every
+///    member and its owner journals `CapabilitiesActivated`;
+/// 3. **one member down**: a deployment still replicates its sequence-flow
+///    ids. The previous release strips them while a member is unreachable;
+/// 4. **snapshot install**: that member falls behind the leaders' purge point
+///    and catches up from a streamed snapshot, to the same engine state;
+/// 5. **rollback refusal**: the previous release refuses that member's data.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn capability_activation_survives_a_real_rolling_upgrade() {
+    if feature() != ACTIVATION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking {ACTIVATION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("activation");
+    // openraft's snapshot-install line is INFO; keep the rest at the default.
+    c.env.push((
+        "RUST_LOG",
+        "info,openraft=warn,openraft::core::sm::worker=info",
+    ));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Step 1: two members upgraded, one old member present.
+    let last = NODES - 1;
+    for id in 0..last {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+    }
+    ensure_partition0_led_by(&mut c, Bin::New);
+    deploy_resource(&c, 0, "mixed.bpmn", &straight_through_bpmn("mixed"));
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the mixed-cluster workload",
+        |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+    );
+    for m in &c.members {
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p) {
+                assert!(
+                    !item.payload.contains(ACTIVATION_MARK)
+                        && !item.payload.contains(VERSION_23_STAMP),
+                    "node {} partition {p} logged a version-23 entry while an old member is \
+                     present: {item:?}",
+                    m.id
+                );
+            }
+        }
+        assert_eq!(
+            journal_count(&m.data, ACTIVATED_RECORD),
+            0,
+            "node {} journaled an activation while an old member is present",
+            m.id
+        );
+    }
+    assert_eq!(c.latch_refusals(), 0, "{}", tail(&c.all_logs()));
+    assert_same_engine_states(&c, "mixed cluster");
+    c.assert_no_divergence("mixed cluster");
+
+    // ---- Step 2: the last member is upgraded; every partition activates.
+    kill_and_await_reelection(&mut c, last);
+    c.start(last, Bin::New);
+    wait_ready(&c, last);
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied && i.payload.contains(VERSION_23_STAMP))
+        },
+    );
+    for p in 0..PARTITIONS {
+        let owner = journal_owner(&c, p);
+        wait_for(
+            &format!("partition {p}'s owner to journal its activation"),
+            Duration::from_secs(60),
+            || journal_count(&c.members[owner].data, ACTIVATED_RECORD) > 0,
+            &c,
+        );
+    }
+    // The sequence-flow-id gate may activate in a later entry than the first.
+    deploy_until_flow_ids(&c, 0, 0, "activated");
+    wait_for(
+        "every member to log partition 0's sequence-flow-id activation",
+        Duration::from_secs(60),
+        || {
+            c.members.iter().all(|m| {
+                raft_items(&m.data, 0)
+                    .iter()
+                    .any(|i| i.stamped && i.payload.contains(SEQUENCE_FLOW_IDS_GATE))
+            })
+        },
+        &c,
+    );
+    assert_same_engine_states(&c, "after the activation");
+    c.assert_no_divergence("after the activation");
+
+    // Keep no log entry below a snapshot, so a stopped member falls behind the
+    // purge point. The rolling restart also replays the activation.
+    c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
+    c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
+    c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_caught_up(&c, id);
+    }
+    assert_same_engine_states(&c, "after replaying the activation");
+
+    // ---- Step 3: one member down; the gate stays open.
+    let applied_before = raft_status(&c, last).expect("node answers the raft debug view");
+    kill_and_await_reelection(&mut c, last);
+    deploy_resource(
+        &c,
+        0,
+        "member_down.bpmn",
+        &straight_through_bpmn("member_down"),
+    );
+    assert_replicated_flow_ids(&c, 0, "member_down", true);
+
+    // ---- Step 4: the member catches up by installing a snapshot.
+    wait_for(
+        &format!("every partition leader to purge its log past node {last}'s applied index"),
+        Duration::from_secs(420),
+        || {
+            let Some(status) = raft_status(&c, 0) else {
+                return false;
+            };
+            let purged = (0..PARTITIONS as usize).all(|p| {
+                usize::try_from(status[p].0)
+                    .ok()
+                    .and_then(|leader| raft_purged(&c, leader))
+                    .is_some_and(|purged| purged[p] > applied_before[p].1)
+            });
+            if !purged {
+                keys.extend(create_instances(&c, 0, 15));
+            }
+            purged
+        },
+        &c,
+    );
+    c.start(last, Bin::New);
+    wait_ready(&c, last);
+    wait_caught_up(&c, last);
+    let log = strip_ansi(&c.log_of_boot(last, c.last_boot(last)));
+    let installs = log.matches(SNAPSHOT_INSTALLED).count();
+    assert!(
+        installs >= PARTITIONS as usize,
+        "node {last}: {installs} snapshot install(s) for {PARTITIONS} partitions behind the \
+         purge point\n{}",
+        tail(&log)
+    );
+    keys.extend(create_instances(&c, last, PARTITIONS as usize));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the snapshot install");
+    c.assert_no_divergence("after the snapshot install");
+
+    // ---- Step 5: the previous release refuses the upgraded data directory.
+    c.kill(last);
+    c.start(last, Bin::Old);
+    await_rollback_refusal(&mut c, last, "post-activation data");
+    c.assert_no_divergence("after the rollback attempt");
 }
 
 /// The capability of cluster version 20 (#3698, #4063): staged scope-teardown
