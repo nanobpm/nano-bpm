@@ -26,8 +26,9 @@
 // 5. List: `list` prints the open `intermittent-test` issues, for the nwf
 //    operator and the stalled-PR check.
 // 6. Gate (#2531): `gate` reports every open `intermittent-test` issue older
-//    than --max-age-days (default 3), except the issues the PR itself closes,
-//    so the fix can always merge. It is REPORT-ONLY (warning annotation + job
+//    than --max-age-days (default 3), counted from its creation or its latest
+//    reopen (#4533), except the issues the PR itself closes, so the fix can
+//    always merge. It is REPORT-ONLY (warning annotation + job
 //    summary, exit 0) unless `--enforce true` (CI: the repo variable
 //    INTERMITTENT_GATE_ENFORCE=true); only then does an overdue issue, or an
 //    unreadable issue list, fail the check.
@@ -2639,11 +2640,16 @@ const DAY_MS = 86400000;
 
 /**
  * Pure age-gate decision. `issues` are the OPEN `intermittent-test` issues as
- * { number, title, createdAt }; `exempt` are the issue numbers the PR under
- * test closes. An issue is overdue when it has been open for STRICTLY more
- * than `maxAgeDays` (an issue exactly `maxAgeDays` old still passes). An issue
- * whose creation time cannot be read is treated as overdue (fail closed).
- * Returns { ok, overdue: [{ number, title, ageDays }], exempted: [number] }.
+ * { number, title, createdAt, reopenedAt }, `reopenedAt` being the latest reopen
+ * (absent or null: never reopened); `exempt` are the issue numbers the PR under
+ * test closes. The age counts from the later of creation and latest reopen, so
+ * a reopened issue gets its `maxAgeDays` again (#4533). An issue is overdue
+ * when that age is STRICTLY more than `maxAgeDays` (exactly `maxAgeDays` still
+ * passes). An issue with an unreadable time is treated as overdue (fail closed).
+ * Returns { ok, overdue: [entry], exempted: [number], renewed: [entry] }, an
+ * entry being { number, title, ageDays, reopenedAt } (`reopenedAt` null when
+ * the age counts from creation); `renewed` are the issues that pass only
+ * because they were reopened.
  */
 export function planGate({ issues, now, maxAgeDays = GATE_MAX_AGE_DAYS, exempt = [] }) {
   if (!Array.isArray(issues)) throw new Error("gate: the intermittent-test issue list is unavailable; refusing to pass without evidence");
@@ -2651,33 +2657,46 @@ export function planGate({ issues, now, maxAgeDays = GATE_MAX_AGE_DAYS, exempt =
   const exemptSet = new Set(exempt.map(Number));
   const overdue = [];
   const exempted = [];
+  const renewed = [];
+  const maxAgeMs = maxAgeDays * DAY_MS;
   for (const i of issues) {
     const created = Date.parse(i.createdAt);
-    const ageMs = Number.isFinite(created) ? now - created : Infinity;
-    if (!(ageMs > maxAgeDays * DAY_MS)) continue;
+    const reopened = i.reopenedAt == null ? -Infinity : Date.parse(i.reopenedAt);
+    const since = Math.max(created, reopened); // NaN if either is unreadable
+    const ageMs = Number.isFinite(since) ? now - since : Infinity;
+    const entry = { number: Number(i.number), title: i.title, ageDays: ageMs / DAY_MS, reopenedAt: reopened > created ? i.reopenedAt : null };
+    if (!(ageMs > maxAgeMs)) {
+      if (now - created > maxAgeMs) renewed.push(entry);
+      continue;
+    }
     if (exemptSet.has(Number(i.number))) {
       exempted.push(Number(i.number));
       continue;
     }
-    overdue.push({ number: Number(i.number), title: i.title, ageDays: ageMs / DAY_MS });
+    overdue.push(entry);
   }
   overdue.sort((a, b) => b.ageDays - a.ageDays);
-  return { ok: overdue.length === 0, overdue, exempted };
+  return { ok: overdue.length === 0, overdue, exempted, renewed };
+}
+
+/** One report line for a planGate entry, saying when its age counts from a reopen. */
+function gateEntryLine(repo, e) {
+  const age = Number.isFinite(e.ageDays) ? `${e.ageDays.toFixed(1)} days` : "unknown age";
+  const from = e.reopenedAt ? `, counted from its last reopen at ${e.reopenedAt}` : "";
+  return `https://github.com/${repo}/issues/${e.number} (${age}${from}) ${e.title ?? ""}`.trimEnd();
 }
 
 /** The human-readable gate report (failure lists every overdue issue). */
 export function gateReport(repo, plan, maxAgeDays = GATE_MAX_AGE_DAYS) {
   const lines = [];
   for (const n of plan.exempted) lines.push(`exempt: https://github.com/${repo}/issues/${n} is closed by this PR`);
+  for (const e of plan.renewed) lines.push(`not overdue: ${gateEntryLine(repo, e)}`);
   if (plan.ok) {
     lines.push(`ok: no open ${LABEL} issue is older than ${maxAgeDays} days`);
     return lines.join("\n");
   }
   lines.push(`FAIL: ${plan.overdue.length} open ${LABEL} issue(s) older than ${maxAgeDays} days:`);
-  for (const o of plan.overdue) {
-    const age = Number.isFinite(o.ageDays) ? `${o.ageDays.toFixed(1)} days` : "unknown age";
-    lines.push(`  https://github.com/${repo}/issues/${o.number} (${age}) ${o.title ?? ""}`.trimEnd());
-  }
+  for (const o of plan.overdue) lines.push(`  ${gateEntryLine(repo, o)}`);
   lines.push(
     "Fix the test or the code it exercises (red/green), in a PR that closes the issue (`Fixes #N`); that PR is exempt from this gate.",
     "Do NOT retry or re-run: AGENTS.md \"No Such Thing as Flaky Tests\" and \"No Test Retries\".",
@@ -2750,13 +2769,35 @@ function closingIssues(repo, pr) {
   return (nodes ?? []).filter((n) => n.repository?.nameWithOwner?.toLowerCase() === repo.toLowerCase()).map((n) => n.number);
 }
 
+// `last:1` is the most recent reopen: timeline items are in chronological order.
+const OPEN_ISSUES_QUERY =
+  "query($owner:String!,$name:String!,$label:String!,$endCursor:String){repository(owner:$owner,name:$name){issues(first:100,after:$endCursor,labels:[$label],states:OPEN){pageInfo{hasNextPage endCursor} nodes{number title createdAt timelineItems(last:1,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}}";
+
+/**
+ * The latest reopen time of an OPEN_ISSUES_QUERY issue node, or null when it
+ * was never reopened (an empty event list). A missing list or an event without
+ * a valid time is not "never reopened": it throws (fail closed).
+ */
+function latestReopen(node) {
+  const times = node.timelineItems?.nodes?.map((e) => Date.parse(e?.createdAt));
+  if (!times || times.some(Number.isNaN)) throw new Error(`cannot read the last reopen time of issue #${node.number}`);
+  return times.length === 0 ? null : new Date(Math.max(...times)).toISOString();
+}
+
+/** The open LABEL issues of `repo` in planGate's shape. */
+function openGateIssues(repo) {
+  const [owner, name] = repo.split("/");
+  const pages = ghJson(["api", "graphql", "--paginate", "--slurp", "-f", `query=${OPEN_ISSUES_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `label=${LABEL}`]);
+  return pages.flatMap((p) => p.data.repository.issues.nodes).map((n) => ({ number: n.number, title: n.title, createdAt: n.createdAt, reopenedAt: latestReopen(n) }));
+}
+
 /**
  * Run the gate. Every read is fatal on error (fail closed). `io` is injectable
  * for tests: { openIssues(repo), prMeta(repo, pr), closingIssues(repo, pr) }.
  */
 export function runGate({ repo, pr, event, headRef, maxAgeDays = GATE_MAX_AGE_DAYS, now = Date.now(), io = null }) {
   const x = io ?? {
-    openIssues: (r) => ghJson(["issue", "list", "-R", r, "--label", LABEL, "--state", "open", "--limit", "1000", "--json", "number,title,createdAt"]),
+    openIssues: openGateIssues,
     prMeta: (r, n) => {
       const p = ghJson(["api", `repos/${r}/pulls/${n}`]);
       return { body: p.body ?? "", authorLogin: p.user?.login, authorType: p.user?.type, headRepo: p.head?.repo?.full_name, headRef: p.head?.ref };
@@ -2800,7 +2841,7 @@ export function gateOutcome({ repo, plan = null, report = "", error = null, enfo
   const mode = enforce ? "enforced" : "report-only (set the repo variable INTERMITTENT_GATE_ENFORCE=true to enforce)";
   const annotations = [];
   if (error) annotations.push(`::${level}::${String(error?.message ?? error)}`);
-  else for (const d of plan.overdue) annotations.push(`::${level}::intermittent-test issue https://github.com/${repo}/issues/${d.number} is older than ${maxAgeDays} days: fix the test or the code, do not retry`);
+  else for (const d of plan.overdue) annotations.push(`::${level}::intermittent-test issue https://github.com/${repo}/issues/${d.number} ${d.reopenedAt ? `was last reopened more than ${maxAgeDays} days ago` : `is older than ${maxAgeDays} days`}: fix the test or the code, do not retry`);
   const failing = Boolean(error) || !plan.ok;
   const body = error ? `ERROR: ${String(error?.message ?? error)}` : report;
   const summary = `## intermittent-tests (age gate): ${mode}\n\n\`\`\`\n${body}\n\`\`\`\n`;
