@@ -50,6 +50,12 @@ pub struct PartitionStateMachine {
     /// Bumped each time a locally BUILT snapshot is published as current
     /// (#2241, read by `RaftPartition::compact_to_applied`).
     published_builds: Arc<AtomicU64>,
+    /// The halt seam shared with this member's partition handle (#4497): once
+    /// halted, an install that has not published refuses to publish.
+    halt: Arc<super::halt::SmHalt>,
+    /// Records the log purge an install deferred once it has published
+    /// (#4497). Unset for a member whose log is in memory.
+    deferred_purge: std::sync::OnceLock<crate::raft_logstore::DeferredPurge>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
@@ -202,6 +208,8 @@ impl PartitionStateMachine {
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
             published_builds: Arc::default(),
+            halt: Arc::default(),
+            deferred_purge: std::sync::OnceLock::new(),
             in_flight_snapshots: Arc::default(),
             marker: divergence_marker_path(
                 journal_durable_dir.as_deref(),
@@ -317,6 +325,17 @@ impl PartitionStateMachine {
     #[cfg(test)]
     pub(crate) fn is_recovering(&self) -> bool {
         self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// Binds the durable log store whose install-time purge waits for this
+    /// member's snapshot publication (#4497).
+    pub(super) fn bind_log_store(&self, log: &crate::raft_logstore::RaftLogStore) {
+        let _ = self.deferred_purge.set(log.deferred_purge());
+    }
+
+    /// The halt seam shared with the partition handle (#4497).
+    pub(super) fn halt_handle(&self) -> Arc<super::halt::SmHalt> {
+        Arc::clone(&self.halt)
     }
 
     /// What [`RaftPartition`] needs to retire this member (#1473): the engine
@@ -731,7 +750,10 @@ impl PartitionStateMachine {
                 "install a Raft snapshot",
             )
         })?;
-        let (file, path, in_flight) = snapshot.into_parts();
+        let (std_file, path, in_flight) = snapshot
+            .into_parts()
+            .await
+            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -744,7 +766,6 @@ impl PartitionStateMachine {
         // chunk-by-chunk, so the receive side never holds more than one chunk in
         // flight before it is folded into the rebuilt state. openraft leaves the
         // write cursor at the end, so rewind first.
-        let std_file = file.into_std().await;
         // Bind the handle to the path (#3925 review): the body is read through
         // `std_file` but promoted by renaming `path`, so record the handle's
         // on-disk identity now and refuse the rename below if `path` no longer
@@ -795,6 +816,20 @@ impl PartitionStateMachine {
                 ),
             )
             .into());
+        }
+
+        // #4497: the install barrier (test-only; a no-op in production) sits
+        // here, after deserialization and before anything is published. A
+        // member halted by a crash refuses to publish from here on, so a
+        // crashed member's install can never write a recovery point into a
+        // durable directory its recovered successor has reopened.
+        self.halt.install_checkpoint().await;
+        if self.halt.is_halted() {
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
         }
 
         // Promote the received file to the current snapshot (a rename within the
@@ -898,6 +933,17 @@ impl PartitionStateMachine {
             _rewritten_handle = Some(rewritten_handle);
         }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
+        // #4497: `crash` halts under this lock, so an install that passed the
+        // earlier halt check while the member was live, then waited here,
+        // refuses to publish once the member is halted.
+        if self.halt.is_halted() {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
+        }
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
         if let Some(d) = self.digest.divergence() {
@@ -925,6 +971,14 @@ impl PartitionStateMachine {
         let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        // #4497: openraft purged the log this install covers before it was
+        // published, so the store deferred the durable marker. Record it now;
+        // a purge that runs after this point is recorded at once.
+        if let Some(deferred) = self.deferred_purge.get() {
+            deferred
+                .complete()
+                .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        }
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
         // snapshot artifact on this follower — under a catch-up retry loop the
@@ -1994,8 +2048,17 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .truncate(true)
             .open(&path)
             .await
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
-        Ok(Box::new(SnapshotFile::receiving(file, path, in_flight)))
+            .map_err(|e| StorageIOError::write_snapshot(None, &e))?
+            .into_std()
+            .await;
+        // The chunks are written after this lifecycle guard is gone, so they
+        // run under the member's receive gate, which retirement closes (#4497).
+        Ok(Box::new(SnapshotFile::receiving(
+            file,
+            path,
+            in_flight,
+            self.halt.receive_gate(),
+        )))
     }
 
     async fn install_snapshot(

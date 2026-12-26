@@ -101,6 +101,7 @@ mod caller_gate;
 mod capability_activation;
 mod command;
 mod digest_ledger;
+mod halt;
 mod install;
 mod mem_log;
 mod orphan;
@@ -118,6 +119,8 @@ pub use capability_activation::{
 };
 pub use command::*;
 pub use digest_ledger::*;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use halt::InstallBarrier;
 pub use install::*;
 pub use mem_log::*;
 use orphan::*;

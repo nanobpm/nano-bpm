@@ -89,6 +89,11 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
+    /// The halt seam shared with this member's state machine (#4497).
+    sm_halt: Arc<super::halt::SmHalt>,
+    /// Stop-and-join handle of the durable log store's background flusher
+    /// (#4497); `None` for an in-memory log.
+    log_flusher: Option<Arc<crate::raft_logstore::FlusherStop>>,
 }
 
 impl RaftPartition {
@@ -179,6 +184,7 @@ impl RaftPartition {
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -200,6 +206,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes: Arc::new(AtomicI64::new(0)),
+            log_flusher: None,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -214,6 +221,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -247,7 +255,9 @@ impl RaftPartition {
         let config = Arc::new(partition_raft_config(partition_id).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
+        log_store.gate_purge_on_snapshot(snapshot_dir.clone())?;
         let log_bytes = log_store.bytes_handle();
+        let log_flusher = Some(log_store.flusher_handle());
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
         let state_machine = Arc::new(PartitionStateMachine::new(
@@ -259,6 +269,7 @@ impl RaftPartition {
             false,
             Arc::new(AtomicU64::new(u64::MAX)),
         )?);
+        state_machine.bind_log_store(&log_store);
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
         let digest = state_machine.digest_ledger();
         let recovering_flag = state_machine.recovering_flag();
@@ -270,6 +281,7 @@ impl RaftPartition {
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -295,6 +307,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_flusher,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -309,6 +322,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -564,6 +578,7 @@ impl RaftPartition {
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -575,20 +590,23 @@ impl RaftPartition {
         // `Raft` inside each arm avoids needing a common concrete store type. The
         // durable arm also captures the store's live-byte handle for the governor;
         // the volatile arm has none (never byte-triggered).
-        let (raft, log_bytes) = match log_dir {
+        let (raft, log_bytes, log_flusher) = match log_dir {
             Some(dir) => {
-                let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
+                let log_store = crate::raft_logstore::RaftLogStore::open(&dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
+                log_store.gate_purge_on_snapshot(snapshot_dir_of(&dir))?;
+                state_machine.bind_log_store(&log_store);
                 let log_bytes = log_store.bytes_handle();
+                let log_flusher = Some(log_store.flusher_handle());
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, log_bytes)
+                (raft, log_bytes, log_flusher)
             }
             None => {
                 let log_store = MemLogStore::default();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, Arc::new(AtomicI64::new(0)))
+                (raft, Arc::new(AtomicI64::new(0)), None)
             }
         };
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
@@ -615,6 +633,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_flusher,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -628,6 +647,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -1255,11 +1275,14 @@ impl RaftPartition {
     /// [`DeepthiHandle::lifecycle_enter`]), so retirement is just:
     ///
     /// 1. Shut the Raft core down (no new state-machine work is dispatched).
-    /// 2. Take the engine's lifecycle lock EXCLUSIVE (bounded by
+    /// 2. Close the member's snapshot-receive gate (#4497): chunk writes run on
+    ///    the inbound RPC's task, not under the lifecycle lock, so a started
+    ///    write is drained and every later one is refused.
+    /// 3. Take the engine's lifecycle lock EXCLUSIVE (steps 2 and 3 share the
     ///    [`RETIRE_DRAIN_BOUND`]). Acquiring it retires this member's epoch and
     ///    waits until no shared holder is in flight; any operation that starts
     ///    later is refused before it touches the engine or the snapshot dir.
-    /// 3. For a VOLATILE member (no durable log dir), remove its temp snapshot
+    /// 4. For a VOLATILE member (no durable log dir), remove its temp snapshot
     ///    dir — nothing can still be writing into it. A DURABLE snapshot dir is
     ///    a recovery point and is never touched.
     ///
@@ -1282,8 +1305,16 @@ impl RaftPartition {
     ) -> std::io::Result<LifecycleExclusive> {
         self.orphan_stop.stop();
         self.raft.shutdown().await.ok();
-        let Ok(exclusive) = tokio::time::timeout(bound, self.sm_engine.lifecycle_exclusive()).await
-        else {
+        let gate = self.sm_halt.receive_gate();
+        let drain = async {
+            // The chunk writes of a snapshot being received run on the RPC's
+            // task, outside the lifecycle lock: refuse and drain them first.
+            tokio::task::spawn_blocking(move || gate.close())
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(self.sm_engine.lifecycle_exclusive().await)
+        };
+        let Ok(exclusive) = tokio::time::timeout(bound, drain).await else {
             if self.sm_volatile_snap {
                 tracing::warn!(
                     target: super::LOG_TARGET,
@@ -1296,16 +1327,54 @@ impl RaftPartition {
             }
             return Err(std::io::Error::other(format!(
                 "raft: partition {} still has state-machine work (apply / snapshot build / \
-                 install) holding the engine lifecycle lock {}ms after retirement; refusing \
+                 install / snapshot receive) in flight {}ms after retirement; refusing \
                  to rebuild over it yet (#1473)",
                 self.partition_id,
                 bound.as_millis(),
             )));
         };
+        let exclusive = exclusive?;
         if self.sm_volatile_snap {
             let _ = std::fs::remove_dir_all(&self.sm_snapshot_dir);
         }
         Ok(exclusive)
+    }
+
+    /// Crashes this member with a JOINED shutdown (#4497): nothing it started
+    /// can publish into its directory after this returns.
+    ///
+    /// Halts the state machine first, so an install that has not published
+    /// yet (including one parked on an [`InstallBarrier`](super::InstallBarrier))
+    /// refuses to publish, then [`retire`](Self::retire)s the member, which
+    /// shuts the core down, drains and refuses received snapshot chunk writes,
+    /// and joins every apply, detached snapshot build and install through the
+    /// engine lifecycle lock. A durable directory is left
+    /// exactly as the crash found it.
+    pub async fn crash(&self) -> std::io::Result<()> {
+        // Halt under the snapshot publication lock: an install already inside
+        // the publication critical section finishes first, and every later one
+        // observes the halt once it takes the lock.
+        {
+            let _publish = self.sm_engine.snapshot_publish_lock().await;
+            self.sm_halt.halt();
+        }
+        let retired = self.retire().await.map(drop);
+        // Stop and join the durable log flusher, so it can never persist this
+        // member's `state.json` over a successor's reopened directory.
+        if let Some(flusher) = self.log_flusher.clone() {
+            tokio::task::spawn_blocking(move || flusher.stop_and_join())
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        retired
+    }
+
+    /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot
+    /// install reaches after deserializing the body and before publishing it.
+    /// [`crash`](Self::crash) releases a parked install into a refusal.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn arm_install_barrier_for_test(&self, barrier: super::InstallBarrier) {
+        self.sm_halt.arm_install_barrier(barrier);
     }
 
     /// The engine actor this member's state machine drives (#1473).
@@ -1316,6 +1385,12 @@ impl RaftPartition {
     /// Whether this member's lifecycle epoch has been retired.
     pub fn is_retired(&self) -> bool {
         self.sm_engine.lifecycle_epoch() != self.sm_epoch
+    }
+
+    /// Test-only: the gate this member's snapshot-receive writes run under.
+    #[cfg(test)]
+    pub(crate) fn receive_gate(&self) -> Arc<super::halt::ReceiveGate> {
+        self.sm_halt.receive_gate()
     }
 
     /// Test-only: this member's snapshot directory (for the volatile-reclaim
