@@ -80,6 +80,7 @@ jobs:
       # (#3608), so an edit to it must run the engine-core job.
       code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true' }}
       consoletls: ${{ steps.filter.outputs.consoletls }}
+      rustworker: ${{ steps.filter.outputs.rustworker }}
       site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,6 +313,9 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The standalone load-testing worker workspace (#4460).
+            rustworker:
+              - 'load-testing/rust-worker/**'
             # Docs an engine-core test reads (see the `code` output above).
             enginedocs:
               - 'docs/camunda-compatibility.md'
@@ -2251,10 +2255,56 @@ jobs:
         # libtest lib run took ~10 min on a loaded 8-job host).
         run: node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --all-features --no-fail-fast
 
+  rust-worker-test:
+    # load-testing/rust-worker is its own Cargo workspace (own Cargo.lock),
+    # outside every other tested workspace, so nothing built, linted or tested
+    # it (#4460). A member of the required aggregate `server (clippy + test)`;
+    # the job runs whenever the aggregate does (a skipped member fails it), and
+    # its cargo steps run only when `load-testing/rust-worker/**` changed (or
+    # on merge_group / workflow_dispatch), so other PRs pay nothing for it.
+    name: rust-worker (clippy + test)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *console_tls_gate
+    env:
+      RUST_WORKER_CHANGED: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.rustworker == 'true' }}
+    steps:
+      - name: Skip (load-testing/rust-worker unchanged)
+        if: env.RUST_WORKER_CHANGED != 'true'
+        run: echo "load-testing/rust-worker/** unchanged; nothing to check."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.RUST_WORKER_CHANGED == 'true'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: env.RUST_WORKER_CHANGED == 'true'
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.RUST_WORKER_CHANGED == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: load-testing/rust-worker
+      - name: Install mold linker
+        if: env.RUST_WORKER_CHANGED == 'true'
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      # Before Clippy: the matrix runner has no --locked, so it could rewrite a
+      # stale Cargo.lock; `cargo test --locked` rejects it first.
+      - name: Test rust-worker
+        if: env.RUST_WORKER_CHANGED == 'true'
+        working-directory: load-testing/rust-worker
+        timeout-minutes: 20
+        run: cargo test --locked
+      - name: Clippy rust-worker (--all-targets, deny warnings)
+        if: env.RUST_WORKER_CHANGED == 'true'
+        timeout-minutes: 20
+        run: node scripts/clippy-matrix.mjs run --job rust-worker-test
+
   server:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
-    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e, read-model-test]
+    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e, read-model-test, rust-worker-test]
     # always(): a failed/cancelled/skipped member must FAIL this required check,
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
@@ -2272,7 +2322,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test rust-worker-test
 
   console:
     name: console (typecheck + test)
