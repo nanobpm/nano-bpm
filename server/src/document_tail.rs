@@ -87,9 +87,19 @@ pub(crate) fn remove_stale(path: &Path) -> bool {
     unused && fs::remove_dir_all(path).is_ok()
 }
 
-/// A hard link, or a copy where the file system has none.
+/// A hard link, or a copy where the file system has none. Either fails with
+/// `AlreadyExists` when `to` exists.
 pub(crate) fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
+    fs::hard_link(from, to).or_else(|_| copy_new(from, to))
+}
+
+/// Copies into a file it creates. `fs::copy` would truncate an existing `to`,
+/// and so destroy the content of every other link to it, `from` included.
+pub(crate) fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = OpenOptions::new().write(true).create_new(true).open(to)?;
+    io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())
 }
 
 /// The held content of one change. The file goes with its last user, so a

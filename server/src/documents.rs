@@ -310,21 +310,30 @@ impl DocumentStore {
             if validate_document_id(id).is_err() {
                 continue;
             }
-            let (bin, json) = document_files(dir, id);
-            let (to_bin, to_json) = document_files(&files, id);
-            // Content and metadata of one document together; deleted since
-            // the listing is fine (the log has it).
-            let _lock = Self::lock_local(dir, false)?;
-            if json.exists() && bin.exists() {
-                document_tail::link_or_copy(&bin, &to_bin).map_err(Self::io)?;
-                document_tail::link_or_copy(&json, &to_json).map_err(Self::io)?;
-            }
+            Self::pin_document(dir, &files, id)?;
         }
         Ok(Some(PinnedDocuments {
             store: dir.to_path_buf(),
             held,
             from,
         }))
+    }
+
+    /// Links the current version of document `id` into `files`, its content
+    /// and metadata together. One deleted since the listing is fine: the log
+    /// has it. A listing may name a document twice when others come and go
+    /// meanwhile, so an earlier version's links are replaced.
+    pub(crate) fn pin_document(dir: &Path, files: &Path, id: &str) -> Result<(), DocumentError> {
+        let (bin, json) = document_files(dir, id);
+        let (to_bin, to_json) = document_files(files, id);
+        let _lock = Self::lock_local(dir, false)?;
+        if json.exists() && bin.exists() {
+            remove_if_present(&to_json).map_err(Self::io)?;
+            remove_if_present(&to_bin).map_err(Self::io)?;
+            document_tail::link_or_copy(&bin, &to_bin).map_err(Self::io)?;
+            document_tail::link_or_copy(&json, &to_json).map_err(Self::io)?;
+        }
+        Ok(())
     }
 
     pub fn store_id(&self) -> &'static str {

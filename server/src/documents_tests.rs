@@ -1672,3 +1672,47 @@ fn applied_documents_are_synced_up_to_the_data_directory() {
         ]
     );
 }
+
+/// Neither the link nor the copy fallback writes to a target that exists: it
+/// may be a link to the source, or to an older version the change log holds.
+#[test]
+fn a_link_or_copy_never_writes_through_an_existing_link() {
+    for link in [document_tail::link_or_copy, document_tail::copy_new] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        std::fs::write(path("live"), b"live").unwrap();
+        std::fs::write(path("old"), b"old").unwrap();
+        std::fs::hard_link(path("live"), path("to-live")).unwrap();
+        std::fs::hard_link(path("old"), path("to-old")).unwrap();
+        for to in ["to-live", "to-old"] {
+            let e = link(&path("live"), &path(to)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(path("live")).unwrap(), b"live");
+        assert_eq!(std::fs::read(path("old")).unwrap(), b"old");
+        link(&path("live"), &path("new")).unwrap();
+        assert_eq!(std::fs::read(path("new")).unwrap(), b"live");
+    }
+}
+
+/// A listing may name a document twice while others come and go: the second
+/// time pins the current version, and leaves the first one's content alone.
+#[test]
+fn a_document_listed_twice_is_pinned_at_its_current_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    let held = HeldDir::create(tmp.path()).unwrap();
+    let pin = || DocumentStore::pin_document(tmp.path(), &held.files(), "a").unwrap();
+    put(&store, "a", b"first");
+    pin();
+    pin();
+    assert_eq!(store.get("a", None, Utc::now()).unwrap().1, b"first");
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"second");
+    pin();
+    assert_eq!(document_dir(&held.files()), document_dir(tmp.path()));
+    let first = tail.open_content(from + 1).unwrap();
+    assert_eq!(std::io::read_to_string(first).unwrap(), "first");
+}
