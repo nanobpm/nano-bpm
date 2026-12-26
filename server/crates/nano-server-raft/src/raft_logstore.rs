@@ -482,6 +482,11 @@ fn parse_seg_start(name: &str) -> Option<u64> {
 }
 
 struct Inner {
+    /// The store's crash fence (#4497), shared with [`RaftLogStore::flusher`]:
+    /// once stopped, `Drop` writes nothing, so the last reader dropped late
+    /// (e.g. by a replication task still awaiting an RPC) cannot persist an
+    /// old `state.json` over a successor that reopened the directory.
+    fence: Arc<FlusherStop>,
     dir: PathBuf,
     /// Open append handle on the *active* (last) segment. Replaced when the active
     /// segment rolls or is rewritten by `truncate`.
@@ -645,7 +650,10 @@ impl Drop for Inner {
         // Best-effort flush of any unfsynced async/relieved tail on shutdown so a
         // clean stop leaves nothing unfsynced. A no-op for a sync store outside
         // the relief window (its appends already fsynced inline, so nothing is
-        // outstanding), so this is safe to call unconditionally.
+        // outstanding). A crashed (fenced) store writes nothing (#4497).
+        if self.fence.is_stopped() {
+            return;
+        }
         let _ = self.flush_async();
     }
 }
@@ -1133,8 +1141,10 @@ impl RaftLogStore {
 
         let mode = durability_mode_from_env();
         let entries = log.len() as i64;
+        let fence = Arc::new(FlusherStop::default());
         let store = Self {
             inner: Arc::new(Mutex::new(Inner {
+                fence: Arc::clone(&fence),
                 dir,
                 active_file,
                 segments,
@@ -1159,7 +1169,7 @@ impl RaftLogStore {
                 defer_committed: defer_committed_marker_enabled(),
             })),
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
-            flusher: Arc::new(FlusherStop::default()),
+            flusher: fence,
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -2225,6 +2235,33 @@ mod tests {
         assert!(on_disk.map(|s| s.committed).unwrap_or(None).is_none());
         // Idempotent.
         store.flusher_handle().stop_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: a reader that outlives a crash (a replication task still
+    /// awaiting an RPC) must not persist its stale markers on drop over a
+    /// successor that already reopened the directory.
+    #[tokio::test]
+    async fn a_late_dropped_reader_never_persists_after_the_crash_fence() {
+        use openraft::storage::RaftLogStorage;
+
+        let dir = tmp_dir("late-reader-drop");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.force_defer_committed(true);
+        store.save_committed(Some(log_id(11))).await.unwrap();
+        assert!(store.is_state_dirty());
+        let reader = store.clone();
+        store.flusher_handle().stop_and_join();
+        drop(store);
+        // The successor reopens the directory, then the stale reader drops.
+        let successor = RaftLogStore::open(&dir).unwrap();
+        drop(reader);
+        let on_disk: Option<PersistedState> = read_json(&state_path(&dir)).unwrap();
+        assert!(
+            on_disk.map(|s| s.committed).unwrap_or(None).is_none(),
+            "a fenced store must not flush on drop"
+        );
+        drop(successor);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
