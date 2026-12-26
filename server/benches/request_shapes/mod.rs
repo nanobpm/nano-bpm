@@ -141,7 +141,7 @@ fn element_instances_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, St
     for _ in 0..2 {
         pages += 1;
         // The handler counts `totalItems` on every page request.
-        let (counted, _) = s
+        let (counted, _, _) = s
             .with_read_conn(|conn| ei_q::count_capped(conn, &count_spec, ei_q::COUNT_SCAN_CAP))
             .map_err(|e| format!("count failed: {e}"))?;
         let spec = QuerySpec {

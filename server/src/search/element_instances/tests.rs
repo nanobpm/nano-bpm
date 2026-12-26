@@ -57,7 +57,22 @@ fn server() -> ServerImpl {
     server
 }
 
+fn state(
+    s: models::ElementInstanceStateEnum,
+) -> Option<models::ElementInstanceStateFilterProperty> {
+    Some(models::ElementInstanceStateFilterProperty::ElementInstanceStateEnum(s))
+}
+
+fn state_in(
+    states: Vec<models::ElementInstanceStateEnum>,
+) -> Option<models::ElementInstanceStateFilterProperty> {
+    let mut any = models::AdvancedElementInstanceStateFilter::new();
+    any.dollar_in = Some(states);
+    Some(models::ElementInstanceStateFilterProperty::AdvancedElementInstanceStateFilter(any))
+}
+
 fn filters() -> Vec<Option<models::ElementInstanceFilter>> {
+    use models::ElementInstanceStateEnum::{Active, Completed, Terminated};
     let base = models::ElementInstanceFilter::new;
     let s = |v: &str| models::StringFilterProperty::String(v.to_string());
     vec![
@@ -101,11 +116,45 @@ fn filters() -> Vec<Option<models::ElementInstanceFilter>> {
             ..base()
         }),
         Some(models::ElementInstanceFilter {
-            state: Some(
-                models::ElementInstanceStateFilterProperty::ElementInstanceStateEnum(
-                    models::ElementInstanceStateEnum::Active,
-                ),
-            ),
+            state: state(Active),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Completed),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Terminated),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state_in(vec![Active, Terminated]),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state_in(vec![Active]),
+            has_incident: Some(false),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            has_incident: Some(true),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            process_definition_id: Some("p".into()),
+            tenant_id: Some("<default>".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Completed),
+            process_definition_id: Some("p".into()),
+            ..base()
+        }),
+        Some(models::ElementInstanceFilter {
+            state: state(Active),
+            process_instance_key: Some(models::ProcessInstanceKey("1".into())),
             ..base()
         }),
     ]
@@ -306,4 +355,109 @@ async fn an_exhausted_first_page_reports_an_exact_total_above_the_count_cap() {
         Some(&serde_json::json!(false)),
         "{r}"
     );
+}
+
+/// #4485: a few active elements in a large completed history. Through the
+/// handler, page and count together read about the active rows only, on the
+/// layer and on the fallback, and the slow line reports that real cost.
+#[tokio::test]
+async fn an_active_search_reads_the_active_rows_and_reports_its_cost() {
+    const HISTORY: u64 = 3_000;
+    const ACTIVE: u64 = 5;
+    let server = ServerImpl::default();
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 1,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..HISTORY + ACTIVE {
+        events.push(Event::ElementActivated {
+            instance_key: 1,
+            element_instance_key: 100 + k,
+            element_id: "task".into(),
+            scope: 0,
+        });
+        if k < HISTORY {
+            events.push(Event::ElementCompleted {
+                instance_key: 1,
+                element_instance_key: 100 + k,
+                element_id: "task".into(),
+            });
+        }
+    }
+    server.store.shards()[0]
+        .1
+        .export(&events.iter().collect::<Vec<_>>())
+        .unwrap();
+
+    let active = || models::ElementInstanceFilter {
+        state: state(models::ElementInstanceStateEnum::Active),
+        ..models::ElementInstanceFilter::new()
+    };
+    let filters = [
+        active(),
+        models::ElementInstanceFilter {
+            has_incident: Some(false),
+            ..active()
+        },
+        models::ElementInstanceFilter {
+            process_definition_id: Some("p".into()),
+            ..active()
+        },
+    ];
+    for filter in filters {
+        for fallback in [false, true] {
+            let q = Some(models::ElementInstanceSearchQuery {
+                filter: Some(filter.clone()),
+                sort: None,
+                page: Some(models::SearchQueryPageRequest::CursorForwardPagination(
+                    models::CursorForwardPagination {
+                        after: None,
+                        limit: Some(1),
+                    },
+                )),
+            });
+            let recorder = hold::WaitRecorder::new("searchElementInstances");
+            let response = super::super::recorded(&recorder, async {
+                if fallback {
+                    server.search_element_instances_fallback(&q, &ReadScope::All)
+                } else {
+                    server.search_element_instances_impl(&q).await
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result_json(&response).pointer("/page/totalItems"),
+                Some(&serde_json::json!(ACTIVE))
+            );
+            let case = format!("fallback {fallback}, filter {filter:?}");
+            let stats = recorder.stats().expect("the search reports its cost");
+            assert!(
+                (ACTIVE..=ACTIVE * 3).contains(&stats.rows_scanned),
+                "{case}: {stats:?}"
+            );
+            assert!((1..HISTORY).contains(&stats.vm_steps), "{case}: {stats:?}");
+            let second = std::time::Duration::from_secs(1);
+            let line = super::super::route_warning(
+                "searchElementInstances",
+                &recorder,
+                recorder.waited() + second,
+                second,
+            )
+            .unwrap();
+            let want = format!(
+                "rows_scanned={} vm_steps={} ",
+                stats.rows_scanned, stats.vm_steps
+            );
+            assert!(line.contains(&want), "missing {want:?} in {line}");
+        }
+    }
 }

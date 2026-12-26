@@ -10629,30 +10629,40 @@ impl ReadStore {
         pushdown: &RowPushdown,
         map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
     ) -> Vec<T> {
+        self.rows_matching_stats(table, pushdown, map).0
+    }
+
+    /// [`Self::rows_matching`], also returning what the read cost.
+    fn rows_matching_stats<T>(
+        &self,
+        table: PushdownTable,
+        pushdown: &RowPushdown,
+        map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> (Vec<T>, crate::query::QueryStats) {
+        let mut stats = crate::query::QueryStats::default();
+        let mut out = Vec::new();
         if pushdown.is_empty_result() {
-            return Vec::new();
+            return (out, stats);
         }
         let (sql, args) = pushdown.select_sql(table);
         let conn = self.read_or_scan_conn(pushdown.is_selective());
+        let mut statements = vec![sql];
         if table == PushdownTable::Jobs {
             // Hot then cold jobs (#3979), each in key order and disjoint, so
             // the concatenation is ordered by key like one table's scan.
-            let cold = sql.replacen(" FROM jobs", " FROM jobs_cold", 1);
-            let mut out = Vec::new();
-            for sql in [sql.as_str(), cold.as_str()] {
-                let mut stmt = conn.prepare(sql).or_corrupt("prepare rows_matching");
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(args.iter()), map)
-                    .or_corrupt("query rows_matching");
-                out.extend(rows.map(|r| r.or_corrupt("decode row")));
-            }
-            return out;
+            let cold = statements[0].replacen(" FROM jobs", " FROM jobs_cold", 1);
+            statements.push(cold);
         }
-        let mut stmt = conn.prepare(&sql).or_corrupt("prepare rows_matching");
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args), map)
-            .or_corrupt("query rows_matching");
-        rows.map(|r| r.or_corrupt("decode row")).collect()
+        for sql in &statements {
+            let before = out.len();
+            let mut stmt = conn.prepare(sql).or_corrupt("prepare rows_matching");
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args.iter()), map)
+                .or_corrupt("query rows_matching");
+            out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            stats.add_statement(&stmt, out.len() - before);
+        }
+        (out, stats)
     }
 
     /// The process-instance rows admitted by the indexed predicates of
@@ -10668,7 +10678,15 @@ impl ReadStore {
     /// `idx_element_instances_instance`. Superset-safe; see
     /// [`Self::process_instances_matching`].
     pub fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow> {
-        self.rows_matching(
+        self.element_instances_matching_stats(pushdown).0
+    }
+
+    /// [`Self::element_instances_matching`], also returning what the read cost.
+    pub fn element_instances_matching_stats(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> (Vec<ElementInstanceRow>, crate::query::QueryStats) {
+        self.rows_matching_stats(
             PushdownTable::ElementInstances,
             pushdown,
             map_element_instance,
@@ -10874,6 +10892,9 @@ pub struct RowPushdown {
     /// maps to its stored `Active` base code, so the candidate set is a
     /// superset the matcher still narrows.
     pub states: Option<Vec<ProcessInstanceState>>,
+    /// Element-instance states (#4485). Only pushed for
+    /// [`PushdownTable::ElementInstances`].
+    pub element_states: Option<Vec<ElementInstanceState>>,
 }
 
 impl RowPushdown {
@@ -10897,6 +10918,7 @@ impl RowPushdown {
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
             || self.states.as_ref().is_some_and(Vec::is_empty)
+            || self.element_states.as_ref().is_some_and(Vec::is_empty)
     }
 
     /// The single canonical SELECT (and bound arguments) for `table`.
@@ -10921,6 +10943,15 @@ impl RowPushdown {
                 codes.sort_unstable();
                 codes.dedup();
                 codes
+            });
+            push_key_predicate(&mut clauses, &mut args, "state", &codes);
+        }
+        if table == PushdownTable::ElementInstances {
+            let codes: Option<Vec<Key>> = self.element_states.as_ref().map(|states| {
+                states
+                    .iter()
+                    .map(|s| crate::query::resources::element_instances::state_code(*s) as Key)
+                    .collect()
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
