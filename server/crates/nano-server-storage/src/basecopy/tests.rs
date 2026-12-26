@@ -1227,6 +1227,33 @@ fn an_unlisted_recovery_input_is_refused() {
     verify_base_copy(&dest).unwrap();
 }
 
+/// #4455 review: attach takes the data-directory lock before recovery
+/// verifies the copy, so the root-level lock file is not an unlisted input.
+/// A lock-named directory, or one below the root, is still refused.
+#[test]
+fn the_data_directory_lock_file_does_not_refuse_the_copy() {
+    let node = Node::loaded("dirlock", 3);
+    let dest = temp_dir("dirlock-dest");
+    node.copy(&dest).unwrap();
+    let lock = crate::basecopy_transfer::DATA_DIR_LOCK_NAME;
+    fs::write(dest.join(lock), b"").unwrap();
+    verify_base_copy(&dest).unwrap();
+    fs::remove_file(dest.join(lock)).unwrap();
+    fs::create_dir_all(dest.join(lock)).unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
+    fs::remove_dir(dest.join(lock)).unwrap();
+    let nested = dest.join("external/history-archive").join(lock);
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, b"").unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Corrupt(_))
+    ));
+}
+
 /// The copy is private to its owner whatever the umask, also when the
 /// destination already existed (empty) with a wider mode.
 #[cfg(unix)]
