@@ -4411,13 +4411,26 @@ fn terminal_capture_trigger_sql() -> Vec<(String, String)> {
                 ),
             ));
         }
+        // #4467 review: an UPDATE between two terminal states (a termination
+        // correcting a settled sweep completion) disproves the archived row:
+        // queue its retraction rather than clearing it. The capture consumes
+        // the entry before it republishes the parent ([`capture_terminal_hold`]).
+        let corrected = if op == "UPDATE" {
+            format!("{} AND OLD.state <> NEW.state", terminal("OLD"))
+        } else {
+            "0".to_owned()
+        };
         let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}_process_instances");
         out.push((
             name.clone(),
             format!(
                 "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {op} ON main.process_instances \
                  WHEN {} AND NEW.sweep_retired <= 0 BEGIN {} \
-                 DELETE FROM meta WHERE k = '{ARCHIVE_PARENT_RETRACTION_PREFIX}' || NEW.key; END",
+                 DELETE FROM meta WHERE k = '{ARCHIVE_PARENT_RETRACTION_PREFIX}' || NEW.key \
+                   AND NOT ({corrected}); \
+                 INSERT OR REPLACE INTO meta (k, v) \
+                   SELECT '{ARCHIVE_PARENT_RETRACTION_PREFIX}' || NEW.key, NEW.key \
+                   WHERE {corrected}; END",
                 terminal("NEW"),
                 upsert("NEW.key")
             ),
@@ -4587,6 +4600,8 @@ fn capture_terminal_hold(
     attach_archive(conn, archive)?;
     // (key, new stage or None = forget the row, new cursor)
     let mut progress: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
+    // Keys whose queued parent retraction this hold carried out.
+    let mut retracted: Vec<i64> = Vec::new();
     let mut rows = 0usize;
     let copied = (|| -> rusqlite::Result<i64> {
         // The progress is only valid in the epoch it was made in.
@@ -4642,6 +4657,50 @@ fn capture_terminal_hold(
                     // capture now; a later (settled) completion queues it.
                     progress.push((key, None, None));
                     continue;
+                }
+                if stage < TERMINAL_CAPTURE_PARENT_STAGE
+                    && rows < max_rows
+                    && conn
+                        .prepare_cached("SELECT 1 FROM main.meta WHERE k = ?1")?
+                        .exists(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?
+                {
+                    // #4467 review: the archived parent was disproved (a
+                    // reopen or a corrected sweep result). Retract it before
+                    // the recapture, so it becomes a first capture (marked
+                    // incomplete below) and the queued retraction, consumed
+                    // in the progress commit, cannot delete the new parent.
+                    conn.prepare_cached(
+                        "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
+                    )?
+                    .execute(params![key])?;
+                    retracted.push(key);
+                }
+                if stage == 0
+                    && cursor.is_none()
+                    && rows < max_rows
+                    && conn
+                        .prepare_cached(&format!(
+                            "SELECT 1 FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
+                        ))?
+                        .exists(params![key])?
+                {
+                    // #4467 review: a first capture restarted from scratch (a
+                    // reset discards progress but keeps the archive). Discard
+                    // the rows the abandoned attempt copied, so publishing the
+                    // parent cannot expose a row the live store no longer
+                    // has. Correlation rows are archived independently of the
+                    // instance and stay.
+                    for table in TERMINAL_ARCHIVE_DEP_TABLES {
+                        if table == "correlated_message_subscriptions" {
+                            continue;
+                        }
+                        conn.execute(
+                            &format!(
+                                "DELETE FROM terminal_archive.{table} WHERE instance_key = ?1"
+                            ),
+                            params![key],
+                        )?;
+                    }
                 }
                 if stage < TERMINAL_CAPTURE_PARENT_STAGE && rows < max_rows {
                     // A first capture: mark it in the archive transaction
@@ -4761,6 +4820,10 @@ fn capture_terminal_hold(
                         Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
                         None => forget.execute(params![key])?,
                     };
+                }
+                for &key in &retracted {
+                    conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                        .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
                 }
                 if let Some(&(last, _, _)) = progress.last() {
                     conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
@@ -10216,7 +10279,13 @@ impl ReadStore {
         };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        attach_archive(&conn, archive)?;
+        // #4467 review: attaching the archive turns automatic checkpoints off
+        // on the whole connection, so attach it only for the archive pass; the
+        // live pass keeps the main WAL's configured checkpoint policy.
+        let attached = matches!(store, CorrelationGcStore::Archive);
+        if attached {
+            attach_archive(&conn, archive)?;
+        }
         let result = (|| -> rusqlite::Result<(usize, usize, i64)> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let r = (|| -> rusqlite::Result<(usize, usize, i64)> {
@@ -10256,7 +10325,9 @@ impl ReadStore {
             })();
             commit_or_rollback(&conn, r)
         })();
-        detach_archive(&conn);
+        if attached {
+            detach_archive(&conn);
+        }
         result
     }
 
@@ -33296,6 +33367,27 @@ mod element_instance_tests {
     }
 
     #[test]
+    fn live_correlation_gc_pass_does_not_attach_the_archive() {
+        // #4467 review: attaching the archive turns auto-checkpointing off on
+        // the whole connection, so the live pass must not attach it. An
+        // unattachable archive path proves no ATTACH is issued.
+        let base = temp_base("4467-live-gc-no-attach");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let bogus = base.join("no-such-dir").join("archive.db");
+        let r = shard.gc_correlation_chunk(&bogus, super::CorrelationGcStore::Live, 1, i64::MIN);
+        assert_eq!(r.unwrap(), (0, 0, i64::MIN));
+        let pages: i64 = shard
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+            .unwrap();
+        assert_eq!(pages, super::backend::wal_autocheckpoint_pages());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn gc_pages_are_bounded_and_resume_from_the_cursor() {
         // #2291: each page examines at most `limit` instances and the cursor
         // walks the whole archive across pages.
@@ -44648,6 +44740,42 @@ mod terminal_capture_tests {
         assert_eq!(archived_parent(&store), 1);
     }
 
+    /// #4467 review: a capture restarted from scratch (a journal-truncation
+    /// reset discards its progress but keeps the archive) discards the rows an
+    /// abandoned first attempt copied, so publishing the parent cannot expose
+    /// a row the live store no longer has.
+    #[test]
+    fn a_restarted_first_capture_discards_abandoned_rows() {
+        let d = dir("abandoned");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        hold(&store);
+        assert!(archived_vars(&store) > 0, "precondition: a partial capture");
+        assert_eq!(archived_parent(&store), 0);
+        {
+            // What a reset leaves: the live row set changed, progress gone.
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM variables WHERE instance_key = 10 AND rowid = \
+                 (SELECT MIN(rowid) FROM variables WHERE instance_key = 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE terminal_capture SET stage = 0, cursor = NULL, epoch = 0 WHERE key = 10",
+                [],
+            )
+            .unwrap();
+        }
+        finish(&store);
+        assert_eq!(archived_parent(&store), 1);
+        assert_eq!(
+            archived_vars(&store),
+            VARS - 1,
+            "an abandoned row was published"
+        );
+    }
+
     /// The default export path drains the queue itself (bounded per hold).
     #[test]
     fn export_drains_a_small_capture() {
@@ -45065,6 +45193,57 @@ mod terminal_capture_tests {
         finish(&store);
         store.export(&[&created(30)]).unwrap();
         assert_eq!(archived_parent(&store), 1, "real completion lost");
+    }
+
+    /// #4467 review: a termination that corrects a settled sweep completion
+    /// (`Completed` -> `Terminated`) disproves the archived `Completed` row
+    /// too. It is retracted durably, so neither a restart nor a rebuild before
+    /// the recapture finishes can restore it, and the recapture publishes the
+    /// corrected row.
+    #[test]
+    fn terminating_a_settled_sweep_completion_retracts_its_archived_row() {
+        let d = dir("sweep-terminated");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.export(&[&created(10)]).unwrap();
+        store.export(&[&vars(3, 1)]).unwrap();
+        infer_completion(&store, 10);
+        finish(&store);
+        let archived_state = |store: &ReadStore| {
+            archived(
+                store,
+                "SELECT COALESCE(MAX(state), -1) FROM process_instances WHERE key = 10",
+            )
+        };
+        let [completed, terminated] = super::TERMINAL_INSTANCE_STATE_CODES;
+        assert_eq!(archived_state(&store), completed, "precondition: captured");
+
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .unwrap();
+        // A restart before the recapture drains the queued retraction.
+        drop(store);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_ne!(
+            archived_state(&store),
+            completed,
+            "disproved completion kept"
+        );
+        // One bounded hold of the recapture: still no stale parent.
+        hold(&store);
+        assert_ne!(
+            archived_state(&store),
+            completed,
+            "disproved completion kept"
+        );
+        finish(&store);
+        assert_eq!(
+            archived_state(&store),
+            terminated,
+            "correction not captured"
+        );
+        assert_eq!(archived_vars(&store), 3);
     }
 
     /// The same after an archive replay, which runs without the triggers: the
