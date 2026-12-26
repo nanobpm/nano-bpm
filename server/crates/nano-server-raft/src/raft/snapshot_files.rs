@@ -583,6 +583,20 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
     sync_dir(dir)
 }
 
+/// Publishes a snapshot covering `last_log_id` in `dir` (a body file plus the
+/// durable pointer naming it), for tests outside the `raft` module (#4497).
+#[cfg(test)]
+pub(crate) fn publish_test_snapshot(dir: &Path, last_log_id: LogId<NodeId>) {
+    let path = dir.join(format!("snap-{}.bin", last_log_id.index));
+    std::fs::write(&path, b"x").expect("write snapshot body");
+    let meta = SnapshotMeta {
+        last_log_id: Some(last_log_id),
+        last_membership: StoredMembership::default(),
+        snapshot_id: format!("test-snap-{}", last_log_id.index),
+    };
+    write_snapshot_ptr(dir, &StoredSnapshot::new(meta, path)).expect("write snapshot pointer");
+}
+
 /// Read the durable current-snapshot pointer, returning the [`StoredSnapshot`] it
 /// names iff the referenced `.bin` is physically present.
 pub(super) fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {

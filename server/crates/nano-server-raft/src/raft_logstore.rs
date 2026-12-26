@@ -1828,6 +1828,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4497: a purge past the published snapshot is durable, and reclaims
+    /// segments, only up to that snapshot; the next purge after a newer
+    /// publication records the remainder.
+    #[tokio::test]
+    async fn a_gated_purge_past_the_published_snapshot_is_durable_up_to_it() {
+        let dir = tmp_dir("gated-purge-partial");
+        write_segment(&dir, 0, &[0, 1, 2]);
+        write_segment(&dir, 3, &[3, 4, 5]);
+        write_segment(&dir, 6, &[6, 7, 8]);
+        let snapshots = dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
+
+        crate::raft::publish_test_snapshot(&snapshots, log_id(2));
+        store.purge(log_id(5)).await.unwrap();
+        assert_eq!(indices_in(&mut store).await, vec![6, 7, 8]);
+        assert!(!seg_path(&dir, 0).exists(), "seg-0 is covered: reclaimed");
+        assert!(seg_path(&dir, 3).exists(), "seg-3 is not covered: kept");
+
+        // A crash recovers everything the published snapshot does not cover.
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_log_state().await.unwrap().last_purged_log_id,
+            Some(log_id(2))
+        );
+        assert_eq!(indices_in(&mut reopened).await, vec![3, 4, 5, 6, 7, 8]);
+        drop(reopened);
+
+        // Once a snapshot at 5 is published, the same purge is fully durable.
+        crate::raft::publish_test_snapshot(&snapshots, log_id(5));
+        store.purge(log_id(5)).await.unwrap();
+        assert!(!seg_path(&dir, 3).exists(), "seg-3 is now covered");
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_log_state().await.unwrap().last_purged_log_id,
+            Some(log_id(5))
+        );
+        assert_eq!(indices_in(&mut reopened).await, vec![6, 7, 8]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: a crash after an install published its snapshot but before the
+    /// next purge leaves the durable marker behind it. The boot-time gate
+    /// completes the purge durably when the log continues the snapshot.
+    #[tokio::test]
+    async fn the_boot_gate_completes_a_purge_the_published_snapshot_covers() {
+        let dir = tmp_dir("gated-purge-boot");
+        // Marker at 0, a short prefix (1..2), a gap (3..5), then N+1 onwards.
+        write_segment(&dir, 0, &[0, 1, 2]);
+        write_segment(&dir, 6, &[6, 7, 8]);
+        write_state(&dir, Some(0));
+        let snapshots = dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        crate::raft::publish_test_snapshot(&snapshots, log_id(5));
+
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(indices_in(&mut store).await, vec![1, 2, 6, 7, 8]);
+        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
+        // A second plain open must see the same state: the completion is durable.
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        for s in [&mut store, &mut reopened] {
+            let state = s.get_log_state().await.unwrap();
+            assert_eq!(state.last_purged_log_id, Some(log_id(5)));
+            assert_eq!(state.last_log_id, Some(log_id(8)));
+            assert_eq!(indices_in(s).await, vec![6, 7, 8]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: when the first retained entry above the published snapshot does
+    /// not continue it, the boot-time gate changes nothing: completing the
+    /// purge would hide a hole in the log.
+    #[tokio::test]
+    async fn the_boot_gate_leaves_a_log_with_a_hole_above_the_snapshot() {
+        let dir = tmp_dir("gated-purge-boot-hole");
+        // The snapshot covers 5, but the next retained entry is 7, not 6.
+        write_segment(&dir, 0, &[0, 1, 2]);
+        write_segment(&dir, 7, &[7, 8]);
+        write_state(&dir, Some(0));
+        let snapshots = dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        crate::raft::publish_test_snapshot(&snapshots, log_id(5));
+
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        for s in [&mut store, &mut reopened] {
+            assert_eq!(
+                s.get_log_state().await.unwrap().last_purged_log_id,
+                Some(log_id(0))
+            );
+            assert_eq!(indices_in(s).await, vec![1, 2, 7, 8]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #4497: a truncate after a gated (not yet durable) purge emptied the
     /// in-memory log must keep the purged prefix's bytes in the straddled
     /// segment: a crash before publication still replays them.
