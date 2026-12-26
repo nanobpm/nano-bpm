@@ -133,16 +133,7 @@ impl WaitRecorder {
     /// Adds one query's statistics to the request's.
     pub fn add_stats(&self, stats: &QueryStats) {
         let mut slot = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let sum = slot.get_or_insert_with(QueryStats::default);
-        sum.rows_scanned = sum.rows_scanned.saturating_add(stats.rows_scanned);
-        sum.vm_steps = sum.vm_steps.saturating_add(stats.vm_steps);
-        sum.fullscan_steps = sum.fullscan_steps.saturating_add(stats.fullscan_steps);
-        sum.rows_returned = sum.rows_returned.saturating_add(stats.rows_returned);
-        sum.statements = sum.statements.saturating_add(stats.statements);
-        sum.residual_predicates = sum
-            .residual_predicates
-            .saturating_add(stats.residual_predicates);
-        sum.plan.extend(stats.plan.iter().cloned());
+        slot.get_or_insert_with(QueryStats::default).add(stats);
     }
 
     /// The statistics reported so far, `None` when no query reported any.
