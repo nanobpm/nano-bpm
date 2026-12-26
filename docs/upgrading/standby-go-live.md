@@ -12,7 +12,10 @@ from backup, which loses the writes since the switch.
 - The source is a single node with `NANOBPMN_STANDBY_SOURCE=1`, `NANOBPMN_INTERNAL_ADDR`,
   `NANOBPMN_STANDBY_OUTBOX` and a cluster secret. The standby uses the same secret.
 - Go-live refuses a source with a local document store (`NANOBPM_DOCUMENT_STORE=local`): a standby can
-  follow one, but the switch does not hand its documents over yet.
+  follow one, but the switch does not hand its documents over yet. This holds for
+  `--source-unreachable` too.
+- Go-live and rollback do not run on Windows, on either side: a power loss there could undo a recorded
+  fence, and both nodes would lead.
 - Two nodes never share one history archive directory. The second one to start refuses.
 
 ## Go live

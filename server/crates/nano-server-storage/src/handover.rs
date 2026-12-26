@@ -140,8 +140,24 @@ pub fn load_settled(dir: &Path) -> io::Result<Option<Record>> {
     Ok(record)
 }
 
-/// Durably replaces the record in `dir`. After an error the old or the new
-/// record may be the one on disk: the caller must allow for both.
+/// Whether this platform can hand over at all. A record is a proof only if a
+/// power loss cannot take its rename back, and only Unix has a directory sync
+/// for that. Every command that writes a record for the other side asks here
+/// first, before it pauses or changes anything.
+pub fn check_platform() -> io::Result<()> {
+    if cfg!(unix) && !hooked("handover-platform") {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a go-live or its rollback is not supported on this platform: it cannot make the \
+         handover record durable, so a power loss could give two leaders",
+    ))
+}
+
+/// Durably replaces the record in `dir` (see [`check_platform`]). After an
+/// error the old or the new record may be the one on disk: the caller must
+/// allow for both.
 pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     write_atomic_with(dir, HANDOVER_NAME, &raw, || {

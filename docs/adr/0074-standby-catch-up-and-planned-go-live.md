@@ -252,7 +252,8 @@ Both sides keep a small file next to the journal, `handover.json`, written by te
 rename and directory fsync (the same discipline as `promoted_lineage.rs:118-130`). It holds the
 state, the handover id, the other side's node identity and the fence position. A process that acts on
 a record it finds writes it again first: its writer may have died before the directory fsync, and a
-fence, or a release, that a power loss can take back proves nothing.
+fence, or a release, that a power loss can take back proves nothing. Windows has no directory fsync,
+so go-live and rollback refuse to run there.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at

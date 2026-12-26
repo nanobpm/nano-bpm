@@ -174,6 +174,7 @@ fn drain_timeout() -> Duration {
 /// S1: pauses writes and ticks, and names the fence position. A new drain
 /// replaces an unfinished one, whose ticket can then never be fenced.
 async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
+    handover::check_platform().map_err(conflict)?;
     if crate::base_copy_trigger::local_document_store() {
         return Err(conflict(
             "go-live refused: this source keeps documents in a local store \
@@ -730,6 +731,19 @@ fn standby_phase(record: Option<&Record>) -> Option<StandbyPhase> {
     }
 }
 
+/// Whether the standby in `dir` may take over from `source`, with or without
+/// its help. Returns the source's journal identity.
+fn check_takeover(dir: &Path, source: &str) -> Result<String, Stop> {
+    let (journal, documents) = basecopy_transfer::check_attached(dir, source).map_err(failed)?;
+    if documents.is_some() {
+        return Err(failed(
+            "go-live refused: the source keeps documents in a local store \
+             (NANOBPM_DOCUMENT_STORE=local), which go-live does not hand over yet",
+        ));
+    }
+    Ok(journal)
+}
+
 fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Result<(), Stop> {
     let dir = go.data_dir.as_path();
     if go.unreachable != go.confirmed {
@@ -740,6 +754,7 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
                 .into(),
         ));
     }
+    handover::check_platform().map_err(failed)?;
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     let record = handover::load_settled(dir).map_err(failed)?;
     if let Some(r @ (Record::Fenced { .. } | Record::RolledBack { .. } | Record::Resumed { .. })) =
@@ -763,7 +778,7 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
         Some(Record::Applied { ticket, .. }) => {
             // Another source knows nothing of this ticket, and its refusal
             // would end a go-live whose own source may be fenced.
-            basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+            check_takeover(dir, &go.source)?;
             // The digest matched before this record was written, but only the
             // source knows whether it fenced; a fenced one does not compare.
             prove_fence(remote, handle, dir, ticket, String::new())?
@@ -833,7 +848,7 @@ fn apply_through_fence(
     go: &GoLive,
 ) -> Result<(Ticket, String), Stop> {
     let dir = go.data_dir.as_path();
-    let (journal, _) = basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+    let journal = check_takeover(dir, &go.source)?;
     let standby_id = uuid::Uuid::new_v4().simple().to_string();
     let mut ready_since: Option<Instant> = None;
     let mut ticket: Option<Ticket> = None;
@@ -953,7 +968,7 @@ fn prove_fence(
 /// `--source-unreachable`: the disaster path of the takeover kernel. The
 /// operator vouches for the fence; a source that still answers refutes it.
 fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
-    basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+    check_takeover(dir, &go.source)?;
     let reachable = [answers(&go.source)?];
     decide_takeover(TakeoverTrigger::Disaster {
         is_observer: true,
@@ -998,6 +1013,7 @@ fn answers(source: &str) -> Result<bool, Stop> {
 /// Rollback, first half, on the new leader: gives the lead up for good while
 /// its journal still ends at `F`, and writes the release for the source.
 fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
+    handover::check_platform().map_err(failed)?;
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     let record = handover::load_settled(dir).map_err(failed)?;
     let ticket = match &record {
@@ -1047,6 +1063,7 @@ fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
 /// Rollback, second half, on the old source: lifts exactly the fence that the
 /// release names.
 fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
+    handover::check_platform().map_err(failed)?;
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     let raw = std::fs::read(proof).map_err(failed)?;
     let Ok(Record::RolledBack { ticket: released }) = serde_json::from_slice(&raw) else {

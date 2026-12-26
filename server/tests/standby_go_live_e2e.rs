@@ -914,13 +914,60 @@ fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
     assert_eq!(pair.leaders(), (true, false));
 }
 
+/// Where a rename cannot be made durable (Windows), a power loss could take a
+/// fence or a release back. So nothing is handed over there, on any of the
+/// three nodes, and the source serves on.
+#[test]
+fn a_platform_without_durable_renames_hands_nothing_over() {
+    let no_sync = [(CRASH, "handover-platform")];
+    let pair = Pair::new("platform");
+    let mut source = pair.source(&no_sync);
+    create_n(source.port, 1);
+    pair.attach();
+    let refused = |(code, _, err): (i32, String, String)| {
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("not supported on this platform"), "{err}");
+    };
+    refused(pair.go_live(&[]));
+    create_n(source.port, 1);
+    source.kill();
+    let mut source = pair.source(&[]);
+    std::fs::remove_dir_all(pair.standby_dir()).unwrap();
+    pair.attach();
+    refused(pair.go_live(&no_sync));
+    assert_eq!(pair.leaders(), (true, false));
+
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    source.kill();
+    let proof = pair.root.join("release.json");
+    let rollback = |sub: &str, dir: &Path, env: &[(&str, &str)]| {
+        let mut command = Command::new(common::server_bin());
+        command
+            .args(["standby", sub, "--data-dir"])
+            .arg(dir)
+            .arg("--proof")
+            .arg(&proof)
+            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(env.iter().copied());
+        run(command)
+    };
+    refused(rollback("rollback-release", &pair.standby_dir(), &no_sync));
+    assert_eq!(pair.leaders(), (false, true));
+    let (code, _, err) = rollback("rollback-release", &pair.standby_dir(), &[]);
+    assert_eq!(code, 0, "{err}");
+    refused(rollback("rollback-resume", &pair.source_dir(), &no_sync));
+    assert_eq!(pair.leaders(), (false, false));
+}
+
 /// A standby can follow it, but the drain refuses before anything is paused:
 /// go-live does not hand its documents over yet. The source serves on.
 #[test]
 fn a_source_with_a_local_document_store_is_refused() {
     let pair = Pair::new("documents");
     let store = pair.root.join("documents");
-    let source = pair.source(&[
+    let mut source = pair.source(&[
         ("NANOBPM_DOCUMENT_STORE", "local"),
         ("NANOBPM_DOCUMENT_STORE_PATH", store.to_str().unwrap()),
         // Plain, so the test can send the drain itself.
@@ -958,4 +1005,13 @@ fn a_source_with_a_local_document_store_is_refused() {
     );
     create_n(source.port, 1);
     assert!(pair.leaders().0);
+
+    // Nor without the source: the standby would lead without the documents.
+    source.kill();
+    let gone = ["--source-unreachable", "--confirm-source-stopped"];
+    let args = [&["--new-leader", LEADER][..], &gone].concat();
+    let (code, _, err) = run(pair.command("go-live", &args, &plain));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("DOCUMENT_STORE"), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
 }

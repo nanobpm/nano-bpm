@@ -5649,14 +5649,32 @@ impl Journal {
         self.held = false;
     }
 
-    /// The live state's [`handover_digest`](nanobpmn_engine_core::digest::handover_digest),
-    /// instances held off-heap included; `None` when they cannot be read.
+    /// The live state's [`HandoverDigest`](nanobpmn_engine_core::digest::HandoverDigest),
+    /// instances held off-heap included; `None` when one cannot be read. It
+    /// reads those one at a time and no spilled variables, which it does not
+    /// cover, so its memory does not grow with the backlog.
     pub fn handover_digest(&self) -> Option<u128> {
-        use nanobpmn_engine_core::digest::handover_digest;
-        if self.cold.as_ref().is_some_and(|c| c.index.len() > 0) {
-            return handover_digest(&self.try_engine_snapshot()?.state).ok();
+        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::default();
+        let cold = self.cold.as_ref();
+        let held = |key| cold.is_some_and(|c| c.index.contains(key));
+        digest.add_state(self.engine.state(), &held).ok()?;
+        if let Some(cold) = cold {
+            for key in cold.index.keys() {
+                match cold.store.try_get_cold(key) {
+                    Ok(Some(instance)) => digest.add_instance(&instance).ok()?,
+                    row => {
+                        let error = row.err().map(|e| e.to_string());
+                        tracing::error!(
+                            instance_key = key,
+                            ?error,
+                            "no go-live: a cold instance is lost or unreadable"
+                        );
+                        return None;
+                    }
+                }
+            }
         }
-        handover_digest(self.engine.state()).ok()
+        Some(digest.finish())
     }
 
     /// Marks (or clears) divergence-recovery mode (#1608 review, #1701) —
@@ -9464,6 +9482,52 @@ mod tests {
         let _ = journal
             .apply_command_at(Command::complete_job(soft[0].key), 2)
             .expect("serves again");
+    }
+
+    /// #4333: the drain's digest reads cold instances one at a time and never a
+    /// spilled variable map, so an off-heap backlog larger than memory cannot
+    /// end the source. Here a map cannot even be read.
+    #[test]
+    fn handover_digest_equals_the_resident_one_without_spilled_payloads() {
+        let mut journal = cold_journal();
+        deploy_and_create(&mut journal);
+        for _ in 0..3 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let resident = journal.handover_digest().unwrap();
+        assert_eq!(journal.force_cold_spill_all(), 4);
+        assert!(journal.state().instances.is_empty());
+        assert_eq!(journal.handover_digest(), Some(resident));
+
+        let path = restart_store_path("handover-digest");
+        let (mut journal, keys) = spilled_journal(&path, 2);
+        let resident = journal.handover_digest().unwrap();
+        let cold = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(cold, 1, 0);
+        let _ = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let all = journal.handover_digest().unwrap();
+        assert_ne!(all, resident);
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let store = crate::varspill::VarSpillStore::open(Some(&path)).unwrap();
+        store.forget(&keys).unwrap();
+        assert_eq!(journal.handover_digest(), Some(all));
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #4333: a cold instance that is gone or unreadable ends the go-live.
+    #[test]
+    fn handover_digest_fails_on_a_lost_cold_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let store = Arc::clone(&journal.cold.as_ref().unwrap().store);
+        store.forget(&[key]).unwrap();
+        assert_eq!(journal.handover_digest(), None);
     }
 
     /// #4333: in `async` durability mode an ordinary barrier settles at the page

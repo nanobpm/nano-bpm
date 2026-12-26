@@ -20,7 +20,10 @@
 use std::io;
 
 use crate::engine::EngineSnapshot;
-use crate::state::State;
+use crate::state::{
+    Incident, IncidentState, InstanceSnapshot, Job, JobState, MessageSubscription,
+    MessageSubscriptionState, ProcessInstance, ProcessInstanceState, State, Timer, TimerState,
+};
 
 /// The digest format revision. Bump it if the hash or either projection
 /// changes, so peers on different releases compare like with like.
@@ -176,61 +179,156 @@ pub fn neutral_engine_digest(state: &State) -> Result<u128, serde_json::Error> {
 /// The source computes it from its running engine, the standby from replay, so
 /// it leaves out the two things that legitimately differ between them:
 ///
-/// * terminal instances, jobs, timers, incidents and subscriptions, which each
-///   side evicts on its own schedule once projected;
+/// * terminal instances with all they own (completion keeps an active
+///   incident, eviction drops it), and terminal jobs, timers, incidents and
+///   subscriptions, which each side evicts on its own schedule once projected;
 /// * whether an open job is locked: a soft lock's expiry is not journaled, so
 ///   `Created` and `Activated` count as one state.
 ///
 /// Like [`neutral_engine_digest`] it hashes only keys and states, so peers on
-/// different releases agree on it.
-pub fn handover_digest(state: &State) -> Result<u128, serde_json::Error> {
-    use crate::state::{
-        IncidentState, JobState, MessageSubscriptionState, ProcessInstanceState, TimerState,
-    };
-    let gone = |instance: u64| {
-        state.instances.get(&instance).is_none_or(|i| {
-            matches!(
-                i.state,
-                ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-            )
-        })
-    };
-    let mut hasher = ConsistencyHasher::new();
-    hasher.update_u64(u64::from(DIGEST_FORMAT));
-    for (key, instance) in state.instances.iter() {
-        if !gone(*key) {
-            neutral_record(&mut hasher, 1, *key, &instance.state)?;
-        }
-    }
-    for (key, job) in state.jobs.iter() {
-        let open = match job.state {
-            JobState::Completed | JobState::Canceled => continue,
-            JobState::Activated => JobState::Created,
-            other => other,
+/// different releases agree on it. The order of the entities does not matter:
+/// a host adds instances it holds off-heap one at a time and never needs them
+/// all in memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandoverDigest {
+    /// The sum of the finalized hash of every record.
+    sum: u128,
+    records: u64,
+}
+
+impl HandoverDigest {
+    /// Adds everything in `state`. `held` tells whether the host holds that
+    /// instance off-heap: it is live although `state` does not know it.
+    pub fn add_state(
+        &mut self,
+        state: &State,
+        held: &dyn Fn(u64) -> bool,
+    ) -> Result<(), serde_json::Error> {
+        let live = |key: u64| match state.instances.get(&key) {
+            Some(i) => live_instance(i),
+            None => held(key),
         };
-        if !gone(job.instance_key) {
-            neutral_record(&mut hasher, 2, *key, &open)?;
-        }
+        self.add(
+            &live,
+            state.instances.values(),
+            state.jobs.values(),
+            state.timers.values(),
+            state.incidents.values(),
+            state.message_subscriptions.values(),
+        )
     }
-    for (key, timer) in state.timers.iter() {
-        if timer.state == TimerState::Created {
-            neutral_record(&mut hasher, 3, *key, &timer.state)?;
-        }
+
+    /// Adds one instance the host holds off-heap, with all it owns.
+    pub fn add_instance(&mut self, held: &InstanceSnapshot) -> Result<(), serde_json::Error> {
+        let live = live_instance(&held.instance);
+        self.add(
+            &|_| live,
+            [&held.instance],
+            &held.jobs,
+            &held.timers,
+            &held.incidents,
+            &held.message_subscriptions,
+        )
     }
-    for (key, incident) in state.incidents.iter() {
-        if incident.state == IncidentState::Active {
-            neutral_record(&mut hasher, 4, *key, &incident.state)?;
-        }
+
+    /// The digest of everything added.
+    pub fn finish(&self) -> u128 {
+        let mut hasher = ConsistencyHasher::new();
+        hasher.update_u64(u64::from(DIGEST_FORMAT));
+        hasher.update_u64(self.records);
+        hasher.update(&self.sum.to_le_bytes());
+        hasher.finish()
     }
-    for (key, sub) in state.message_subscriptions.iter() {
-        if matches!(
-            sub.state,
-            MessageSubscriptionState::Open | MessageSubscriptionState::Opening
-        ) {
-            neutral_record(&mut hasher, 5, *key, &sub.state)?;
+
+    fn add<'a>(
+        &mut self,
+        live: &dyn Fn(u64) -> bool,
+        instances: impl IntoIterator<Item = &'a ProcessInstance>,
+        jobs: impl IntoIterator<Item = &'a Job>,
+        timers: impl IntoIterator<Item = &'a Timer>,
+        incidents: impl IntoIterator<Item = &'a Incident>,
+        subscriptions: impl IntoIterator<Item = &'a MessageSubscription>,
+    ) -> Result<(), serde_json::Error> {
+        for i in instances {
+            if live_instance(i) {
+                self.record(1, i.key, &i.state)?;
+            }
         }
+        for j in jobs {
+            let open = match j.state {
+                JobState::Completed | JobState::Canceled => continue,
+                JobState::Activated => JobState::Created,
+                other => other,
+            };
+            if live(j.instance_key) {
+                self.record(2, j.key, &open)?;
+            }
+        }
+        for t in timers {
+            if t.state == TimerState::Created && live(t.instance_key) {
+                self.record(3, t.key, &t.state)?;
+            }
+        }
+        for i in incidents {
+            if i.state == IncidentState::Active && live(i.instance_key) {
+                self.record(4, i.key, &i.state)?;
+            }
+        }
+        for s in subscriptions {
+            let open = matches!(
+                s.state,
+                MessageSubscriptionState::Open | MessageSubscriptionState::Opening
+            );
+            if open && live(s.instance_key) {
+                self.record(5, s.key, &s.state)?;
+            }
+        }
+        Ok(())
     }
-    Ok(hasher.finish())
+
+    fn record<S: serde::Serialize>(
+        &mut self,
+        section: u8,
+        key: u64,
+        state: &S,
+    ) -> Result<(), serde_json::Error> {
+        let mut hasher = ConsistencyHasher::new();
+        neutral_record(&mut hasher, section, key, state)?;
+        self.sum = self.sum.wrapping_add(finalize(hasher.finish()));
+        self.records = self.records.wrapping_add(1);
+        Ok(())
+    }
+}
+
+fn live_instance(instance: &ProcessInstance) -> bool {
+    !matches!(
+        instance.state,
+        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+    )
+}
+
+/// Spreads every bit of an FNV hash over the whole word (a bijection). FNV is
+/// close to linear: without this, the sums of two sets that swap a state
+/// between two keys are often equal.
+fn finalize(hash: u128) -> u128 {
+    // The splitmix64 finalizer.
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let (hi, lo) = ((hash >> 64) as u64, hash as u64);
+    let lo = mix(lo ^ hi);
+    let hi = mix(hi ^ lo);
+    let lo = mix(lo ^ hi);
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+/// The [`HandoverDigest`] of a state that holds every instance.
+pub fn handover_digest(state: &State) -> Result<u128, serde_json::Error> {
+    let mut digest = HandoverDigest::default();
+    digest.add_state(state, &|_| false)?;
+    Ok(digest.finish())
 }
 
 /// Which engine digest two peers compare.
@@ -272,6 +370,7 @@ pub fn engine_digest(
 )]
 mod tests {
     use super::*;
+    use crate::state::IncidentKind;
     use crate::{Command, Engine, ProcessBuilder};
 
     const T0: u64 = 1_700_000_000_000;
@@ -350,6 +449,90 @@ mod tests {
             handover_digest(source.state()).unwrap(),
             handover_digest(standby.state()).unwrap()
         );
+    }
+
+    /// Completion keeps an active incident and eviction drops it, and each side
+    /// evicts on its own schedule: the incident counts only with its instance.
+    #[test]
+    fn handover_digest_ignores_when_an_ended_instance_is_evicted() {
+        let mut engine = engine_with(2);
+        let job = engine.activate_jobs("work", "w", 1, 60_000, T0 + 100)[0].clone();
+        let mut state = engine.snapshot().state;
+        state.put_incident(incident(job.instance_key));
+        let live = handover_digest(&state).unwrap();
+        engine
+            .apply_command_at(Command::complete_job(job.key), T0 + 200)
+            .expect("complete");
+        let mut resident = engine.snapshot().state;
+        resident.put_incident(incident(job.instance_key));
+        let mut evicted = resident.clone();
+        evicted.purge_instance_tree(&[job.instance_key].into());
+        assert!(evicted.incidents.is_empty() && !resident.incidents.is_empty());
+        assert_eq!(
+            handover_digest(&resident).unwrap(),
+            handover_digest(&evicted).unwrap()
+        );
+        assert_ne!(live, handover_digest(&evicted).unwrap());
+        // On a live instance an incident is a real difference.
+        state.incidents = Default::default();
+        assert_ne!(live, handover_digest(&state).unwrap());
+    }
+
+    /// An off-heap instance, and an incident raised on it meanwhile, count as
+    /// if they were resident.
+    #[test]
+    fn handover_digest_adds_off_heap_instances() {
+        let mut engine = engine_with(3);
+        let key = *engine.state().instances.keys().next().unwrap();
+        let with_incident = |engine: &Engine| {
+            let mut state = engine.snapshot().state;
+            state.put_incident(incident(key));
+            state
+        };
+        let resident = handover_digest(&with_incident(&engine)).unwrap();
+        let cold = engine.snapshot_instance(key).expect("lifted");
+        let state = with_incident(&engine);
+        let mut digest = HandoverDigest::default();
+        digest.add_instance(&cold).unwrap();
+        digest.add_state(&state, &|k| k == key).unwrap();
+        assert_eq!(digest.finish(), resident);
+        assert_ne!(handover_digest(&state).unwrap(), resident);
+    }
+
+    /// Two jobs that swap their states are a difference, whatever their keys:
+    /// a plain sum of FNV hashes misses one such pair in 256.
+    #[test]
+    fn handover_digest_sees_swapped_states() {
+        let sum = |a: JobState, b: JobState, key: u64| {
+            let mut digest = HandoverDigest::default();
+            digest.record(2, 1, &a).unwrap();
+            digest.record(2, key, &b).unwrap();
+            digest.finish()
+        };
+        for key in 2..2_000 {
+            assert_ne!(
+                sum(JobState::Created, JobState::Failed, key),
+                sum(JobState::Failed, JobState::Created, key),
+                "key {key}"
+            );
+        }
+    }
+
+    fn incident(instance_key: u64) -> Incident {
+        Incident {
+            key: 999_999,
+            instance_key,
+            element_instance_key: 1,
+            element_id: "t".into(),
+            kind: IncidentKind::JobNoRetries,
+            redrive: None,
+            reason: "r".into(),
+            job_key: None,
+            created_at: T0,
+            state: IncidentState::Active,
+            resolved_at: None,
+            operation_reference: None,
+        }
     }
 
     #[test]
