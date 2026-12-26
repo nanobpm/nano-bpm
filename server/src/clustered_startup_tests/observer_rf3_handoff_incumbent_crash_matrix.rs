@@ -19,13 +19,13 @@
 //! application payload, and its lineage still commits; the other member
 //! never leads.
 //!
-//! Every crash is simulated only once the work of the preceding transition is
-//! observably complete (the incumbent's snapshot is published, the
-//! requester's install is published and applied), so no install or detached
-//! snapshot build is still running when the cores stop. Crashing DURING a
-//! snapshot install is not covered here: it needs a test-only install
-//! barrier and a shutdown that joins state-machine work, tracked in
-//! https://github.com/nanobpm/nano-bpm/issues/4497.
+//! Every crash is a JOINED shutdown ([`crate::raft::RaftPartition::crash`],
+//! #4497): it halts and joins the member's in-flight state-machine work
+//! (applies, detached snapshot builds, installs), so nothing from a crashed
+//! member publishes into a directory its recovered successor has open.
+//! `SnapshotInstalling` crashes while the install is provably in flight: the
+//! receiver is parked on a test-only install barrier after deserializing the
+//! body and before publishing it, and both participants crash there.
 
 use super::*;
 
@@ -36,6 +36,9 @@ enum CrashPoint {
     Reservation,
     /// The requester rebuilt its receiver on an empty durable log.
     DurableRebuild,
+    /// The requester is mid-install: parked on the install barrier after
+    /// receiving and deserializing the snapshot, before publishing it.
+    SnapshotInstalling,
     /// The requester installed the incumbent's snapshot and caught up.
     SnapshotInstalled,
     /// The incumbent persisted the hand-off epoch; `change_voters_to` has
@@ -48,9 +51,10 @@ enum CrashPoint {
     Released,
 }
 
-const CRASH_POINTS: [CrashPoint; 6] = [
+const CRASH_POINTS: [CrashPoint; 7] = [
     CrashPoint::Reservation,
     CrashPoint::DurableRebuild,
+    CrashPoint::SnapshotInstalling,
     CrashPoint::SnapshotInstalled,
     CrashPoint::BeforeConfirmation,
     CrashPoint::Confirmation,
@@ -289,9 +293,29 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
     if stop == CrashPoint::DurableRebuild {
         return (committed, originals);
     }
+    let barrier = crate::raft::InstallBarrier::new();
+    if stop == CrashPoint::SnapshotInstalling {
+        receiver.arm_install_barrier_for_test(barrier.clone());
+    }
     inc.add_learner(REQUESTER, openraft::BasicNode::new(pair.urls[1].clone()))
         .await
         .expect("add the requester as a learner");
+    if stop == CrashPoint::SnapshotInstalling {
+        // The crash lands while the install is in flight: the receiver holds
+        // the deserialized body and has published nothing.
+        tokio::time::timeout(std::time::Duration::from_secs(30), barrier.reached())
+            .await
+            .expect("the requester's install reaches the barrier");
+        assert!(
+            crate::raft::durable_snapshot_index(pair.dirs[1].path()).is_none(),
+            "the parked install has published nothing"
+        );
+        assert!(
+            applied_index(&receiver).is_none_or(|a| a < committed),
+            "the parked install has not been applied"
+        );
+        return (committed, originals);
+    }
     assert!(
         eventually(|| applied_index(&receiver).is_some_and(|a| a >= committed)).await,
         "the requester catches up"
@@ -341,12 +365,13 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
     (committed, originals)
 }
 
-/// Crashes both participants: every core stops and is dropped with its
-/// in-memory engine; only the durable directories survive.
+/// Crashes both participants with a joined shutdown: every core stops, its
+/// in-flight state-machine work is halted and joined, and it is dropped with
+/// its in-memory engine; only the durable directories survive.
 async fn crash_both(pair: &Pair) {
     for node in &pair.nodes {
         if let Some(part) = node.raft_registry().get(P) {
-            part.raft.shutdown().await.ok();
+            part.crash().await.expect("a joined crash");
             node.raft_registry().remove_for_test(P);
         }
     }
@@ -356,6 +381,14 @@ async fn crash_at(point: CrashPoint) {
     let pair = boot_pair().await;
     let (committed, originals) = drive_to(&pair, point).await;
     crash_both(&pair).await;
+    if point == CrashPoint::SnapshotInstalling {
+        // The crash joined the parked install and refused its publication:
+        // the requester's directory holds no recovery point.
+        assert!(
+            crate::raft::durable_snapshot_index(pair.dirs[1].path()).is_none(),
+            "{point:?}: the crashed install published nothing"
+        );
+    }
 
     // Recover both participants from disk, fenced from each other until their
     // disk-recovered roles and payloads are checked: a reconnect could
@@ -494,7 +527,8 @@ async fn voting_role_after_replay(part: &crate::raft::RaftPartition, me: u64) ->
         .expect("a live core answers")
 }
 
-/// #4475: crash BOTH participants after every hand-off transition between a
+/// #4475, #4497: crash BOTH participants after every hand-off transition
+/// (and mid snapshot install) between a
 /// durable incumbent holding committed payloads and a durable requester that
 /// catches up through a snapshot install; on recovery exactly one of them
 /// resumes the voting lineage (the incumbent before `change_voters_to`
