@@ -36,10 +36,12 @@
 
 use std::fs;
 use std::io;
+use std::sync::Arc;
 
 use nanobpmn_engine_core::{EventDecodeError, Record, decode_record_json, encode_record_json};
 use serde::{Deserialize, Serialize};
 
+use crate::handover::hooked;
 use crate::seglog::{ActiveSegment, SegShared};
 
 /// The default byte budget of the segment hold: four default segments.
@@ -313,6 +315,20 @@ pub fn decide_hold_now(
     let (ends, bytes, active) = hold_inputs(shared);
     let unsegmented = active.saturating_add(document_bytes);
     decide_hold(acked, &ends, &bytes, unsegmented, budget)
+}
+
+/// Opens the active segment of the standby's recovered journal and makes what
+/// it holds durable. A predecessor killed between the write and the fsync of
+/// [`append_records`] leaves records that recovery reads back from the page
+/// cache, and with nothing new to append no later fsync covers them. A
+/// go-live counts on every recovered record, so an error must stop it.
+pub fn open_durable(shared: Arc<SegShared>) -> io::Result<ActiveSegment> {
+    let mut seg = ActiveSegment::open(shared)?;
+    if hooked("standby-journal-unsynced") {
+        return Err(io::Error::other("test hook: the journal sync failed"));
+    }
+    seg.fsync()?;
+    Ok(seg)
 }
 
 /// Appends `records` to the standby's own journal and makes them durable

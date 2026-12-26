@@ -859,6 +859,39 @@ fn an_unreachable_source_needs_a_confirmed_stop() {
     holds_all(leader.port, &acked);
 }
 
+/// A standby that cannot make its recovered journal durable must not count on
+/// it: neither go-live path records anything, and the next run succeeds.
+#[test]
+fn a_journal_that_cannot_be_synced_stops_the_go_live() {
+    let unsynced = [(CRASH, "standby-journal-unsynced")];
+    for unreachable in [false, true] {
+        let pair = Pair::new("journal-unsynced");
+        let mut source = pair.source(&[]);
+        let acked = create_n(source.port, 5);
+        pair.attach();
+        let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
+        if unreachable {
+            source.kill();
+            args.extend(["--source-unreachable", "--confirm-source-stopped"]);
+        }
+        let go = |env: &[(&str, &str)]| run(pair.command("go-live", &args, env));
+        let (code, out, err) = go(&unsynced);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("the journal sync failed"), "{err}");
+        assert!(!out.contains("STANDBY_LAG"), "before the first tail: {out}");
+        assert_eq!(pair.record(&pair.standby_dir()), None);
+        assert_eq!(pair.leaders(), (true, false));
+        if !unreachable {
+            assert!(create(source.port).is_some(), "the source serves on");
+        }
+        let (code, _, err) = go(&[]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(pair.leaders(), (unreachable, true));
+        let leader = Node::boot(&pair.standby_dir(), &[]);
+        holds_all(leader.port, &acked);
+    }
+}
+
 /// The no-write rollback: the new node gives the lead up for good, then the
 /// old source serves again. Killed between its steps, it still ends that way.
 /// With a write on the new leader it is refused.

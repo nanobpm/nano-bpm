@@ -1420,7 +1420,7 @@ fn follow_blocking(
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
     drop(recovery);
-    let mut seg = seglog::ActiveSegment::open(Arc::clone(&shared)).map_err(|e| other(&e))?;
+    let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
         .map_err(|e| other(&e))?;
     // Recovery replays terminal instances back into memory. When the read

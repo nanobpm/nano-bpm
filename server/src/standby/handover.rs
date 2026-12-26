@@ -1032,7 +1032,8 @@ fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
         position: recovery.total_events,
         standby_id: String::new(),
     };
-    drop(recovery);
+    // A killed follower may have left the end of the journal unsynced.
+    standby_tail::open_durable(recovery.shared).map_err(failed)?;
     eprintln!(
         "nanobpm: leading from position {} without the source's fence; the source must never \
          serve its data directory again",
