@@ -6183,6 +6183,8 @@ fn restore_inflight_delta(adjusts_gauge: bool, restored: usize) -> i64 {
 mod orphan_sweep_lifecycle_tests;
 #[cfg(test)]
 mod orphan_sweep_scope_tests;
+#[cfg(test)]
+mod remote_snapshot_install_tests;
 
 /// The gauge delta for `reconciled` retired orphan rows (#2634), per
 /// [`BootGaugePlan::reconcile_adjusts_gauge`].
