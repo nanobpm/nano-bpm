@@ -4594,10 +4594,21 @@ fn capture_terminal_hold(
         let pending: Vec<(i64, i64, Option<i64>)> = {
             let limit = TERMINAL_CAPTURE_HOLD_INSTANCES;
             let mut out = Vec::new();
-            for sql in pending_capture_sqls() {
+            // #4467 review: unfinished captures are visited round-robin from
+            // after the last key a hold visited, so one large instance whose
+            // capture keeps restarting cannot take every hold.
+            let rotor: i64 = conn
+                .query_row(
+                    "SELECT v FROM main.meta WHERE k = ?1",
+                    params![TERMINAL_CAPTURE_ROTOR_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(i64::MIN);
+            for sql in rotated_pending_capture_sqls() {
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let left = limit.saturating_sub(out.len());
-                let rows = stmt.query_map(params![epoch, left as i64], |r| {
+                let rows = stmt.query_map(params![epoch, left as i64, rotor], |r| {
                     let current = r.get::<_, i64>(3)? == epoch;
                     Ok(if current {
                         (r.get(0)?, r.get(1)?, r.get(2)?)
@@ -4732,29 +4743,60 @@ fn capture_terminal_hold(
     detach_archive(conn);
     let epoch = copied?;
     if !progress.is_empty() {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = (|| -> rusqlite::Result<()> {
-            let mut update = conn.prepare_cached(
-                "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
+        // #4467 review: this small commit runs under the projection locks, so
+        // it must not copy back the main WAL inline; the next commit with the
+        // threshold restored does that, as for any projection commit.
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        let committed = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let body = (|| -> rusqlite::Result<()> {
+                let mut update = conn.prepare_cached(
+                    "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
-            )?;
-            let mut forget =
-                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
-            for &(key, stage, cursor) in &progress {
-                match stage {
-                    Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
-                    None => forget.execute(params![key])?,
-                };
-            }
-            Ok(())
+                )?;
+                let mut forget =
+                    conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+                for &(key, stage, cursor) in &progress {
+                    match stage {
+                        Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
+                        None => forget.execute(params![key])?,
+                    };
+                }
+                if let Some(&(last, _, _)) = progress.last() {
+                    conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                        .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
+                }
+                Ok(())
+            })();
+            commit_or_rollback(conn, body)
         })();
-        commit_or_rollback(conn, body)?;
+        conn.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            backend::wal_autocheckpoint_pages(),
+        )?;
+        committed?;
     }
     Ok(CaptureHold {
         rows,
         pending: terminal_captures_pending(conn)?,
     })
 }
+
+/// [`pending_capture_sqls`] with the unfinished captures split at the rotor
+/// key `?3` ([`TERMINAL_CAPTURE_ROTOR_KEY`]): the keys after it first, then
+/// the ones up to it (wrapping around). Every query binds `?1..?3`.
+fn rotated_pending_capture_sqls() -> [String; 4] {
+    let [unfinished, older, newer] = pending_capture_sqls();
+    let split =
+        |cmp: &str| unfinished.replace(" ORDER BY key", &format!(" AND key {cmp} ?3 ORDER BY key"));
+    let any = |q: String| q.replace(" LIMIT ?2", " AND ?3 IS NOT NULL LIMIT ?2");
+    [split(">"), split("<="), any(older), any(newer)]
+}
+
+/// The `meta` key holding the last pending capture a hold visited, where the
+/// next hold resumes ([`rotated_pending_capture_sqls`]).
+const TERMINAL_CAPTURE_ROTOR_KEY: &str = "terminal_capture_rotor";
 
 /// The queries selecting captures with work left in epoch `?1`, at most `?2`
 /// each: the unfinished ones, then the finished ones of another epoch. The
@@ -4810,7 +4852,14 @@ fn capture_incomplete_filter(
         .optional()?
         .is_some();
     Ok(if exists {
-        format!(" AND {column} NOT IN (SELECT key FROM {schema}.{CAPTURE_INCOMPLETE})")
+        // #4467 review: only while the archive lacks the instance row. A
+        // stale mark (a rollback's previous binary finished the capture
+        // without clearing it) must not hide a complete archived history.
+        format!(
+            " AND {column} NOT IN (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m \
+             WHERE NOT EXISTS (SELECT 1 FROM {schema}.process_instances p \
+             WHERE p.key = m.key))"
+        )
     } else {
         String::new()
     })
@@ -8659,10 +8708,16 @@ impl ReadStore {
                 }
                 // #4467 review: never restore the parentless rows of an
                 // incomplete first capture.
+                // #4467 review: nor any dependent row whose instance the
+                // rebuilt store lacks (e.g. a reopened inferred completion
+                // retracted its archived parent).
                 let hide = if archived_independently(table) {
                     String::new()
                 } else {
-                    capture_incomplete_filter(&conn, "terminal_archive", "instance_key")?
+                    format!(
+                        "{} AND instance_key IN (SELECT key FROM main.process_instances)",
+                        capture_incomplete_filter(&conn, "terminal_archive", "instance_key")?
+                    )
                 };
                 conn.execute(
                     &format!(
@@ -10123,6 +10178,11 @@ impl ReadStore {
                 }
             }
         }
+        if deleted > 0 {
+            // #4467 review: the deletions went to the archive WAL with
+            // auto-checkpointing off; copy it back now, with no lock held.
+            ArchiveCheckpointer::new(archive).run();
+        }
         Ok(CorrelationGcPage {
             scanned: raw.len(),
             deleted,
@@ -11072,6 +11132,8 @@ impl ReadStore {
             live.iter().map(|r| r.instance_key).collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // #4467 review: the mark and the rows from one archive snapshot.
+        conn.execute_batch("BEGIN")?;
         let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
@@ -11147,6 +11209,8 @@ impl ReadStore {
         };
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // #4467 review: the mark and the rows from one archive snapshot.
+        conn.execute_batch("BEGIN")?;
         let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
         let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances WHERE 1{hide}");
         let mut stmt = conn.prepare(&sql)?;
@@ -11198,6 +11262,8 @@ impl ReadStore {
             // to keys (#2478 review): legacy evaluations of several instances
             // can share one key, and a pending retraction of one instance's
             // rows must not hide another instance's undeleted rows.
+            // #4467 review: the mark and the rows from one archive snapshot.
+            conn.execute_batch("BEGIN")?;
             let hide = capture_incomplete_filter(&conn, "main", "instance_key")?;
             let mut stmt = conn.prepare(&format!(
                 "SELECT DISTINCT instance_key, decision_evaluation_key, element_instance_key, \
@@ -44808,6 +44874,80 @@ mod terminal_capture_tests {
                 "SELECT COUNT(*) FROM variables WHERE instance_key = 10"
             ),
             VARS
+        );
+    }
+
+    /// A stale first-capture mark (a rolled-back binary finished the
+    /// capture without clearing it) hides nothing once the archive holds the
+    /// instance row, and a rebuild restores no archived dependent row whose
+    /// instance the rebuilt store lacks (#4467 review).
+    #[test]
+    fn a_stale_mark_hides_nothing_and_parentless_archive_rows_stay_out() {
+        let d = dir("stale-mark");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let archive = {
+            let store = completed_large(&path);
+            finish(&store);
+            assert_eq!(archived_parent(&store), 1);
+            let a = rusqlite::Connection::open(store.archive_path.as_ref().unwrap()).unwrap();
+            a.execute("INSERT INTO capture_incomplete (key) VALUES (10)", [])
+                .unwrap();
+            // An archived dependent whose parent was retracted (a reopened
+            // inferred completion) and has no live row.
+            a.execute(
+                "INSERT INTO variables (instance_key, scope_key, name, value, \
+                 process_definition_id, process_definition_key) \
+                 VALUES (99, 99, 'x', '1', 'p', '1')",
+                [],
+            )
+            .unwrap();
+            store.archive_path.clone().unwrap()
+        };
+        for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+            std::fs::remove_file(path.with_extension(ext)).ok();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.archive_path.as_ref(), Some(&archive));
+        store.replay_terminal_archive().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM variables WHERE instance_key = 10"),
+            VARS,
+            "a stale mark hid a complete archived history"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM variables WHERE instance_key = 99"),
+            0,
+            "a parentless archived row was restored"
+        );
+    }
+
+    /// A large capture that keeps restarting cannot take every hold: the
+    /// next hold starts after the last key the previous one visited
+    /// (#4467 review).
+    #[test]
+    fn capture_holds_rotate_past_a_restarting_instance() {
+        let d = dir("rotate");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        assert!(hold(&store).pending);
+        assert_ne!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
+        // A late update restarts instance 10's capture.
+        store.export(&[&vars(1, 2)]).unwrap();
+        assert_eq!(stage(&store, 10), Some(0));
+        hold(&store);
+        assert_eq!(
+            stage(&store, 30),
+            Some(TERMINAL_CAPTURE_DONE),
+            "instance 10 took the hold again"
         );
     }
 

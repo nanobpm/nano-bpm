@@ -803,12 +803,14 @@ impl ReadStore {
             if archived {
                 enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
             }
-            note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
         if archived {
             super::detach_archive(&conn);
         }
+        // #4467 review: after the detach, so this last main-store write runs
+        // with the configured auto-checkpoint threshold restored.
+        let res = res.and_then(|()| note_insert(&conn, AUDIT_LOG_MAX_ROWS));
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
