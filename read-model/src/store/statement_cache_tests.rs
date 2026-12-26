@@ -244,9 +244,15 @@ fn capturing_a_completed_instance_expires_no_projection_statement() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Measurement, not a gate: export time per steady-load round as the store
-/// grows. `cargo test --release --lib export_cost_per_round_probe --
-/// --ignored --nocapture` (`ROUNDS`, `CHUNK` override the defaults).
+/// Measurement, not a gate: export throughput under a steady load in which
+/// every batch completes instances, as an exporter that keeps up sees it.
+/// `TMPDIR=<a real disk> cargo test --release --lib
+/// export_cost_per_round_probe -- --ignored --nocapture`. `ROUNDS`, `CHUNK`
+/// (events per batch) and `SERVICES` (instances per round) override the
+/// defaults. `CAPTURE` is `on` (the default: copied after each export), `off`
+/// (queued, never copied), `timed` (as `on`, timed apart from the projection),
+/// `paced` (as the exporter runs it when it keeps up, #4534) or `behind` (the
+/// same when more batches wait).
 #[test]
 #[ignore = "measurement; prints timings"]
 fn export_cost_per_round_probe() {
@@ -260,22 +266,53 @@ fn export_cost_per_round_probe() {
             .unwrap_or(d)
     };
     let (rounds, chunk) = (env("ROUNDS", 60), env("CHUNK", 1024).max(1));
+    let services = env("SERVICES", 300);
+    let mode = std::env::var("CAPTURE").unwrap_or_else(|_| "on".into());
+    if mode == "off" || mode == "timed" {
+        super::CAPTURE_PASS_HOLDS.with(|c| c.set(Some(0)));
+    }
     let (mut load, deployed) = Load::new();
     export(&store, &deployed);
-    for r in 0..rounds {
-        let events = load.round(300);
-        let started = Instant::now();
+    let (mut events_in, mut events_all) = (0usize, 0usize);
+    let (mut projected, mut captured) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let (mut projected_all, mut captured_all) = (projected, captured);
+    for r in 1..=rounds {
+        let events = load.round(services);
+        events_in += events.len();
         for part in events.chunks(chunk) {
-            export(&store, part);
+            let started = Instant::now();
+            if mode == "paced" || mode == "behind" {
+                let refs: Vec<&Event> = part.iter().collect();
+                store.export_at_deferring_capture(None, &refs).unwrap();
+                store.pace_terminal_captures(mode == "behind").unwrap();
+            } else {
+                export(&store, part);
+            }
+            projected += started.elapsed();
+            if mode == "timed" {
+                let started = Instant::now();
+                store.drain_terminal_captures(16).unwrap();
+                captured += started.elapsed();
+            }
         }
-        if r % 10 == 0 || r + 1 == rounds {
+        if r % (rounds / 5).max(1) == 0 || r == rounds {
+            let spent = (projected + captured).as_secs_f64();
             eprintln!(
-                "round {r:>4} events {:>5} export {:?}",
-                events.len(),
-                started.elapsed()
+                "round {r:>5}: {:.0} events/s, export {projected:?}, capture {captured:?}",
+                events_in as f64 / spent
             );
+            events_all += events_in;
+            projected_all += projected;
+            captured_all += captured;
+            (events_in, projected, captured) = Default::default();
         }
     }
+    let spent = (projected_all + captured_all).as_secs_f64();
+    eprintln!(
+        "round total: {:.0} events/s, export {projected_all:?}, capture {captured_all:?}",
+        events_all as f64 / spent
+    );
+    super::CAPTURE_PASS_HOLDS.with(|c| c.set(None));
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

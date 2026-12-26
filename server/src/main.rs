@@ -6610,6 +6610,9 @@ fn spawn_exporter(
                     &engine,
                     promoted_engine.as_ref(),
                 );
+                // #4534: archive what the export queued, but only when that is
+                // worth its fixed cost and never ahead of waiting batches.
+                gate.pace_capture(&rx, store.as_ref(), carried.is_some());
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread

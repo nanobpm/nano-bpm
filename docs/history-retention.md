@@ -335,9 +335,17 @@ are never deleted. The scan covers keys from the live store and from the
 archive, so a cleanup interrupted between the two stores finishes on a later
 pass. Each pass examines at most 512 instances per shard.
 
+A completed instance is queued for the terminal archive in the same
+transaction that projects its completion, so the queue survives a crash. The
+exporter copies the queue in bounded steps. Each step costs an archive fsync,
+so it waits until a full step (64 instances) is pending, 64 batches have
+passed, or the exporter has been idle for 250 ms. While more batches wait, up
+to 4096 instances stay queued, and beyond that one step runs per batch (#4534).
+Queued instances stay in the read model and remain searchable.
+
 "Not in its archive" only proves the instance is gone because eviction is
-gated on the terminal archive: the export-time capture is best-effort, so
-before evicting, the pruner re-captures each candidate and keeps live any
+gated on the terminal archive: the export-time capture is deferred and best-effort, so
+before evicting, the pruner advances the queue and keeps live any
 terminal instance the archive still does not hold (or every candidate, if the
 archive cannot be read). A persistently failing archive therefore stops
 eviction rather than letting the GC delete an instance's last history.

@@ -112,6 +112,23 @@ pub trait ProjectionSink: Send + Sync {
     /// is not its own (#3611).
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome>;
 
+    /// Called after each exported batch: runs at most one bounded step of the
+    /// archiving that [`Self::export_at`] only queued, if one is worth its
+    /// cost (#4534). `behind` says more batches already wait, so catching up
+    /// goes first. Returns whether a step ran and left work. A no-op for sinks
+    /// without a local archive.
+    fn pace_capture(&self, behind: bool) -> bool {
+        let _ = behind;
+        false
+    }
+
+    /// Called while the exporter has nothing to export: runs one bounded step
+    /// of the queued archiving, whatever its size (#4534). Returns whether
+    /// work is left. A no-op for sinks without a local archive.
+    fn capture_when_idle(&self) -> bool {
+        false
+    }
+
     /// Caps retained terminal instances at `max_keep`, deleting up to
     /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
     /// evicted batch's summary (count, key range, start-time span — #1781). A
@@ -212,9 +229,33 @@ pub fn record_store_exporting_phase(
     Ok(())
 }
 
+/// The outcome of one capture step (#4534). A failure must not stall the
+/// exporter: the capture stays queued, the read model keeps the instances, and
+/// the step after the next batch retries it.
+fn capture_step<E: std::fmt::Display>(step: Result<bool, E>) -> bool {
+    step.unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "failed to write terminal instances to the durable audit archive \
+             (issue #831); the capture stays queued and the read model holds \
+             them until captured"
+        );
+        false
+    })
+}
+
 impl ProjectionSink for ReadStore {
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
-        Ok(ReadStore::export_at(self, base, events)?)
+        // #4534: the exporter paces the archive capture (`pace_capture`).
+        Ok(ReadStore::export_at_deferring_capture(self, base, events)?)
+    }
+
+    fn pace_capture(&self, behind: bool) -> bool {
+        capture_step(self.pace_terminal_captures(behind))
+    }
+
+    fn capture_when_idle(&self) -> bool {
+        capture_step(self.drain_terminal_captures(1))
     }
 
     fn prune_terminal(

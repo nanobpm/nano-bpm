@@ -4605,6 +4605,16 @@ const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 /// prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
+/// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
+/// runs a hold for a backlog that never filled one, so captures do not wait
+/// forever behind a steady trickle of batches (#4534).
+const TERMINAL_CAPTURE_PACE_BATCHES: usize = 64;
+
+/// Most pending captures a projection that is behind leaves queued before a
+/// paced capture spends a hold on them anyway (#4534): from here on, one hold
+/// per exported batch.
+const TERMINAL_CAPTURE_BACKLOG_MAX: usize = 4096;
+
 #[cfg(test)]
 thread_local! {
     /// Test-only override of [`TERMINAL_CAPTURE_EXPORT_HOLDS`], so a test can
@@ -5384,6 +5394,26 @@ fn terminal_captures_pending(conn: &Connection) -> rusqlite::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// How many captures have work left, counted up to `limit` (#4534): at most
+/// that many index entries are visited. Stepped rather than cut by a bound
+/// `LIMIT ?`, which SQLite re-prepares on every run (#4515).
+fn count_pending_captures(conn: &Connection, limit: usize) -> rusqlite::Result<usize> {
+    if !table_exists(conn, "terminal_capture")? {
+        return Ok(0);
+    }
+    let epoch = live_capture_epoch(conn)?.unwrap_or(0);
+    let mut pending = 0usize;
+    for sql in pending_capture_sqls() {
+        let sql = sql.replace(" LIMIT ?2", "");
+        let left = limit.saturating_sub(pending);
+        if left == 0 {
+            break;
+        }
+        pending = pending.saturating_add(rowids_page(conn, &sql, params![epoch], left)?.len());
+    }
+    Ok(pending)
 }
 
 /// Returns the capture epoch the live store and the attached archive share.
@@ -7562,6 +7592,15 @@ pub struct ReadStore {
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
     capture_conn: CaptureSlot,
+    /// Batches [`Self::export_at_deferring_capture`] projected since the last
+    /// paced capture hold ([`Self::pace_terminal_captures`], #4534).
+    batches_since_capture: std::sync::atomic::AtomicUsize,
+    /// Estimate of the pending captures: the last count plus the instances
+    /// completed since. A projection that is behind counts the queue again
+    /// only when this reaches the backlog limit, or every
+    /// [`TERMINAL_CAPTURE_PACE_BATCHES`] batches, so a deep backlog is not
+    /// walked after every batch (#4534).
+    captures_pending_estimate: std::sync::atomic::AtomicUsize,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7755,6 +7794,9 @@ impl ReadStore {
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
+            batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
+            // Unknown until counted: a restart may have found a backlog.
+            captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8780,6 +8822,60 @@ impl ReadStore {
         })
     }
 
+    /// Runs one capture hold if enough work waits to be worth its fixed cost
+    /// (#4534). Every hold costs an archive fsync and, because it commits on
+    /// its own connection, empties the projection connection's page cache;
+    /// paying that per exported batch halved export throughput. The exporter
+    /// calls this after each [`Self::export_at_deferring_capture`]:
+    ///
+    /// - keeping up (`behind == false`): a hold runs once it can fill itself
+    ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
+    ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
+    /// - behind (more batches wait): the projection goes first, and captures
+    ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
+    ///   hold runs per batch.
+    ///
+    /// Deferring loses nothing: the queue commits in the projection's own
+    /// transaction, and eviction deletes only instances whose capture is
+    /// complete, capturing the queue itself first. Returns whether a hold ran
+    /// and left work.
+    pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.archive_path.is_none() {
+            return Ok(false);
+        }
+        let enough = if behind {
+            TERMINAL_CAPTURE_BACKLOG_MAX
+        } else {
+            TERMINAL_CAPTURE_HOLD_INSTANCES
+        };
+        let batches = self.batches_since_capture.load(Relaxed);
+        if behind
+            && self.captures_pending_estimate.load(Relaxed) < enough
+            && !batches.is_multiple_of(TERMINAL_CAPTURE_PACE_BATCHES)
+        {
+            return Ok(false);
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            count_pending_captures(&conn, enough)?
+        };
+        if behind {
+            self.captures_pending_estimate.store(pending, Relaxed);
+        }
+        if pending == 0 {
+            self.batches_since_capture.store(0, Relaxed);
+            return Ok(false);
+        }
+        let waited = !behind && batches >= TERMINAL_CAPTURE_PACE_BATCHES;
+        if pending < enough && !waited {
+            return Ok(false);
+        }
+        let left = self.drain_terminal_captures(1)?;
+        self.batches_since_capture.store(0, Relaxed);
+        Ok(left)
+    }
+
     /// Projects a batch of consecutive journal `events` appended at the current
     /// cursor: [`Self::export_at`] with no known journal position. Use it only
     /// where the batch is known to continue the cursor (a rebuild from cursor
@@ -8811,6 +8907,28 @@ impl ReadStore {
         self.export_at_time(base, events, now_ms())
     }
 
+    /// [`Self::export_at`] without the capture pass that follows it: newly
+    /// terminal instances are queued for the terminal archive, durably with
+    /// the projection, and copied when the caller next runs
+    /// [`Self::pace_terminal_captures`] or [`Self::drain_terminal_captures`]
+    /// (#4534). For the exporter, which must not archive before it caught up.
+    pub fn export_at_deferring_capture(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+    ) -> rusqlite::Result<ExportOutcome> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let outcome = self.project_at_time(base, events, now_ms())?;
+        self.batches_since_capture.fetch_add(1, Relaxed);
+        // Only the exporter thread writes it; the count corrects it.
+        let estimate = self.captures_pending_estimate.load(Relaxed);
+        self.captures_pending_estimate.store(
+            estimate.saturating_add(outcome.terminal_keys.len()),
+            Relaxed,
+        );
+        Ok(outcome)
+    }
+
     /// [`Self::export_at`] with the batch's projection time supplied by the
     /// caller instead of read from this process's clock (ADR 0074 section 3,
     /// option b). Every row timestamp the projection derives from "now" (for
@@ -8820,6 +8938,32 @@ impl ReadStore {
     /// that batch, writes the same dates as the source did. This is the only
     /// clock the event projection reads.
     pub fn export_at_time(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+        now_ms: u64,
+    ) -> rusqlite::Result<ExportOutcome> {
+        let outcome = self.project_at_time(base, events, now_ms)?;
+        // Best-effort: a capture failure must never fail the (already
+        // committed) projection, so it is logged and swallowed.
+        if self.archive_path.is_some()
+            && let Err(e) = self.drain_terminal_captures(capture_pass_holds())
+        {
+            tracing::warn!(
+                error = %e,
+                count = outcome.terminal_keys.len(),
+                "failed to write terminal instances to the durable audit archive \
+                 (issue #831); the capture stays queued and the read model holds \
+                 them until captured"
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// Projects one batch and queues (never runs) the capture of the instances
+    /// it made terminal: the shared part of [`Self::export_at_time`] and
+    /// [`Self::export_at_deferring_capture`].
+    fn project_at_time(
         &self,
         base: Option<u64>,
         events: &[&Event],
@@ -8887,13 +9031,6 @@ impl ReadStore {
                  (#1948); queued for retry"
             );
         }
-        // Durably archive any newly-terminal instances (issue #831) so their
-        // audit history survives a below-floor snapshot reprojection, which can
-        // only recover *live* instances from the engine snapshot. Best-effort: a
-        // capture failure must never fail the (already-committed) projection or
-        // stall the exporter, so it is logged and swallowed — the read model still
-        // holds the terminal rows until they are pruned, and the next reprojection
-        // path degrades to the prior (#732) behaviour for anything unarchived.
         // #2147: correlation history (possibly of an instance on another
         // shard) is written through to the archive as it is projected.
         if let Err(e) = archive_pending_correlations(&conn, self.archive_path.as_deref()) {
@@ -8903,24 +9040,10 @@ impl ReadStore {
                  (#2147); retried on the next export"
             );
         }
-        // #4467: the capture of newly terminal instances was queued durably by
-        // the projection; copy it in bounded holds, releasing both locks
-        // between holds so searches and other writers interleave. What is
-        // left continues on the next export or prune pass, and the eviction
-        // gate never treats a partial capture as archived.
-        drop(conn);
-        drop(_write);
-        if self.archive_path.is_some()
-            && let Err(e) = self.drain_terminal_captures(capture_pass_holds())
-        {
-            tracing::warn!(
-                error = %e,
-                count = terminal_keys.len(),
-                "failed to write terminal instances to the durable audit archive \
-                 (issue #831); the capture stays queued and the read model holds \
-                 them until captured"
-            );
-        }
+        // #4467: the capture of newly terminal instances (issue #831: their
+        // audit history must survive a below-floor snapshot reprojection) was
+        // queued durably by the projection. The caller copies it in bounded
+        // holds; until then the eviction gate keeps the instances live.
         Ok(ExportOutcome {
             terminal_keys,
             inflight_delta,
@@ -46783,6 +46906,164 @@ mod terminal_capture_tests {
             let plan = plan.join("; ");
             assert!(plan.contains("idx_terminal_capture_"), "{sql}: {plan}");
         }
+    }
+
+    fn completes(key: u64) -> [Event; 2] {
+        [
+            created(key),
+            Event::ProcessInstanceCompleted { instance_key: key },
+        ]
+    }
+
+    /// Exports one batch as the exporter does, then paces the captures.
+    fn export_paced(store: &ReadStore, events: &[Event], behind: bool) {
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export_at_deferring_capture(None, &refs).unwrap();
+        while store.pace_terminal_captures(behind).unwrap() && !behind {}
+    }
+
+    /// The commits other connections made to `conn`'s database, as seen by
+    /// `conn`: SQLite's `data_version` changes exactly then, and `conn` drops
+    /// its page cache.
+    fn data_version(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Runs `batches` batches that each complete one instance and returns
+    /// after how many of them the projection connection lost its page cache
+    /// to another connection's commit, and after how many the archive had a
+    /// new commit (each costs an fsync).
+    fn capture_commits(
+        store: &ReadStore,
+        batches: std::ops::Range<u64>,
+        export: impl Fn(&ReadStore, &[Event]),
+    ) -> (usize, usize) {
+        let archive = rusqlite::Connection::open(store.archive_path.as_ref().unwrap()).unwrap();
+        let versions = || {
+            let live = data_version(&store.conn.lock().unwrap());
+            (live, data_version(&archive))
+        };
+        let (mut live, mut archived) = (0, 0);
+        let mut last = versions();
+        for key in batches {
+            export(store, &completes(key));
+            let now = versions();
+            live += usize::from(now.0 != last.0);
+            archived += usize::from(now.1 != last.1);
+            last = now;
+        }
+        (live, archived)
+    }
+
+    /// #4534: the fixed cost of a capture hold (an archive commit with its
+    /// fsync, and a commit that empties the projection connection's page
+    /// cache) is paid once per full hold, not once per exported batch.
+    #[test]
+    fn paced_captures_commit_once_per_full_hold_not_per_batch() {
+        let d = dir("paced-commits");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64;
+        // The eager export pays both on every batch: the counters see them.
+        // Its first batch also creates the archive.
+        store
+            .export(&completes(1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let eager = capture_commits(&store, 2..12, |s, e| {
+            s.export(&e.iter().collect::<Vec<_>>()).unwrap();
+        });
+        assert_eq!(eager, (10, 10));
+        let paced = capture_commits(&store, 100..100 + 2 * hold, |s, e| {
+            export_paced(s, e, false);
+        });
+        assert_eq!(paced, (2, 2), "holds in {} batches", 2 * hold);
+        assert_eq!(
+            archived(&store, "SELECT COUNT(*) FROM process_instances"),
+            11 + 2 * hold as i64
+        );
+    }
+
+    /// #4534: while the projection is behind, captures yield to it, but only
+    /// up to the backlog limit; from there each batch runs one hold.
+    #[test]
+    fn a_projection_that_is_behind_defers_captures_up_to_the_backlog_limit() {
+        let d = dir("paced-behind");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        store
+            .export(&completes(1).iter().collect::<Vec<_>>())
+            .unwrap();
+        let batches = 3 * super::TERMINAL_CAPTURE_PACE_BATCHES as u64;
+        let behind = |s: &ReadStore, e: &[Event]| export_paced(s, e, true);
+        assert_eq!(capture_commits(&store, 100..100 + batches, behind), (0, 0));
+        let limit = super::TERMINAL_CAPTURE_BACKLOG_MAX as u64;
+        let backlog: Vec<Event> = (10_000..10_000 + limit).flat_map(completes).collect();
+        export_paced(&store, &backlog, true);
+        let captured = || archived(&store, "SELECT COUNT(*) FROM process_instances");
+        let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as i64;
+        assert_eq!(captured(), 1 + hold);
+        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (2, 2));
+        assert_eq!(captured(), 1 + 3 * hold);
+    }
+
+    /// A lone completion behind a steady trickle of batches is captured after
+    /// a bounded number of them (#4534).
+    #[test]
+    fn a_small_backlog_is_captured_after_a_bounded_number_of_batches() {
+        let d = dir("paced-trickle");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        export_paced(&store, &completes(10), false);
+        let batches = super::TERMINAL_CAPTURE_PACE_BATCHES as u64;
+        for key in 100..98 + batches {
+            export_paced(&store, &[created(key)], false);
+        }
+        assert_ne!(stage(&store, 10), Some(TERMINAL_CAPTURE_DONE));
+        export_paced(&store, &[created(1_000)], false);
+        assert_eq!(stage(&store, 10), Some(TERMINAL_CAPTURE_DONE));
+        assert_eq!(archived_parent(&store), 1);
+    }
+
+    /// #4534: deferred captures survive a crash, and retention evicts none of
+    /// their instances before the archive holds them.
+    #[test]
+    fn a_crash_with_deferred_captures_loses_no_completed_instance() {
+        let d = dir("paced-crash");
+        let live = d.0.join("live");
+        let crashed = d.0.join("crashed");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&crashed).unwrap();
+        let n = 40;
+        {
+            let store = ReadStore::open(Some(&live.join("read-model.sqlite"))).unwrap();
+            for key in 1..=n {
+                export_paced(&store, &completes(key), true);
+            }
+            // The files as a killed process leaves them: nothing is closed,
+            // checkpointed or drained.
+            for f in std::fs::read_dir(&live).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), crashed.join(f.file_name())).unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&crashed.join("read-model.sqlite"))).unwrap();
+        for key in 1..=n as i64 {
+            let stage = stage(&store, key);
+            assert!(
+                stage.is_some_and(|s| s != TERMINAL_CAPTURE_DONE),
+                "{key}: {stage:?}"
+            );
+        }
+        {
+            let _no_auto = NoAutoHolds::new();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert_eq!(store.instance_count(), n as usize, "evicted uncaptured");
+        }
+        // Retention captures the queue itself, then evicts.
+        store.prune_terminal_instances(1, 0).unwrap();
+        assert_eq!(store.instance_count(), 1);
+        assert_eq!(
+            archived(&store, "SELECT COUNT(*) FROM process_instances"),
+            n as i64
+        );
     }
 
     /// An unreadable archive epoch evicts nothing and discards nothing.
