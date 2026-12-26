@@ -1932,13 +1932,13 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         crate::promote_observer_handler(observer.clone(), Some("1")),
     )
     .await;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    // #4491: wait for the in-flight promotion itself (its node-wide guard),
+    // never a wall-clock deadline, which a loaded host overran. At most one
+    // promotion (the cancelled request's) can hold the guard here.
     let report = loop {
         match observer.promote_observer(1).await {
-            Err(crate::ObserverPromotionError::InProgress)
-                if tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Err(crate::ObserverPromotionError::InProgress) => {
+                drop(observer.observer_promotion.lock().await);
             }
             other => break other.expect("promotion allowed once every voter is lost"),
         }
@@ -5166,3 +5166,6 @@ async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
 
 #[path = "observer_rf3_handoff_crash_matrix.rs"]
 mod handoff_crash_matrix;
+
+#[path = "observer_rf3_handoff_incumbent_crash_matrix.rs"]
+mod handoff_incumbent_crash_matrix;
