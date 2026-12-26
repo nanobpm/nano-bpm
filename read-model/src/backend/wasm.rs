@@ -54,3 +54,9 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
     crate::query::step_budget::install(&mut conn)?;
     Ok(conn)
 }
+
+/// SQLite's built-in WAL autocheckpoint threshold: the in-memory store has no
+/// WAL, so this only keeps the seam identical to the `native` backend's.
+pub(crate) fn wal_autocheckpoint_pages() -> i64 {
+    1000
+}
