@@ -12,13 +12,16 @@ fn owner_active_row_servable_is_exhaustively_correct() {
     use EngineInstanceView::{Active, NotActive, Unknown};
     for row_active in [false, true] {
         for awaiting in [false, true] {
-            for engine in [Active, NotActive, Unknown] {
-                let want = !row_active || (!awaiting && engine == Active);
-                assert_eq!(
-                    owner_active_row_servable(row_active, awaiting, engine),
-                    want,
-                    "row_active={row_active} awaiting={awaiting} engine={engine:?}"
-                );
+            for replaced in [false, true] {
+                for engine in [Active, NotActive, Unknown] {
+                    let want = !row_active || (!awaiting && !replaced && engine == Active);
+                    assert_eq!(
+                        owner_active_row_servable(row_active, awaiting, replaced, engine),
+                        want,
+                        "row_active={row_active} awaiting={awaiting} replaced={replaced} \
+                         engine={engine:?}"
+                    );
+                }
             }
         }
     }
@@ -258,4 +261,62 @@ async fn caught_up_owner_without_a_read_barrier_serves_no_active_row() {
             assert_eq!(server.read_by_key_owner(kind, key).await, (503, None));
         }
     }
+}
+
+/// #4503 review: a receiver rebuild between the apply barrier and the engine
+/// lookup retires the member that passed the barrier and reuses its engine
+/// under an empty log. Each step of that rebuild, forced in order after the
+/// barrier passed, must reject the row although the engine reads ACTIVE.
+#[tokio::test]
+async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
+    let (server, running, _done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine.clone())
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let fenced = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !fenced.awaiting_leader_state()).await;
+    server
+        .partition_raft_fence(0, true, ENGINE_HEALTH_PROBE_BOUND)
+        .await
+        .expect("the barrier passes");
+    assert!(
+        server
+            .fenced_member_runs_instance(0, &fenced, running)
+            .await,
+        "an undisturbed member confirms the row"
+    );
+
+    // Replaced: another member over the same engine is installed while the
+    // fenced one is still live.
+    let successor = crate::raft::RaftPartition::bootstrap_member(
+        0,
+        0,
+        engine,
+        server.raft_transport(),
+        None,
+        false,
+    )
+    .await
+    .expect("host the replacement receiver");
+    server.raft_registry().insert(Arc::new(successor));
+    assert!(!fenced.awaiting_leader_state());
+    assert!(
+        !server
+            .fenced_member_runs_instance(0, &fenced, running)
+            .await,
+        "a replaced member confirms nothing"
+    );
+
+    // Retired: the fenced member is shut down but still installed, as it is
+    // while the rebuild resolves the engine.
+    server.raft_registry().insert(fenced.clone());
+    drop(fenced.retire().await.expect("the member retires"));
+    assert!(
+        !server
+            .fenced_member_runs_instance(0, &fenced, running)
+            .await,
+        "a retired member confirms nothing"
+    );
 }

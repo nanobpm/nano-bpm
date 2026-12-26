@@ -94,8 +94,10 @@ pub(crate) enum EngineInstanceView {
 /// COMPLETED through the replica fallback, #4165) has completed it. Such an
 /// ACTIVE row is served only when the hosted member has caught up with its
 /// leader and applied through a leader-confirmed position taken AFTER the
-/// row was read, and its engine, consulted after that, still runs the
-/// instance; otherwise the owner reports itself unavailable, so the gateway
+/// row was read, its engine, consulted after that, still runs the instance,
+/// and that same member is still the installed, live one after the lookup (a
+/// rebuild in between reuses the engine under an empty log, so its answer
+/// proves nothing about the position the member confirmed); otherwise the owner reports itself unavailable, so the gateway
 /// falls back to a survivor's replica engine (or answers a retryable 503).
 /// A terminal row is always servable: the projection never moves a terminal
 /// instance back to ACTIVE. Pure and total, so the decision is tested
@@ -103,12 +105,13 @@ pub(crate) enum EngineInstanceView {
 pub(crate) fn owner_active_row_servable(
     row_active: bool,
     member_awaiting_leader: bool,
+    member_replaced: bool,
     engine: EngineInstanceView,
 ) -> bool {
     if !row_active {
         return true;
     }
-    if member_awaiting_leader {
+    if member_awaiting_leader || member_replaced {
         return false;
     }
     matches!(engine, EngineInstanceView::Active)
@@ -144,9 +147,7 @@ impl ServerImpl {
     }
 
     /// Whether this owner's ACTIVE read-model row for `key`, read before the
-    /// call, is still current (#4502): gathers the hosted Raft member's
-    /// catch-up state and its engine's view of the instance, and decides with
-    /// [`owner_active_row_servable`]. Without Raft there is no replica that
+    /// call, is still current (#4502). Without Raft there is no replica that
     /// could have served a newer state, so the row stands. With Raft, a
     /// member not registered yet (the boot window) cannot confirm the row,
     /// and a caught-up member must still pass a per-read leader-confirmed
@@ -161,35 +162,52 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return false;
         };
-        let awaiting = part.awaiting_leader_state()
+        if part.awaiting_leader_state()
             || Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND))
                 .await
-                .is_err();
-        let engine = if awaiting {
-            EngineInstanceView::Unknown
-        } else {
-            bounded_engine_turn(part.sm_engine(), move |j| {
-                if j.is_fenced() {
-                    return EngineInstanceView::Unknown;
-                }
-                let state = j.engine().state();
-                match j.instance_any(key) {
-                    Ok(Some(inst)) => {
-                        match readstore::process_instance_row_from_instance(state, &inst) {
-                            Some(row) if row.state == ProcessInstanceState::Active => {
-                                EngineInstanceView::Active
-                            }
-                            _ => EngineInstanceView::NotActive,
+                .is_err()
+        {
+            return false;
+        }
+        self.fenced_member_runs_instance(p, &part, key).await
+    }
+
+    /// The second half of [`owner_active_row_current`](Self::owner_active_row_current):
+    /// `part`, which passed the apply barrier, has an engine that still runs
+    /// `key`. The member is judged AFTER the engine turn (#4503 review): a
+    /// receiver rebuild retires the member before it reuses its engine under
+    /// an empty log, where an older snapshot can make a completed instance
+    /// ACTIVE again. So a member that is still installed and live once the
+    /// engine has answered proves the answer predates any such reuse.
+    pub(crate) async fn fenced_member_runs_instance(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        key: u64,
+    ) -> bool {
+        let engine = bounded_engine_turn(part.sm_engine(), move |j| {
+            if j.is_fenced() {
+                return EngineInstanceView::Unknown;
+            }
+            let state = j.engine().state();
+            match j.instance_any(key) {
+                Ok(Some(inst)) => {
+                    match readstore::process_instance_row_from_instance(state, &inst) {
+                        Some(row) if row.state == ProcessInstanceState::Active => {
+                            EngineInstanceView::Active
                         }
+                        _ => EngineInstanceView::NotActive,
                     }
-                    Ok(None) => EngineInstanceView::NotActive,
-                    Err(_) => EngineInstanceView::Unknown,
                 }
-            })
-            .await
-            .unwrap_or(EngineInstanceView::Unknown)
-        };
-        owner_active_row_servable(true, awaiting, engine)
+                Ok(None) => EngineInstanceView::NotActive,
+                Err(_) => EngineInstanceView::Unknown,
+            }
+        })
+        .await
+        .unwrap_or(EngineInstanceView::Unknown);
+        let replaced = self.promotion_adoption_pending(p)
+            || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part));
+        owner_active_row_servable(true, part.awaiting_leader_state(), replaced, engine)
     }
 }
 

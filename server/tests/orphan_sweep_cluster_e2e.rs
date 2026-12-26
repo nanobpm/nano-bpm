@@ -22,7 +22,10 @@
 //!    stopped while the survivors commit enough to compact their logs past
 //!    it (`NANOBPMN_RAFT_SNAPSHOT_LOGS` small, no retained tail), so it can
 //!    only catch up by installing a snapshot, chunked through the smallest RPC
-//!    cap. It is killed again mid-recovery (a cancel mid-sweep) and restarted.
+//!    cap. A first restart runs with both survivors frozen, so the install
+//!    cannot complete: the member sweeps while it is pending and is killed
+//!    before the survivors thaw. After more commits it is restarted, killed
+//!    once more while the install is free to run (best effort), and restarted.
 //! 3. **receiver rebuild** — a partition leader is stopped, a survivor takes
 //!    over, and the old leader comes back as a follower whose members are
 //!    rebuilt as receivers of the new leader's state.
@@ -278,6 +281,111 @@ fn busiest_leader(view: &[i64]) -> usize {
         .unwrap()
 }
 
+/// Restarts the stopped `follower` while its snapshot install is certain to be
+/// pending, polls it through many sweeps, and kills it before the install can
+/// run. The survivors first compact past the follower's log, so only a
+/// snapshot can bring it up to date, and are then frozen, so none can reach
+/// it. Only the follower's own partition is read, the one its read model
+/// projects (a read of another partition would wait for a frozen owner).
+///
+/// The missed instances are parked ones only: thawing can move leadership to a
+/// survivor that already evicted the shells of instances finished while their
+/// projecting owner was down, and that history is then lost
+/// (https://github.com/nanobpm/nano-bpm/issues/4517).
+#[cfg(unix)]
+fn stop_while_install_is_held(c: &mut Cluster, w: &mut Watch, follower: usize) {
+    let step = "snapshot install held";
+    let survivors = c.running();
+    let own = |keys: &[u64]| -> Vec<u64> {
+        keys.iter()
+            .copied()
+            .filter(|&k| partition_of(k) == follower)
+            .collect()
+    };
+    let (parked, done) = (own(&w.parked), own(&w.done));
+
+    // The follower holds nothing past what the survivors had committed when
+    // it stopped, so compacting past that leaves it a snapshot only.
+    let column = |c: &Cluster, id: usize, name: &str| {
+        c.raft_field(id, name)
+            .map_or(-1, |per_partition| per_partition[follower])
+    };
+    let stopped_at = survivors
+        .iter()
+        .map(|&id| column(c, id, "last_log"))
+        .max()
+        .unwrap();
+    assert!(stopped_at >= 0, "{step}: no survivor reports its log");
+    let mut missed = Vec::new();
+    wait_for(
+        &format!("{step}: the survivors to compact past node {follower}"),
+        Duration::from_secs(60),
+        || {
+            let created: Vec<u64> = survivors
+                .iter()
+                .filter_map(|&via| c.try_create(via, PARKED).ok())
+                .collect();
+            missed.extend(own(&created));
+            w.parked.extend(created);
+            survivors
+                .iter()
+                .all(|&id| column(c, id, "purged") > stopped_at)
+        },
+    );
+    assert!(
+        !missed.is_empty(),
+        "{step}: nothing was created on partition {follower}"
+    );
+
+    for &id in &survivors {
+        c.pause(id);
+    }
+    c.start(follower);
+    let port = c.port(follower);
+    wait_for(
+        &format!("{step}: node {follower} to serve"),
+        Duration::from_secs(60),
+        || column(c, follower, "last_log") >= 0,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut polls = 0;
+    while polls == 0 || Instant::now() < deadline {
+        for &key in &parked {
+            assert_ne!(
+                instance_state(port, key),
+                Seen::Completed,
+                "{step}: node {follower} reports RUNNING instance {key} as COMPLETED"
+            );
+        }
+        for &key in &done {
+            assert_ne!(
+                instance_state(port, key),
+                Seen::Active,
+                "{step}: node {follower} reactivated COMPLETED instance {key}"
+            );
+        }
+        for &key in &missed {
+            assert_eq!(
+                instance_state(port, key),
+                Seen::Unknown,
+                "{step}: node {follower} knows instance {key}, so its install was not pending"
+            );
+        }
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let snapshot = column(c, follower, "snapshot");
+    assert!(
+        snapshot <= stopped_at,
+        "{step}: node {follower} installed a snapshot at {snapshot}, past {stopped_at}"
+    );
+    c.assert_running();
+    c.stop(follower);
+    for id in survivors {
+        c.resume(id);
+    }
+}
+
 #[test]
 fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuild() {
     let env = [
@@ -319,6 +427,11 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
         .unwrap();
     c.stop(follower);
     c.wait_converged(&format!("leaders with node {follower} down"));
+    #[cfg(unix)]
+    {
+        stop_while_install_is_held(&mut c, &mut w, follower);
+        c.wait_converged("leaders after the survivors thaw");
+    }
     // Enough commits that every partition compacts past the stopped member.
     for round in 0..3 {
         batch(
@@ -334,9 +447,9 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
     c.start(follower);
     w.watch_for(&c, "follower restart", Duration::from_millis(1500));
     // Stop it again inside its recovery window (snapshot install / first
-    // sweeps). Best effort: nothing holds the install open, so on a fast host
-    // the install may already have finished; the never-flip invariants are
-    // checked either way.
+    // sweeps). Best effort: nothing holds this install open (the held case is
+    // above), so on a fast host it may already have finished; the never-flip
+    // invariants are checked either way.
     c.stop(follower);
     c.start(follower);
     c.wait_converged(&format!("leaders after restarting node {follower}"));

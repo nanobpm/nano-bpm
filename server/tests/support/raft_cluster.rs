@@ -28,6 +28,8 @@ pub struct Member {
     pub port: u16,
     pub data: PathBuf,
     pub guard: Option<ServerGuard>,
+    /// Frozen by [`Cluster::pause`]: alive, but answers nobody.
+    pub paused: bool,
 }
 
 /// `size` members, each owning `partitions / size` partitions, replicated to
@@ -61,6 +63,7 @@ impl Cluster {
                     port,
                     data,
                     guard: None,
+                    paused: false,
                 }
             })
             .collect();
@@ -123,6 +126,38 @@ impl Cluster {
     pub fn stop(&mut self, id: usize) {
         // ServerGuard kills the process group and reaps it on drop.
         self.members[id].guard = None;
+        self.members[id].paused = false;
+    }
+
+    /// Freezes a running member (SIGSTOP on its process group): its sockets
+    /// stay open but it neither replicates nor answers until
+    /// [`resume`](Self::resume). A frozen member is not [`running`](Self::running).
+    #[cfg(unix)]
+    pub fn pause(&mut self, id: usize) {
+        self.signal(id, libc::SIGSTOP);
+        self.members[id].paused = true;
+    }
+
+    /// Thaws a member frozen by [`pause`](Self::pause).
+    #[cfg(unix)]
+    pub fn resume(&mut self, id: usize) {
+        self.signal(id, libc::SIGCONT);
+        self.members[id].paused = false;
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, id: usize, signal: libc::c_int) {
+        let guard = self.members[id].guard.as_ref().expect("a started member");
+        let pgid = libc::pid_t::try_from(guard.id()).unwrap();
+        // SAFETY: the guard has not reaped its child, so `pgid` still names
+        // the server's own process group, not a recycled one.
+        let rc = unsafe { libc::kill(-pgid, signal) };
+        assert_eq!(
+            rc,
+            0,
+            "signal {signal} to node {id}: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     pub fn port(&self, id: usize) -> u16 {
@@ -131,7 +166,7 @@ impl Cluster {
 
     pub fn running(&self) -> Vec<usize> {
         (0..self.size())
-            .filter(|&id| self.members[id].guard.is_some())
+            .filter(|&id| self.members[id].guard.is_some() && !self.members[id].paused)
             .collect()
     }
 
@@ -145,6 +180,12 @@ impl Cluster {
 
     /// One member's `/debug/raft` leader per partition (-1 when unknown).
     pub fn leaders(&self, id: usize) -> Option<Vec<i64>> {
+        self.raft_field(id, "leader")
+    }
+
+    /// One numeric `/debug/raft` field of member `id` per partition, in
+    /// partition order (-1 when absent or `none`).
+    pub fn raft_field(&self, id: usize, name: &str) -> Option<Vec<i64>> {
         let (200, body) = request(self.port(id), "GET", "/debug/raft", None)? else {
             return None;
         };
@@ -155,10 +196,10 @@ impl Cluster {
                     .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                     .and_then(|v| v.parse::<i64>().ok())
             };
-            if let (Some(p), Some(leader)) = (field("partition"), field("leader"))
+            if let (Some(p), Some(value)) = (field("partition"), field(name))
                 && let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p))
             {
-                *slot = leader;
+                *slot = value;
             }
         }
         Some(out)
