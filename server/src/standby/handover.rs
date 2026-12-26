@@ -77,6 +77,34 @@ struct FenceRequest {
     digest: String,
 }
 
+/// The source's answer to a [`FenceRequest`]. An HTTP error, whatever its
+/// status and whoever sent it, says nothing about the fence.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "fence", rename_all = "snake_case")]
+enum FenceAnswer {
+    /// The fence is durable.
+    Proven { ticket: Ticket },
+    /// This ticket is not fenced and never will be. Only the data directory
+    /// that announced its drain may say so ([`not_fenced`]).
+    Never { ticket: Ticket, why: String },
+    /// Another data directory answers at the source's address.
+    Stranger,
+}
+
+/// The answer for a ticket that the source in `dir` did not fence.
+fn not_fenced(dir: &Path, ticket: Ticket, why: &str) -> Result<FenceAnswer, Refusal> {
+    Ok(
+        if handover::drained(dir, &ticket.attempt).map_err(unavailable)? {
+            FenceAnswer::Never {
+                ticket,
+                why: why.into(),
+            }
+        } else {
+            FenceAnswer::Stranger
+        },
+    )
+}
+
 struct Drain {
     phase: SourcePhase,
     /// The current attempt; the fence is only for its ticket.
@@ -209,6 +237,12 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
                 "an earlier fence write is in doubt; restart the source",
             ));
         }
+        // Before the pause: a restarted source must still know this attempt.
+        let (dir, noted) = (source.shared.dir.clone(), attempt.clone());
+        tokio::task::spawn_blocking(move || handover::note_drain(&dir, &noted))
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?;
         if state.phase == SourcePhase::Draining {
             state.phase = source_step(state.phase, SourceAction::Abort);
         }
@@ -309,41 +343,43 @@ async fn resume(state: &mut Drain) {
     }
 }
 
-/// S3: durably fences this source for the ticket. Only a success proves the
-/// fence; a 409 proves that this ticket is not and never will be fenced.
-async fn fence(req: FenceRequest) -> Result<Record, Refusal> {
+/// S3: durably fences this source for the ticket (see [`FenceAnswer`]).
+async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
     let mut state = DRAIN.lock().await;
+    let (source, _) = crate::base_copy_trigger::registered()?;
+    let dir = source.shared.dir.clone();
+    let aborted = "the source serves on: this go-live was aborted";
     let ready = state.ready.clone();
     let Some((ticket, new_leader, digest)) = ready.filter(|(t, ..)| *t == req.ticket) else {
-        return Err(conflict("the source serves on: this go-live was aborted"));
+        return not_fenced(&dir, req.ticket, aborted);
     };
-    let record = Record::Fenced { ticket, new_leader };
     if state.phase == SourcePhase::Fenced {
-        return Ok(record);
+        return Ok(FenceAnswer::Proven { ticket });
     }
     // In doubt, this ticket's digest already matched and its fence may be on
     // disk: only the fence can follow, also for a standby that restarted and
     // no longer knows its digest.
     if !state.in_doubt && digest != req.digest {
         resume(&mut state).await;
-        if req.digest.is_empty() {
-            return Err(conflict(
-                "the standby restarted before the fence; the source serves on, run \
-                 `standby go-live` again",
-            ));
-        }
-        return Err(conflict(
+        let why = if req.digest.is_empty() {
+            "the standby restarted before the fence; the source serves on, run \
+             `standby go-live` again"
+        } else {
             "the consistency check failed: the standby's engine state differs at the fence \
-             position; the source serves on, take a new base copy",
-        ));
+             position; the source serves on, take a new base copy"
+        };
+        return not_fenced(&dir, ticket, why);
     }
     let next = source_step(state.phase, SourceAction::Fence { ack_current: true });
     if next != SourcePhase::Fenced {
-        return Err(conflict("the source serves on: this go-live was aborted"));
+        return not_fenced(&dir, ticket, aborted);
     }
     crash_point("source-before-fence");
-    let (source, _) = crate::base_copy_trigger::registered()?;
-    let (dir, written) = (source.shared.dir.clone(), record.clone());
+    let record = Record::Fenced {
+        ticket: ticket.clone(),
+        new_leader,
+    };
+    let written = record.clone();
     state.in_doubt = true;
     tokio::task::spawn_blocking(move || handover::store(&dir, &written))
         .await
@@ -358,7 +394,7 @@ async fn fence(req: FenceRequest) -> Result<Record, Refusal> {
         std::thread::sleep(RESTART_DELAY);
         restart_fenced();
     });
-    Ok(record)
+    Ok(FenceAnswer::Proven { ticket })
 }
 
 /// Replaces this process with a fresh start of itself, which finds the fence.
@@ -404,13 +440,14 @@ pub(crate) async fn serve_if_fenced(
     let Some((_lock, ticket, new_leader)) = fenced else {
         return false;
     };
-    if let Err(e) = serve_fenced(ticket, new_leader, public_tls).await {
+    if let Err(e) = serve_fenced(dir, ticket, new_leader, public_tls).await {
         refuse_boot(&e);
     }
     true
 }
 
 async fn serve_fenced(
+    dir: &Path,
     ticket: Ticket,
     new_leader: String,
     public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
@@ -422,15 +459,12 @@ async fn serve_fenced(
         let tls = nano_server_net::cluster_tls::ClusterTls::effective()
             .server_config()
             .map_err(|e| e.to_string())?;
-        let record = Record::Fenced {
-            ticket: ticket.clone(),
-            new_leader: new_leader.clone(),
-        };
+        let dir = dir.to_path_buf();
         let routes = axum::Router::new()
             .route(
                 FENCE_PATH,
                 axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
-                    fenced_reply(headers, body, ticket, record)
+                    fenced_reply(headers, body, dir, ticket)
                 }),
             )
             .fallback(|| async { conflict("this source handed over and is fenced") });
@@ -475,15 +509,19 @@ async fn serve_fenced(
 async fn fenced_reply(
     headers: HeaderMap,
     body: axum::body::Bytes,
+    dir: PathBuf,
     ticket: Ticket,
-    record: Record,
 ) -> Response {
     detached(&headers, async move {
         let req: FenceRequest = parse(&body)?;
         if req.ticket == ticket {
-            Ok(record)
+            Ok(FenceAnswer::Proven { ticket })
         } else {
-            Err(conflict("this source is fenced for another go-live"))
+            not_fenced(
+                &dir,
+                req.ticket,
+                "this source is fenced for another go-live",
+            )
         }
     })
     .await
@@ -935,7 +973,7 @@ fn prove_fence(
     loop {
         let why = match post(remote, handle, FENCE_PATH, &request) {
             Ok(raw) => match serde_json::from_slice(&raw) {
-                Ok(Record::Fenced { ticket, .. }) if ticket == request.ticket => {
+                Ok(FenceAnswer::Proven { ticket }) if ticket == request.ticket => {
                     let proof = Record::FenceProof {
                         ticket: ticket.clone(),
                     };
@@ -943,13 +981,22 @@ fn prove_fence(
                     crash_point("standby-fence-proof");
                     return Ok(ticket);
                 }
+                // Tail again.
+                Ok(FenceAnswer::Never { ticket, why }) if ticket == request.ticket => {
+                    handover::forget_applied(dir).map_err(failed)?;
+                    return Err(failed(why));
+                }
+                Ok(FenceAnswer::Stranger) => {
+                    return Err((
+                        EXIT_UNKNOWN,
+                        "another data directory answers at the source's address, so it is \
+                         unknown whether the source is fenced; this node does not lead. Start \
+                         the source on its own data directory and run the command again"
+                            .into(),
+                    ));
+                }
                 _ => "the source's answer proves no fence".to_string(),
             },
-            // This ticket is not fenced and never will be: tail again.
-            Err((Some(StatusCode::CONFLICT), why)) => {
-                handover::forget_applied(dir).map_err(failed)?;
-                return Err(failed(why));
-            }
             Err((_, why)) => why,
         };
         if started.elapsed() > FENCE_WAIT {

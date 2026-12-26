@@ -290,7 +290,11 @@ What each side does after a crash, by the state it finds in its own file:
   it stays non-serving. It may lead only when its own applied position is
   ≥ `F`, which it is, because S2 fsynced it. It then writes `leading` and leads.
 - **Fence acknowledgement lost** (the source wrote the fence but the reply did not arrive): the
-  standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. If the source
+  standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. The answer
+  "not fenced, and never will be" returns the standby to `Tailing`, so only the data directory that
+  announced the drain may give it: the source durably lists each drain attempt in
+  `handover-drains.json` before it pauses. Any other directory at the same address, also a backup of
+  the source, and any HTTP error leave the standby in `Applied`. If the source
   is unreachable, the standby does **not** lead on its own: the operator runs
   `go-live --source-unreachable`, which is the same command and path as observer promotion (section 7).
   Failed reachability does not stop a standalone source from serving or restarting, so this command

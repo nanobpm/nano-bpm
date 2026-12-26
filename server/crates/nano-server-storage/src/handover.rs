@@ -13,10 +13,13 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::basecopy_transfer::write_atomic_with;
+use crate::basecopy_transfer::{write_atomic, write_atomic_with};
 
 /// The record's file name in the data directory.
 pub const HANDOVER_NAME: &str = "handover.json";
+
+/// The source's list of every drain attempt it announced ([`note_drain`]).
+pub const DRAINS_NAME: &str = "handover-drains.json";
 
 /// Enables the test hooks of the base copy and the handover (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
@@ -192,6 +195,32 @@ pub fn note_activation(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Every drain attempt this data directory announced as a source.
+fn drains(dir: &Path) -> io::Result<Vec<String>> {
+    match fs::read(dir.join(DRAINS_NAME)) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{DRAINS_NAME}: {e}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Durably lists a drain attempt before the source announces it. The caller
+/// allows one attempt at a time.
+pub fn note_drain(dir: &Path, attempt: &str) -> io::Result<()> {
+    let mut all = drains(dir)?;
+    all.push(attempt.to_owned());
+    let raw = serde_json::to_vec(&all).map_err(io::Error::other)?;
+    write_atomic(dir, DRAINS_NAME, &raw)
+}
+
+/// Whether this data directory announced the drain `attempt`. Only then can
+/// it say that the attempt was *not* fenced: any other directory served at
+/// the same address, also an older backup of this one, does not know.
+pub fn drained(dir: &Path, attempt: &str) -> io::Result<bool> {
+    Ok(drains(dir)?.iter().any(|a| a == attempt))
+}
+
 /// The writer lock's file name in a history archive directory.
 pub const ARCHIVE_LOCK_NAME: &str = ".nano-writer.lock";
 
@@ -311,6 +340,22 @@ mod tests {
                 matches!(record, Record::Applied { .. })
             );
         }
+    }
+
+    #[test]
+    fn only_the_directory_that_drained_knows_the_attempt() {
+        let (dir, other) = (temp_dir("drains"), temp_dir("drains-other"));
+        for d in [&dir, &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        note_drain(&dir, "a").unwrap();
+        note_drain(&dir, "b").unwrap();
+        assert!(drained(&dir, "a").unwrap() && drained(&dir, "b").unwrap());
+        assert!(!drained(&dir, "c").unwrap());
+        assert!(!drained(&other, "a").unwrap());
+        fs::write(dir.join(DRAINS_NAME), b"[\"a").unwrap();
+        assert!(drained(&dir, "a").is_err(), "unreadable is not unknown");
+        assert!(note_drain(&dir, "c").is_err());
     }
 
     #[test]

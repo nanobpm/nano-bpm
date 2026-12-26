@@ -67,6 +67,11 @@ impl Pair {
     }
 
     fn source(&self, env: &[(&str, &str)]) -> Node {
+        self.source_on(&self.source_dir(), env)
+    }
+
+    /// Serves `dir` at the source's address.
+    fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -75,7 +80,7 @@ impl Pair {
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
         all.extend_from_slice(env);
-        Node::boot(&self.source_dir(), &all)
+        Node::boot(dir, &all)
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -734,6 +739,65 @@ fn a_go_live_asks_only_its_own_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+}
+
+/// The fence reply is lost, and another data directory answers at the source's
+/// own address: an unrelated one, or a restored backup of the source from
+/// before the drain. Neither knows whether the source is fenced, so its answer
+/// must not discard the ticket that can still prove it.
+#[test]
+fn another_directory_at_the_sources_address_ends_no_go_live() {
+    let pair = Pair::new("replaced");
+    let acked = {
+        let source = pair.source(&[]);
+        create_n(source.port, 5)
+    };
+    let (backup, unrelated) = (pair.root.join("backup"), pair.root.join("unrelated"));
+    std::fs::create_dir_all(&unrelated).unwrap();
+    copy_dir(&pair.source_dir(), &backup);
+    let mut source = pair.source(&[(CRASH, "source-fenced")]);
+    pair.attach();
+    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+    let go_live = ServerGuard::new(
+        pair.command("go-live", &args, &[])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    source.died();
+    drop(go_live);
+    for dir in [&unrelated, &backup] {
+        let _replacement = pair.source_on(dir, &[]);
+        let (code, _, err) = pair.go_live(&[]);
+        let record = pair.record(&pair.standby_dir());
+        assert!(
+            matches!(record, Some(Record::Applied { .. })),
+            "{}: {record:?} {err}",
+            dir.display()
+        );
+        assert_eq!(code, 5, "{err}");
+        assert!(err.contains("another data directory"), "{err}");
+    }
+    let _source = pair.source(&[]);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(pair.leaders(), (false, true));
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 #[test]
