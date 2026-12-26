@@ -46,6 +46,8 @@ experimental = ["wrapper-scripts"]
 # (listed first: the first matching override sets the test group).
 # `binary(rf3_create_failover_e2e)` likewise boots a real 3-process RF=3
 # cluster and drives a failover and a restart (#2757).
+# `binary(handoff_receiver_crash_e2e)` boots a real 3-process RF=3 cluster and
+# SIGKILLs and restarts a hand-off receiver (#4405).
 #
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale
@@ -63,7 +65,7 @@ serial-heavy = { max-threads = 1 }
 real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(handoff_receiver_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 
