@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { test } from "node:test";
 import yaml from "yaml";
 import {
@@ -227,27 +228,62 @@ test("the classification guard runs on every PR, behind no path filter (#3307)",
   );
 });
 
-/** The `*.test.mjs` files that ci.yml-shaped `workflow` runs on pull requests. */
+/** The `scripts/*.test.mjs` files that ci.yml-shaped `workflow` runs on pull requests. */
 function testsRunOnPullRequests(workflow, makefile) {
-  const runs = Object.keys(workflow.jobs)
-    .filter((id) => jobRunsOnPullRequests(workflow, id))
-    .flatMap((id) => workflow.jobs[id].steps ?? [])
-    .filter((step) => step.if == null)
-    .map((step) => step.run ?? "");
-  // A step may run a test through a make target: add that target's recipe.
-  const recipes = runs
-    .flatMap((run) => [...run.matchAll(/\bmake ([\w-]+)/g)])
-    .map(
-      ([, target]) =>
-        makefile.match(new RegExp(`^${target}:.*\\n((?:\\t.*\\n)*)`, "m"))?.[1] ??
-        "",
-    );
-  return new Set(
-    [...runs, ...recipes]
-      .flatMap((text) => text.split("\n"))
-      .filter((line) => /^\s*[^#]*\bnode --test\b/.test(line))
-      .flatMap((line) => line.match(/[\w.-]+\.test\.mjs/g) ?? []),
+  const files = new Set();
+  const collect = (text, dir, followMake) => {
+    for (const line of plainCommands(text)) {
+      const [, args] =
+        line.match(/^node --test((?: [\w./-]+\.test\.mjs)+)$/) ?? [];
+      for (const arg of args?.trim().split(" ") ?? []) {
+        const [, file] =
+          posix.join(dir, arg).match(/^scripts\/([^/]+)$/) ?? [];
+        if (file) files.add(file);
+      }
+      // A step may run a test through a make target: read that target's recipe.
+      const [, target] = (followMake && line.match(/^make ([\w-]+)$/)) || [];
+      const recipe =
+        target &&
+        makefile.match(new RegExp(`^${target}:.*\\n((?:\\t.*\\n)*)`, "m"))?.[1];
+      if (recipe)
+        collect(recipe.replace(/"\$\(PROJECT_ROOT\)\/([^"\n]+)"/g, "$1"), ".");
+    }
+  };
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    if (!jobRunsOnPullRequests(workflow, id)) continue;
+    for (const step of job.steps ?? []) {
+      if (step.if != null) continue;
+      const dir =
+        step["working-directory"] ??
+        job.defaults?.run?.["working-directory"] ??
+        workflow.defaults?.run?.["working-directory"] ??
+        ".";
+      collect(step.run ?? "", dir, true);
+    }
+  }
+  return files;
+}
+
+/**
+ * The leading lines of a script that are certain to execute as written. Fails
+ * closed: comments are dropped, and reading stops at the first line with shell
+ * syntax (quotes, pipes, `&&`, heredocs, continuations) or a control-flow or
+ * directory-changing word, since later lines may then be text, skipped, or run
+ * elsewhere.
+ */
+function plainCommands(text) {
+  const lines = text
+    .split("\n")
+    .map((line) => line.replace(/(^|\s)#.*$/, "").trim())
+    .filter(Boolean);
+  const end = lines.findIndex(
+    (line) =>
+      !/^[\w ./=:@-]+$/.test(line) ||
+      /^(if|for|while|until|case|select|function|exit|exec|return|cd|pushd)\b/.test(
+        line,
+      ),
   );
+  return end === -1 ? lines : lines.slice(0, end);
 }
 
 /**
@@ -285,7 +321,7 @@ test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
   assert.deepEqual(
     tests.filter((file) => !executed.has(file)),
     [],
-    "add an unconditional `node --test scripts/<file>` step to a ci.yml job that runs on PRs for each",
+    "add an unconditional step with a plain `node --test scripts/<file>` line to a ci.yml job that runs on PRs for each",
   );
 });
 
@@ -323,6 +359,61 @@ test("a test behind a condition that keeps it off pull requests is not counted (
   }
   const pushOnly = { if: "github.event_name == 'push'" };
   assert.ok(!counted({ needs: ["changes", "up"] }, { up: pushOnly }));
+});
+
+test("a test that a script names but does not run is not counted (#4526)", () => {
+  const command = "node --test scripts/a.test.mjs";
+  const counted = (run, { recipe = command, ...step } = {}) =>
+    testsRunOnPullRequests(
+      { jobs: { j: { steps: [{ run, ...step }] } } },
+      `guard:\n\t${recipe}\n`,
+    ).has("a.test.mjs");
+
+  for (const run of [
+    command,
+    `# why\nnpm ci --prefix scripts\n${command} # note`,
+    "node --test scripts/b.test.mjs scripts/a.test.mjs",
+    "make guard",
+  ])
+    assert.ok(counted(run), run);
+  assert.ok(
+    counted("make guard", {
+      recipe: 'node --test "$(PROJECT_ROOT)/scripts/a.test.mjs"',
+    }),
+  );
+  assert.ok(
+    counted("node --test a.test.mjs", { "working-directory": "scripts" }),
+  );
+  assert.ok(
+    counted("node --test ../scripts/a.test.mjs", {
+      "working-directory": "console",
+    }),
+  );
+
+  for (const run of [
+    `# ${command}`,
+    "node --test scripts/b.test.mjs # scripts/a.test.mjs",
+    `echo '${command}'`,
+    `echo ${command}`,
+    `echo \\\n${command}`,
+    `echo '\n${command}\n'`,
+    `cat <<EOF\n${command}\nEOF`,
+    `false && ${command}`,
+    `${command} || true`,
+    `if false; then\n${command}\nfi`,
+    `exit 0\n${command}`,
+    `cd console\n${command}`,
+    "node --test --test-name-pattern=x scripts/a.test.mjs",
+    "node --test engine-wasm/scripts/a.test.mjs",
+    "node --test a.test.mjs",
+    "# make guard",
+    "echo make guard",
+    "make -n guard",
+  ])
+    assert.ok(!counted(run), run);
+  for (const recipe of [`# ${command}`, `echo '${command}'`])
+    assert.ok(!counted("make guard", { recipe }), `recipe: ${recipe}`);
+  assert.ok(!counted(command, { "working-directory": "console" }));
 });
 
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
