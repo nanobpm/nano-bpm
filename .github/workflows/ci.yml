@@ -336,8 +336,8 @@ jobs:
             exit 1
           fi
   # Intermittent-test age gate (#2531): reports every open `intermittent-test`
-  # issue older than 3 days, except the issues this PR closes (so the fix can
-  # always merge). REPORT-ONLY by default: overdue issues become warning
+  # issue older than 3 days (counted from its creation or latest reopen),
+  # except the issues this PR closes (so the fix can always merge). REPORT-ONLY by default: overdue issues become warning
   # annotations and the job summary, and the job passes. It blocks only when
   # the repo variable INTERMITTENT_GATE_ENFORCE is `true` (see AGENTS.md for
   # the enable steps). Never change-gated. Not run on push to main: main
