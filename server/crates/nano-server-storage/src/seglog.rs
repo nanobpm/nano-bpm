@@ -4176,7 +4176,11 @@ pub fn catch_up_shard_legacy(
 ) -> rusqlite::Result<LegacyCatchUp> {
     let mut pos = shard.exported_position();
     if pos > events.len() {
-        shard.reset()?;
+        // #4534 review: with `Redeliver` nothing is replayed into this shard.
+        match route {
+            TailRoute::Local => shard.reset_for_replay(events)?,
+            TailRoute::Redeliver => shard.reset()?,
+        }
         pos = 0;
     }
     if shard.backfill_retained_definition_versions(state)? {
@@ -4815,10 +4819,13 @@ pub fn restore_pending_reseeds_before_tail(
             // the durable terminal archive. Restore it here, exactly as that
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
-            // #4534 review: the events past the fence are exported later.
+            // #4534 review: the events past the fence are exported later and
+            // rebuild the instances they create.
             let (skipped, replayed) = surviving.split_at(span(floor, to)?);
-            restore_terminal_archive_below_floor(shard, skipped, replayed)
+            shard
+                .retract_replayed_history(replayed.iter().copied())
                 .map_err(io::Error::other)?;
+            restore_terminal_archive_below_floor(shard, skipped).map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -4918,18 +4925,16 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// Restores completed history from the durable terminal-audit archive into a
 /// shard recovering from below the compaction floor, then retracts the
 /// deletions in `skipped` (events the cursor will be planted past without
-/// exporting). Instances created in `replayed` (the surviving events the caller
-/// exports afterwards) are left to that replay (#4534 review). Shared by the
-/// engine-state reprojection, the tail rebuild and the pending-adoption boot
-/// path so none drops archived history (#831, #1948, #2589).
+/// exporting). Shared by the engine-state reprojection, the tail rebuild and
+/// the pending-adoption boot path so none drops archived history (#831, #1948,
+/// #2589).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
     skipped: &[&Event],
-    replayed: &[&Event],
 ) -> rusqlite::Result<()> {
     // Best-effort: an archive read failure must not abort boot recovery of
     // the live state.
-    match shard.replay_terminal_archive_before(replayed.iter().copied()) {
+    match shard.replay_terminal_archive() {
         Ok(restored) if restored > 0 => tracing::info!(
             restored,
             "restored {restored} terminal/completed process instances from the durable \
@@ -5068,7 +5073,7 @@ fn reseed_from_engine_state(
     // (issue #831): the snapshot only carries live instances. #1948: the
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
-    restore_terminal_archive_below_floor(shard, surviving, &[])?;
+    restore_terminal_archive_below_floor(shard, surviving)?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -5107,7 +5112,9 @@ fn rebuild_from_surviving_tail(
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
     // #2147: reset keeps archived correlations (an evicted instance's only copy).
-    shard.reset()?;
+    // #4534 review: the archived history of the instances the tail creates is
+    // retracted, whatever the floor: the tail rebuilds them in full.
+    shard.reset_for_replay(surviving.iter().copied())?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
         // created below the floor may be missing from every store; the
@@ -5116,8 +5123,8 @@ fn rebuild_from_surviving_tail(
         // #4534 review: instances that completed in that prefix survive only
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
-        // own deletions to them, and rebuilds the instances it creates.
-        restore_terminal_archive_below_floor(shard, &[], surviving)?;
+        // own deletions to them.
+        restore_terminal_archive_below_floor(shard, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -10652,7 +10659,40 @@ pub(crate) mod tests {
         // The instance completes again and is archived again.
         store.export(&[&completed(2)]).unwrap();
         assert_eq!(state(2), Some(ProcessInstanceState::Completed));
+        while store.drain_terminal_captures(16).unwrap() {}
+        // A second rebuild, whose tail no longer creates it, restores the new
+        // archived copy: nothing of the lost events may be left in there.
+        rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+        for key in 1..=3 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed));
+            assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+        }
         drop(store);
+
+        // The same with an uncompacted journal, segmented and legacy.
+        for legacy in [false, true] {
+            let path = dir.join(format!("read-model-{legacy}.sqlite"));
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            if legacy {
+                let state = nanobpmn_engine_core::State::default();
+                catch_up_shard_legacy(&store, &log[..5], &state, TailRoute::Local).unwrap();
+            } else {
+                let surviving: Vec<&Event> = log[..5].iter().collect();
+                catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).unwrap();
+            }
+            store.export(&[&completed(2)]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+            for key in 1..=3 {
+                assert_eq!(
+                    store.process_instance(key).map(|r| r.state),
+                    Some(ProcessInstanceState::Completed)
+                );
+                assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
