@@ -43,7 +43,10 @@ fn file_symlinked_read_db_locks_its_target_directory() {
     let dirs = serving_lock_dirs(Some(&a.path().join("journal.jsonl")), Some(&link));
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
     let dirs: Vec<PathBuf> = dirs.iter().map(|d| canon(d)).collect();
-    assert_eq!(dirs, vec![canon(a.path()), canon(b.path())]);
+    assert_eq!(
+        dirs,
+        vec![canon(a.path()), canon(c.path()), canon(b.path())]
+    );
     let _follower = nano_server_storage::basecopy_transfer::lock_data_dir(b.path()).unwrap();
     assert!(
         dirs.iter()
@@ -52,5 +55,42 @@ fn file_symlinked_read_db_locks_its_target_directory() {
     // A dangling link (the database not created yet) resolves the same way.
     std::fs::remove_file(&target).unwrap();
     let dirs = serving_lock_dirs(Some(&a.path().join("journal.jsonl")), Some(&link));
-    assert_eq!(dirs[1], b.path().to_path_buf());
+    assert!(dirs.contains(&b.path().to_path_buf()));
+    assert!(dirs.contains(&c.path().to_path_buf()));
+}
+
+/// #4455 review: a journal that is a file symlink locks both the configured
+/// directory (where startup and sealing work) and the target's. After sealing
+/// replaces the symlink with a regular file in the configured directory, a
+/// second node on that journal with a different read database is refused.
+#[cfg(unix)]
+#[test]
+fn file_symlinked_journal_locks_configured_and_target_directories() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let c = tempfile::tempdir().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let target = b.path().join("journal.jsonl");
+    std::fs::write(&target, b"").unwrap();
+    let journal = a.path().join("journal.jsonl");
+    std::os::unix::fs::symlink(&target, &journal).unwrap();
+    let db = c.path().join("read-model.sqlite");
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let dirs = serving_lock_dirs(Some(&journal), Some(&db));
+    let got: Vec<PathBuf> = dirs.iter().map(|x| canon(x)).collect();
+    assert_eq!(got, vec![canon(a.path()), canon(b.path()), canon(c.path())]);
+    let _first: Vec<std::fs::File> = dirs
+        .iter()
+        .map(|x| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x).unwrap())
+        .collect();
+    // Sealing turns the symlink into a regular active file in A.
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::write(&journal, b"").unwrap();
+    let second = serving_lock_dirs(Some(&journal), Some(&d.path().join("read-model.sqlite")));
+    assert!(
+        second
+            .iter()
+            .any(|x| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x).is_err()),
+        "a second node on the sealed journal must be refused"
+    );
 }

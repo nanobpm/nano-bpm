@@ -45572,22 +45572,24 @@ fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> 
     let Some(journal) = journal else {
         return Vec::new();
     };
-    // The directory the file really lives in: a file symlink (the journal's
-    // or `NANOBPMN_READ_DB`'s) is followed first, as opening the file does,
-    // so the lock lands on the target's directory (#4455 review).
-    let parent_of = |p: &Path| -> PathBuf {
-        let p = resolve_file_symlinks(p);
+    // Both the directory a file is configured in and the directory it really
+    // lives in (a file symlink followed, as opening the file does). Startup
+    // and sealing use the configured path, while writes through the symlink
+    // land in the target's directory, so a node must exclude every other
+    // process from both (#4455 review).
+    let parent = |p: &Path| -> PathBuf {
         p.parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
     };
-    let mut dirs = vec![parent_of(journal)];
-    if let Some(db) = db {
-        let d = parent_of(db);
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if !dirs.iter().any(|x| canon(x) == canon(&d)) {
-            dirs.push(d);
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for file in std::iter::once(journal).chain(db) {
+        for d in [parent(file), parent(&resolve_file_symlinks(file))] {
+            if !dirs.iter().any(|x| canon(x) == canon(&d)) {
+                dirs.push(d);
+            }
         }
     }
     dirs
