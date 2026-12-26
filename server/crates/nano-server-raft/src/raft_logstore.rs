@@ -656,7 +656,13 @@ impl Drop for Inner {
         // clean stop leaves nothing unfsynced. A no-op for a sync store outside
         // the relief window (its appends already fsynced inline, so nothing is
         // outstanding). A crashed (fenced) store writes nothing (#4497).
-        if self.fence.is_stopped() {
+        // The write gate is held across the check AND the flush, so a crash's
+        // `stop_and_join` (which takes the gate after raising the flag) waits
+        // for a destructor flush already under way instead of returning while
+        // it still writes over a successor's markers.
+        let fence = Arc::clone(&self.fence);
+        let _gate = fence.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if fence.is_stopped() {
             return;
         }
         let _ = self.flush_async();
@@ -690,6 +696,9 @@ pub struct RaftLogStore {
 pub struct FlusherStop {
     stopped: std::sync::atomic::AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Held by a destructor flush across its fence check and its writes, so
+    /// `stop_and_join` can drain a write already started (#4497).
+    writes: Mutex<()>,
 }
 
 impl FlusherStop {
@@ -710,6 +719,9 @@ impl FlusherStop {
             let _ = handle.join();
         }
         drop(guard);
+        // Drain a destructor flush that passed the fence check before the flag
+        // was raised: once we hold the gate, every later writer sees `stopped`.
+        drop(self.writes.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -1302,7 +1314,13 @@ impl RaftLogStore {
             Some((seg, end)) if seg == active_start => end,
             _ => 0usize,
         };
-        let mut last: Option<u64> = None;
+        // A preserved purged prefix (no surviving live entry) is bounded by the
+        // in-memory purge point, so record it as the segment's last index: a
+        // later durable purge can then reclaim the segment once it is sealed.
+        let mut last: Option<u64> = match inner.purged_floor {
+            Some((seg, _)) if seg == active_start => inner.last_purged.map(|l| l.index),
+            _ => None,
+        };
         for (idx, stored) in inner.log.range(active_start..) {
             cut = stored.offset + stored.len;
             last = Some(*idx);
@@ -1825,6 +1843,18 @@ mod tests {
         store.purge(log_id(6)).await.unwrap();
         store.truncate(log_id(7)).await.unwrap();
         assert_eq!(indices_in(&mut store).await, Vec::<u64>::new());
+        // The preserved prefix keeps its last index, so a sealed copy of the
+        // segment stays reclaimable by a later durable purge.
+        assert_eq!(
+            store
+                .inner
+                .lock()
+                .unwrap()
+                .segments
+                .last()
+                .and_then(|s| s.last),
+            Some(6)
+        );
 
         // A crash before publication recovers the un-durably purged prefix.
         let mut reopened = RaftLogStore::open(&dir).unwrap();
@@ -2298,6 +2328,32 @@ mod tests {
         );
         drop(successor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: a destructor flush that entered before the crash fence was
+    /// raised is drained: `stop_and_join` does not return while it writes.
+    #[test]
+    fn stop_and_join_waits_for_an_entered_destructor_flush() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(FlusherStop::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (s, d, e) = (stop.clone(), done.clone(), entered.clone());
+        let writer = std::thread::spawn(move || {
+            let _gate = s.writes.lock().unwrap();
+            assert!(!s.is_stopped());
+            e.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            d.store(true, Ordering::SeqCst);
+        });
+        entered.wait();
+        stop.stop_and_join();
+        assert!(
+            done.load(Ordering::SeqCst),
+            "stop_and_join returned while a destructor flush was still writing"
+        );
+        writer.join().unwrap();
     }
 
     /// #4497: overlapping `stop_and_join` callers all wait for the flusher to
