@@ -311,8 +311,8 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
     );
     w.hold_true(&c, "boot", SETTLE_WATCH);
 
-    // 2. follower restart with a delayed snapshot install, cancelled once
-    // mid-recovery.
+    // 2. follower restart with a delayed snapshot install, stopped again
+    // inside its recovery window.
     let view = c.wait_converged("leaders before the follower restart");
     let follower = (0..NODES)
         .min_by_key(|&id| view.iter().filter(|&&l| l == id as i64).count())
@@ -333,7 +333,10 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
     // the survivors (only the never-flip invariants are checked here).
     c.start(follower);
     w.watch_for(&c, "follower restart", Duration::from_millis(1500));
-    // Cancel the recovery (snapshot install / first sweeps) mid-flight.
+    // Stop it again inside its recovery window (snapshot install / first
+    // sweeps). Best effort: nothing holds the install open, so on a fast host
+    // the install may already have finished; the never-flip invariants are
+    // checked either way.
     c.stop(follower);
     c.start(follower);
     c.wait_converged(&format!("leaders after restarting node {follower}"));

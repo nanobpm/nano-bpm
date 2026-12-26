@@ -206,3 +206,56 @@ async fn owner_awaiting_its_leader_serves_no_active_row() {
         );
     }
 }
+
+/// #4503 review: during a restart Raft bootstrap registers the member
+/// asynchronously while HTTP already serves. A replicated owner without its
+/// member cannot confirm an ACTIVE row, so it answers unavailable rather
+/// than letting the guard pass the stale backlog row.
+#[tokio::test]
+async fn replicated_owner_without_its_member_serves_no_active_row() {
+    use crate::falcon::ReadKind;
+
+    let (mut server, running, done) = owner_mid_backlog().await;
+    server.raft_configured = true;
+    assert!(server.raft_registry().get(0).is_none());
+    for kind in [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory] {
+        for key in [done, running] {
+            assert_eq!(server.read_by_key_owner(kind, key).await, (503, None));
+        }
+    }
+}
+
+/// #4503 review: the catch-up latch tolerates a committed but unapplied
+/// entry, so a caught-up member must still prove a leader-confirmed apply
+/// position per read. With that barrier failing (modelling an unapplied
+/// completion), the owner serves no ACTIVE row even though its engine
+/// still runs the instance; terminal rows are unaffected.
+#[tokio::test]
+async fn caught_up_owner_without_a_read_barrier_serves_no_active_row() {
+    use crate::falcon::ReadKind;
+
+    let (server, running, done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine)
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let part = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !part.awaiting_leader_state()).await;
+    assert_eq!(
+        server
+            .read_by_key_owner(ReadKind::ProcessInstance, running)
+            .await
+            .0,
+        200,
+        "the barrier passes on a confirmed leader"
+    );
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for kind in [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory] {
+        for key in [done, running] {
+            assert_eq!(server.read_by_key_owner(kind, key).await, (503, None));
+        }
+    }
+}
