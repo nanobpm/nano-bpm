@@ -513,6 +513,13 @@ struct Inner {
     /// truncate only drops a recent suffix; append only adds above it).
     demote_scan_from: u64,
     last_purged: Option<LogId<NodeId>>,
+    /// The purge marker `state.json` records (#4497). Equal to `last_purged`
+    /// unless the store is gated on a snapshot directory
+    /// ([`RaftLogStore::gate_purge_on_snapshot`]); then it never passes the
+    /// log id that directory's published snapshot covers.
+    durable_purged: Option<LogId<NodeId>>,
+    /// The snapshot directory a durable purge marker is gated on (#4497).
+    purge_gate: Option<PathBuf>,
     committed: Option<LogId<NodeId>>,
     vote: Option<Vote<NodeId>>,
     /// Durability mode (`sync`/`async`), fixed at open from the environment.
@@ -608,6 +615,14 @@ impl Inner {
         Ok(())
     }
 
+    /// The markers `state.json` records.
+    fn persisted_state(&self) -> PersistedState {
+        PersistedState {
+            last_purged: self.durable_purged,
+            committed: self.committed,
+        }
+    }
+
     /// Async only: `fsync` the appended tail (if any) and durably persist the
     /// committed/purge markers (if changed) since the last flush. A no-op when
     /// nothing is outstanding, so the idle-tick path is cheap.
@@ -617,10 +632,7 @@ impl Inner {
             self.unsynced_bytes = 0;
         }
         if self.state_dirty {
-            let bytes = serde_json::to_vec(&PersistedState {
-                last_purged: self.last_purged,
-                committed: self.committed,
-            })?;
+            let bytes = serde_json::to_vec(&self.persisted_state())?;
             atomic_write(&self.dir, &state_path(&self.dir), &bytes)?;
             self.state_dirty = false;
         }
@@ -946,6 +958,53 @@ impl RaftLogStore {
             .flush_async()
     }
 
+    /// Gates this store's DURABLE purge marker on the snapshot published in
+    /// `snapshot_dir` (#4497): a purge beyond the log id that snapshot covers
+    /// is applied in memory but recorded on disk only up to it, so a crash
+    /// between openraft's install-time purge and the install's publication
+    /// recovers the log the published state still needs.
+    ///
+    /// A crash AFTER the publication but before the next purge leaves the
+    /// published snapshot ahead of the durable marker. When the retained
+    /// entries above that snapshot continue it without a hole, the deferred
+    /// purge is completed here, before openraft reads the log state (it would otherwise try to
+    /// re-apply the covered prefix from a log that never held it).
+    pub fn gate_purge_on_snapshot(&self, snapshot_dir: PathBuf) -> io::Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let published = crate::raft::published_snapshot_log_id(&snapshot_dir);
+        inner.purge_gate = Some(snapshot_dir);
+        let Some(published) = published else {
+            return Ok(());
+        };
+        // The entries the snapshot does not cover must continue it without a
+        // hole; otherwise the log is left for openraft to judge.
+        let continues = inner
+            .log
+            .range(published.index + 1..)
+            .next()
+            .is_none_or(|(i, _)| *i == published.index + 1);
+        if continues && inner.last_purged.is_none_or(|p| p.index < published.index) {
+            let keep = inner.log.split_off(&(published.index + 1));
+            let dropped = std::mem::replace(&mut inner.log, keep);
+            let bytes: usize = dropped.values().map(|s| s.len).sum();
+            let ram: usize = dropped
+                .values()
+                .filter(|s| s.entry.is_some())
+                .map(|s| s.ram_len)
+                .sum();
+            inner.log_bytes = inner.log_bytes.saturating_sub(bytes);
+            inner.ram_bytes = inner.ram_bytes.saturating_sub(ram);
+            crate::metrics::raft_log_ram_delta(-(ram as i64));
+            crate::metrics::raft_log_delta(-(dropped.len() as i64), -(bytes as i64));
+            self.bytes.store(inner.log_bytes as i64, Ordering::Relaxed);
+            inner.last_purged = Some(published);
+            inner.durable_purged = Some(published);
+            inner.state_dirty = false;
+            Self::persist_state(&inner).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Opens (creating if absent) a durable log store rooted at `dir`, replaying
     /// any existing `seg-*.ndjson` segments (or a legacy `log.ndjson`), `vote.json`
     /// and `state.json` to reconstruct the in-memory index, the persisted vote and
@@ -1046,6 +1105,8 @@ impl RaftLogStore {
                 ram_budget: ram_budget_from_env(),
                 demote_scan_from: 0,
                 last_purged: state.last_purged,
+                durable_purged: state.last_purged,
+                purge_gate: None,
                 committed: state.committed,
                 vote,
                 mode,
@@ -1193,11 +1254,7 @@ impl RaftLogStore {
 
     #[allow(clippy::result_large_err)]
     fn persist_state(inner: &Inner) -> Result<(), StorageError<NodeId>> {
-        let state = PersistedState {
-            last_purged: inner.last_purged,
-            committed: inner.committed,
-        };
-        let bytes = serde_json::to_vec(&state).map_err(io_err)?;
+        let bytes = serde_json::to_vec(&inner.persisted_state()).map_err(io_err)?;
         atomic_write(&inner.dir, &state_path(&inner.dir), &bytes).map_err(io_err)
     }
 }
@@ -1392,6 +1449,24 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
         inner.last_purged = Some(log_id);
+        // #4497: openraft (0.9) issues the purge a snapshot INSTALL covers
+        // before the state machine has published that snapshot. Recording it
+        // durably at once would leave, after a crash mid-install, a log purged
+        // past every recovery point (openraft refuses to boot on it). A gated
+        // store records only what the published snapshot covers; the
+        // remainder is recorded by the next purge after publication.
+        let durable_upto = match &inner.purge_gate {
+            None => Some(log_id),
+            Some(snapshots) => {
+                let published = crate::raft::published_snapshot_log_id(snapshots);
+                if published.is_some_and(|p| p.index >= log_id.index) {
+                    Some(log_id)
+                } else {
+                    published.max(inner.durable_purged)
+                }
+            }
+        };
+        inner.durable_purged = durable_upto;
         let keep = inner.log.split_off(&(log_id.index + 1));
         let dropped = std::mem::replace(&mut inner.log, keep);
         let dropped_bytes: usize = dropped.values().map(|s| s.len).sum();
@@ -1404,14 +1479,15 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         inner.ram_bytes = inner.ram_bytes.saturating_sub(dropped_ram);
         crate::metrics::raft_log_ram_delta(-(dropped_ram as i64));
 
-        // Reclaim whole sealed segments now entirely below the purge point.
-        let upto = log_id.index;
+        // Reclaim whole sealed segments now entirely below the DURABLE purge
+        // point: an entry above it is still replayed after a crash.
+        let upto = durable_upto.map(|l| l.index);
         let dir = inner.dir.clone();
         let seg_count = inner.segments.len();
         let mut kept: Vec<SegMeta> = Vec::with_capacity(seg_count);
         for (i, seg) in std::mem::take(&mut inner.segments).into_iter().enumerate() {
             let is_active = i + 1 == seg_count;
-            let fully_purged = seg.last.map(|l| l <= upto).unwrap_or(false);
+            let fully_purged = matches!((seg.last, upto), (Some(l), Some(u)) if l <= u);
             if fully_purged && !is_active {
                 let _ = fs::remove_file(seg_path(&dir, seg.start));
             } else {
@@ -1613,6 +1689,47 @@ mod tests {
         assert_eq!(
             reopened.get_log_state().await.unwrap().last_purged_log_id,
             Some(log_id(5))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: openraft issues the purge an install covers before the install
+    /// publishes its snapshot. A crash in between must not leave a durable
+    /// purge marker past every recovery point.
+    #[tokio::test]
+    async fn a_gated_purge_is_durable_only_up_to_the_published_snapshot() {
+        let dir = tmp_dir("gated-purge");
+        write_segment(&dir, 0, &[0, 1, 2]);
+        write_segment(&dir, 3, &[3, 4, 5]);
+        write_segment(&dir, 6, &[6, 7, 8]);
+        let snapshots = dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.gate_purge_on_snapshot(snapshots.clone());
+        // No snapshot is published: the purge is applied in memory only.
+        store.purge(log_id(5)).await.unwrap();
+        assert_eq!(indices_in(&mut store).await, vec![6, 7, 8]);
+        assert!(seg_path(&dir, 0).exists(), "no segment is reclaimed");
+
+        // A crash recovers the whole log and no purge marker.
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_log_state().await.unwrap().last_purged_log_id,
+            None
+        );
+        assert_eq!(
+            indices_in(&mut reopened).await,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+
+        // An ungated store keeps recording the purge at once.
+        reopened.purge(log_id(2)).await.unwrap();
+        let mut again = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(
+            again.get_log_state().await.unwrap().last_purged_log_id,
+            Some(log_id(2))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

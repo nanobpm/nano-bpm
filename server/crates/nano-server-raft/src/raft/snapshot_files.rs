@@ -609,6 +609,12 @@ pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
     log_dir.join("snapshots")
 }
 
+/// The log id the snapshot published in `snapshot_dir` covers, iff its
+/// pointer parses and the body it names is present (#4497).
+pub(crate) fn published_snapshot_log_id(snapshot_dir: &Path) -> Option<LogId<NodeId>> {
+    read_snapshot_ptr(snapshot_dir).and_then(|s| s.meta.last_log_id)
+}
+
 /// The log index the durable snapshot of the partition whose LOG dir is
 /// `log_dir` covers (read from its `snapshots/` subdirectory, the layout
 /// `bootstrap_member` uses), iff its pointer parses AND the `.bin` body it

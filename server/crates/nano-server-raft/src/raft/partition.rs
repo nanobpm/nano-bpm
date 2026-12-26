@@ -89,6 +89,8 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
+    /// The halt seam shared with this member's state machine (#4497).
+    sm_halt: Arc<super::halt::SmHalt>,
 }
 
 impl RaftPartition {
@@ -179,6 +181,7 @@ impl RaftPartition {
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -214,6 +217,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -247,6 +251,7 @@ impl RaftPartition {
         let config = Arc::new(partition_raft_config(partition_id).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
+        log_store.gate_purge_on_snapshot(snapshot_dir.clone())?;
         let log_bytes = log_store.bytes_handle();
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
@@ -270,6 +275,7 @@ impl RaftPartition {
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -309,6 +315,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -564,6 +571,7 @@ impl RaftPartition {
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
         let published_builds = state_machine.published_builds();
+        let sm_halt = state_machine.halt_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -577,8 +585,9 @@ impl RaftPartition {
         // the volatile arm has none (never byte-triggered).
         let (raft, log_bytes) = match log_dir {
             Some(dir) => {
-                let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
+                let log_store = crate::raft_logstore::RaftLogStore::open(&dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
+                log_store.gate_purge_on_snapshot(snapshot_dir_of(&dir))?;
                 let log_bytes = log_store.bytes_handle();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
@@ -628,6 +637,7 @@ impl RaftPartition {
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
+            sm_halt,
         })
     }
 
@@ -1306,6 +1316,28 @@ impl RaftPartition {
             let _ = std::fs::remove_dir_all(&self.sm_snapshot_dir);
         }
         Ok(exclusive)
+    }
+
+    /// Crashes this member with a JOINED shutdown (#4497): nothing it started
+    /// can publish into its directory after this returns.
+    ///
+    /// Halts the state machine first, so an install that has not published
+    /// yet (including one parked on an [`InstallBarrier`](super::InstallBarrier))
+    /// refuses to publish, then [`retire`](Self::retire)s the member, which
+    /// shuts the core down and joins every apply, detached snapshot build and
+    /// install through the engine lifecycle lock. A durable directory is left
+    /// exactly as the crash found it.
+    pub async fn crash(&self) -> std::io::Result<()> {
+        self.sm_halt.halt();
+        self.retire().await.map(drop)
+    }
+
+    /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot
+    /// install reaches after deserializing the body and before publishing it.
+    /// [`crash`](Self::crash) releases a parked install into a refusal.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn arm_install_barrier_for_test(&self, barrier: super::InstallBarrier) {
+        self.sm_halt.arm_install_barrier(barrier);
     }
 
     /// The engine actor this member's state machine drives (#1473).

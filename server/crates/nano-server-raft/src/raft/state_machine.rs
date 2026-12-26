@@ -50,6 +50,9 @@ pub struct PartitionStateMachine {
     /// Bumped each time a locally BUILT snapshot is published as current
     /// (#2241, read by `RaftPartition::compact_to_applied`).
     published_builds: Arc<AtomicU64>,
+    /// The halt seam shared with this member's partition handle (#4497): once
+    /// halted, an install that has not published refuses to publish.
+    halt: Arc<super::halt::SmHalt>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
@@ -202,6 +205,7 @@ impl PartitionStateMachine {
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
             published_builds: Arc::default(),
+            halt: Arc::default(),
             in_flight_snapshots: Arc::default(),
             marker: divergence_marker_path(
                 journal_durable_dir.as_deref(),
@@ -322,6 +326,11 @@ impl PartitionStateMachine {
     /// What [`RaftPartition`] needs to retire this member (#1473): the engine
     /// whose lifecycle lock it takes, the epoch this member is bound to, and
     /// the snapshot directory (reclaimed when volatile).
+    /// The halt seam shared with the partition handle (#4497).
+    pub(super) fn halt_handle(&self) -> Arc<super::halt::SmHalt> {
+        Arc::clone(&self.halt)
+    }
+
     pub(super) fn retirement_handles(&self) -> (DeepthiHandle, u64, PathBuf) {
         (self.engine.clone(), self.epoch, self.snapshot_dir.clone())
     }
@@ -795,6 +804,20 @@ impl PartitionStateMachine {
                 ),
             )
             .into());
+        }
+
+        // #4497: the install barrier (test-only; a no-op in production) sits
+        // here, after deserialization and before anything is published. A
+        // member halted by a crash refuses to publish from here on, so a
+        // crashed member's install can never write a recovery point into a
+        // durable directory its recovered successor has reopened.
+        self.halt.install_checkpoint().await;
+        if self.halt.is_halted() {
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
         }
 
         // Promote the received file to the current snapshot (a rename within the
