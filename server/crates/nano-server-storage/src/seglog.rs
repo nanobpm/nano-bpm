@@ -4815,7 +4815,9 @@ pub fn restore_pending_reseeds_before_tail(
             // the durable terminal archive. Restore it here, exactly as that
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
-            restore_terminal_archive_below_floor(shard, &surviving[..span(floor, to)?])
+            // #4534 review: the events past the fence are exported later.
+            let (skipped, replayed) = surviving.split_at(span(floor, to)?);
+            restore_terminal_archive_below_floor(shard, skipped, replayed)
                 .map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
@@ -4916,15 +4918,18 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// Restores completed history from the durable terminal-audit archive into a
 /// shard recovering from below the compaction floor, then retracts the
 /// deletions in `skipped` (events the cursor will be planted past without
-/// exporting). Shared by the engine-state reprojection and the pending-adoption
-/// boot path so neither drops archived history (#831, #1948, #2589).
+/// exporting). Instances created in `replayed` (the surviving events the caller
+/// exports afterwards) are left to that replay (#4534 review). Shared by the
+/// engine-state reprojection, the tail rebuild and the pending-adoption boot
+/// path so none drops archived history (#831, #1948, #2589).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
     skipped: &[&Event],
+    replayed: &[&Event],
 ) -> rusqlite::Result<()> {
     // Best-effort: an archive read failure must not abort boot recovery of
     // the live state.
-    match shard.replay_terminal_archive() {
+    match shard.replay_terminal_archive_before(replayed.iter().copied()) {
         Ok(restored) if restored > 0 => tracing::info!(
             restored,
             "restored {restored} terminal/completed process instances from the durable \
@@ -5063,7 +5068,7 @@ fn reseed_from_engine_state(
     // (issue #831): the snapshot only carries live instances. #1948: the
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
-    restore_terminal_archive_below_floor(shard, surviving)?;
+    restore_terminal_archive_below_floor(shard, surviving, &[])?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -5111,8 +5116,8 @@ fn rebuild_from_surviving_tail(
         // #4534 review: instances that completed in that prefix survive only
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
-        // own deletions to them.
-        restore_terminal_archive_below_floor(shard, &[])?;
+        // own deletions to them, and rebuilds the instances it creates.
+        restore_terminal_archive_below_floor(shard, &[], surviving)?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -10577,6 +10582,76 @@ pub(crate) mod tests {
         }
         assert_eq!(state(5), None, "deleted in the surviving tail");
         assert_eq!(state(6), Some(ProcessInstanceState::Active));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4534 review: the truncated journal kept an instance's creation but
+    /// lost its completion. The archive's completed copy must not be restored
+    /// over the replay, which leaves the instance active, as in the engine.
+    #[test]
+    fn a_tail_rebuild_leaves_instances_the_tail_creates_to_the_replay() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("tail-rebuild-truncated-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::from([(
+                "x".to_string(),
+                nanobpmn_engine_core::Value::Str("1".into()),
+            )]),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let lost = Event::VariablesUpdated {
+            instance_key: 2,
+            variables: std::collections::BTreeMap::from([(
+                "late".to_string(),
+                nanobpmn_engine_core::Value::Str("2".into()),
+            )]),
+        };
+        // Floor 2; the journal lost everything from `lost` on.
+        let log = [
+            created(1),
+            completed(1),
+            created(2),
+            created(3),
+            completed(3),
+            lost,
+            completed(2),
+        ];
+        let surviving: Vec<&Event> = log[2..5].iter().collect();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.instance_variables(2).len(), 2);
+        assert_eq!(
+            plan_catch_up(store.exported_position() as u64, 2, 3),
+            CatchUpPlan::RebuildFromSurviving
+        );
+        catch_up_shard(&store, 2, &surviving, None, TailRoute::Local).unwrap();
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        assert_eq!(state(1), Some(ProcessInstanceState::Completed));
+        assert_eq!(state(2), Some(ProcessInstanceState::Active));
+        assert_eq!(state(3), Some(ProcessInstanceState::Completed));
+        assert_eq!(
+            store.instance_variables(2).len(),
+            1,
+            "no row of the lost events"
+        );
+        // The instance completes again and is archived again.
+        store.export(&[&completed(2)]).unwrap();
+        assert_eq!(state(2), Some(ProcessInstanceState::Completed));
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

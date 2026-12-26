@@ -5522,6 +5522,59 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
     drained
 }
 
+/// Tests whether [`archive_queued_captures`] failed because of the live store
+/// rather than the archive (#4534 review): copies the same queued instances
+/// into an empty scratch archive with the current schema. `Ok` means they are
+/// all readable and complete, so the real archive refused them; an error that
+/// is not a resource error means the live tables cannot supply them. Changes
+/// neither the live store nor the archive.
+fn probe_queued_captures(conn: &Connection) -> rusqlite::Result<()> {
+    // An empty filename is a private temporary database SQLite spills to disk.
+    attach_archive(conn, Path::new(""))?;
+    let copied = (|| -> rusqlite::Result<()> {
+        let target = target_shape()?;
+        for table in TERMINAL_ARCHIVE_DEP_TABLES
+            .into_iter()
+            .chain(["process_instances"])
+        {
+            if let Some((ddl, _)) = target.tables.get(table) {
+                conn.execute_batch(&ddl.replacen(
+                    "CREATE TABLE ",
+                    "CREATE TABLE terminal_archive.",
+                    1,
+                ))?;
+            }
+        }
+        // The progress columns a hold reads.
+        for sql in rotated_pending_capture_sqls() {
+            conn.prepare(&sql)?;
+        }
+        let epoch = live_capture_epoch(conn)?.unwrap_or(0);
+        let mut terminal = conn.prepare(&format!(
+            "SELECT 1 FROM main.process_instances WHERE key = ?1 AND {}",
+            evictable_terminal_predicate("state")
+        ))?;
+        let mut keys: Vec<Key> = Vec::new();
+        for sql in pending_capture_key_sqls() {
+            for key in rowids_page(conn, &sql, params![epoch], usize::MAX)? {
+                if terminal.exists(params![key])? {
+                    keys.push(key as Key);
+                }
+            }
+        }
+        for chunk in keys.chunks(TERMINAL_CAPTURE_HOLD_INSTANCES) {
+            // Rolled back, so the scratch file holds one chunk at a time.
+            conn.execute_batch("BEGIN")?;
+            let chunk = copy_terminal_rows(conn, chunk);
+            let rolled_back = conn.execute_batch("ROLLBACK");
+            chunk.and(rolled_back)?;
+        }
+        Ok(())
+    })();
+    detach_archive(conn);
+    copied
+}
+
 /// Runs up to `max_holds` capture holds on `archive`, each through `hold`
 /// (which takes and releases the locks itself), stopping once nothing is
 /// pending, and checkpoints the archive's WAL between and after them once it
@@ -8172,19 +8225,32 @@ impl ReadStore {
                  engine-snapshot reprojection, issue #732/#831)"
             );
             // #4534 review: completed instances may still be queued for the
-            // archive, and the compacted journal cannot replay them. The old
-            // tables may be unreadable, which must not keep the store from
-            // opening; a resource failure is retried at the next open instead.
+            // archive, and the compacted journal cannot replay them. Old
+            // tables that cannot supply them must not keep the store from
+            // opening. Any other failure (a resource error, an archive that
+            // refuses readable rows) fails the open and wipes nothing: the
+            // live store holds the only copy.
             if let Some(archive) = archive
                 && let Err(e) = archive_queued_captures(conn, archive)
             {
-                if is_resource_error(&e) {
-                    return Err(e);
-                }
+                let source = match probe_queued_captures(conn) {
+                    Err(source) if !is_resource_error(&e) && !is_resource_error(&source) => source,
+                    _ => {
+                        tracing::error!(
+                            error = %e,
+                            archive = %archive.display(),
+                            "the read model needs a rebuild, but its completed instances could \
+                             not be copied to the terminal archive first; nothing was wiped. \
+                             Repair the archive and start again (#4534)"
+                        );
+                        return Err(e);
+                    }
+                };
                 let lost = count_pending_captures(conn, usize::MAX)
                     .map_or_else(|e| format!("an unknown number of ({e})"), |n| n.to_string());
                 tracing::error!(
                     error = %e,
+                    %source,
                     "{lost} completed instances could not be copied to the terminal archive \
                      before the read-model rebuild; their history is lost if the journal \
                      no longer holds their events (#4534)"
@@ -9562,6 +9628,19 @@ impl ReadStore {
     /// of process instances restored. A no-op for `:memory:` stores or when the
     /// archive file does not yet exist.
     pub fn replay_terminal_archive(&self) -> rusqlite::Result<usize> {
+        self.replay_terminal_archive_before([])
+    }
+
+    /// [`Self::replay_terminal_archive`] for a caller that then exports
+    /// `replayed`, which must hold every later event of the instances it
+    /// creates. Those instances are not restored: replay rebuilds them in
+    /// full, and an archived copy can be ahead of a truncated journal that
+    /// lost the completion. Restored, it would stay completed, because a
+    /// replayed creation never overwrites an existing row (#4534 review).
+    pub fn replay_terminal_archive_before<'a>(
+        &self,
+        replayed: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<usize> {
         let Some(archive) = &self.archive_path else {
             return Ok(0);
         };
@@ -9577,6 +9656,19 @@ impl ReadStore {
         // are reinstalled below, and eviction queues a capture for a restored
         // instance that has none before it deletes it.
         drop_terminal_capture_triggers(&conn)?;
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _replayed_instances(key INTEGER PRIMARY KEY); \
+             DELETE FROM _replayed_instances;",
+        )?;
+        {
+            let mut insert =
+                conn.prepare("INSERT OR IGNORE INTO _replayed_instances(key) VALUES (?1)")?;
+            for event in replayed {
+                if let Event::ProcessInstanceCreated { instance_key, .. } = event {
+                    insert.execute(params![*instance_key as i64])?;
+                }
+            }
+        }
         attach_archive(&conn, archive)?;
         // #3871: the copy and the key minting commit together, so a failure
         // never leaves restored decision rows without their key.
@@ -9590,7 +9682,8 @@ impl ReadStore {
             let n = conn.execute(
                 &format!(
                     "INSERT OR IGNORE INTO main.process_instances ({pi_cols}) \
-                     SELECT {pi_cols} FROM terminal_archive.process_instances"
+                     SELECT {pi_cols} FROM terminal_archive.process_instances \
+                     WHERE key NOT IN (SELECT key FROM temp._replayed_instances)"
                 ),
                 [],
             )?;
@@ -9605,6 +9698,7 @@ impl ReadStore {
                      FROM terminal_archive.process_instances a \
                      WHERE main.process_instances.key = a.key \
                        AND a.end_date_ms IS NOT NULL \
+                       AND a.key NOT IN (SELECT key FROM temp._replayed_instances) \
                        AND main.process_instances.state IN (?1, ?2) \
                        AND a.state IN (?1, ?2)",
                     rusqlite::params![
@@ -9637,7 +9731,8 @@ impl ReadStore {
                 conn.execute(
                     &format!(
                         "INSERT OR IGNORE INTO main.{table} ({cols}) \
-                         SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide} \
+                         SELECT {cols} FROM terminal_archive.{table} WHERE instance_key \
+                         NOT IN (SELECT key FROM temp._replayed_instances){hide} \
                          ORDER BY rowid"
                     ),
                     [],
@@ -47259,8 +47354,62 @@ mod terminal_capture_tests {
         assert_eq!(store.instance_count(), n as usize);
     }
 
+    /// #4534 review: an archive that refuses readable rows fails the open and
+    /// wipes nothing, whatever the error; once repaired, nothing was lost.
+    #[test]
+    fn an_incompatible_schema_rebuild_wipes_nothing_when_the_archive_refuses() {
+        let d = dir("fallback-refused");
+        let path = d.0.join("read-model.sqlite");
+        close_with_queued_captures(&path, 3);
+        alter_closed(&path, INCOMPATIBLE_JOBS);
+        let archive = ReadStore::terminal_archive_path(&path);
+        alter_closed(
+            &archive,
+            "CREATE TRIGGER refuse BEFORE INSERT ON process_instances \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+        let err = ReadStore::open(Some(&path)).err().expect("open must fail");
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        let kept: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 3, "the live rows are the only copy");
+        alter_closed(&archive, "DROP TRIGGER refuse");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 0, "the store was rebuilt");
+        assert_eq!(store.replay_terminal_archive().unwrap(), 3);
+    }
+
     /// #4534 review: old tables the capture cannot read do not keep the store
-    /// from opening; only a transient failure to write the archive does.
+    /// from opening; only a failure of the archive itself does. Here a column
+    /// the archive requires is missing, so the copy fails on the archive side.
+    #[test]
+    fn an_incompatible_schema_rebuild_opens_despite_incomplete_queued_rows() {
+        let d = dir("fallback-incomplete");
+        let path = d.0.join("read-model.sqlite");
+        close_with_queued_captures(&path, 3);
+        alter_closed(&path, INCOMPATIBLE_JOBS);
+        alter_closed(
+            &path,
+            "PRAGMA writable_schema = ON; \
+             DELETE FROM sqlite_master WHERE type = 'trigger'; \
+             PRAGMA writable_schema = RESET; \
+             CREATE TABLE old AS SELECT * FROM process_instances; \
+             ALTER TABLE old DROP COLUMN process_id; \
+             DROP TABLE process_instances; \
+             ALTER TABLE old RENAME TO process_instances;",
+        );
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 0, "the store was rebuilt");
+        assert_eq!(store.replay_terminal_archive().unwrap(), 0);
+    }
+
+    /// #4534 review: old tables the capture cannot read do not keep the store
+    /// from opening; only a failure of the archive itself does.
     #[test]
     fn an_incompatible_schema_rebuild_opens_despite_unreadable_queued_rows() {
         let d = dir("fallback-unreadable");
