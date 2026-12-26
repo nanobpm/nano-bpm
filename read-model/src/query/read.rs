@@ -61,6 +61,36 @@ pub struct QueryStats {
     pub plan: Vec<String>,
 }
 
+impl QueryStats {
+    /// Adds another query's cost, so one request reports all its reads.
+    pub fn add(&mut self, other: &Self) {
+        self.rows_scanned = self.rows_scanned.saturating_add(other.rows_scanned);
+        self.vm_steps = self.vm_steps.saturating_add(other.vm_steps);
+        self.fullscan_steps = self.fullscan_steps.saturating_add(other.fullscan_steps);
+        self.rows_returned = self.rows_returned.saturating_add(other.rows_returned);
+        self.statements = self.statements.saturating_add(other.statements);
+        self.residual_predicates = self
+            .residual_predicates
+            .saturating_add(other.residual_predicates);
+        self.plan.extend(other.plan.iter().cloned());
+    }
+
+    /// Adds one execution of `stmt` that read `rows` rows, clearing the
+    /// statement's counters so a cached one never charges it twice.
+    pub fn add_statement(&mut self, stmt: &Statement<'_>, rows: usize) {
+        self.statements = self.statements.saturating_add(1);
+        self.rows_scanned = self
+            .rows_scanned
+            .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+        self.vm_steps = self
+            .vm_steps
+            .saturating_add(status(stmt, StatementStatus::VmStep));
+        self.fullscan_steps = self
+            .fullscan_steps
+            .saturating_add(status(stmt, StatementStatus::FullscanStep));
+    }
+}
+
 /// One page of results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page<T> {
@@ -368,12 +398,38 @@ pub fn count_matching_capped_steps(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64), ReadModelError> {
+    capped_count(conn, resource, predicates, cap, steps)
+        .map(|(n, capped, spent, _)| (n, capped, spent))
+}
+
+/// [`count_matching_capped`], also returning what the count cost.
+pub fn count_matching_capped_stats(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+) -> Result<(u64, bool, QueryStats), ReadModelError> {
+    capped_count(conn, resource, predicates, cap, steps_for_rows(cap))
+        .map(|(n, capped, _, stats)| (n, capped, stats))
+}
+
+/// The one capped count: `(count, capped, budget steps spent, stats)`.
+fn capped_count(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    cap: u64,
+    steps: u64,
+) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
     let (filter, mut params) = exact_where(resource, predicates)?;
     let sql = format!("SELECT 1 FROM {}{filter} LIMIT ?", resource.table);
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
     ));
     let mut stmt = conn.prepare_cached(&sql)?;
+    // A cached statement keeps its counters across uses.
+    stmt.reset_status(StatementStatus::VmStep);
+    stmt.reset_status(StatementStatus::FullscanStep);
     let mut n: u64 = 0;
     let (r, spent) = with_step_budget(steps, || -> Result<(), ReadModelError> {
         let mut rs = stmt.query(rusqlite::params_from_iter(params.iter()))?;
@@ -382,18 +438,16 @@ pub fn count_matching_capped_steps(
         }
         Ok(())
     });
+    let mut stats = QueryStats::default();
+    stats.add_statement(&stmt, usize::try_from(n).unwrap_or(usize::MAX));
     match r {
         Ok(()) => {}
         Err(e) if spent.exhausted && is_interrupt(&e) => {
-            return Ok((n.min(cap), true, spent.steps));
+            return Ok((n.min(cap), true, spent.steps, stats));
         }
         Err(e) => return Err(e),
     }
-    Ok(if n > cap {
-        (cap, true, spent.steps)
-    } else {
-        (n, false, spent.steps)
-    })
+    Ok((n.min(cap), n > cap, spent.steps, stats))
 }
 
 /// The sort values of the row `key`, if that row exists AND matches every
