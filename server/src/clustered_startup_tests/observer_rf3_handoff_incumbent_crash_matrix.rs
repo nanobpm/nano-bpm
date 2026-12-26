@@ -18,6 +18,14 @@
 //! both, never neither). The resumer leads, holds every committed
 //! application payload, and its lineage still commits; the other member
 //! never leads.
+//!
+//! Every crash is simulated only once the work of the preceding transition is
+//! observably complete (the incumbent's snapshot is published, the
+//! requester's install is published and applied), so no install or detached
+//! snapshot build is still running when the cores stop. Crashing DURING a
+//! snapshot install is not covered here: it needs a test-only install
+//! barrier and a shutdown that joins state-machine work, tracked in
+//! https://github.com/nanobpm/nano-bpm/issues/4497.
 
 use super::*;
 
@@ -28,9 +36,6 @@ enum CrashPoint {
     Reservation,
     /// The requester rebuilt its receiver on an empty durable log.
     DurableRebuild,
-    /// The incumbent added the requester as a learner; the snapshot install
-    /// may still be in flight.
-    SnapshotInstalling,
     /// The requester installed the incumbent's snapshot and caught up.
     SnapshotInstalled,
     /// The incumbent persisted the hand-off epoch; `change_voters_to` has
@@ -43,10 +48,9 @@ enum CrashPoint {
     Released,
 }
 
-const CRASH_POINTS: [CrashPoint; 7] = [
+const CRASH_POINTS: [CrashPoint; 6] = [
     CrashPoint::Reservation,
     CrashPoint::DurableRebuild,
-    CrashPoint::SnapshotInstalling,
     CrashPoint::SnapshotInstalled,
     CrashPoint::BeforeConfirmation,
     CrashPoint::Confirmation,
@@ -248,6 +252,12 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
         inc.propose(deploy_cmd(id), 1_000).await.expect("commit");
     }
     let committed = inc.compact_to_applied(10_000).await.expect("snapshot");
+    // The incumbent's snapshot build is published before any crash point, so
+    // no detached build can still write into its directory after the crash.
+    assert!(
+        crate::raft::durable_snapshot_index(pair.dirs[0].path()).is_some_and(|i| i >= committed),
+        "the incumbent's snapshot is published"
+    );
     let originals = original_payloads(&inc).await;
 
     requester
@@ -268,9 +278,6 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
     inc.add_learner(REQUESTER, openraft::BasicNode::new(pair.urls[1].clone()))
         .await
         .expect("add the requester as a learner");
-    if stop == CrashPoint::SnapshotInstalling {
-        return (committed, originals);
-    }
     assert!(
         eventually(|| applied_index(&receiver).is_some_and(|a| a >= committed)).await,
         "the requester catches up"
