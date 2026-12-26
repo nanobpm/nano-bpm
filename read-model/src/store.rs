@@ -4887,18 +4887,24 @@ fn capture_terminal_hold(
                         None => ("?2 IS NOT NULL", 0),
                         Some(c) => ("rowid > ?2", c),
                     };
-                    // The rows left to copy, counted through a statement SQLite
+                    // The rows left to copy, bounded-stepped through a statement SQLite
                     // keeps prepared. A page cut by a bound `LIMIT ?` or
                     // ordered by `ORDER BY` with a bound parameter is
                     // re-prepared on every run, defeating the statement cache
                     // (#4515), so the common case (the rest fits the budget)
                     // uses neither: it copies every remaining row at once.
-                    let remaining: i64 = conn
-                        .prepare_cached(&format!(
-                            "SELECT COUNT(*) FROM main.{table} WHERE instance_key = ?1 AND {lower}"
-                        ))?
-                        .query_row(params![key, from], |r| r.get(0))?;
-                    let remaining = usize::try_from(remaining).unwrap_or(0);
+                    // Stepped, not `COUNT(*)`: at most `limit + 1` rows are
+                    // visited, so an oversized history is not rescanned in
+                    // full by every hold (quadratic in its size).
+                    let remaining = rowids_page(
+                        conn,
+                        &format!(
+                            "SELECT rowid FROM main.{table} WHERE instance_key = ?1 AND {lower}"
+                        ),
+                        params![key, from],
+                        limit.saturating_add(1),
+                    )?
+                    .len();
                     if remaining == 0 {
                         stage += 1;
                         cursor = None;
