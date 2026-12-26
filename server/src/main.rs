@@ -41706,6 +41706,40 @@ fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u6
 }
 
 /// Period of the observer reconciliation loop (ADR 0072).
+/// Default cadence of the runtime read-model orphan sweep.
+const ORPHAN_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The orphan-sweep cadence from `NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS` (#4462:
+/// the multi-process sweep e2e runs it many times per phase). A missing,
+/// unparsable or zero value keeps the 60 s default; values are floored at
+/// 100 ms so a typo cannot spin the sweep.
+fn orphan_sweep_interval(raw: Option<&str>) -> std::time::Duration {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => std::time::Duration::from_millis(ms.max(100)),
+        _ => ORPHAN_SWEEP_INTERVAL,
+    }
+}
+
+#[cfg(test)]
+mod orphan_sweep_interval_tests {
+    use std::time::Duration;
+
+    use super::{ORPHAN_SWEEP_INTERVAL, orphan_sweep_interval};
+
+    #[test]
+    fn parses_and_defaults() {
+        assert_eq!(orphan_sweep_interval(None), ORPHAN_SWEEP_INTERVAL);
+        assert_eq!(orphan_sweep_interval(Some("")), ORPHAN_SWEEP_INTERVAL);
+        assert_eq!(orphan_sweep_interval(Some("abc")), ORPHAN_SWEEP_INTERVAL);
+        assert_eq!(orphan_sweep_interval(Some("0")), ORPHAN_SWEEP_INTERVAL);
+        assert_eq!(orphan_sweep_interval(Some("5")), Duration::from_millis(100));
+        assert_eq!(
+            orphan_sweep_interval(Some(" 500 ")),
+            Duration::from_millis(500)
+        );
+    }
+}
+
 const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Upper bound on one partition's observer-demotion membership change (#3620).
@@ -43953,7 +43987,11 @@ async fn main() {
     {
         let recon_server = server.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(orphan_sweep_interval(
+                std::env::var("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS")
+                    .ok()
+                    .as_deref(),
+            ));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
