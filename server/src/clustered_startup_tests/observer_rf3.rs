@@ -3099,6 +3099,43 @@ fn followed_partition(node: &ServerImpl) -> u64 {
         .expect("a followed partition")
 }
 
+/// Makes every write of the adoption record under `root` fail while the
+/// record itself stays READABLE (#4474): it occupies the staging path
+/// [`crate::promoted_lineage::write_atomic`] creates, with a directory.
+///
+/// Never put a directory at the record path itself to fail writes: that
+/// also makes the record UNREADABLE, which the recovery reads, fail closed,
+/// as a possible reserved hand-off (#4303). Whether recovery then refuses
+/// depends on whether the original leader's replication reached the
+/// receiver before the core shut down, so the outcome races (#4474).
+/// Returns the staging path; remove it to make writes succeed again.
+fn block_record_writes(root: &std::path::Path) -> std::path::PathBuf {
+    let staging =
+        crate::promoted_lineage::atomic_staging_path(&crate::adopted_lineage::record_path(root));
+    std::fs::create_dir_all(&staging).expect("block record writes");
+    staging
+}
+
+/// #4474: the write blocker fails every record write but leaves the record
+/// readable, absent or present, so a test of an UNWRITABLE record does not
+/// also exercise the unreadable-record fail-closed paths.
+#[test]
+fn blocked_record_writes_keep_the_record_readable() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let staging = block_record_writes(root.path());
+    assert!(crate::adopted_lineage::record_adoption(root.path(), 1, 0, 99, 3).is_err());
+    assert_eq!(crate::adopted_lineage::read_record(root.path()), Ok(None));
+    std::fs::remove_dir(&staging).expect("unblock");
+    crate::adopted_lineage::record_adoption(root.path(), 1, 0, 99, 3).expect("writable");
+    let staging = block_record_writes(root.path());
+    assert!(crate::adopted_lineage::record_adoption(root.path(), 1, 0, 100, 3).is_err());
+    let kept = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(kept.of(0).map(|r| r.epoch), Some(99));
+    std::fs::remove_dir(&staging).expect("unblock");
+}
+
 /// #3704 review: a leader-durable shutdown recovery that installs a fresh
 /// receiver while an observer-led adoption is pending must not complete the
 /// adoption unless its record is saved. Red before the fix: the recovery
@@ -3111,9 +3148,8 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
     let p = followed_partition(node);
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
-    // A directory where the record belongs: every record write fails.
-    let record = crate::adopted_lineage::record_path(root.path());
-    std::fs::create_dir_all(&record).expect("unwritable record");
+    // Every record write fails; the (absent) record stays readable (#4474).
+    let blocked = block_record_writes(root.path());
     let leader = u64::from(OBSERVER);
     assert!(
         !node.handle_promotion(p, 99, leader).await,
@@ -3142,7 +3178,7 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
     );
     assert!(node.promotion_adoption_pending(p));
 
-    std::fs::remove_dir(&record).expect("writable again");
+    std::fs::remove_dir(&blocked).expect("writable again");
     assert!(
         node.handle_promotion(p, 99, leader).await,
         "the retried write lets the adoption be acknowledged"
@@ -3181,10 +3217,8 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
     assert!(node.handle_promotion(p, 99, leader).await, "A is adopted");
     assert_eq!(node.receiver_adopted_for(p), Some((99, leader)));
 
-    // Make the record unwritable: swap the file for a directory.
-    let record = crate::adopted_lineage::record_path(root.path());
-    std::fs::remove_file(&record).expect("remove record");
-    std::fs::create_dir_all(&record).expect("unwritable record");
+    // Make the record unwritable; it stays readable, naming A (#4474).
+    let blocked = block_record_writes(root.path());
     assert!(
         !node.handle_promotion(p, 100, leader).await,
         "an unrecorded adoption of B is not acknowledged"
@@ -3210,7 +3244,7 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
     );
     assert!(node.promotion_adoption_pending(p));
 
-    std::fs::remove_dir(&record).expect("writable again");
+    std::fs::remove_dir(&blocked).expect("writable again");
     assert!(node.handle_promotion(p, 100, leader).await);
     assert!(!node.promotion_adoption_pending(p));
     let saved = crate::adopted_lineage::read_record(root.path())
@@ -3690,18 +3724,20 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
     let mut members = std::collections::BTreeMap::new();
     members.insert(me, openraft::BasicNode::new(String::new()));
     receiver.initialize(members).await.expect("voting role");
-    assert!(
-        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            r.raft
-                .metrics()
-                .borrow()
-                .membership_config
-                .membership()
-                .voter_ids()
-                .any(|v| v == me)
-        }))
-        .await
-    );
+    // #4492: wait for the COMMITTED voting role, the evidence the
+    // retirement reads (`voting_role_evidence`). The metrics membership is
+    // the effective one and shows the voter before it commits; under load
+    // the retirement then found no committed role and (correctly) kept the
+    // pin, reporting success.
+    let mut committed = false;
+    for _ in 0..500 {
+        if crate::promoted_lineage_server::voting_role_evidence(&receiver, me).await == Some(true) {
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(committed, "the voting role commits");
     std::fs::write(
         crate::adopted_lineage::record_path(root.path()),
         b"{not json",
@@ -4853,6 +4889,155 @@ async fn a_staged_partition_declines_an_automatic_handoff() {
         "the reservation is untouched"
     );
     assert!(part.proposals_held());
+}
+
+/// #4447: two observers promoted CONCURRENTLY while every voter is down.
+/// Each asks the other for its lineages before either reserved anything, so
+/// on `main` both answers were empty and both promoted, leaving two leaders
+/// of every partition. A promotion now reserves before it asks, and a node
+/// with a live reservation reports itself, so at most one succeeds. A refused
+/// promotion releases its reservation, so a retry works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_connected_observers_promoted_concurrently_never_both_lead() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let (ra, rb) = tokio::join!(a.promote_observer(1), b.promote_observer(2));
+    assert!(
+        !(ra.is_ok() && rb.is_ok()),
+        "both observers promoted at once: {ra:?} / {rb:?}"
+    );
+    for p in 0..3u64 {
+        assert!(
+            !(a.i_lead_raft(p) && b.i_lead_raft(p)),
+            "two leaders of p{p}"
+        );
+    }
+    // Every reservation was released: a node that was refused reports no
+    // live reservation, and if both were refused a retry promotes.
+    if ra.is_err() && rb.is_err() {
+        assert!(!a.promotion_reserved(), "A released its reservation");
+        assert!(!b.promotion_reserved(), "B released its reservation");
+        let report = a
+            .promote_observer(1)
+            .await
+            .expect("a retry promotes once the concurrent attempts are refused");
+        assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    } else if ra.is_err() {
+        assert!(
+            !a.promotion_reserved(),
+            "the refused A released its reservation"
+        );
+    } else {
+        assert!(
+            !b.promotion_reserved(),
+            "the refused B released its reservation"
+        );
+    }
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4447 (case 2): an observer that has reserved a promotion but not yet
+/// committed it reports itself, so a peer whose discovery runs in that window
+/// cannot see "no incumbents" and promote too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_mid_promotion_reports_itself_to_a_peer() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let a = &nodes[3];
+    let me = serde_json::json!(3);
+    let before = a.promotion_lineages_report();
+    assert_eq!(before.0, 200);
+    assert!(
+        !before.1["incumbents"]
+            .as_array()
+            .is_some_and(|l| l.contains(&me)),
+        "an idle observer does not report itself: {before:?}"
+    );
+    {
+        let _reservation = a.reserve_promotion();
+        let during = a.promotion_lineages_report();
+        assert_eq!(during.0, 200);
+        assert!(
+            during.1["incumbents"]
+                .as_array()
+                .is_some_and(|l| l.contains(&me)),
+            "a reserving observer reports itself: {during:?}"
+        );
+    }
+    assert!(!a.promotion_reserved(), "dropping the guard releases it");
+    // #4447: a partition skipped at bootstrap (a fenced log) leaves the lineage
+    // state incomplete, so the node must not report an incumbent list that
+    // leaves it out.
+    let part = a.raft_registry().remove_for_test(1).expect("p1 hosted");
+    assert_eq!(
+        a.promotion_lineages_report().0,
+        503,
+        "an unhosted partition makes the report inconclusive"
+    );
+    a.raft_registry().insert(part);
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4447: the race made deterministic. Both observers have reserved (as
+/// `promote_observer` does first) and BOTH run discovery before either
+/// installs an epoch: each must still see the other as a witness. With the
+/// reservation report removed both lists are empty and this turns red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_observers_discover_each_other_before_either_promotes() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let _ra = a.reserve_promotion();
+    let _rb = b.reserve_promotion();
+    let (ta, tb) = (a.engine.topology().clone(), b.engine.topology().clone());
+    let (va, vb) = tokio::join!(a.promotion_voters(&ta), b.promotion_voters(&tb));
+    let (va, vb) = (va.expect("A discovers"), vb.expect("B discovers"));
+    assert!(va.contains(&4), "A must consult the reserving B: {va:?}");
+    assert!(vb.contains(&3), "B must consult the reserving A: {vb:?}");
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
 }
 
 /// #4303 (R9238): after a restart, a delayed ACK reaches a durable core
