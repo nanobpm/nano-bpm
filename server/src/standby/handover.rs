@@ -728,7 +728,10 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
         return lead_without_source(dir, go);
     }
     let ticket = match record {
-        Some(Record::Leading { ticket, .. }) => return Ok(report_leading(&ticket)),
+        Some(Record::Leading { ticket, .. }) => {
+            report_leading(&ticket);
+            return Ok(());
+        }
         Some(Record::FenceProof { ticket }) => ticket,
         Some(Record::Applied { ticket, .. }) => {
             // The digest matched before this record was written, but only the

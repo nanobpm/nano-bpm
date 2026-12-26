@@ -333,9 +333,9 @@ fn a_go_live_under_load_moves_everything_once() {
             std::thread::spawn(move || {
                 let mut keys = BTreeSet::new();
                 while !stop.load(Ordering::Relaxed) {
-                    match create(port) {
-                        Some(key) => assert!(keys.insert(key)),
-                        None => {} // The pause, or the fence.
+                    // No answer or a 503 is the pause, or the fence.
+                    if let Some(key) = create(port) {
+                        assert!(keys.insert(key));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
