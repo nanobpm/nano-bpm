@@ -165,6 +165,17 @@ impl ExportBatch {
     }
 }
 
+/// Whether an instance in `state` is live (non-terminal): the one definition
+/// behind [`Journal::collect_live_instance_keys`] and the remote sink's
+/// in-flight index (#4499), so the gauge and the sweep never disagree.
+pub(crate) fn live_instance_state(state: nanobpmn_engine_core::ProcessInstanceState) -> bool {
+    use nanobpmn_engine_core::ProcessInstanceState as S;
+    match state {
+        S::Active | S::Suspended | S::Terminating => true,
+        S::Completed | S::Terminated => false,
+    }
+}
+
 struct WriteRequest {
     bytes: Vec<u8>,
     events: usize,
@@ -1216,12 +1227,10 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
 /// A terminal instance takes no completion cascade, so commands addressed to
 /// it need no tree preparation (#2135).
 fn instance_is_live(state: &State, key: Key) -> bool {
-    state.instances.get(&key).is_some_and(|i| {
-        !matches!(
-            i.state,
-            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-        )
-    })
+    state
+        .instances
+        .get(&key)
+        .is_some_and(|i| live_instance_state(i.state))
 }
 
 /// Most cold index entries one stranded sweep examines (#2145), so a large
@@ -3382,14 +3391,7 @@ impl Journal {
             self.state()
                 .instances
                 .values()
-                .filter(|inst| {
-                    matches!(
-                        inst.state,
-                        nanobpmn_engine_core::ProcessInstanceState::Active
-                            | nanobpmn_engine_core::ProcessInstanceState::Suspended
-                            | nanobpmn_engine_core::ProcessInstanceState::Terminating
-                    )
-                })
+                .filter(|inst| live_instance_state(inst.state))
                 .map(|inst| inst.key),
         );
         if let Some(cold) = self.cold.as_ref() {
