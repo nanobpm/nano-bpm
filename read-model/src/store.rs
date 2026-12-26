@@ -1900,6 +1900,56 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
     tuned
 }
 
+/// The connection an open store's exports capture terminal instances through
+/// (#4515): the read-model file with the terminal archive attached for as long
+/// as the connection lives.
+///
+/// `ATTACH` and `DETACH` expire every prepared statement of the connection
+/// they run on. Capturing on the projection's own connection attached the
+/// archive once per hold, so each export re-compiled every projection and
+/// capture statement, re-read the archive's schema and hot pages and rebuilt
+/// its WAL index: a fixed cost per batch, which lets the projection fall
+/// behind under a steady load of small batches.
+struct CaptureConnection {
+    conn: Connection,
+    /// The archive file attached to `conn` ([`file_identity`]).
+    archive: Option<(u64, u64)>,
+}
+
+impl CaptureConnection {
+    fn open(path: &Path, archive: &Path) -> rusqlite::Result<Self> {
+        let conn = backend::open_connection(Some(path))?;
+        attach_archive(&conn, archive)?;
+        Ok(Self {
+            conn,
+            archive: file_identity(archive),
+        })
+    }
+
+    /// Whether the file at `archive` is still the attached one. A store whose
+    /// archive was replaced must reopen it: rows written to the old file would
+    /// be lost.
+    fn is_current(&self, archive: &Path) -> bool {
+        self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// The identity of the file at `path`, `None` when it cannot be read.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    // Elsewhere an open database file cannot be replaced.
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, 0))
+    }
+}
+
 /// Detaches the archive [`attach_archive`] attached, without checkpointing its
 /// WAL (closing a database's last connection otherwise does), and restores the
 /// connection's auto-checkpoint threshold. Best-effort: the next attach fails
@@ -1924,6 +1974,8 @@ fn detach_archive(conn: &Connection) {
 struct ArchiveCheckpointer<'a> {
     archive: &'a Path,
     conn: Option<Connection>,
+    /// Whether the last checkpoint left no frame to copy.
+    copied_all: bool,
 }
 
 impl<'a> ArchiveCheckpointer<'a> {
@@ -1931,6 +1983,7 @@ impl<'a> ArchiveCheckpointer<'a> {
         Self {
             archive,
             conn: None,
+            copied_all: false,
         }
     }
 
@@ -1951,7 +2004,43 @@ impl<'a> ArchiveCheckpointer<'a> {
         }
     }
 
+    /// [`Self::run`], but only once the archive's WAL has grown to the size at
+    /// which a read-model WAL is checkpointed anyway
+    /// ([`backend::wal_autocheckpoint_pages`]). Every copy-back costs two
+    /// fsyncs and rewrites the same hot index pages, so doing it after each
+    /// export batch made small batches pay a fixed I/O price per batch
+    /// (#4515). The archived commits are durable in the WAL (`FULL`) either
+    /// way, and the WAL stays bounded by the threshold.
+    fn run_when_grown(&mut self) {
+        let bytes = u64::try_from(backend::wal_autocheckpoint_pages())
+            .unwrap_or(0)
+            .saturating_mul(4096);
+        self.run_when_grown_to(bytes);
+    }
+
+    /// [`Self::run_when_grown`] with a threshold of `bytes`.
+    fn run_when_grown_to(&mut self, bytes: u64) {
+        let mut wal = self.archive.as_os_str().to_owned();
+        wal.push("-wal");
+        if std::fs::metadata(&wal).map_or(0, |m| m.len()) < bytes {
+            return;
+        }
+        self.run();
+        if !self.copied_all {
+            return;
+        }
+        // A fully copied WAL keeps its file size while another connection has
+        // it open, which would trip the gate on every later pass: shrink it.
+        // Nothing is left to copy, so this only holds the writer lock for the
+        // truncation, and it gives up at once when anything else holds it.
+        #[cfg(feature = "native")]
+        if let Some(conn) = &self.conn {
+            truncate_wal_fail_fast(conn);
+        }
+    }
+
     fn checkpoint(&mut self) -> rusqlite::Result<()> {
+        self.copied_all = false;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = match self.conn.take() {
             Some(c) => c,
@@ -1968,6 +2057,7 @@ impl<'a> ArchiveCheckpointer<'a> {
                 Ok((r.get(1)?, r.get(2)?))
             })?;
         conn.set_db_config(NO_CKPT, frames != copied)?;
+        self.copied_all = frames == copied;
         self.conn = Some(conn);
         Ok(())
     }
@@ -4714,11 +4804,23 @@ fn capture_terminal_hold(
     if !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
+    attach_archive(conn, archive)?;
+    let held = capture_attached_hold(conn, max_rows);
+    detach_archive(conn);
+    held
+}
+
+/// [`capture_terminal_hold`] on a connection that already has the archive
+/// attached ([`attach_archive`], which also turned auto-checkpointing off, so
+/// neither commit below copies a WAL back under the projection locks).
+fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+    if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
+        return Ok(CaptureHold::default());
+    }
     let terminal_sql = format!(
         "SELECT 1 FROM main.process_instances WHERE key = ?1 AND {}",
         evictable_terminal_predicate("state")
     );
-    attach_archive(conn, archive)?;
     // (key, new stage or None = forget the row, new cursor)
     let mut progress: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
     // Keys whose queued parent retraction this hold carried out.
@@ -4971,46 +5073,36 @@ fn capture_terminal_hold(
         })();
         commit_or_rollback(conn, body)
     })();
-    detach_archive(conn);
     let epoch = copied?;
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
-        // it must not copy back the main WAL inline; the next commit with the
-        // threshold restored does that, as for any projection commit.
-        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-        let committed = (|| -> rusqlite::Result<()> {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let body = (|| -> rusqlite::Result<()> {
-                let mut update = conn.prepare_cached(
-                    "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
+        // it must not copy back the main WAL inline (auto-checkpointing is off
+        // while the archive is attached); the projection's next commit does.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            let mut update = conn.prepare_cached(
+                "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
-                )?;
-                let mut forget =
-                    conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
-                for &(key, stage, cursor) in &progress {
-                    match stage {
-                        Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
-                        None => forget.execute(params![key])?,
-                    };
-                }
-                for &key in &retracted {
-                    conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
-                        .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
-                }
-                if let Some(&(last, _, _)) = progress.last() {
-                    conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
-                        .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
-                }
-                Ok(())
-            })();
-            commit_or_rollback(conn, body)
+            )?;
+            let mut forget =
+                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+            for &(key, stage, cursor) in &progress {
+                match stage {
+                    Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
+                    None => forget.execute(params![key])?,
+                };
+            }
+            for &key in &retracted {
+                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                    .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
+            }
+            if let Some(&(last, _, _)) = progress.last() {
+                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                    .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
+            }
+            Ok(())
         })();
-        conn.pragma_update(
-            None,
-            "wal_autocheckpoint",
-            backend::wal_autocheckpoint_pages(),
-        )?;
-        committed?;
+        commit_or_rollback(conn, body)?;
     }
     Ok(CaptureHold {
         rows,
@@ -5275,8 +5367,9 @@ fn mint_capture_epoch() -> i64 {
 
 /// Runs up to `max_holds` capture holds on `archive`, each through `hold`
 /// (which takes and releases the locks itself), stopping once nothing is
-/// pending, and checkpoints the archive's WAL between and after them. The
-/// caller holds neither lock. Returns whether capture work is left.
+/// pending, and checkpoints the archive's WAL between and after them once it
+/// has grown ([`ArchiveCheckpointer::run_when_grown`]; always when `max_holds`
+/// is 0). The caller holds neither lock. Returns whether capture work is left.
 fn drain_terminal_captures_with(
     archive: &Path,
     max_holds: usize,
@@ -5285,7 +5378,7 @@ fn drain_terminal_captures_with(
     let mut checkpointer = ArchiveCheckpointer::new(archive);
     for _ in 0..max_holds {
         let held = hold();
-        checkpointer.run();
+        checkpointer.run_when_grown();
         if !held?.pending {
             return Ok(false);
         }
@@ -7389,6 +7482,10 @@ pub struct ReadStore {
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
     pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    /// The connection terminal captures run on ([`CaptureConnection`]), opened
+    /// by the first capture. Lock order: write lock, then this; never taken
+    /// while holding `conn`.
+    capture_conn: HeldMutex<Option<CaptureConnection>>,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7530,6 +7627,7 @@ impl ReadStore {
             path: path.map(|p| p.to_path_buf()),
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
+            capture_conn: HeldMutex::new("terminal capture connection", None),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8394,8 +8492,10 @@ impl ReadStore {
     }
 
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
-    /// and releasing the write lock and the connection around each one, so a
-    /// large instance history never holds them for longer than one hold.
+    /// and releasing the write lock around each one, so a large instance
+    /// history never holds it for longer than one hold. The holds run on their
+    /// own connection ([`CaptureConnection`], #4515), so they neither block
+    /// readers of `conn` nor expire the projection's prepared statements.
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -8403,8 +8503,25 @@ impl ReadStore {
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
+            // A `file:` URI may name a database only `conn` can see
+            // ([`search_file_for`]): capture on `conn` itself then.
+            let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
+            };
+            let mut slot = self.capture_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let current = slot.take().filter(|c| c.is_current(archive));
+            let capture = match current {
+                Some(c) => c,
+                None => CaptureConnection::open(path, archive)?,
+            };
+            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Keep the connection only while it is known good: after an error
+            // the next hold starts from a fresh one.
+            if held.is_ok() {
+                *slot = Some(capture);
+            }
+            held
         })
     }
 
@@ -46001,6 +46118,80 @@ mod terminal_capture_tests {
             let store = ReadStore::open(Some(&path)).unwrap();
             assert!(!hold(&store).pending, "{tag}: not repaired");
         }
+    }
+
+    /// The archive's WAL is copied back only once it has grown, and is then
+    /// emptied although the capture connection keeps the archive open: a WAL
+    /// that kept its size would be checkpointed on every later export (#4515).
+    #[test]
+    fn a_grown_archive_wal_is_checkpointed_and_emptied() {
+        let d = dir("grown-wal");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert!(store.capture_conn.lock().unwrap().is_some());
+        let archive = store.archive_path.clone().unwrap();
+        let mut wal = archive.clone().into_os_string();
+        wal.push("-wal");
+        let wal_len = || std::fs::metadata(&wal).unwrap().len();
+        let before = wal_len();
+        assert!(before > 0, "the captures left nothing in the WAL");
+        super::ArchiveCheckpointer::new(&archive).run_when_grown_to(before + 1);
+        assert_eq!(wal_len(), before, "checkpointed below the threshold");
+        super::ArchiveCheckpointer::new(&archive).run_when_grown_to(before);
+        assert_eq!(wal_len(), 0, "the grown WAL was not emptied");
+        assert_eq!(archived_vars(&store), VARS);
+    }
+
+    /// The long-lived capture connection follows the archive file: after the
+    /// file is replaced, captures go to the new one (#4515).
+    #[cfg(unix)]
+    #[test]
+    fn captures_follow_a_replaced_archive_file() {
+        let d = dir("replaced");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(archived_parent(&store), 1);
+        let archive = store.archive_path.clone().unwrap();
+        // An operator restores a copy of the archive over the live file.
+        store.drain_terminal_captures(0).unwrap();
+        let copy = d.0.join("restored.sqlite");
+        std::fs::copy(&archive, &copy).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut f = archive.clone().into_os_string();
+            f.push(suffix);
+            let _ = std::fs::remove_file(f);
+        }
+        std::fs::rename(&copy, &archive).unwrap();
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        while store.drain_terminal_captures(8).unwrap() {}
+        assert_eq!(
+            archived(
+                &store,
+                "SELECT COUNT(*) FROM process_instances WHERE key = 30"
+            ),
+            1
+        );
+    }
+
+    /// The capture connection closes before `conn`, so a clean shutdown still
+    /// leaves no WAL file of either database behind.
+    #[test]
+    fn dropping_a_store_after_a_capture_removes_the_wal_files() {
+        let d = dir("drop-wal");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        while store.drain_terminal_captures(8).unwrap() {}
+        drop(store);
+        let left: Vec<_> = std::fs::read_dir(&d.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with("-wal") || n.ends_with("-shm"))
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
     }
 
     /// A hold (its commits and its `DETACH`) never copies the archive's WAL

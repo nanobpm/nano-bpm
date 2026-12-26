@@ -186,6 +186,64 @@ fn steady_state_export_compiles_no_sql_per_event_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Capturing a completed instance into the terminal archive expires none of
+/// the projection's statements: once warm, an export that completes an
+/// instance compiles no more SQL than one that completes nothing. Attaching
+/// the archive on the projection's connection made every small batch
+/// re-compile the whole hot path (#4515).
+#[test]
+fn capturing_a_completed_instance_expires_no_projection_statement() {
+    let dir = std::env::temp_dir().join(format!("nanobpmn-stmt-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        let (mut load, deployed) = Load::new();
+        export(&store, &deployed);
+        let compiled = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&compiled);
+        // Installed once: it expires every statement itself.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }))
+            .unwrap();
+        for _ in 0..3 {
+            export(&store, &load.round(4));
+        }
+        let count = |events: &[Event]| {
+            let before = compiled.load(Ordering::Relaxed);
+            export(&store, events);
+            compiled.load(Ordering::Relaxed) - before
+        };
+        // One batch per event, as an exporter that keeps up sees them.
+        let round = load.round(1);
+        let (mut after_completion, mut baseline, mut previous) = (0, usize::MAX, false);
+        let mut completions = 0;
+        for event in &round {
+            let n = count(std::slice::from_ref(event));
+            if previous {
+                after_completion = after_completion.max(n);
+            } else {
+                baseline = baseline.min(n);
+            }
+            previous = matches!(event, Event::ProcessInstanceCompleted { .. });
+            completions += usize::from(previous);
+        }
+        // The round ends with a completion; look at the batch behind it too.
+        after_completion = after_completion.max(count(&load.round(1)));
+        assert_eq!(completions, 2, "the load no longer completes its instances");
+        assert_eq!(
+            after_completion, baseline,
+            "an export after a completed instance re-compiled SQL (authorizer calls)"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Measurement, not a gate: export time per steady-load round as the store
 /// grows. `cargo test --release --lib export_cost_per_round_probe --
 /// --ignored --nocapture` (`ROUNDS`, `CHUNK` override the defaults).
