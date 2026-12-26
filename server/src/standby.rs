@@ -1166,7 +1166,7 @@ fn follow_blocking(
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
     // Held for the whole follow, before recovery: a second follower is
     // refused (#4455 review). Then only a completed attach from this source.
-    let _lock = basecopy_transfer::lock_follow_dir(dir).map_err(|e| other(&e))?;
+    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(|e| other(&e))?;
     basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);

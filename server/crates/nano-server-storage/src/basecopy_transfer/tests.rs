@@ -401,10 +401,10 @@ fn follow_accepts_only_a_completed_attach_from_the_same_source() {
 fn a_second_follower_is_refused() {
     let node = Node::loaded("follow-lock", 1);
     let before = active_bytes(&node.dir);
-    let held = lock_follow_dir(&node.dir).unwrap();
-    let err = lock_follow_dir(&node.dir).unwrap_err();
+    let held = lock_data_dir(&node.dir).unwrap();
+    let err = lock_data_dir(&node.dir).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
     assert_eq!(active_bytes(&node.dir), before);
     drop(held);
-    lock_follow_dir(&node.dir).unwrap();
+    lock_data_dir(&node.dir).unwrap();
 }

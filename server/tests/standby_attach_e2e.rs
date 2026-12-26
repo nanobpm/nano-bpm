@@ -791,3 +791,29 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
     ));
     assert_eq!(code, 0, "follow after a fresh copy: {stderr}");
 }
+
+/// #4455 review: a node and a follower never write one journal together.
+/// While the data directory is held (as `standby follow` holds it), a node
+/// started on it is refused and adds no record.
+#[test]
+fn a_node_is_refused_on_a_directory_a_follower_holds() {
+    let tmp = Scratch::new("node-vs-follower");
+    let data = tmp.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let held = basecopy_transfer::lock_data_dir(&data).unwrap();
+    let out = common::server_command()
+        .stderr(Stdio::piped())
+        .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
+        .env("PORT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run server");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("already in use")
+            || String::from_utf8_lossy(&out.stderr).contains("already in use"),
+        "{out:?}"
+    );
+    assert_eq!(journal_bytes(&data), 0);
+    drop(held);
+}

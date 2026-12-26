@@ -42763,6 +42763,19 @@ async fn main() {
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // The data directory is exclusive for the whole process: a running
+    // `standby follow` (or another node) on it is refused (#4455 review).
+    let _data_dir_lock = journal_path.as_deref().map(|p| {
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        nano_server_storage::basecopy_transfer::lock_data_dir(dir).unwrap_or_else(|e| {
+            tracing::error!("refusing to start: {e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        })
+    });
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());

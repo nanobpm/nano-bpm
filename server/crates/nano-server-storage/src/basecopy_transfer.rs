@@ -482,7 +482,7 @@ pub fn adoption_pending(dest: &Path) -> bool {
 pub const ATTACHED_NAME: &str = "standby-attached.json";
 
 /// The lock file `standby follow` holds for as long as it runs.
-pub const FOLLOW_LOCK_NAME: &str = ".standby-follow.lock";
+pub const DATA_DIR_LOCK_NAME: &str = ".data-dir.lock";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AttachedRecord {
@@ -530,11 +530,13 @@ pub fn check_attached(dest: &Path, source: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Takes the exclusive cross-process lock `standby follow` holds on `dest`
-/// for its whole run; a second follower is refused. Released when the
+/// Takes the exclusive cross-process lock on the data directory `dest`.
+/// Every journal writer holds it for its whole run (`standby follow` and the
+/// serving node), so a second follower, or a node and a follower, are
+/// refused rather than appending to one journal together. Released when the
 /// returned file is dropped (or the process exits).
-pub fn lock_follow_dir(dest: &Path) -> io::Result<File> {
-    let path = dest.join(FOLLOW_LOCK_NAME);
+pub fn lock_data_dir(dest: &Path) -> io::Result<File> {
+    let path = dest.join(DATA_DIR_LOCK_NAME);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -546,7 +548,7 @@ pub fn lock_follow_dir(dest: &Path) -> io::Result<File> {
         Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             format!(
-                "{} is already followed by another process (lock {})",
+                "{} is already in use by another process (lock {})",
                 dest.display(),
                 path.display()
             ),
