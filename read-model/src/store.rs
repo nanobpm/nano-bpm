@@ -2903,7 +2903,19 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
         let result = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
+                // #4467 review: a full-history retraction ends any first
+                // capture for good, so its mark goes in the same transaction
+                // (nothing else would ever clear it).
+                let marks = !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty();
                 for &k in &keys {
+                    if marks {
+                        conn.execute(
+                            &format!(
+                                "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
+                            ),
+                            params![k as i64],
+                        )?;
+                    }
                     for table in TERMINAL_ARCHIVE_DEP_TABLES {
                         conn.execute(
                             &format!(
@@ -45045,6 +45057,11 @@ mod terminal_capture_tests {
         assert!(!hold(&store).pending);
         assert_eq!(archived_vars(&store), 0, "partial copy not retracted");
         assert_eq!(archived_parent(&store), 0);
+        assert_eq!(
+            archived(&store, "SELECT COUNT(*) FROM capture_incomplete"),
+            0,
+            "a deleted instance's first-capture mark outlives the retraction"
+        );
         store.reset().unwrap();
         store.replay_terminal_archive().unwrap();
         assert!(
