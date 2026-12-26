@@ -11888,6 +11888,22 @@ impl ServerImpl {
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
+            // #4502: an ACTIVE row the hosted Raft member does not confirm may
+            // lag a completion a survivor already served: unavailable, not stale.
+            Some(instance)
+                if instance.state == ProcessInstanceState::Active
+                    && !self.owner_active_row_current(key).await =>
+            {
+                Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!(
+                            "process instance {key}: this node's read model is catching up \
+                             with its partition; retry"
+                        ),
+                    )),
+                )
+            }
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
