@@ -3099,6 +3099,43 @@ fn followed_partition(node: &ServerImpl) -> u64 {
         .expect("a followed partition")
 }
 
+/// Makes every write of the adoption record under `root` fail while the
+/// record itself stays READABLE (#4474): it occupies the staging path
+/// [`crate::promoted_lineage::write_atomic`] creates, with a directory.
+///
+/// Never put a directory at the record path itself to fail writes: that
+/// also makes the record UNREADABLE, which the recovery reads, fail closed,
+/// as a possible reserved hand-off (#4303). Whether recovery then refuses
+/// depends on whether the original leader's replication reached the
+/// receiver before the core shut down, so the outcome races (#4474).
+/// Returns the staging path; remove it to make writes succeed again.
+fn block_record_writes(root: &std::path::Path) -> std::path::PathBuf {
+    let staging =
+        crate::promoted_lineage::atomic_staging_path(&crate::adopted_lineage::record_path(root));
+    std::fs::create_dir_all(&staging).expect("block record writes");
+    staging
+}
+
+/// #4474: the write blocker fails every record write but leaves the record
+/// readable, absent or present, so a test of an UNWRITABLE record does not
+/// also exercise the unreadable-record fail-closed paths.
+#[test]
+fn blocked_record_writes_keep_the_record_readable() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let staging = block_record_writes(root.path());
+    assert!(crate::adopted_lineage::record_adoption(root.path(), 1, 0, 99, 3).is_err());
+    assert_eq!(crate::adopted_lineage::read_record(root.path()), Ok(None));
+    std::fs::remove_dir(&staging).expect("unblock");
+    crate::adopted_lineage::record_adoption(root.path(), 1, 0, 99, 3).expect("writable");
+    let staging = block_record_writes(root.path());
+    assert!(crate::adopted_lineage::record_adoption(root.path(), 1, 0, 100, 3).is_err());
+    let kept = crate::adopted_lineage::read_record(root.path())
+        .expect("readable")
+        .expect("recorded");
+    assert_eq!(kept.of(0).map(|r| r.epoch), Some(99));
+    std::fs::remove_dir(&staging).expect("unblock");
+}
+
 /// #3704 review: a leader-durable shutdown recovery that installs a fresh
 /// receiver while an observer-led adoption is pending must not complete the
 /// adoption unless its record is saved. Red before the fix: the recovery
@@ -3111,9 +3148,8 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
     let p = followed_partition(node);
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
-    // A directory where the record belongs: every record write fails.
-    let record = crate::adopted_lineage::record_path(root.path());
-    std::fs::create_dir_all(&record).expect("unwritable record");
+    // Every record write fails; the (absent) record stays readable (#4474).
+    let blocked = block_record_writes(root.path());
     let leader = u64::from(OBSERVER);
     assert!(
         !node.handle_promotion(p, 99, leader).await,
@@ -3142,7 +3178,7 @@ async fn shutdown_recovery_never_completes_an_unrecorded_adoption() {
     );
     assert!(node.promotion_adoption_pending(p));
 
-    std::fs::remove_dir(&record).expect("writable again");
+    std::fs::remove_dir(&blocked).expect("writable again");
     assert!(
         node.handle_promotion(p, 99, leader).await,
         "the retried write lets the adoption be acknowledged"
@@ -3181,10 +3217,8 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
     assert!(node.handle_promotion(p, 99, leader).await, "A is adopted");
     assert_eq!(node.receiver_adopted_for(p), Some((99, leader)));
 
-    // Make the record unwritable: swap the file for a directory.
-    let record = crate::adopted_lineage::record_path(root.path());
-    std::fs::remove_file(&record).expect("remove record");
-    std::fs::create_dir_all(&record).expect("unwritable record");
+    // Make the record unwritable; it stays readable, naming A (#4474).
+    let blocked = block_record_writes(root.path());
     assert!(
         !node.handle_promotion(p, 100, leader).await,
         "an unrecorded adoption of B is not acknowledged"
@@ -3210,7 +3244,7 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
     );
     assert!(node.promotion_adoption_pending(p));
 
-    std::fs::remove_dir(&record).expect("writable again");
+    std::fs::remove_dir(&blocked).expect("writable again");
     assert!(node.handle_promotion(p, 100, leader).await);
     assert!(!node.promotion_adoption_pending(p));
     let saved = crate::adopted_lineage::read_record(root.path())

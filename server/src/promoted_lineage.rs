@@ -115,13 +115,20 @@ fn normalize_dir(dir: &Path) -> &Path {
     }
 }
 
+/// The temp file [`write_atomic`] stages `path` in before the rename. The
+/// one definition of that name, so a test can block writes to `path`
+/// (occupy the staging path) while `path` itself stays readable (#4474).
+pub(crate) fn atomic_staging_path(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
 /// Writes `bytes` to `path` atomically: temp file, fsync, rename, fsync of
 /// the parent directory.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other(format!("{} has no parent", path.display())))?;
-    let tmp = path.with_extension("tmp");
+    let tmp = atomic_staging_path(path);
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
