@@ -2513,14 +2513,26 @@ impl ReadModel {
 
     /// Routes [`ReadStore::element_instances_matching`] (#1890) over every shard.
     pub fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow> {
-        if pushdown.is_empty_result() {
-            return Vec::new();
+        self.element_instances_matching_stats(pushdown).0
+    }
+
+    /// [`Self::element_instances_matching`], also returning what the reads
+    /// cost, summed over every shard.
+    pub fn element_instances_matching_stats(
+        &self,
+        pushdown: &RowPushdown,
+    ) -> (
+        Vec<ElementInstanceRow>,
+        nanobpmn_read_model::query::QueryStats,
+    ) {
+        let mut out = Vec::new();
+        let mut stats = nanobpmn_read_model::query::QueryStats::default();
+        for shard in &self.topo().shards {
+            let (rows, cost) = shard.element_instances_matching_stats(pushdown);
+            out.extend(rows);
+            stats.add(&cost);
         }
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.element_instances_matching(pushdown))
-            .collect()
+        (out, stats)
     }
 
     /// Routes [`ReadStore::jobs_matching`] (#1890) over every shard.

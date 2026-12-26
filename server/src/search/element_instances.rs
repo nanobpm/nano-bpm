@@ -244,7 +244,8 @@ impl ServerImpl {
             });
             spec.direction = direction;
         }
-        let (mut total, mut complete) = self.layer_total(filter, &spec, plan.residual)?;
+        let started = std::time::Instant::now();
+        let (mut total, mut complete, mut cost) = self.layer_total(filter, &spec, plan.residual)?;
         let mut rows = Vec::new();
         if spec.limit > 0 {
             let opts = rq::ReadOptions {
@@ -255,16 +256,26 @@ impl ServerImpl {
             // Keys and rows come from one per-shard snapshot: a row fetched
             // after its shard's transaction closed could have changed state
             // (no longer matching the filter) or vanished (a short page).
-            let started = std::time::Instant::now();
-            let (page, stats) = self.store.select_rows(
+            let read = self.store.select_rows(
                 &ei_q::ELEMENT_INSTANCES,
                 &spec,
                 opts,
                 &mut residual,
                 &ei_q::fetch,
                 |r: &readstore::ElementInstanceRow| r.element_instance_key as i64,
-            )?;
-            super::observe_query("searchElementInstances", &stats, started.elapsed());
+            );
+            let (page, stats) = match read {
+                Ok(read) => read,
+                Err(e) => {
+                    // The fallback reports its own read; the count already
+                    // paid for is reported here, to the metrics and the slow
+                    // line alike. The abandoned page walk returns no
+                    // statistics, so it is not included.
+                    super::observe_query("searchElementInstances", &cost, started.elapsed());
+                    return Err(e);
+                }
+            };
+            cost.add(&stats);
             // An unpositioned walk that ran out of candidates saw every match:
             // its size is the exact total, even when the capped count was not.
             if spec.cursor.is_none() && !page.has_more {
@@ -273,6 +284,7 @@ impl ServerImpl {
             }
             rows = page.items;
         }
+        super::observe_query("searchElementInstances", &cost, started.elapsed());
         let mut response = query::page_response(
             total,
             rows.first()
@@ -291,13 +303,13 @@ impl ServerImpl {
     /// [`COUNT_SCAN_CAP`] per shard when every predicate is pushed down;
     /// otherwise the matcher runs over at most
     /// [`COUNT_SCAN_CAP`] candidates per shard, and a capped count is reported
-    /// as a lower bound (`hasMoreTotalItems`).
+    /// as a lower bound (`hasMoreTotalItems`). Also returns what it cost.
     fn layer_total(
         &self,
         filter: Option<&models::ElementInstanceFilter>,
         spec: &rq::QuerySpec,
         residual: bool,
-    ) -> Result<(i64, bool), rq::ReadModelError> {
+    ) -> Result<(i64, bool, rq::QueryStats), rq::ReadModelError> {
         let pushed = rq::QuerySpec {
             predicates: spec
                 .predicates
@@ -312,6 +324,7 @@ impl ServerImpl {
         };
         let mut total: i64 = 0;
         let mut complete = true;
+        let mut cost = rq::QueryStats::default();
         for (_, shard) in self.store.shards() {
             let n = shard.with_read_conn(|conn| {
                 if !residual {
@@ -325,18 +338,21 @@ impl ServerImpl {
                     })?
                     .collect::<Result<_, _>>()?;
                 let scanned = keys.len();
+                let mut stats = rq::QueryStats::default();
+                stats.add_statement(&stmt, scanned);
                 let mut matched = 0u64;
                 for row in ei_q::fetch(conn, &keys[..scanned.min(COUNT_SCAN_CAP)])? {
                     if filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
                         matched += 1;
                     }
                 }
-                Ok((matched, scanned <= COUNT_SCAN_CAP))
+                Ok((matched, scanned <= COUNT_SCAN_CAP, stats))
             })?;
             total = total.saturating_add(i64::try_from(n.0).unwrap_or(i64::MAX));
             complete &= n.1;
+            cost.add(&n.2);
         }
-        Ok((total, complete))
+        Ok((total, complete, cost))
     }
 
     /// Per-element statistics of one locally owned process instance,
@@ -379,9 +395,10 @@ impl ServerImpl {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self
+        let started = std::time::Instant::now();
+        let (rows, mut stats) = self
             .store
-            .element_instances_matching(&fallback_pushdown(filter));
+            .element_instances_matching_stats(&fallback_pushdown(filter));
 
         let mut matched: Vec<&readstore::ElementInstanceRow> = rows
             .iter()
@@ -425,10 +442,10 @@ impl ServerImpl {
             .into_iter()
             .map(|ei| (ei.element_instance_key, ei))
             .collect();
-        let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
-            Resp
-        );
+        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        stats.rows_returned = page.as_ref().map_or(0, |p| p.items.len() as u64);
+        super::observe_query("searchElementInstances", &stats, started.elapsed());
+        let page = page_or_400!(page, Resp);
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
         let items: Vec<models::ElementInstanceResult> = page
             .items
@@ -706,7 +723,7 @@ fn layer_plan(
             _ => return None,
         },
     };
-    let (predicates, residual) = filter_predicates(filter);
+    let (predicates, residual) = filter_predicates(filter, sort.as_ref());
     Some(Ok(LayerPlan {
         spec: rq::QuerySpec {
             predicates,
@@ -732,12 +749,79 @@ fn key_predicate(field: &str, raw: &str) -> rq::Predicate {
     }
 }
 
+const ELEMENT_STATES: [nanobpmn_read_model::ElementInstanceState; 3] = [
+    nanobpmn_read_model::ElementInstanceState::Active,
+    nanobpmn_read_model::ElementInstanceState::Completed,
+    nanobpmn_read_model::ElementInstanceState::Terminated,
+];
+
+/// The states the filter's top-level `state` admits, decided by the matcher
+/// itself so SQL and memory cannot disagree; `None` when it sets none.
+fn admitted_states(
+    f: &models::ElementInstanceFilter,
+) -> Option<Vec<nanobpmn_read_model::ElementInstanceState>> {
+    f.state.as_ref()?;
+    Some(
+        ELEMENT_STATES
+            .into_iter()
+            .filter(|s| {
+                let wire = element_instance_state_enum(*s).to_string();
+                query::match_element_instance_state(&f.state, &wire)
+            })
+            .collect(),
+    )
+}
+
+/// Whether the filter pins one element instance, process instance or
+/// incident: its own index then beats any state index.
+fn pins_a_key(f: &models::ElementInstanceFilter) -> bool {
+    f.element_instance_key.is_some() || f.process_instance_key.is_some() || f.incident_key.is_some()
+}
+
+/// Whether the fallback pushes a key equality that beats a state seek: only
+/// the keys [`fallback_pushdown`] actually narrows to. `incidentKey` is not
+/// one, so it must not suppress the state pushdown there (the read would
+/// otherwise walk the whole completed history).
+fn fallback_pins_a_key(f: &models::ElementInstanceFilter) -> bool {
+    f.element_instance_key.is_some() || f.process_instance_key.is_some()
+}
+
+/// The one state to seek through an index (#4485), or `None` to leave `state`
+/// to the matcher. SQLite prefers a state index to the other filters' and to
+/// one that yields the sort order, which pays off only when the state is rare:
+///
+/// * `ACTIVE` is: the running elements, never the history.
+/// * Another state can be most of the table, so it is pushed only alone, in
+///   an order its index yields ([`ei_q::ADMITTED_SHAPES`]).
+fn pushed_state(
+    f: &models::ElementInstanceFilter,
+    alone: bool,
+    sort: Option<&rq::Sort>,
+) -> Option<nanobpmn_read_model::ElementInstanceState> {
+    if pins_a_key(f) {
+        return None;
+    }
+    let [state] = admitted_states(f)?[..] else {
+        return None;
+    };
+    let ordered = ei_q::ADMITTED_SHAPES.iter().any(|s| {
+        s.filter == Some("state")
+            && s.sort == sort.map(|o| o.field.as_str())
+            && s.descending == sort.is_some_and(|o| o.descending)
+    });
+    (state == nanobpmn_read_model::ElementInstanceState::Active || (alone && ordered))
+        .then_some(state)
+}
+
 /// The SQL predicates equivalent to the filter's top-level equalities, plus
 /// the matcher pseudo-predicate whenever a part of the filter (element id or
-/// name patterns, state, flow scope, `$or`) has no exact SQL form. Pushed
-/// predicates only ever narrow to a superset of the matcher's result, and
-/// without the matcher they are exactly it.
-fn filter_predicates(filter: Option<&models::ElementInstanceFilter>) -> (Vec<rq::Predicate>, bool) {
+/// name patterns, flow scope, `$or`, a `state` that [`pushed_state`] leaves
+/// out) is not pushed. Pushed predicates only ever narrow to a superset of the
+/// matcher's result, and without the matcher they are exactly it.
+fn filter_predicates(
+    filter: Option<&models::ElementInstanceFilter>,
+    sort: Option<&rq::Sort>,
+) -> (Vec<rq::Predicate>, bool) {
     let mut preds = Vec::new();
     let Some(f) = filter else {
         return (preds, false);
@@ -763,13 +847,6 @@ fn filter_predicates(filter: Option<&models::ElementInstanceFilter>) -> (Vec<rq:
     if let Some(v) = &f.r_type {
         preds.push(text("type", v));
     }
-    if let Some(want) = f.has_incident {
-        preds.push(rq::Predicate::new(
-            "hasIncident",
-            rq::Op::Eq,
-            vec![rq::Value::Int(i64::from(want))],
-        ));
-    }
     if let Some(t) = &f.tenant_id {
         // The default tenant is stored as "" and rendered as `<default>`.
         let stored = match t.as_str() {
@@ -779,9 +856,28 @@ fn filter_predicates(filter: Option<&models::ElementInstanceFilter>) -> (Vec<rq:
         };
         preds.push(rq::Predicate::new("tenantId", rq::Op::In, stored));
     }
+    let state = pushed_state(f, preds.is_empty() && f.has_incident.is_none(), sort);
+    if let Some(state) = state {
+        preds.push(rq::Predicate::new(
+            "state",
+            rq::Op::Eq,
+            vec![rq::Value::Int(ei_q::state_code(state))],
+        ));
+    }
+    // SQLite cannot tell a state seek from a `has_incident = 0` one, which
+    // reads nearly the whole table: beside a pushed state the matcher decides.
+    let incident_in_memory = state.is_some() && f.has_incident == Some(false);
+    if let Some(want) = f.has_incident.filter(|_| !incident_in_memory) {
+        preds.push(rq::Predicate::new(
+            "hasIncident",
+            rq::Op::Eq,
+            vec![rq::Value::Int(i64::from(want))],
+        ));
+    }
     let residual = f.element_id.is_some()
         || f.element_name.is_some()
-        || f.state.is_some()
+        || (f.state.is_some() && state.is_none())
+        || incident_in_memory
         || f.element_instance_scope_key.is_some()
         || f.dollar_or.as_ref().is_some_and(|c| !c.is_empty());
     if residual {
@@ -839,6 +935,12 @@ fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstor
             .map(|k| key(&k.0).into_iter().collect()),
         definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
         states: None,
+        // Only without `COMPLETED`, which can be most of the table: a scan in
+        // key order then beats an index walk with a lookup per row (#4485).
+        element_states: admitted_states(f).filter(|states| {
+            !fallback_pins_a_key(f)
+                && !states.contains(&nanobpmn_read_model::ElementInstanceState::Completed)
+        }),
     }
 }
 

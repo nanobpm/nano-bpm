@@ -13,7 +13,7 @@ use super::{PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, out
 /// The handler's unfiltered first page: the capped `totalItems` count, a
 /// keyset key walk, then one primary-key read per returned row.
 fn search_page(s: &ReadStore) -> ProbeOutcome {
-    let Ok((counted, _)) = s.with_read_conn(|conn| {
+    let Ok((counted, _, _)) = s.with_read_conn(|conn| {
         ei_q::count_capped(conn, &QuerySpec::default(), ei_q::COUNT_SCAN_CAP)
     }) else {
         return ProbeOutcome::default();

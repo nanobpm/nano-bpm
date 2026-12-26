@@ -3567,6 +3567,13 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
         "the original leader cannot populate the empty receiver"
     );
 
+    // #4490: hold the rebuild lock of `p` across the transfer, exactly as
+    // an inbound RPC does around its pin release. A live inbound RPC that
+    // evaluated the pin BEFORE the commit (and so kept it) would otherwise
+    // still hold the lock when this test asks, and the inbound path's
+    // non-waiting `try_lock` then leaves the pin for the next RPC (see
+    // `a_busy_rebuild_lock_leaves_the_pin_for_the_next_rpc`).
+    let rebuild = node.partition_rebuild_lock(p).lock_owned().await;
     // The incumbent's vote transfer names this node a voter.
     let me = 1u64;
     let mut members = std::collections::BTreeMap::new();
@@ -3575,6 +3582,8 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     // The pin release reads the COMMITTED membership: wait for the commit,
     // not only for the effective membership to name this node (#4303: under
     // load the check otherwise ran before the membership entry applied).
+    // OpenRaft commits the membership state when the commit index passes
+    // it, before apply, so applied metrics imply the core's committed view.
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
             let m = r.raft.metrics().borrow().clone();
@@ -3589,6 +3598,13 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
         }))
         .await
     );
+    assert_eq!(
+        crate::promoted_lineage_server::voting_role_evidence(&receiver, me).await,
+        Some(true),
+        "applied metrics imply the committed voting role (#4490)"
+    );
+    assert!(node.release_adoption_pin_locked(p, &receiver).await);
+    drop(rebuild);
     assert!(
         node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
             .await
@@ -3720,6 +3736,17 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
         .expect("reserved");
     let receiver = node.raft_registry().get(p).expect("receiver");
     assert!(receiver.proposals_held(), "held before the vote moves");
+    // #4492: make the record unreadable BEFORE the voting role can commit.
+    // Written after it, an inbound RPC from the live cluster could retire
+    // the readable reserved entry and release the pin first
+    // (`refuse_unadopted_raft_sender` -> `release_adoption_pin_once_voter`),
+    // leaving the completion nothing to fail on (see
+    // `an_inbound_rpc_after_the_commit_retires_the_reservation_first`).
+    std::fs::write(
+        crate::adopted_lineage::record_path(root.path()),
+        b"{not json",
+    )
+    .expect("unreadable record");
     let me = 1u64;
     let mut members = std::collections::BTreeMap::new();
     members.insert(me, openraft::BasicNode::new(String::new()));
@@ -3738,11 +3765,12 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(committed, "the voting role commits");
-    std::fs::write(
-        crate::adopted_lineage::record_path(root.path()),
-        b"{not json",
-    )
-    .expect("unreadable record");
+    // Force the interleaving that raced: an inbound RPC after the commit.
+    // The unreadable record refuses its pin release, so the pin stays.
+    let _ = node
+        .refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
+        .await;
+    assert_eq!(node.receiver_adopted_for(p), Some((99, observer)));
     assert!(!node.release_adoption_after_handoff(p).await);
     assert!(receiver.proposals_held(), "still held");
     assert!(receiver.is_shutdown(), "the supervisor retries it");
@@ -3750,6 +3778,115 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
     assert!(!node.recover_shutdown_partition(p).await, "left down");
     let kept = node.raft_registry().get(p).expect("core");
     assert!(Arc::ptr_eq(&kept, &receiver), "not rebuilt");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4490 root cause, forced: the inbound-RPC pin release takes the rebuild
+/// lock WITHOUT waiting, so while another holder (a concurrent inbound RPC
+/// that evaluated before the commit) has it, an RPC after the commit keeps
+/// the pin for the next RPC. This is the order that failed
+/// `a_reclaim_supersedes_the_adoption_before_a_core_shutdown` under load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_rebuild_lock_leaves_the_pin_for_the_next_rpc() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    let busy = node.partition_rebuild_lock(p).lock_owned().await;
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    let mut committed = false;
+    for _ in 0..500 {
+        if crate::promoted_lineage_server::voting_role_evidence(&receiver, me).await == Some(true) {
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(committed, "the voting role commits");
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "a busy rebuild lock keeps the pin"
+    );
+    // Release under the SAME held lock: background RPCs stay excluded (their
+    // `try_lock_owned` fails), so the kept pin is released here and nowhere
+    // else, with no dependence on scheduling after an unlock.
+    assert!(node.release_adoption_pin_locked(p, &receiver).await);
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        None,
+        "the lock holder releases it"
+    );
+    drop(busy);
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4492 root cause, forced: an inbound RPC after the voting role commits
+/// retires a READABLE reserved entry and releases the pin, so a hand-off
+/// completion afterwards has nothing left to retire and reports success.
+/// A failed-retirement test must therefore corrupt the record before the
+/// role commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inbound_rpc_after_the_commit_retires_the_reservation_first() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    node.reserve_handoff_epoch(p, 100, Some(observer))
+        .expect("reserved");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    // Hold the rebuild lock so background RPCs cannot retire the pin early;
+    // the release below is then the one under test.
+    let held = node.partition_rebuild_lock(p).lock_owned().await;
+    let me = 1u64;
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(me, openraft::BasicNode::new(String::new()));
+    receiver.initialize(members).await.expect("voting role");
+    let mut committed = false;
+    for _ in 0..500 {
+        if crate::promoted_lineage_server::voting_role_evidence(&receiver, me).await == Some(true) {
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(committed, "the voting role commits");
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "no background RPC released it"
+    );
+    // The inbound-RPC release path, run under the held lock.
+    assert!(node.release_adoption_pin_locked(p, &receiver).await);
+    drop(held);
+    assert_eq!(node.receiver_adopted_for(p), None, "the RPC released it");
+    assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
+    std::fs::write(
+        crate::adopted_lineage::record_path(root.path()),
+        b"{not json",
+    )
+    .expect("unreadable record");
+    assert!(
+        node.release_adoption_after_handoff(p).await,
+        "nothing left to retire"
+    );
     shutdown_cluster(&nodes, handles).await;
 }
 
