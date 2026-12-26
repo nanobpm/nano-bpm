@@ -42770,7 +42770,7 @@ async fn main() {
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        nano_server_storage::basecopy_transfer::lock_data_dir(dir).unwrap_or_else(|e| {
+        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
             tracing::error!("refusing to start: {e}");
             eprintln!("nanobpm: refusing to start: {e}");
             std::process::exit(2);

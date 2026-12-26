@@ -557,6 +557,21 @@ pub fn lock_data_dir(dest: &Path) -> io::Result<File> {
     }
 }
 
+/// Takes the data-directory lock for a serving node and, under it, durably
+/// removes the completed-attach record. A node that serves may append its own
+/// events, so its journal is no longer a prefix of the source's; following
+/// again must then require a fresh `standby attach` rather than trusting the
+/// local cursor (#4455 review). Fails if the record cannot be removed.
+pub fn lock_data_dir_for_serving(dest: &Path) -> io::Result<File> {
+    let lock = lock_data_dir(dest)?;
+    match fs::remove_file(dest.join(ATTACHED_NAME)) {
+        Ok(()) => sync_dir(dest)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(lock)
+}
+
 /// Ends an attach: the recovered copy needs no further resume.
 pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest.join(RECOVERING_NAME)) {

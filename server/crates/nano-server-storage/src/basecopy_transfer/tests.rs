@@ -408,3 +408,20 @@ fn a_second_follower_is_refused() {
     drop(held);
     lock_data_dir(&node.dir).unwrap();
 }
+
+#[test]
+fn serving_an_attached_standby_invalidates_the_attachment() {
+    let (_node, outbox, _) = source_copy("serve-attached");
+    let dest = temp_dir("serve-attached-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    recover_pulled_copy(&dest, None).unwrap();
+    finish_recovery(&dest).unwrap();
+    record_attached(&dest, "http://a.example.com/").unwrap();
+    check_attached(&dest, "http://a.example.com").unwrap();
+    let held = lock_data_dir_for_serving(&dest).unwrap();
+    // A follower is refused while the node serves, and after it stops the
+    // directory needs a fresh attach: its journal may hold local events.
+    assert!(lock_data_dir(&dest).is_err());
+    drop(held);
+    assert!(check_attached(&dest, "http://a.example.com").is_err());
+}
