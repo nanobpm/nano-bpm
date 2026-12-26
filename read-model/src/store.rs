@@ -2103,15 +2103,14 @@ impl<'a> ArchiveCheckpointer<'a> {
             return;
         }
         self.run();
-        if !self.copied_all {
-            return;
-        }
         // A fully copied WAL keeps its file size while another connection has
         // it open, which would trip the gate on every later pass: shrink it.
         // Nothing is left to copy, so this only holds the writer lock for the
         // truncation, and it gives up at once when anything else holds it.
         #[cfg(feature = "native")]
-        if let Some(conn) = &self.conn {
+        if self.copied_all
+            && let Some(conn) = &self.conn
+        {
             truncate_wal_fail_fast(conn);
         }
     }
