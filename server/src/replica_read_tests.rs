@@ -283,7 +283,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
         .expect("the barrier passes");
     assert!(
         server
-            .fenced_member_runs_instance(0, &fenced, running)
+            .fenced_member_runs_instance(0, &fenced, running, None)
             .await,
         "an undisturbed member confirms the row"
     );
@@ -304,7 +304,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
     assert!(!fenced.awaiting_leader_state());
     assert!(
         !server
-            .fenced_member_runs_instance(0, &fenced, running)
+            .fenced_member_runs_instance(0, &fenced, running, None)
             .await,
         "a replaced member confirms nothing"
     );
@@ -315,7 +315,7 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
     drop(fenced.retire().await.expect("the member retires"));
     assert!(
         !server
-            .fenced_member_runs_instance(0, &fenced, running)
+            .fenced_member_runs_instance(0, &fenced, running, None)
             .await,
         "a retired member confirms nothing"
     );

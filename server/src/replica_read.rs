@@ -93,10 +93,38 @@ impl ServerImpl {
 pub(crate) enum ReadFenceError {
     /// The live leader does not advertise `raft-read-index-v1` (a release
     /// before v0.25, during a rolling upgrade): it can never confirm one.
-    LeaderPredatesReadIndex(String),
+    LeaderPredatesReadIndex {
+        why: String,
+        /// The leader, and the lineage this member was on before it was
+        /// asked. Whoever excuses the missing read index must check that
+        /// both still hold ([`ServerImpl::fenced_member_runs_instance`]).
+        led: LedLineage,
+    },
     /// Anything else: no live leader, an unreachable leader, a timed-out or
     /// refused read index, a lagging apply, a changed lineage.
     Unconfirmed(String),
+}
+
+/// The leader a hosted Raft member followed, and the lineage it was on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LedLineage {
+    pub(crate) leader: u64,
+    pub(crate) lineage: ReadLineage,
+}
+
+/// Why the live leader's read index could not be had
+/// ([`ServerImpl::remote_leader_read_index`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadIndexError {
+    /// The leader does not advertise `raft-read-index-v1`.
+    Unsupported(String),
+    Failed(String),
+}
+
+impl From<String> for ReadIndexError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
 }
 
 impl From<String> for ReadFenceError {
@@ -106,16 +134,9 @@ impl From<String> for ReadFenceError {
 }
 
 impl ReadFenceError {
-    fn map_reason(self, f: impl FnOnce(String) -> String) -> Self {
-        match self {
-            Self::LeaderPredatesReadIndex(why) => Self::LeaderPredatesReadIndex(f(why)),
-            Self::Unconfirmed(why) => Self::Unconfirmed(f(why)),
-        }
-    }
-
     pub(crate) fn into_http(self) -> (u16, String) {
         match self {
-            Self::LeaderPredatesReadIndex(why) | Self::Unconfirmed(why) => (503, why),
+            Self::LeaderPredatesReadIndex { why, .. } | Self::Unconfirmed(why) => (503, why),
         }
     }
 }
@@ -207,7 +228,10 @@ impl ServerImpl {
     /// a read index, so requiring one would make every ACTIVE row of its
     /// partition unreadable until it is upgraded. Such a partition keeps the
     /// earlier behaviour: a caught-up member that is not replaced serves the
-    /// row its engine still runs, without the leader fence. The #4502 race
+    /// row its engine still runs, without the leader fence. The exception
+    /// holds only while that leader still leads the same lineage once the
+    /// engine has answered: after a leader change the new leader may confirm
+    /// a read index, so the row needs one again. The #4502 race
     /// (a committed completion this member has not applied yet) therefore
     /// stays possible only while a node older than v0.25 leads the partition,
     /// as in those releases. Every other fence failure still answers 503.
@@ -222,12 +246,15 @@ impl ServerImpl {
         if part.awaiting_leader_state() {
             return false;
         }
-        match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
+        let fence = Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await;
+        let unfenced_under = match fence {
+            Ok(()) => None,
             // Rolling upgrade from a release before v0.25: see the doc above.
-            Ok(()) | Err(ReadFenceError::LeaderPredatesReadIndex(_)) => {}
+            Err(ReadFenceError::LeaderPredatesReadIndex { led, .. }) => Some(led),
             Err(ReadFenceError::Unconfirmed(_)) => return false,
-        }
-        self.fenced_member_runs_instance(p, &part, key).await
+        };
+        self.fenced_member_runs_instance(p, &part, key, unfenced_under)
+            .await
     }
 
     /// The second half of [`owner_active_row_current`](Self::owner_active_row_current):
@@ -237,11 +264,17 @@ impl ServerImpl {
     /// an empty log, where an older snapshot can make a completed instance
     /// ACTIVE again. So a member that is still installed and live once the
     /// engine has answered proves the answer predates any such reuse.
+    ///
+    /// `unfenced_under` is set when the barrier was excused because that
+    /// leader predates the read index: the excuse must still hold after the
+    /// engine turn, so the member must follow the same live leader on the
+    /// same lineage.
     pub(crate) async fn fenced_member_runs_instance(
         &self,
         p: u64,
         part: &Arc<crate::raft::RaftPartition>,
         key: u64,
+        unfenced_under: Option<LedLineage>,
     ) -> bool {
         let engine = bounded_engine_turn(part.sm_engine(), move |j| {
             if j.is_fenced() {
@@ -265,6 +298,16 @@ impl ServerImpl {
         .unwrap_or(EngineInstanceView::Unknown);
         let replaced = self.promotion_adoption_pending(p)
             || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part));
+        if let Some(led) = unfenced_under {
+            // The lineage first: a term never goes back, so a leader read
+            // after it is the leader of that term or of a newer one.
+            let now = self.local_read_lineage(part, p);
+            let same_leader =
+                live_current_leader(&part.raft.metrics().borrow()) == Some(led.leader);
+            if !follower_fence_lineage_holds(led.lineage, led.lineage, now, same_leader) {
+                return false;
+            }
+        }
         owner_active_row_servable(true, part.awaiting_leader_state(), replaced, engine)
     }
 }
@@ -353,7 +396,7 @@ impl ServerImpl {
         let before = self.local_read_lineage(&part, p);
         let adopting_before = self.promotion_adoption_pending(p);
         let read_index = match leader {
-            None => Err("it has no live leader".to_string().into()),
+            None => Err(ReadIndexError::Failed("it has no live leader".to_string())),
             // Boxed: polled inline, the peer round-trip's debug-build poll
             // frames pushed callers of this fence (the forwarded-mutation
             // and partition-rebuild paths) past the 2 MiB test-thread /
@@ -361,12 +404,26 @@ impl ServerImpl {
             Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
         };
         let (read_index, leader_lineage) = read_index.map_err(|e| {
-            e.map_reason(|why| {
+            let reason = |why: String| {
                 format!(
                     "partition {p} cannot confirm a leader-applied position ({why}); \
                      nothing was deleted, retry later"
                 )
-            })
+            };
+            match (e, leader) {
+                (ReadIndexError::Unsupported(why), Some(leader)) if !adopting_before => {
+                    ReadFenceError::LeaderPredatesReadIndex {
+                        why: reason(why),
+                        led: LedLineage {
+                            leader,
+                            lineage: before,
+                        },
+                    }
+                }
+                (ReadIndexError::Unsupported(why) | ReadIndexError::Failed(why), _) => {
+                    ReadFenceError::Unconfirmed(reason(why))
+                }
+            }
         })?;
         #[cfg(test)]
         if self

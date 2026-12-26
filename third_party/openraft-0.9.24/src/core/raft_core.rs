@@ -206,12 +206,15 @@ where
 
     pub(crate) command_state: CommandState,
 
-    /// The last time the engine's command queue was found blocked on a command that waits for a
-    /// callback, e.g. the reply to a snapshot install that has not finished.
+    /// Whether the engine's command queue is blocked on a command that waits for a callback, e.g.
+    /// the reply to a snapshot install that has not finished.
     ///
     /// Nothing queued behind it runs, including `SendVote` and replies to the leader, so an
     /// election started meanwhile can not be conducted. See `handle_tick_election()`.
-    pub(crate) output_blocked_at: Option<InstantOf<C>>,
+    pub(crate) output_blocked: bool,
+
+    /// When the engine's command queue last drained after it had been blocked.
+    pub(crate) output_unblocked_at: Option<InstantOf<C>>,
 
     pub(crate) span: Span,
 
@@ -904,7 +907,7 @@ where
             if let Some(cmd) = res {
                 tracing::debug!("early return: postpone command: {:?}", cmd);
                 self.engine.output.postpone_command(cmd);
-                self.output_blocked_at = Some(C::now());
+                self.output_blocked = true;
 
                 if tracing::enabled!(Level::DEBUG) {
                     for c in self.engine.output.iter_commands().take(8) {
@@ -914,6 +917,11 @@ where
 
                 return Ok(());
             }
+        }
+
+        if self.output_blocked {
+            self.output_blocked = false;
+            self.output_unblocked_at = Some(C::now());
         }
 
         Ok(())
@@ -1507,9 +1515,10 @@ where
             // of them at once and depose a healthy leader. The leader has not heard from this node
             // meanwhile either, so once unblocked give it a full timeout to get through.
             //
-            // The queue is re-examined after every message, ticks included, so a queue that is
-            // still blocked was stamped no longer ago than one tick.
-            if self.output_blocked_at > Some(now - election_timeout) {
+            // The blocked state is a flag, not the time it was last seen: this task can be
+            // descheduled for longer than the timeout, and the first tick after that comes here
+            // before the queue is examined again.
+            if self.output_blocked || self.output_unblocked_at > Some(now - election_timeout) {
                 tracing::debug!("command queue is or was recently blocked, do not elect");
                 return;
             }

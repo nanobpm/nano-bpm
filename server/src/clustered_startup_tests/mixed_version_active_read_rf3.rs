@@ -90,13 +90,10 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
         .partition_raft_fence(0, true, DELETE_HISTORY_PROJECTION_TIMEOUT)
         .await
         .expect_err("the old leader gives no read index");
-    assert!(
-        matches!(
-            err,
-            replica_read::ReadFenceError::LeaderPredatesReadIndex(_)
-        ),
-        "{err:?}"
-    );
+    let replica_read::ReadFenceError::LeaderPredatesReadIndex { led, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(led.leader, 2);
     assert_eq!(served(&n0, old_led).await, (true, true));
     let mut owner = (0, None);
     for _ in 0..1500 {
@@ -123,7 +120,20 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     n0.owned_partitions_raft_fence_fault.store(false, SeqCst);
 
     // Capability present (node 1 leads): the fence decides.
+    let member = n0.raft_registry().get(0).expect("node 0 hosts partition 0");
+    assert!(
+        n0.fenced_member_runs_instance(0, &member, old_led, Some(led))
+            .await,
+        "the old leader still leads"
+    );
     rf3_transfer_leadership(nodes, 0, 1).await;
+    // The exception was granted under node 2, and leadership moved before the
+    // engine answered: it no longer holds, whoever leads now.
+    assert!(
+        !n0.fenced_member_runs_instance(0, &member, old_led, Some(led))
+            .await,
+        "an exception granted under a former leader serves nothing"
+    );
     let new_led = create(&n1, 0).await;
     applied(&n0, new_led).await;
     assert_eq!(served(&n0, new_led).await, (true, true));
@@ -135,6 +145,21 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
         n0.read_by_key_owner(ReadKind::ProcessInstance, new_led)
             .await,
         (503, None)
+    );
+
+    // Same for a member left without a live leader after the exception was
+    // granted: its stopped group vouches for nobody.
+    let lineage = n0.local_read_lineage(&member, 0);
+    let led = replica_read::LedLineage { leader: 1, lineage };
+    assert!(
+        n0.fenced_member_runs_instance(0, &member, new_led, Some(led))
+            .await
+    );
+    member.raft.shutdown().await.expect("stop the member");
+    assert!(
+        !n0.fenced_member_runs_instance(0, &member, new_led, Some(led))
+            .await,
+        "an exception without a live leader serves nothing"
     );
     parity_shutdown(nodes, serve).await;
 }

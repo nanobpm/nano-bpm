@@ -20995,7 +20995,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadFenceError> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadIndexError> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -21018,7 +21018,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadFenceError> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadIndexError> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -21027,11 +21027,9 @@ impl ServerImpl {
             .await
             .map_err(|e| format!("leader {leader} unreachable: {e:?}"))?;
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX) {
-            return Err(replica_read::ReadFenceError::LeaderPredatesReadIndex(
-                format!(
-                    "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
-                ),
-            ));
+            return Err(replica_read::ReadIndexError::Unsupported(format!(
+                "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
+            )));
         }
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let res = link
