@@ -16,6 +16,9 @@ from backup, which loses the writes since the switch.
   `--source-unreachable` too.
 - Go-live and rollback do not run on Windows, on either side: a power loss there could undo a recorded
   fence, and both nodes would lead.
+- **Never start a fenced source, a standby that has not gone live, or a rolled-back new node with a
+  release that lacks this feature.** An older binary ignores `handover.json`, so it would lead next to
+  the other node.
 - Two nodes never share one history archive directory. The second one to start refuses.
 
 ## Go live
