@@ -162,7 +162,7 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Console settings `console-settings.json` | data dir (`nano-server-console/src/terminal_settings.rs:27`, `:180`) | Copied | Small, operator-facing. |
 | Console workspace and projects (`NANOBPMN_WORKSPACE_DIR`, default `./nanobpm-workspace`) | outside the data dir (`nano-server-console/src/workspace.rs:1-26`; `projects.rs:755`, `extensions.rs:708`, `app_log.rs:60`) | Not moved | It is a separate directory by design, and is source code under the operator's own version control. Documented. |
 | Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position. Catch-up must carry **additions, deletions (`documents.rs:403-432`) and same-id replacements (delete then `create`, `documents.rs:295-335`)**, not only new ids, so a deleted document cannot reappear and a reused id cannot keep stale content after takeover. A final reconciliation pass (id plus content hash, both sides) runs in S1 before `F` is recorded. **Settled** (https://github.com/nanobpm/nano-bpm/issues/4454): document writes are not journaled, so the source keeps a change log that records each one with the journal position it was made at; see the implementation notes on the document tail. |
-| History archive target | `NANOBPMN_HISTORY_ARCHIVE_DIR` is a local or mounted directory the server writes itself (`ArchiveTarget::Dir`, `main.rs:6894-6898`, `:9094-9102`); the endpoint and S3 targets are remote | Dir: **Copied, then replicated**, unless the operator mounts the same storage on the standby. Endpoint/S3: not moved | A source-local directory is lost with the old host. Attach requires either copying it (base copy plus new archive segments during catch-up) or an operator assertion that the destination mounts the same archive; it refuses otherwise. **(open)** Whether two writers on one shared archive are safe; go-live must stop the source's writer in S1 first. |
+| History archive target | `NANOBPMN_HISTORY_ARCHIVE_DIR` is a local or mounted directory the server writes itself (`ArchiveTarget::Dir`, `main.rs:6894-6898`, `:9094-9102`); the endpoint and S3 targets are remote | Dir: **Copied, then replicated**, unless the operator mounts the same storage on the standby. Endpoint/S3: not moved | A source-local directory is lost with the old host. Attach requires either copying it (base copy plus new archive segments during catch-up) or an operator assertion that the destination mounts the same archive; it refuses otherwise. I4: they are not, so a single node takes an exclusive lock on the archive directory (`.nano-writer.lock`) for its whole life, and a second one refuses to start. |
 | Raft dirs `raft/p<N>/`, promotion files | data dir (`main.rs:45510`; `server/src/promoted_lineage.rs:32-34`) | Not moved | A single-node source has none. Step 6 creates them fresh on the new leader. |
 | Cluster CA and TLS files | CLI `--out` directory (`nano-server-net/src/cluster_ca.rs:647-649`) | Not moved | The operator provisions them. The standby needs the cluster secret to attach anyway. |
 | Trace store (`NANOBPMN_TRACE_FILE`) | outside the data dir (`nano-trace-store/src/sink.rs:98`) | Not moved | Diagnostics only. |
@@ -250,12 +250,18 @@ The standby reports lag in events and bytes, and `ready` only when:
 
 Both sides keep a small file next to the journal, `handover.json`, written by temp file, fsync,
 rename and directory fsync (the same discipline as `promoted_lineage.rs:118-130`). It holds the
-state, the handover id, the other side's node identity and the fence position.
+state, the handover id, the other side's node identity and the fence position. A process that acts on
+a record it finds writes it again first: its writer may have died before the directory fsync, and a
+fence, or a release, that a power loss can take back proves nothing. Windows has no directory fsync,
+so go-live and rollback refuse to run there.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
-runtime and add the durable file for boot. **(open)** Whether the existing flag can carry this
-meaning without changing what #2447 relies on.
+runtime and add the durable file for boot. Settled by I4
+(https://github.com/nanobpm/nano-bpm/issues/4333): the poison flag of #2447 cannot, because it also
+says that memory may differ from disk and is never lifted. The drain sets a second, reversible flag
+that the same write gate (`Journal::admit_write`) checks. After the durable fence the source process
+replaces itself with a fresh one, which finds the fence at boot and serves nothing but the 503.
 
 | # | State | Source | Standby |
 |---|---|---|---|
@@ -270,10 +276,13 @@ What each side does after a crash, by the state it finds in its own file:
 - **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
   leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
   sees the connection drop and goes back to `Tailing` when the source returns.
+  **As built:** a source keeps segments for a standby only while its process lives, so a restarted
+  source tells the standby to take a new base copy (exit code 3) instead of letting it tail again.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.
-- **Standby crashes before S3**: it restarts in `Tailing` from its own journal. The source, which has
+- **Standby crashes before S3**: `standby go-live` is run again and starts in `Tailing` from its own
+  journal. The source, which has
   not fenced, aborts the go-live after a timeout (default 30 s) and resumes writes.
 - **Standby crashes between S3 and S4** (the source is fenced, the standby has not written
   `leading`): on restart it finds the source's fence through the internal listener, or, if the source
@@ -281,14 +290,20 @@ What each side does after a crash, by the state it finds in its own file:
   it stays non-serving. It may lead only when its own applied position is
   ≥ `F`, which it is, because S2 fsynced it. It then writes `leading` and leads.
 - **Fence acknowledgement lost** (the source wrote the fence but the reply did not arrive): the
-  standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. If the source
+  standby keeps asking the source. A fenced source answers `fenced(F, this standby)`. The answer
+  "not fenced, and never will be" returns the standby to `Tailing`, so only the data directory that
+  announced the drain may give it: the source durably lists each drain attempt in
+  `handover-drains.json` before it pauses. Any other directory at the same address, also a backup of
+  the source, and any HTTP error leave the standby in `Applied`. If the source
   is unreachable, the standby does **not** lead on its own: the operator runs
   `go-live --source-unreachable`, which is the same command and path as observer promotion (section 7).
   Failed reachability does not stop a standalone source from serving or restarting, so this command
   also requires **independent fencing**: the operator confirms the source host is stopped and its data
   directory is fenced (power off, volume detached, or `handover.json` written `fenced` by hand), and
-  moves the client address. The command refuses without that confirmation. **(open)** Whether a
-  machine-checkable fence (e.g. a storage lease) is available; issue I4 decides.
+  moves the client address. The command refuses without that confirmation. I4 found no
+  machine-checkable fence that works for two hosts without shared storage, so the statement is the
+  operator's (`--confirm-source-stopped`). The command only refuses when the source's address still
+  accepts connections.
 - **Automatic leadership requires proof of the source's durable fence.** `applied(F)` proves only S2
   on the standby, not S3 on the source. The standby therefore leads automatically only after it holds
   the source's `fenced(F, standby id)` reply (which the source sends after its fsync), and records that
@@ -325,9 +340,11 @@ at-least-once contract jobs already have, and the guide must say so.
 - **Held jobs and leases.** As above: leases are engine state and move with it.
 - **Long polls.** `activateJobs` long polls (default 5 s, `main.rs:210-216`) on the source end in S1
   with an empty response. Workers poll again and reach the new leader.
-- **Falcon streams.** Closed by the source in S1. The client reconnects. **(open)** Whether a stream
-  that has pushed a job without the activation being journaled can lose that job. The activation path
-  (`activate_for_stream_with_lease`, `main.rs:34035`) was not read.
+- **Falcon streams.** Given no new jobs from S1 on, and closed when the source fences (S3). The
+  client reconnects. I4 settled whether a
+  pushed job can be lost: it cannot. A stream's grant is engine state before the push. The drain
+  writes every such grant to the journal before it records `F`, so the new leader honours the lock
+  and accepts the completion.
 - **Console.** It reconnects. Workspace projects stay with the old host (section 2).
 
 ### 7. One takeover path: shared with observer promotion
@@ -363,7 +380,15 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   would be a standby of a newer one, which section 1 refuses even if no write happened. In that case
   the rollback is a separate no-write protocol: fence the new node durably (its `handover.json` says
   `fenced`), verify its journal end is still `F`, then clear the old source's fence with the explicit
-  command and restart it as leader. **(open)** This protocol is not designed in detail; issue I4 owns it.
+  command and restart it as leader. I4 designed it as two
+  commands. `standby rollback-release` runs on the stopped new node: under the data-directory lock it
+  checks that the journal still ends at `F` and that no job was handed out (a soft lock is not
+  journaled, so the first one is noted in `handover.json` before the job leaves), durably records
+  `rolled_back` (final: that directory never leads again) and writes the release file. `standby rollback-resume` runs on the stopped old
+  source and lifts the fence only when the release names the same handover. A crash before the
+  release is durable leaves the new node leading. A crash after it leaves no node leading, and
+  running the two commands again ends with the old source leading. Both steps are in the takeover
+  kernel's model.
 - **After the standby has accepted writes:** going back means a new handover in the other direction.
   The old source becomes a standby of the new leader and must apply the new events. If the new leader
   runs a newer release than the old source, this is a downgrade and is refused (section 1). Then the
@@ -377,7 +402,7 @@ behind the shared kernel, so there is one implementation and two triggers, not t
 - The source keeps journal segments for a standby, bounded by a byte budget.
 - The 562 s first start moves to the standby, off the outage. The write pause is S1 to S4: one drain,
   one apply of the last events, two fsyncs and two round trips. The target of under 10 s is plausible
-  but **(open)**; issue I4 measures it on a 9 GB data directory.
+  but **(open)**: it is not yet measured on a 9 GB data directory.
 - Observer promotion moves behind a shared takeover kernel.
 
 ## Implementation issues

@@ -887,6 +887,8 @@ pub struct ActiveSegment {
     shared: Arc<SegShared>,
     file: File,
     bytes: u64,
+    #[cfg(test)]
+    pub(crate) fsyncs: Arc<AtomicU64>,
 }
 
 impl ActiveSegment {
@@ -918,6 +920,8 @@ impl ActiveSegment {
             shared,
             file,
             bytes,
+            #[cfg(test)]
+            fsyncs: Arc::default(),
         })
     }
 
@@ -958,6 +962,8 @@ impl ActiveSegment {
 
     /// Forces a durability barrier on the active segment.
     pub fn fsync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        self.fsyncs.fetch_add(1, Ordering::SeqCst);
         self.file.sync_all()
     }
 

@@ -418,6 +418,24 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     finish_recovery(&dest).unwrap();
     record_attached(&dest, "http://a.example.com/", "j1", Some(7)).unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
+    // #4333: without a completed go-live its source may still lead.
+    let refused = lock_data_dir_for_serving(&dest).unwrap_err().to_string();
+    assert!(refused.contains("go-live"), "{refused}");
+    check_attached(&dest, "http://a.example.com").unwrap();
+    let ticket = crate::handover::Ticket {
+        attempt: "a1".into(),
+        position: 1,
+        standby_id: "s1".into(),
+    };
+    crate::handover::store(
+        &dest,
+        &crate::handover::Record::Leading {
+            ticket,
+            source_unreachable: false,
+            activated: false,
+        },
+    )
+    .unwrap();
     let held = lock_data_dir_for_serving(&dest).unwrap();
     // A follower is refused while the node serves, and after it stops the
     // directory needs a fresh attach: its journal may hold local events.

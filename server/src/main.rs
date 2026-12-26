@@ -32078,7 +32078,7 @@ impl ServerImpl {
                 let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
                     // until rebuilt from disk — the tick skips it whole.
-                    if journal.is_fenced() {
+                    if journal.refuses_writes() {
                         return (false, Vec::new());
                     }
                     // Without Raft this journal is the partition's only
@@ -32183,7 +32183,7 @@ impl ServerImpl {
                 // `operationReference`.
                 let keys = handle
                     .with(|journal| {
-                        if journal.is_fenced() {
+                        if journal.refuses_writes() {
                             Vec::new()
                         } else {
                             journal.pending_fanout_keys()
@@ -32193,7 +32193,7 @@ impl ServerImpl {
                 for key in keys {
                     let (events, operation_reference) = handle
                         .with(move |journal| {
-                            if journal.is_fenced() {
+                            if journal.refuses_writes() {
                                 (Vec::new(), None)
                             } else {
                                 journal.continue_fanout(key, now)
@@ -42667,20 +42667,19 @@ async fn main() {
     // `standby follow` (or another node) on any of them is refused, including
     // a read-model directory split from the journal's by `NANOBPMN_READ_DB`
     // (#4455 review).
-    let _data_dir_locks: Vec<std::fs::File> = serving_lock_dirs(
-        journal_path.as_deref(),
-        db_path.as_deref(),
-        partition_count_from_env() as u64,
-    )
-    .iter()
-    .map(|dir| {
-        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
-            tracing::error!("refusing to start: {e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
+    let (journal, db) = (journal_path.as_deref(), db_path.as_deref());
+    let data_dirs = serving_lock_dirs(journal, db, partition_count_from_env() as u64);
+    // A source that handed over (#4333) only says where the new leader is.
+    if standby::serve_if_fenced(&data_dirs, security_config.public_tls.clone()).await {
+        return;
+    }
+    let _data_dir_locks: Vec<std::fs::File> = data_dirs
+        .iter()
+        .map(|dir| {
+            nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir)
+                .unwrap_or_else(|e| standby::refuse_boot(&e.to_string()))
         })
-    })
-    .collect();
+        .collect();
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
@@ -43134,7 +43133,8 @@ async fn main() {
             }
 
             if let Some(shared) = seg_shared.clone() {
-                base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
+                let engine = server.engine.all()[0].clone();
+                base_copy_trigger::register(Arc::clone(&shared), server.store.clone(), engine);
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 

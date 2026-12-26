@@ -195,6 +195,9 @@ struct WriteRequest {
     /// forwarded (see [`Journal::enqueue_export_marker`]). `None` on every
     /// real write.
     marker: Option<ExportBatch>,
+    /// Ack only after an fsync covering this request and everything ahead of
+    /// it, also in `async` durability mode.
+    sync: bool,
     ack: oneshot::Sender<()>,
 }
 
@@ -898,6 +901,13 @@ pub struct Journal {
     /// persist that partial prefix under the previous applied index, and a
     /// restart would re-execute the entry on top of it.
     fenced: bool,
+    /// A planned handover drains this journal (#4333): writes are refused like
+    /// a fenced journal's, but the live state equals the log, so barriers still
+    /// settle and an aborted handover lifts the hold.
+    held: bool,
+    /// Whether a handover record in this directory already knows that this
+    /// node hands out jobs under soft locks (#4333).
+    activation_noted: bool,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -1668,6 +1678,18 @@ fn writer_loop_async(
             unsynced_writes += batch.len();
             crate::metrics::record_write_batch(batch.len(), buf.len());
 
+            if batch.iter().any(|req| req.sync) {
+                // Also with nothing written since the last fsync: a killed
+                // predecessor may have left an unsynced tail in this file.
+                unsynced_bytes = unsynced_bytes.max(1);
+                do_fsync(
+                    &mut seg,
+                    &mut unsynced_bytes,
+                    &mut unsynced_writes,
+                    &mut last_fsync,
+                );
+            }
+
             // Acknowledge now: the write is in the page cache and will survive a
             // process restart; the amortized fsync below upgrades it to
             // power-loss-durable.
@@ -2046,6 +2068,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2101,6 +2125,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2572,6 +2598,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2636,6 +2664,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2708,6 +2738,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2774,6 +2806,8 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
+            activation_noted: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -4920,6 +4954,7 @@ impl Journal {
                             partition: self.partition_id,
                             events_arc: None,
                             marker: Some(marker),
+                            sync: false,
                             ack,
                         }))
                         .is_ok()
@@ -4973,6 +5008,12 @@ impl Journal {
     /// whose writer is GONE fails closed — the barrier never enqueued, so it
     /// reports [`Commit::failed`] (never durable, #1582).
     pub fn barrier(&self) -> Commit {
+        self.barrier_with(false)
+    }
+
+    /// [`barrier`](Self::barrier); with `sync` it settles only after an fsync,
+    /// also in `async` durability mode.
+    fn barrier_with(&self, sync: bool) -> Commit {
         if self.fenced {
             // A fenced journal's live state may hold non-durable effects
             // (#1405, #2447): a barrier must not report them settled.
@@ -4995,6 +5036,7 @@ impl Journal {
             partition: self.partition_id,
             events_arc: None,
             marker: None,
+            sync,
             ack,
         })) {
             Ok(()) => {
@@ -5040,7 +5082,7 @@ impl Journal {
     /// drop it and act as if the mutation happened.
     #[must_use = "a fenced journal refused the mutation; the caller must not act as if it happened"]
     fn admit_write(&self) -> Result<(), EngineError> {
-        if self.fenced {
+        if self.refuses_writes() {
             return Err(EngineError::PartitionFenced {
                 partition: self.partition_id,
             });
@@ -5204,6 +5246,7 @@ impl Journal {
             partition: self.partition_id,
             events_arc,
             marker: None,
+            sync: false,
             ack,
         })) {
             Ok(()) => {
@@ -5578,6 +5621,62 @@ impl Journal {
     /// `fenced` field.
     pub fn is_fenced(&self) -> bool {
         self.fenced
+    }
+
+    /// Whether [`admit_write`](Self::admit_write) refuses every mutation now:
+    /// the journal is fenced, or held for a planned handover (#4333). The
+    /// clock tick skips such a journal.
+    pub fn refuses_writes(&self) -> bool {
+        self.fenced || self.held
+    }
+
+    /// Starts a planned handover's write pause (#4333, ADR 0074 S1): journals
+    /// every soft activation grant, so none is lost to the next leader, then
+    /// refuses every later mutation. The returned commit settles once
+    /// everything this journal ever accepted is fsynced, also in `async`
+    /// durability mode; the journal's end is the fence position from then on.
+    /// Repeating it while held only waits.
+    pub fn hold_for_handover(&mut self) -> Result<Commit, EngineError> {
+        if !self.held {
+            let grants = Arc::new(self.engine.soft_activation_events());
+            self.persist(&grants)?.detach();
+            self.held = true;
+        }
+        Ok(self.barrier_with(true))
+    }
+
+    /// Lifts [`hold_for_handover`](Self::hold_for_handover): the handover was
+    /// aborted before its fence. A fenced (poisoned) journal stays fenced.
+    pub fn release_handover_hold(&mut self) {
+        self.held = false;
+    }
+
+    /// The live state's [`HandoverDigest`](nanobpmn_engine_core::digest::HandoverDigest),
+    /// instances held off-heap included; `None` when one cannot be read. It
+    /// reads those one at a time and no spilled variables, which it does not
+    /// cover, so its memory does not grow with the backlog.
+    pub fn handover_digest(&self) -> Option<u128> {
+        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::default();
+        let cold = self.cold.as_ref();
+        let held = |key| cold.is_some_and(|c| c.index.contains(key));
+        digest.add_state(self.engine.state(), &held).ok()?;
+        if let Some(cold) = cold {
+            for key in cold.index.keys() {
+                match cold.store.try_get_cold(key) {
+                    Ok(Some(instance)) => digest.add_instance(&instance).ok()?,
+                    row => {
+                        let error = row.err().map(|e| e.to_string());
+                        tracing::error!(
+                            instance_key = key,
+                            ?error,
+                            "no go-live: a cold instance is lost or unreadable"
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(digest.finish())
     }
 
     /// Marks (or clears) divergence-recovery mode (#1608 review, #1701) —
@@ -6134,6 +6233,9 @@ impl Journal {
         }
         let job_type = job_type.into();
         self.rehydrate_activation_candidates(&job_type, max_jobs);
+        if !self.note_first_activation(&job_type, max_jobs, now) {
+            return Vec::new();
+        }
         let mut activated = self.engine.activate_jobs_with_fetch(
             &job_type,
             worker,
@@ -6144,6 +6246,31 @@ impl Journal {
         );
         self.rehydrate_activated_variables(&mut activated);
         activated
+    }
+
+    /// Before this journal's first soft lock: makes it durable that the node
+    /// hands out jobs, which rules out a go-live's rollback (#4333). `false`
+    /// when that failed; no job may be handed out then.
+    fn note_first_activation(&mut self, job_type: &str, max_jobs: usize, now: u64) -> bool {
+        if self.activation_noted {
+            return true;
+        }
+        let Some(seg) = self.seg.clone() else {
+            self.activation_noted = true;
+            return true;
+        };
+        let none = self
+            .engine
+            .select_activatable_job_keys(job_type, max_jobs, now, false)
+            .is_empty();
+        if none {
+            return true;
+        }
+        match crate::handover::note_activation(&seg.dir) {
+            Ok(()) => self.activation_noted = true,
+            Err(e) => tracing::error!("no job is handed out: cannot update the handover: {e}"),
+        }
+        self.activation_noted
     }
 
     pub fn select_activatable_job_keys(
@@ -9333,6 +9460,162 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #4333: the handover hold refuses every mutation, keeps barriers
+    /// settling, journals the soft grants first, and can be lifted.
+    #[tokio::test]
+    async fn handover_hold_refuses_writes_until_released() {
+        let mut journal = Journal::in_memory();
+        deploy_and_create(&mut journal);
+        let soft = journal.activate_jobs("demo-work", "soft", 1, 60_000, 0);
+        assert_eq!(soft.len(), 1);
+        let before = journal.handover_digest();
+        assert!(journal.hold_for_handover().unwrap().wait_durable().await);
+        assert!(journal.refuses_writes() && !journal.is_fenced());
+        assert!(matches!(
+            journal.apply_command_at(Command::complete_job(soft[0].key), 1),
+            Err(EngineError::PartitionFenced { .. })
+        ));
+        assert!(journal.activate_jobs("demo-work", "x", 1, 10, 0).is_empty());
+        assert_eq!(journal.handover_digest(), before);
+        assert!(journal.barrier().wait_durable().await);
+        journal.release_handover_hold();
+        let _ = journal
+            .apply_command_at(Command::complete_job(soft[0].key), 2)
+            .expect("serves again");
+    }
+
+    /// #4333: the drain's digest reads cold instances one at a time and never a
+    /// spilled variable map, so an off-heap backlog larger than memory cannot
+    /// end the source. Here a map cannot even be read.
+    #[test]
+    fn handover_digest_equals_the_resident_one_without_spilled_payloads() {
+        let mut journal = cold_journal();
+        deploy_and_create(&mut journal);
+        for _ in 0..3 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let resident = journal.handover_digest().unwrap();
+        assert_eq!(journal.force_cold_spill_all(), 4);
+        assert!(journal.state().instances.is_empty());
+        assert_eq!(journal.handover_digest(), Some(resident));
+
+        let path = restart_store_path("handover-digest");
+        let (mut journal, keys) = spilled_journal(&path, 2);
+        let resident = journal.handover_digest().unwrap();
+        let cold = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(cold, 1, 0);
+        let _ = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let all = journal.handover_digest().unwrap();
+        assert_ne!(all, resident);
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let store = crate::varspill::VarSpillStore::open(Some(&path)).unwrap();
+        store.forget(&keys).unwrap();
+        assert_eq!(journal.handover_digest(), Some(all));
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #4333: a cold instance that is gone or unreadable ends the go-live.
+    #[test]
+    fn handover_digest_fails_on_a_lost_cold_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let store = Arc::clone(&journal.cold.as_ref().unwrap().store);
+        store.forget(&[key]).unwrap();
+        assert_eq!(journal.handover_digest(), None);
+    }
+
+    /// #4333: in `async` durability mode an ordinary barrier settles at the page
+    /// cache; the handover's must not settle before an fsync.
+    #[test]
+    fn handover_hold_waits_for_an_fsync_in_async_mode() {
+        let dir = crate::basecopy::tests::temp_dir("handover-async");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, recovery) = Journal::open_segmented(&dir).unwrap();
+        let seg = ActiveSegment::open(Arc::clone(&recovery.shared)).unwrap();
+        let fsyncs = Arc::clone(&seg.fsyncs);
+        let (tx, rx) = mpsc::channel();
+        let hour = Duration::from_secs(3600);
+        let flush = AsyncFlush {
+            interval: hour,
+            max_bytes: usize::MAX,
+        };
+        journal.writer = Some(tx);
+        let sync_writer = journal.writer_thread.replace(std::thread::spawn(move || {
+            writer_loop_async(seg, rx, Duration::ZERO, flush, None);
+        }));
+        sync_writer.unwrap().join().unwrap();
+        deploy_and_create(&mut journal);
+        journal.barrier().blocking_wait();
+        let count = || fsyncs.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count(), 0, "an ordinary barrier does not sync");
+        journal.hold_for_handover().unwrap().blocking_wait();
+        assert_eq!(count(), 1);
+        // Nothing new was written, but a predecessor's tail may be unsynced.
+        journal.hold_for_handover().unwrap().blocking_wait();
+        assert_eq!(count(), 2);
+    }
+
+    /// #4333: the first soft lock after a go-live is noted durably before the
+    /// job is handed out, and no job is when that fails.
+    #[test]
+    fn the_first_soft_activation_marks_a_new_leader() {
+        use crate::handover::{HANDOVER_NAME, Record, Ticket, load, store};
+        let dir = crate::basecopy::tests::temp_dir("handover-activated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, _recovery) = Journal::open_segmented(&dir).unwrap();
+        deploy_and_create(&mut journal);
+        let leading = |activated| Record::Leading {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 1,
+                standby_id: "s".into(),
+            },
+            source_unreachable: false,
+            activated,
+        };
+        store(&dir, &leading(false)).unwrap();
+        assert!(journal.activate_jobs("other", "w", 1, 10, 0).is_empty());
+        assert_eq!(load(&dir).unwrap(), Some(leading(false)), "no job, no mark");
+        std::fs::write(dir.join(HANDOVER_NAME), b"torn").unwrap();
+        assert!(journal.activate_jobs("demo-work", "w", 1, 10, 0).is_empty());
+        store(&dir, &leading(false)).unwrap();
+        assert_eq!(journal.activate_jobs("demo-work", "w", 1, 10, 0).len(), 1);
+        assert_eq!(load(&dir).unwrap(), Some(leading(true)));
+    }
+
+    /// #4333: a mark left by a failed write may not be on disk; it does not
+    /// count until it is written again.
+    #[test]
+    fn an_unsettled_activation_mark_hands_out_no_job() {
+        use crate::handover::{HANDOVER_NAME, Record, Ticket, store};
+        let dir = crate::basecopy::tests::temp_dir("handover-unsettled");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut journal, _recovery) = Journal::open_segmented(&dir).unwrap();
+        deploy_and_create(&mut journal);
+        let marked = Record::Leading {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 1,
+                standby_id: "s".into(),
+            },
+            source_unreachable: false,
+            activated: true,
+        };
+        store(&dir, &marked).unwrap();
+        // No record can be written while its temporary name is a directory.
+        let blocked = dir.join(format!("{HANDOVER_NAME}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(journal.activate_jobs("demo-work", "w", 1, 10, 0).is_empty());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(journal.activate_jobs("demo-work", "w", 1, 10, 0).len(), 1);
     }
 
     /// #2847: every job-lock expiry — the leader-local soft sweep and the

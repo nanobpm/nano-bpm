@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{Event, Record};
@@ -135,6 +135,28 @@ fn appended_records_read_back_across_seals() {
         }
         other => panic!("{other:?}"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A follower killed between the write and the fsync of a batch leaves records
+/// in the page cache only. The next one recovers them and may find nothing new
+/// at the source, so opening the journal must make them durable.
+#[test]
+fn a_recovered_unsynced_tail_is_synced_once_on_open() {
+    let dir = crate::basecopy::tests::temp_dir("standby-tail-unsynced");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let mut seg = ActiveSegment::open(shared(&dir, u64::MAX)).unwrap();
+        let mut buf = encode_tail(&[record(1), record(2)]).unwrap().join("\n");
+        buf.push('\n');
+        seg.write_all(buf.as_bytes(), 2).unwrap();
+        assert_eq!(seg.fsyncs.load(Ordering::SeqCst), 0, "killed before it");
+    }
+    let (_, recovery) = seglog::recover(&dir).unwrap();
+    assert_eq!(recovery.total_events, 2);
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    append_records(&mut seg, &[]).unwrap();
+    assert_eq!(seg.fsyncs.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
