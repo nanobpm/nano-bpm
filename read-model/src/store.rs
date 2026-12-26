@@ -40,6 +40,8 @@ mod cold_jobs_latency_tests;
 mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
+#[cfg(test)]
+mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
 mod shared_wait_tests;
@@ -7264,7 +7266,7 @@ impl ReadStore {
         // position — the cursor before this batch plus its offset. Read inside
         // the same transaction that advances the cursor, so it is exact.
         let base: i64 = tx
-            .query_row(
+            .cquery_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
                 [],
                 |r| r.get(0),
@@ -8331,6 +8333,7 @@ impl ReadStore {
         };
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        backend::size_statement_cache(&conn);
         Ok(Some(conn))
     }
 
@@ -13992,7 +13995,7 @@ fn project_message_start_subscriptions_from_state(
 ) -> rusqlite::Result<()> {
     // Seeded rows reflect every event below the cursor: that is their floor.
     let cursor: i64 = tx
-        .query_row(
+        .cquery_row(
             "SELECT v FROM meta WHERE k = 'exported_position'",
             [],
             |r| r.get(0),
@@ -14285,7 +14288,7 @@ fn job_event_is_stale(
         return Ok(true);
     }
     let last: Option<i64> = tx
-        .query_row(
+        .cquery_row(
             "SELECT last_event_position FROM jobs WHERE key = ?1",
             params![job_key as i64],
             |r| r.get(0),
@@ -14610,7 +14613,7 @@ fn project_message_correlation(
         // record a row with an empty message name / correlation key that
         // would silently corrupt `searchCorrelatedMessageSubscriptions`.
         let captured: Option<(String, String, bool, Option<String>)> = tx
-            .query_row(
+            .cquery_row(
                 "SELECT message_name, correlation_key, non_interrupting, business_id \
                  FROM message_subscriptions WHERE subscription_key = ?1",
                 params![subscription_key as i64],
@@ -15104,7 +15107,7 @@ fn terminal_transition_key(
     // so it is a genuine transition for archive capture and engine
     // retirement (#3707 review). The gauge delta is unaffected.
     let row: Option<(i64, i64)> = tx
-        .query_row(
+        .cquery_row(
             "SELECT state, sweep_retired FROM process_instances WHERE key = ?1",
             params![instance_key as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -15162,7 +15165,7 @@ fn project_event(
                 )?;
                 // Below the snapshot replay floor: already in the adopted
                 // buffer, so re-staging would duplicate its tokens.
-                let floor: i64 = tx.query_row(
+                let floor: i64 = tx.cquery_row(
                     "SELECT floor FROM staged_signal_generation WHERE subscription = ?1",
                     params![*subscription_key as i64],
                     |r| r.get(0),
@@ -15314,7 +15317,7 @@ fn project_event(
             let (def_key, version): (String, i32) = if *process_definition_key != 0 {
                 (process_definition_key.to_string(), *version)
             } else {
-                tx.query_row(
+                tx.cquery_row(
                     "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
                      ORDER BY version DESC LIMIT 1",
                     params![process_id],
@@ -15891,7 +15894,7 @@ fn project_event(
             ..
         } => {
             let captured: Option<PacedCapture> = tx
-                .query_row(
+                .cquery_row(
                     "SELECT instance_key, element_instance_key, element_id, message_name, \
                      correlation_key, business_id, business_id_captured \
                      FROM paced_message_correlations \
@@ -16305,7 +16308,7 @@ fn project_event(
             // write below is `WHERE key = ?1`, so that stays a clean no-op rather
             // than an error that would roll back the whole export batch.
             let apply_transition = tx
-                .query_row(
+                .cquery_row(
                     "SELECT 1 FROM jobs WHERE key = ?1",
                     params![*job_key as i64],
                     |_| Ok(()),
@@ -17300,7 +17303,7 @@ fn project_event(
             let target_key_str = target_process_definition_key.to_string();
             let target_key_i = *target_process_definition_key as i64;
             let target_version: i32 = tx
-                .query_row(
+                .cquery_row(
                     "SELECT version FROM process_definitions WHERE key = ?1",
                     params![target_key_i],
                     |r| r.get::<_, i32>(0),
@@ -17410,7 +17413,7 @@ fn project_event(
                 }
                 let t = tmp(target_id);
                 let (t_name, t_type): (Option<String>, String) = tx
-                    .query_row(
+                    .cquery_row(
                         "SELECT element_name, element_type FROM definition_elements \
                          WHERE process_definition_key = ?1 AND element_id = ?2",
                         params![target_key_i, target_id],
@@ -18642,6 +18645,7 @@ impl ReadStore {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            backend::size_statement_cache(&conn);
             *slot = Some(conn);
         }
         Ok(AgentSearchGuard::Own(slot))

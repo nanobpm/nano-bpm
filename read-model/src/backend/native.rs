@@ -40,6 +40,7 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
         None => Connection::open_in_memory()?,
     };
     crate::query::step_budget::install(&mut conn)?;
+    super::size_statement_cache(&conn);
     if path.is_some() {
         let sync = std::env::var("NANOBPMN_READ_SYNC").unwrap_or_else(|_| "NORMAL".into());
         conn.pragma_update(None, "journal_mode", "WAL")?;
