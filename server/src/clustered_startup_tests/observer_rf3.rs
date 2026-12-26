@@ -3724,18 +3724,20 @@ async fn a_failed_retirement_after_the_transfer_never_serves() {
     let mut members = std::collections::BTreeMap::new();
     members.insert(me, openraft::BasicNode::new(String::new()));
     receiver.initialize(members).await.expect("voting role");
-    assert!(
-        eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            r.raft
-                .metrics()
-                .borrow()
-                .membership_config
-                .membership()
-                .voter_ids()
-                .any(|v| v == me)
-        }))
-        .await
-    );
+    // #4492: wait for the COMMITTED voting role, the evidence the
+    // retirement reads (`voting_role_evidence`). The metrics membership is
+    // the effective one and shows the voter before it commits; under load
+    // the retirement then found no committed role and (correctly) kept the
+    // pin, reporting success.
+    let mut committed = false;
+    for _ in 0..500 {
+        if crate::promoted_lineage_server::voting_role_evidence(&receiver, me).await == Some(true) {
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(committed, "the voting role commits");
     std::fs::write(
         crate::adopted_lineage::record_path(root.path()),
         b"{not json",
