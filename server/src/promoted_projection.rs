@@ -70,7 +70,7 @@ impl ServerImpl {
     /// route to the partition's current owner again) and fences its exporter
     /// out of the in-flight gauge, releasing exactly what it contributed.
     async fn retire_promoted_shard(&self, p: u64) {
-        let _guard = PROJECTING.lock().await;
+        let _guard = self.promoted.projecting().lock().await;
         if !self.holds_promoted_shard(p) || self.i_lead_raft(p) {
             return;
         }
@@ -113,7 +113,7 @@ impl ServerImpl {
         // Serialized (#3732 review): a background retry and a repeated
         // promotion request may race on one partition, and the loser's
         // `set_exporter` would replace the winner's exporter channel.
-        let _guard = PROJECTING.lock().await;
+        let _guard = self.promoted.projecting().lock().await;
         if self.engine.local_for_partition(p).is_some() && self.store.owns_partition(p) {
             return Ok(());
         }
@@ -124,7 +124,7 @@ impl ServerImpl {
             .ok_or_else(|| "no local member of the partition".to_string())?;
         let handle = part.sm_engine().clone();
         // Bounded and cancel-before-start (#3732 review): an actor that stops
-        // draining its mailbox must not hold `PROJECTING` (and the promotion
+        // draining its mailbox must not hold the projection lock (and the promotion
         // that awaits it) indefinitely, and a timed-out job never runs later
         // to attach an exporter whose receiver is gone. The partition stays
         // pending and the background task retries it.
@@ -340,12 +340,6 @@ impl ServerImpl {
     }
 }
 
-/// Serializes every projection, rebind and retirement of a promoted
-/// partition (#3732 review): a supervisor pass and a repeated promotion
-/// request may race on one partition, and the loser's `set_exporter` would
-/// replace the winner's exporter channel.
-static PROJECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn to_delta(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -359,9 +353,21 @@ pub(crate) struct PromotedProjections {
     gauges: std::sync::Mutex<std::collections::BTreeMap<u64, Arc<PromotedGauge>>>,
     /// Whether the supervisor task runs.
     supervised: std::sync::atomic::AtomicBool,
+    /// Serializes every projection, rebind and retirement of a promoted
+    /// partition (#3732 review): a supervisor pass and a repeated promotion
+    /// request may race on one partition, and the loser's `set_exporter`
+    /// would replace the winner's exporter channel. Per server (#4491): it
+    /// guards this server's shards only, so it must never make one server
+    /// wait on another's projection.
+    projecting: tokio::sync::Mutex<()>,
 }
 
 impl PromotedProjections {
+    /// The lock serializing this server's projections (#4491).
+    fn projecting(&self) -> &tokio::sync::Mutex<()> {
+        &self.projecting
+    }
+
     fn gauge(&self, p: u64) -> Option<Arc<PromotedGauge>> {
         self.gauges
             .lock()
@@ -565,8 +571,27 @@ mod tests {
 
     use nanobpmn_engine_core::ExportingPhase;
 
-    use super::{PromotedGauge, apply_inflight, pause_ack_revision, promoted_sink_cfg};
+    use super::{
+        PromotedGauge, PromotedProjections, apply_inflight, pause_ack_revision, promoted_sink_cfg,
+    };
     use crate::ReadExporterCfg;
+
+    /// #4491: the projection lock guards ONE server's shards and exporters,
+    /// so it is per server. A process-wide lock made a promotion wait behind
+    /// every other in-process server's projection supervisor (each pass
+    /// bounded by engine-turn timeouts against dead actors), so a promotion
+    /// under parallel cluster tests stalled past its caller's deadline.
+    #[test]
+    fn projection_lock_is_per_server() {
+        let a = PromotedProjections::default();
+        let b = PromotedProjections::default();
+        let _held = a.projecting().try_lock().expect("a is free");
+        assert!(
+            b.projecting().try_lock().is_ok(),
+            "another server's projection never waits on this one's"
+        );
+        assert!(a.projecting().try_lock().is_err(), "it still serializes a");
+    }
 
     /// #3732 review: a promoted partition never projects remote-only, so its
     /// local shard (which serves the reads) sees every create and completion.
