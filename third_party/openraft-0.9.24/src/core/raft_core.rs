@@ -206,6 +206,13 @@ where
 
     pub(crate) command_state: CommandState,
 
+    /// The last time the engine's command queue was found blocked on a command that waits for a
+    /// callback, e.g. the reply to a snapshot install that has not finished.
+    ///
+    /// Nothing queued behind it runs, including `SendVote` and replies to the leader, so an
+    /// election started meanwhile can not be conducted. See `handle_tick_election()`.
+    pub(crate) output_blocked_at: Option<InstantOf<C>>,
+
     pub(crate) span: Span,
 
     pub(crate) _p: PhantomData<SM>,
@@ -897,6 +904,7 @@ where
             if let Some(cmd) = res {
                 tracing::debug!("early return: postpone command: {:?}", cmd);
                 self.engine.output.postpone_command(cmd);
+                self.output_blocked_at = Some(C::now());
 
                 if tracing::enabled!(Level::DEBUG) {
                     for c in self.engine.output.iter_commands().take(8) {
@@ -1491,6 +1499,18 @@ where
             // Follower/Candidate timer: next election
             if utime > Some(now - election_timeout) {
                 tracing::debug!("election timeout has not yet passed",);
+                return;
+            }
+
+            // While the command queue is blocked, the vote requests of a new election would only be
+            // queued: every timeout would raise the term again, and unblocking would then send all
+            // of them at once and depose a healthy leader. The leader has not heard from this node
+            // meanwhile either, so once unblocked give it a full timeout to get through.
+            //
+            // The queue is re-examined after every message, ticks included, so a queue that is
+            // still blocked was stamped no longer ago than one tick.
+            if self.output_blocked_at > Some(now - election_timeout) {
+                tracing::debug!("command queue is or was recently blocked, do not elect");
                 return;
             }
 

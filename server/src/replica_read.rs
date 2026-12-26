@@ -85,6 +85,41 @@ impl ServerImpl {
     }
 }
 
+/// Why a leader-confirmed read position could not be obtained. The variants
+/// are told apart only by the ACTIVE by-key check
+/// ([`ServerImpl::owner_active_row_current`]); for every other caller both
+/// are a retryable 503 ([`into_http`](Self::into_http)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFenceError {
+    /// The live leader does not advertise `raft-read-index-v1` (a release
+    /// before v0.25, during a rolling upgrade): it can never confirm one.
+    LeaderPredatesReadIndex(String),
+    /// Anything else: no live leader, an unreachable leader, a timed-out or
+    /// refused read index, a lagging apply, a changed lineage.
+    Unconfirmed(String),
+}
+
+impl From<String> for ReadFenceError {
+    fn from(why: String) -> Self {
+        Self::Unconfirmed(why)
+    }
+}
+
+impl ReadFenceError {
+    fn map_reason(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::LeaderPredatesReadIndex(why) => Self::LeaderPredatesReadIndex(f(why)),
+            Self::Unconfirmed(why) => Self::Unconfirmed(f(why)),
+        }
+    }
+
+    pub(crate) fn into_http(self) -> (u16, String) {
+        match self {
+            Self::LeaderPredatesReadIndex(why) | Self::Unconfirmed(why) => (503, why),
+        }
+    }
+}
+
 /// What the engine of the Raft member this node hosts for a partition says
 /// about one instance, for [`owner_active_row_servable`] (#4502).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +201,16 @@ impl ServerImpl {
     /// apply barrier ([`partition_raft_fence`](Self::partition_raft_fence)):
     /// the catch-up latch alone tolerates a committed but unapplied
     /// completion (#4503 review).
+    ///
+    /// One exception, for a rolling upgrade: a live leader that does not
+    /// advertise `raft-read-index-v1` (a release before v0.25) can never give
+    /// a read index, so requiring one would make every ACTIVE row of its
+    /// partition unreadable until it is upgraded. Such a partition keeps the
+    /// earlier behaviour: a caught-up member that is not replaced serves the
+    /// row its engine still runs, without the leader fence. The #4502 race
+    /// (a committed completion this member has not applied yet) therefore
+    /// stays possible only while a node older than v0.25 leads the partition,
+    /// as in those releases. Every other fence failure still answers 503.
     pub(crate) async fn owner_active_row_current(&self, key: u64) -> bool {
         if !self.raft_replicated() {
             return true;
@@ -174,12 +219,13 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return false;
         };
-        if part.awaiting_leader_state()
-            || Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND))
-                .await
-                .is_err()
-        {
+        if part.awaiting_leader_state() {
             return false;
+        }
+        match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
+            // Rolling upgrade from a release before v0.25: see the doc above.
+            Ok(()) | Err(ReadFenceError::LeaderPredatesReadIndex(_)) => {}
+            Err(ReadFenceError::Unconfirmed(_)) => return false,
         }
         self.fenced_member_runs_instance(p, &part, key).await
     }
@@ -238,23 +284,21 @@ impl ServerImpl {
         p: u64,
         replicated: bool,
         timeout: std::time::Duration,
-    ) -> Result<(), (u16, String)> {
+    ) -> Result<(), ReadFenceError> {
         #[cfg(test)]
         if self
             .owned_partitions_raft_fence_fault
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err((503, format!("injected: partition {p} lags its leader")));
+            return Err(format!("injected: partition {p} lags its leader").into());
         }
         let Some(part) = self.raft.get(p) else {
             if replicated {
-                return Err((
-                    503,
-                    format!(
-                        "partition {p}'s Raft group is not registered yet; \
+                return Err(format!(
+                    "partition {p}'s Raft group is not registered yet; \
                          nothing was deleted, retry later"
-                    ),
-                ));
+                )
+                .into());
             }
             return Ok(());
         };
@@ -275,34 +319,28 @@ impl ServerImpl {
                             && !self.promotion_adoption_pending(p);
                     let after = self.local_read_lineage(&part, p);
                     if !follower_fence_lineage_holds(before, before, after, same_live_group) {
-                        return Err((
-                            503,
-                            format!(
-                                "partition {p}'s Raft lineage changed during the fence; \
+                        return Err(format!(
+                            "partition {p}'s Raft lineage changed during the fence; \
                                  nothing was deleted, retry later"
-                            ),
-                        ));
+                        )
+                        .into());
                     }
                     return Ok(());
                 }
                 Ok(Err(e)) => {
-                    return Err((
-                        503,
-                        format!(
-                            "partition {p} cannot confirm a leader-applied position ({e}); \
+                    return Err(format!(
+                        "partition {p} cannot confirm a leader-applied position ({e}); \
                              nothing was deleted, retry later"
-                        ),
-                    ));
+                    )
+                    .into());
                 }
                 Err(_) => {
-                    return Err((
-                        503,
-                        format!(
-                            "partition {p} did not apply through a leader-confirmed position \
+                    return Err(format!(
+                        "partition {p} did not apply through a leader-confirmed position \
                              within {} ms; nothing was deleted, retry later",
-                            timeout.as_millis()
-                        ),
-                    ));
+                        timeout.as_millis()
+                    )
+                    .into());
                 }
             }
         }
@@ -315,21 +353,20 @@ impl ServerImpl {
         let before = self.local_read_lineage(&part, p);
         let adopting_before = self.promotion_adoption_pending(p);
         let read_index = match leader {
-            None => Err("it has no live leader".to_string()),
+            None => Err("it has no live leader".to_string().into()),
             // Boxed: polled inline, the peer round-trip's debug-build poll
             // frames pushed callers of this fence (the forwarded-mutation
             // and partition-rebuild paths) past the 2 MiB test-thread /
             // tokio-worker stack (stack overflow in CI, #3533).
             Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
         };
-        let (read_index, leader_lineage) = read_index.map_err(|why| {
-            (
-                503,
+        let (read_index, leader_lineage) = read_index.map_err(|e| {
+            e.map_reason(|why| {
                 format!(
                     "partition {p} cannot confirm a leader-applied position ({why}); \
                      nothing was deleted, retry later"
-                ),
-            )
+                )
+            })
         })?;
         #[cfg(test)]
         if self
@@ -359,14 +396,12 @@ impl ServerImpl {
             .await
             .is_err()
         {
-            return Err((
-                503,
-                format!(
-                    "partition {p} did not apply through a leader-confirmed position \
+            return Err(format!(
+                "partition {p} did not apply through a leader-confirmed position \
                      within {} ms; nothing was deleted, retry later",
-                    timeout.as_millis()
-                ),
-            ));
+                timeout.as_millis()
+            )
+            .into());
         }
         // The local group must still be the registered, live one, led by
         // the leader that gave the read index, on an unchanged lineage
@@ -379,13 +414,11 @@ impl ServerImpl {
         let same_live_group =
             same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
         if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
-            return Err((
-                503,
-                format!(
-                    "partition {p}'s Raft lineage changed during the fence; \
+            return Err(format!(
+                "partition {p}'s Raft lineage changed during the fence; \
                      nothing was deleted, retry later"
-                ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }

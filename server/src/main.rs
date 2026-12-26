@@ -20977,7 +20977,9 @@ impl ServerImpl {
             if self.engine.owner_of(p).is_some() {
                 continue;
             }
-            self.partition_raft_fence(p, replicated, timeout).await?;
+            self.partition_raft_fence(p, replicated, timeout)
+                .await
+                .map_err(replica_read::ReadFenceError::into_http)?;
         }
         Ok(())
     }
@@ -20993,7 +20995,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), String> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadFenceError> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -21006,7 +21008,8 @@ impl ServerImpl {
             Ok(r) => r,
             Err(_) => Err(format!(
                 "read index from leader {leader} did not answer before the fence deadline"
-            )),
+            )
+            .into()),
         }
     }
 
@@ -21015,7 +21018,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), String> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadFenceError> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -21024,8 +21027,10 @@ impl ServerImpl {
             .await
             .map_err(|e| format!("leader {leader} unreachable: {e:?}"))?;
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX) {
-            return Err(format!(
-                "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
+            return Err(replica_read::ReadFenceError::LeaderPredatesReadIndex(
+                format!(
+                    "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
+                ),
             ));
         }
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -21038,10 +21043,11 @@ impl ServerImpl {
                 "leader {leader} answered {}: {}",
                 res.status,
                 res.body.map(|b| b.to_string()).unwrap_or_default()
-            ));
+            )
+            .into());
         }
         parse_read_index_body(res.body.as_ref())
-            .ok_or_else(|| format!("malformed read index from leader {leader}"))
+            .ok_or_else(|| format!("malformed read index from leader {leader}").into())
     }
 
     /// The local half of the `RaftReadIndex` peer request (#3529): this

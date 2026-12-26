@@ -1,0 +1,140 @@
+//! #4503: ACTIVE by-key reads while a release before v0.25 (no
+//! `raft-read-index-v1`) is still in the cluster.
+//!
+//! A caught-up member confirms an ACTIVE row through a read index from the
+//! partition's leader (#4502). A leader without the capability can never give
+//! one, so only then the member serves the row without it; when the leader
+//! has the capability, a fence that fails still answers 503.
+
+use std::sync::atomic::Ordering::SeqCst;
+
+use nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX;
+
+use super::*;
+use crate::falcon::ReadKind;
+
+fn waiting() -> ProcessDefinition {
+    ProcessBuilder::new("waiting")
+        .start_event("s")
+        .user_task("wait")
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("valid process")
+}
+
+/// Creates a `waiting` instance on partition `p` through its `leader`.
+async fn create(leader: &ServerImpl, p: u64) -> u64 {
+    let (events, persisted) = leader
+        .propose_partition_command(
+            nanobpmn_engine_core::compose_key(p, 0),
+            Command::create_instance("waiting"),
+            false,
+        )
+        .await
+        .expect("create through the leader");
+    persisted.wait().await;
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("the instance was created")
+}
+
+/// Both read paths of `node` for `key`: the replica fallback (row served?)
+/// and the owner check behind `GetByKey`.
+async fn served(node: &ServerImpl, key: u64) -> (bool, bool) {
+    (
+        node.process_instance_from_replica(key).await.is_some(),
+        node.owner_active_row_current(key).await,
+    )
+}
+
+/// Waits until `node`'s own engine runs `key`.
+async fn applied(node: &ServerImpl, key: u64) {
+    for _ in 0..1500 {
+        if matches!(
+            node.process_instance_lookup_from_replica(key).await,
+            Ok(Some(_))
+        ) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("instance {key} never applied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
+    let (n0, n1, n2, serve) = boot_rf3_intake_cluster_inner(
+        false,
+        false,
+        None,
+        None,
+        vec![waiting()],
+        None,
+        Node2Binary::Withholding(&[FEATURE_RAFT_READ_INDEX]),
+    )
+    .await;
+    let nodes = [&n0, &n1, &n2];
+    // The previous-release node 2 leads partition 0, which node 0 owns.
+    rf3_transfer_leadership(nodes, 0, 2).await;
+    let old_led = create(&n2, 0).await;
+    applied(&n0, old_led).await;
+
+    // Capability missing: served, on both paths.
+    let err = n0
+        .partition_raft_fence(0, true, DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("the old leader gives no read index");
+    assert!(
+        matches!(
+            err,
+            replica_read::ReadFenceError::LeaderPredatesReadIndex(_)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(served(&n0, old_led).await, (true, true));
+    let mut owner = (0, None);
+    for _ in 0..1500 {
+        owner = n0
+            .read_by_key_owner(ReadKind::ProcessInstance, old_led)
+            .await;
+        if owner.0 == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(owner.0, 200, "the owner serves its projected ACTIVE row");
+    // Other callers of the fence still fail closed on the old leader.
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await
+            .expect_err("history deletion needs the read index")
+            .0,
+        503
+    );
+    // Any other fence failure is not excused by the old leader.
+    n0.owned_partitions_raft_fence_fault.store(true, SeqCst);
+    assert_eq!(served(&n0, old_led).await, (false, false));
+    n0.owned_partitions_raft_fence_fault.store(false, SeqCst);
+
+    // Capability present (node 1 leads): the fence decides.
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    let new_led = create(&n1, 0).await;
+    applied(&n0, new_led).await;
+    assert_eq!(served(&n0, new_led).await, (true, true));
+    // Its apply is held behind the leader's confirmed index.
+    n0.owned_partitions_raft_fence_read_index_lead
+        .store(1_000_000, SeqCst);
+    assert_eq!(served(&n0, new_led).await, (false, false));
+    assert_eq!(
+        n0.read_by_key_owner(ReadKind::ProcessInstance, new_led)
+            .await,
+        (503, None)
+    );
+    parity_shutdown(nodes, serve).await;
+}
