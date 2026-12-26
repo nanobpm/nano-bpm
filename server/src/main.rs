@@ -42762,19 +42762,22 @@ async fn main() {
     memory::enable_background_thread();
     // Resolve where the journal (durable event log) and read-model database live.
     let (journal_path, db_path) = resolve_data_paths();
-    // The data directory is exclusive for the whole process: a running
-    // `standby follow` (or another node) on it is refused (#4455 review).
-    let _data_dir_lock = journal_path.as_deref().map(|p| {
-        let dir = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
-            tracing::error!("refusing to start: {e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        })
-    });
+    // Every data directory is exclusive for the whole process: a running
+    // `standby follow` (or another node) on any of them is refused, including
+    // a read-model directory split from the journal's by `NANOBPMN_READ_DB`
+    // (#4455 review).
+    let _data_dir_locks: Vec<std::fs::File> =
+        serving_lock_dirs(journal_path.as_deref(), db_path.as_deref())
+            .iter()
+            .map(|dir| {
+                nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir)
+                    .unwrap_or_else(|e| {
+                        tracing::error!("refusing to start: {e}");
+                        eprintln!("nanobpm: refusing to start: {e}");
+                        std::process::exit(2);
+                    })
+            })
+            .collect();
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
@@ -45561,6 +45564,31 @@ fn resolve_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     }
 }
 
+/// The distinct directories a serving node must lock: the journal's and the
+/// read-model database's (they differ when `NANOBPMN_READ_DB` points
+/// elsewhere). An in-memory run (no journal) locks nothing. Duplicates are
+/// removed so one directory is locked once.
+fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
+    let Some(journal) = journal else {
+        return Vec::new();
+    };
+    let parent_of = |p: &Path| -> PathBuf {
+        p.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    let mut dirs = vec![parent_of(journal)];
+    if let Some(db) = db {
+        let d = parent_of(db);
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if !dirs.iter().any(|x| canon(x) == canon(&d)) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
 /// The per-partition Raft log directory for this node, or `None` when no data
 /// directory is configured (an in-memory deployment, where the Raft log stays in
 /// [`MemLogStore`](crate::raft::MemLogStore) like the engine journal).
@@ -47918,3 +47946,35 @@ mod exporting_phase_error_tests;
 // Per-family search handlers (ADR 0073). Declared last so every
 // `macro_rules!` above is in textual scope for the moved handlers.
 mod search;
+
+#[cfg(test)]
+mod serving_lock_dirs_tests {
+    use super::*;
+
+    #[test]
+    fn split_read_db_directory_is_locked_too() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let journal = a.path().join("journal.jsonl");
+        let db = b.path().join("read-model.sqlite");
+        let dirs = serving_lock_dirs(Some(&journal), Some(&db));
+        assert_eq!(dirs, vec![a.path().to_path_buf(), b.path().to_path_buf()]);
+        // A follower holding B's lock refuses the serving node.
+        let _follower = nano_server_storage::basecopy_transfer::lock_data_dir(b.path()).unwrap();
+        let refused = dirs
+            .iter()
+            .any(|d| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d).is_err());
+        assert!(refused);
+    }
+
+    #[test]
+    fn colocated_directory_is_locked_once_and_memory_locks_nothing() {
+        let a = tempfile::tempdir().unwrap();
+        let dirs = serving_lock_dirs(
+            Some(&a.path().join("journal.jsonl")),
+            Some(&a.path().join("read-model.sqlite")),
+        );
+        assert_eq!(dirs, vec![a.path().to_path_buf()]);
+        assert!(serving_lock_dirs(None, None).is_empty());
+    }
+}
