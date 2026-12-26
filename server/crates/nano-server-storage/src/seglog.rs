@@ -4176,8 +4176,15 @@ pub fn catch_up_shard_legacy(
 ) -> rusqlite::Result<LegacyCatchUp> {
     let mut pos = shard.exported_position();
     if pos > events.len() {
-        shard.reset()?;
+        // #4534 review: with `Redeliver` nothing is replayed into this shard.
+        match route {
+            TailRoute::Local => shard.reset_for_replay(events)?,
+            TailRoute::Redeliver => shard.reset()?,
+        }
         pos = 0;
+    } else if pos == 0 && route == TailRoute::Local {
+        // #4534 review: as in [`catch_up_shard`]'s `Resume`.
+        shard.retract_replayed_history(events)?;
     }
     if shard.backfill_retained_definition_versions(state)? {
         log_definition_versions_backfill();
@@ -4318,6 +4325,12 @@ pub fn catch_up_shard(
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
         CatchUpPlan::Resume { skip } => {
+            // #4534 review: a store reset by an incompatible schema replays
+            // the journal from its start into an archive that may be ahead of
+            // it, as [`rebuild_from_surviving_tail`] does.
+            if exported == 0 && route == TailRoute::Local {
+                shard.retract_replayed_history(surviving.iter().copied())?;
+            }
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
             // snapshot BEFORE replaying the tail it already reflects (a replayed
@@ -4795,7 +4808,28 @@ pub fn restore_pending_reseeds_before_tail(
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
-    for path in pending_reseeds(dir, partition)? {
+    let pending = pending_reseed_entries(dir, partition)?;
+    // #4534 review: a shard that was reset replays the events after the first
+    // fence at or above the floor (all of them when it needs no such fence),
+    // across every later adoption, and those rebuild the instances they
+    // create. The intervals before that fence are never projected, so what
+    // they created comes back from the archive only and must stay there.
+    let cursor = shard.exported_position() as u64;
+    let replay_from = if cursor < floor {
+        pending
+            .iter()
+            .map(|&(fence, ..)| fence)
+            .find(|&f| f >= floor)
+    } else {
+        (cursor == 0 && !pending.is_empty()).then_some(floor)
+    };
+    if let Some(from) = replay_from {
+        let (_, replayed) = surviving.split_at(span(floor, from.min(end))?);
+        shard
+            .retract_replayed_history(replayed.iter().copied())
+            .map_err(io::Error::other)?;
+    }
+    for (_, _, path) in pending {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
         if cursor > marker.fence {
@@ -4815,8 +4849,8 @@ pub fn restore_pending_reseeds_before_tail(
             // the durable terminal archive. Restore it here, exactly as that
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
-            restore_terminal_archive_below_floor(shard, &surviving[..span(floor, to)?])
-                .map_err(io::Error::other)?;
+            let (skipped, _) = surviving.split_at(span(floor, to)?);
+            restore_terminal_archive_below_floor(shard, skipped).map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -4916,8 +4950,9 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// Restores completed history from the durable terminal-audit archive into a
 /// shard recovering from below the compaction floor, then retracts the
 /// deletions in `skipped` (events the cursor will be planted past without
-/// exporting). Shared by the engine-state reprojection and the pending-adoption
-/// boot path so neither drops archived history (#831, #1948, #2589).
+/// exporting). Shared by the engine-state reprojection, the tail rebuild and
+/// the pending-adoption boot path so none drops archived history (#831, #1948,
+/// #2589).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
     skipped: &[&Event],
@@ -5102,12 +5137,19 @@ fn rebuild_from_surviving_tail(
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
     // #2147: reset keeps archived correlations (an evicted instance's only copy).
-    shard.reset()?;
+    // #4534 review: the archived history of the instances the tail creates is
+    // retracted, whatever the floor: the tail rebuilds them in full.
+    shard.reset_for_replay(surviving.iter().copied())?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
         // created below the floor may be missing from every store; the
         // correlation GC could no longer prove absence. Fail closed.
         shard.disable_correlation_gc()?;
+        // #4534 review: instances that completed in that prefix survive only
+        // in the archive. Restored before the cursor is planted, so a crash
+        // in between rebuilds again; the tail exported below then applies its
+        // own deletions to them.
+        restore_terminal_archive_below_floor(shard, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -10510,6 +10552,423 @@ pub(crate) mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&engine_dir);
+    }
+
+    /// #4534 review: a rebuild from the surviving tail cannot replay the
+    /// compacted prefix, so instances that completed there and were still
+    /// queued for the archive must be archived before the wipe and be readable
+    /// afterwards. A deletion in the tail still applies to them.
+    #[test]
+    fn a_tail_rebuild_keeps_completed_instances_still_queued_for_the_archive() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("tail-rebuild-queued-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let prefix: Vec<Event> = (1..=5)
+            .flat_map(|key| {
+                [
+                    created(key),
+                    Event::ProcessInstanceCompleted { instance_key: key },
+                ]
+            })
+            .collect();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_deferring_capture(None, &prefix.iter().collect::<Vec<_>>())
+                .unwrap();
+            // Ahead of the surviving journal, whose tail was lost.
+            store.advance_exported(100).unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let tail = [
+            created(6),
+            Event::ProcessInstanceHistoryDeleted { instance_key: 5 },
+        ];
+        let surviving: Vec<&Event> = tail.iter().collect();
+        let floor = prefix.len() as u64;
+        assert_eq!(
+            plan_catch_up(store.exported_position() as u64, floor, 2),
+            CatchUpPlan::RebuildFromSurviving
+        );
+        catch_up_shard(&store, floor, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position() as u64, floor + 2);
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        for key in 1..=4 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+        }
+        assert_eq!(state(5), None, "deleted in the surviving tail");
+        assert_eq!(state(6), Some(ProcessInstanceState::Active));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4534 review: the truncated journal kept an instance's creation but
+    /// lost its completion. The archive's completed copy must not be restored
+    /// over the replay, which leaves the instance active, as in the engine.
+    #[test]
+    fn a_tail_rebuild_leaves_instances_the_tail_creates_to_the_replay() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("tail-rebuild-truncated-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::from([(
+                "x".to_string(),
+                nanobpmn_engine_core::Value::Str("1".into()),
+            )]),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let lost = Event::VariablesUpdated {
+            instance_key: 2,
+            variables: std::collections::BTreeMap::from([(
+                "late".to_string(),
+                nanobpmn_engine_core::Value::Str("2".into()),
+            )]),
+        };
+        // Floor 2; the journal lost everything from `lost` on.
+        let log = [
+            created(1),
+            completed(1),
+            created(2),
+            created(3),
+            completed(3),
+            lost,
+            completed(2),
+        ];
+        let surviving: Vec<&Event> = log[2..5].iter().collect();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.instance_variables(2).len(), 2);
+        assert_eq!(
+            plan_catch_up(store.exported_position() as u64, 2, 3),
+            CatchUpPlan::RebuildFromSurviving
+        );
+        catch_up_shard(&store, 2, &surviving, None, TailRoute::Local).unwrap();
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        assert_eq!(state(1), Some(ProcessInstanceState::Completed));
+        assert_eq!(state(2), Some(ProcessInstanceState::Active));
+        assert_eq!(state(3), Some(ProcessInstanceState::Completed));
+        assert_eq!(
+            store.instance_variables(2).len(),
+            1,
+            "no row of the lost events"
+        );
+        // The instance completes again and is archived again.
+        store.export(&[&completed(2)]).unwrap();
+        assert_eq!(state(2), Some(ProcessInstanceState::Completed));
+        while store.drain_terminal_captures(16).unwrap() {}
+        // A second rebuild, whose tail no longer creates it, restores the new
+        // archived copy: nothing of the lost events may be left in there.
+        rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+        for key in 1..=3 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed));
+            assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+        }
+        drop(store);
+
+        // The same with an uncompacted journal, segmented and legacy.
+        for legacy in [false, true] {
+            let path = dir.join(format!("read-model-{legacy}.sqlite"));
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            if legacy {
+                let state = nanobpmn_engine_core::State::default();
+                catch_up_shard_legacy(&store, &log[..5], &state, TailRoute::Local).unwrap();
+            } else {
+                let surviving: Vec<&Event> = log[..5].iter().collect();
+                catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).unwrap();
+            }
+            store.export(&[&completed(2)]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+            for key in 1..=3 {
+                assert_eq!(
+                    store.process_instance(key).map(|r| r.state),
+                    Some(ProcessInstanceState::Completed)
+                );
+                assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4534 review: the pending-adoption boot path, on a store reset below
+    /// the compaction floor. The archive holds a completed copy of an instance
+    /// whose completion the truncated journal lost. The events past the fence
+    /// create that instance, so the replay alone rebuilds it, and its old
+    /// archived rows never return on a later rebuild. Instances archived below
+    /// the floor or before the fence are restored.
+    #[test]
+    fn a_pending_adoption_leaves_instances_created_past_its_fence_to_the_replay() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-adoption-truncated-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let variable = |name: &str| {
+            std::collections::BTreeMap::from([(
+                name.to_string(),
+                nanobpmn_engine_core::Value::Str("1".into()),
+            )])
+        };
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: variable("x"),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        // Floor 2, adoption fence 4; the journal lost everything from
+        // position 5 on.
+        let (floor, fence) = (2u64, 4u64);
+        let log = [
+            created(1),
+            completed(1),
+            created(2),
+            completed(2),
+            created(3),
+            Event::VariablesUpdated {
+                instance_key: 3,
+                variables: variable("late"),
+            },
+            completed(3),
+        ];
+        let surviving: Vec<&Event> = log[2..5].iter().collect();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        assert_eq!(store.instance_variables(3).len(), 2);
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        restore_pending_reseeds_before_tail(&store, &dir, 0, floor, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(store.exported_position() as u64, fence);
+        catch_up_shard(&store, floor, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), 5);
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        for key in 1..=2 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+        }
+        assert_eq!(state(3), Some(ProcessInstanceState::Active));
+        assert_eq!(
+            store.instance_variables(3).len(),
+            1,
+            "no row of the lost events"
+        );
+
+        // It completes again and is archived again; a rebuild whose tail no
+        // longer creates it then restores only the new copy.
+        store.export(&[&completed(3)]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        rebuild_from_surviving_tail(&store, 6, &[], "second rebuild").unwrap();
+        for key in 1..=3 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+            assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn created_with_x(instance_key: u64) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: one_variable("x"),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    fn one_variable(name: &str) -> std::collections::BTreeMap<String, nanobpmn_engine_core::Value> {
+        std::collections::BTreeMap::from([(
+            name.to_string(),
+            nanobpmn_engine_core::Value::Str("1".into()),
+        )])
+    }
+
+    /// #4534 review: a reset store over an uncompacted journal (cursor and
+    /// floor both 0) replays every event, so the archived history of what they
+    /// create is retracted there too, with and without a pending adoption, on
+    /// the segmented and the legacy path.
+    #[test]
+    fn a_reset_store_at_floor_zero_never_restores_the_lost_events() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let completed = Event::ProcessInstanceCompleted { instance_key: 1 };
+        let log = [
+            created_with_x(1),
+            Event::VariablesUpdated {
+                instance_key: 1,
+                variables: one_variable("late"),
+            },
+            completed.clone(),
+        ];
+        // The journal lost everything after the creation.
+        let surviving = [&log[0]];
+        let adopted = nanobpmn_engine_core::State::default();
+        for case in ["adoption", "segmented", "legacy"] {
+            let dir = temp_dir(&format!("floor-zero-{case}-4534"));
+            fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            store.reset().unwrap();
+            if case == "adoption" {
+                let marker = mark_reseed_pending(&dir, 0, 0, &adopted).unwrap();
+                confirm_reseed_based(&marker).unwrap();
+                restore_pending_reseeds_before_tail(
+                    &store,
+                    &dir,
+                    0,
+                    0,
+                    &surviving,
+                    TailRoute::Local,
+                )
+                .unwrap();
+            }
+            if case == "legacy" {
+                catch_up_shard_legacy(&store, &log[..1], &adopted, TailRoute::Local).unwrap();
+            } else {
+                catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).unwrap();
+            }
+            store.export(&[&completed]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            rebuild_from_surviving_tail(&store, 2, &[], "second rebuild").unwrap();
+            assert_eq!(
+                store.process_instance(1).map(|r| r.state),
+                Some(ProcessInstanceState::Completed),
+                "{case}"
+            );
+            assert_eq!(store.instance_variables(1).len(), 1, "{case}");
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4534 review: a pending adoption that ends above the cursor replays the
+    /// events before its fence, so a reset store at floor 0 retracts those
+    /// too, not only the ones past the fence.
+    #[test]
+    fn a_pending_adoption_at_floor_zero_retracts_what_it_replays_below_its_fence() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("floor-zero-fence-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let completed = Event::ProcessInstanceCompleted { instance_key: 1 };
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let late = Event::VariablesUpdated {
+            instance_key: 1,
+            variables: one_variable("late"),
+        };
+        let created = created_with_x(1);
+        store.export(&[&created, &late, &completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        let marker = mark_reseed_pending(&dir, 0, 2, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        let surviving = [&created, &completed];
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        rebuild_from_surviving_tail(&store, 2, &[], "second rebuild").unwrap();
+        assert!(store.process_instance(1).is_some());
+        assert_eq!(store.instance_variables(1).len(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4534 review: pending adoptions on both sides of the compaction floor.
+    /// The events between the floor and the second fence are skipped, so an
+    /// instance they create and complete must come back from the archive.
+    #[test]
+    fn pending_adoptions_straddling_the_floor_keep_the_skipped_history() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("straddling-adoptions-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let log = [
+            created_with_x(1),
+            completed(1),
+            created_with_x(2),
+            completed(2),
+            created_with_x(3),
+            completed(3),
+            created_with_x(4),
+            completed(4),
+        ];
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        for fence in [2, 6] {
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+        }
+        let surviving: Vec<&Event> = log[4..].iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 4, &surviving, TailRoute::Local)
+            .unwrap();
+        catch_up_shard(&store, 4, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), log.len());
+        for key in 1..=4 {
+            assert_eq!(
+                store.process_instance(key).map(|r| r.state),
+                Some(ProcessInstanceState::Completed),
+                "instance {key}"
+            );
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #3247: a below-floor reseed races a definition deletion that is

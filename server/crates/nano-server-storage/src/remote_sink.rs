@@ -1055,6 +1055,14 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
+    fn pace_capture(&self, behind: bool) -> bool {
+        self.local.pace_capture(behind)
+    }
+
+    fn capture_when_idle(&self) -> bool {
+        self.local.capture_when_idle()
+    }
+
     fn prune_terminal(
         &self,
         max_keep: usize,
@@ -1876,6 +1884,57 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("commit ran");
         assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
+    }
+
+    /// #4534: exporting through a sink over a local store only queues the
+    /// archive capture. The pacing step leaves a lone one queued while the
+    /// exporter is busy, and the idle step archives it, also through a tee.
+    #[test]
+    fn local_sinks_archive_when_paced_not_with_each_export() {
+        for teed in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4534-paced-sink-{}-{teed}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+            let archive = store.terminal_archive().unwrap().to_path_buf();
+            let archived = || {
+                rusqlite::Connection::open(&archive)
+                    .unwrap()
+                    .query_row("SELECT COUNT(*) FROM process_instances", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(0)
+            };
+            let local = store.clone() as Arc<dyn ProjectionSink>;
+            let sink: Arc<dyn ProjectionSink> = if teed {
+                Arc::new(TeeSink::new(0, local, Arc::new(NullTransport::default())))
+            } else {
+                local
+            };
+            let evs = [created(5), completed(5)];
+            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
+                .expect("export");
+            assert!(!sink.pace_capture(false));
+            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
+            while sink.capture_when_idle() {}
+            assert_eq!(archived(), 1, "teed={teed}: not archived when idle");
+            // A full hold is worth its cost: the pacing step runs it.
+            let evs: Vec<Event> = (100..200)
+                .flat_map(|k| [created(k), completed(k)])
+                .collect();
+            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
+                .expect("export");
+            assert!(!sink.pace_capture(true), "teed={teed}: ran while behind");
+            assert_eq!(archived(), 1);
+            assert!(sink.pace_capture(false), "teed={teed}: no hold ran");
+            assert!(archived() > 1);
+            drop(sink);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
