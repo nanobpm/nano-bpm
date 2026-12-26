@@ -5483,6 +5483,45 @@ fn mint_capture_epoch() -> i64 {
     (nanos as i64) ^ (i64::from(std::process::id()) << 32)
 }
 
+/// Copies every queued terminal capture into the archive before the caller
+/// wipes the live store, whose queue and instances have no other copy once
+/// their events are compacted (#4534). It runs the ordinary holds, on `conn`,
+/// until nothing is pending, so it archives exactly what a deferred capture
+/// would have. An error means some of the queue is not archived. The caller
+/// holds the locks throughout: nothing else can use a store being wiped.
+fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
+    let queued = table_exists(conn, "terminal_capture")?
+        && conn
+            .prepare("SELECT 1 FROM main.terminal_capture")?
+            .exists([])?;
+    if !queued {
+        return Ok(());
+    }
+    if !archive_present(archive)? {
+        // Attaching would create an empty file and hide the loss.
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!(
+                "terminal archive {} is missing; completed instances cannot be archived",
+                archive.display()
+            )),
+        ));
+    }
+    attach_archive(conn, archive)?;
+    let drained = (|| -> rusqlite::Result<()> {
+        // A replaced archive file holds none of the finished captures either.
+        if capture_epoch_in(conn, "terminal_archive")? != live_capture_epoch(conn)? {
+            invalidate_terminal_captures(conn)?;
+        }
+        while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
+            capture_attached_hold(conn, TERMINAL_CAPTURE_HOLD_ROWS)
+        })? {}
+        Ok(())
+    })();
+    detach_archive(conn);
+    drained
+}
+
 /// Runs up to `max_holds` capture holds on `archive`, each through `hold`
 /// (which takes and releases the locks itself), stopping once nothing is
 /// pending, and checkpoints the archive's WAL between and after them once it
@@ -8029,7 +8068,7 @@ impl ReadStore {
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_schema_on(&conn)
+        Self::ensure_schema_on(&conn, self.archive_path.as_deref())
     }
 
     /// Brings the database at `conn` up to [`SCHEMA`] **non-destructively**
@@ -8044,7 +8083,10 @@ impl ReadStore {
     ///   never dropping data) and stamp the new version. `exported_position` is
     ///   preserved, so the projection is **not** reset below the compaction floor
     ///   — this is exactly the case that used to wipe completed history.
-    fn ensure_schema_on(conn: &Connection) -> rusqlite::Result<()> {
+    ///
+    /// `archive` is the store's terminal archive, if it has one: the
+    /// destructive fallback archives the queued captures into it first.
+    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
         let user_tables = list_user_tables(conn)?;
         if user_tables.is_empty() {
             create_fresh_schema(conn)?;
@@ -8129,6 +8171,25 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
+            // #4534 review: completed instances may still be queued for the
+            // archive, and the compacted journal cannot replay them. The old
+            // tables may be unreadable, which must not keep the store from
+            // opening; a resource failure is retried at the next open instead.
+            if let Some(archive) = archive
+                && let Err(e) = archive_queued_captures(conn, archive)
+            {
+                if is_resource_error(&e) {
+                    return Err(e);
+                }
+                let lost = count_pending_captures(conn, usize::MAX)
+                    .map_or_else(|e| format!("an unknown number of ({e})"), |n| n.to_string());
+                tracing::error!(
+                    error = %e,
+                    "{lost} completed instances could not be copied to the terminal archive \
+                     before the read-model rebuild; their history is lost if the journal \
+                     no longer holds their events (#4534)"
+                );
+            }
             rebuild_schema_preserving_retractions(conn, RebuildKeep::CorrelationSnapshots)?;
             return Ok(());
         }
@@ -8721,6 +8782,9 @@ impl ReadStore {
     /// which silently drifts as `SCHEMA` gains tables), so it can never fall
     /// behind `SCHEMA`.
     ///
+    /// Completed instances still queued for the terminal-audit archive are
+    /// copied into it first; if that fails, the reset fails and wipes nothing.
+    ///
     /// The terminal-audit archive is kept in full, including its correlation
     /// history rows (#2147): for an instance evicted below the snapshot floor
     /// the archive is the only durable copy, so no rebuild may delete it. A
@@ -8734,6 +8798,12 @@ impl ReadStore {
         // `database is locked`.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // #4534 review: completed instances still queued for the archive live
+        // only here. Fail closed: if they cannot be archived, wipe nothing.
+        // Before the positions are cleared below, so the copies are too.
+        if let Some(archive) = self.archive_path.as_deref() {
+            archive_queued_captures(&conn, archive)?;
+        }
         // #3165 (done BEFORE the rebuild commits cursor 0, so a crash or an
         // archive-write failure can never pair the new cursor with stale
         // positions): the cursor restarts at 0 (a rebuild from a possibly rewritten
@@ -21009,7 +21079,8 @@ pub(crate) mod writability_tests {
                 r.get(0)
             })
             .unwrap();
-        let err = ReadStore::ensure_schema_on(&conn).expect_err("quota-full migration must fail");
+        let err =
+            ReadStore::ensure_schema_on(&conn, None).expect_err("quota-full migration must fail");
         assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
@@ -22550,7 +22621,7 @@ mod definition_xml_tests {
             let conn = store.conn.lock().unwrap();
             conn.execute("UPDATE meta SET v = 7 WHERE k = 'exported_position'", [])
                 .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         observe_manifest(&store);
         assert_eq!(
@@ -22575,7 +22646,7 @@ mod definition_xml_tests {
             super::RebuildKeep::ReseedState,
         ] {
             let conn = store.conn.lock().unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
             super::rebuild_schema_preserving_retractions(&conn, keep).unwrap();
             drop(conn);
             assert!(
@@ -22649,7 +22720,7 @@ mod definition_xml_tests {
                     )
                     .unwrap();
                 } else {
-                    ReadStore::ensure_schema_on(&conn).unwrap();
+                    ReadStore::ensure_schema_on(&conn, None).unwrap();
                 }
             }
             observe_manifest(&store);
@@ -22712,7 +22783,7 @@ mod definition_xml_tests {
                 rusqlite::params![super::DELETION_TOMBSTONES_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         assert!(store.process_definition_by_key(42).is_some());
         let mut state = nanobpmn_engine_core::State::default();
@@ -22744,7 +22815,7 @@ mod definition_xml_tests {
                 rusqlite::params![super::DELETION_TOMBSTONES_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         let mut state = nanobpmn_engine_core::State::default();
         state.deleted_resources.insert(42, K::Process);
@@ -22922,7 +22993,7 @@ mod definition_xml_tests {
                 rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         assert!(store.definition_versions_backfill_pending().unwrap());
         let state = nanobpmn_engine_core::State::default();
@@ -22936,14 +23007,14 @@ mod definition_xml_tests {
                 rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         store.reset_for_reseed().unwrap();
         assert!(!store.definition_versions_backfill_pending().unwrap());
         // A store already at the current version is never flagged.
         {
             let conn = store.conn.lock().unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         assert!(!store.definition_versions_backfill_pending().unwrap());
     }
@@ -23239,7 +23310,7 @@ mod definition_xml_tests {
                 rusqlite::params![super::PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         assert_eq!(
             assert_is_latest_projected(&store),
@@ -27211,7 +27282,7 @@ mod definition_xml_tests {
                 rusqlite::params![super::PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         let end = |k| store.process_instance(k).unwrap().end_date_ms;
         assert_eq!(end(1), Some(7000));
@@ -37878,7 +37949,7 @@ mod read_surface_tests {
                 rusqlite::params![super::USER_TASK_COMPLETION_DATE_SCHEMA_VERSION - 1],
             )
             .unwrap();
-            ReadStore::ensure_schema_on(&conn).unwrap();
+            ReadStore::ensure_schema_on(&conn, None).unwrap();
         }
         let task = |k| store.user_task(k).unwrap();
         assert_eq!(task(100).state, UserTaskState::Completed);
@@ -47103,6 +47174,110 @@ mod terminal_capture_tests {
             archived(&store, "SELECT COUNT(*) FROM process_instances"),
             n as i64
         );
+    }
+
+    /// A store with `n` completed instances whose captures are all still
+    /// queued, closed again.
+    fn close_with_queued_captures(path: &std::path::Path, n: u64) {
+        let store = ReadStore::open(Some(path)).unwrap();
+        for key in 1..=n {
+            export_paced(&store, &completes(key), true);
+        }
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            super::count_pending_captures(&conn, usize::MAX).unwrap(),
+            n as usize
+        );
+    }
+
+    /// Runs `sql` on the closed store at `path`.
+    fn alter_closed(path: &std::path::Path, sql: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    /// Makes the closed store's schema one no additive migration can fix: a
+    /// `jobs` table without its `NOT NULL` columns, in a store that claims an
+    /// older version.
+    const INCOMPATIBLE_JOBS: &str = "DROP TABLE jobs; \
+         CREATE TABLE jobs (key INTEGER PRIMARY KEY, job_type TEXT NOT NULL); \
+         INSERT INTO jobs (key, job_type) VALUES (1, 'stale'); \
+         UPDATE meta SET v = 1 WHERE k = 'schema_version';";
+
+    /// #4534 review: a reset wipes the capture queue with the live store, so
+    /// it archives the queued instances first. More than one hold's worth.
+    #[test]
+    fn a_reset_archives_queued_captures_first() {
+        let d = dir("reset-queued");
+        let path = d.0.join("read-model.sqlite");
+        let n = 2 * super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64 + 1;
+        close_with_queued_captures(&path, n);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.reset().unwrap();
+        assert_eq!(store.instance_count(), 0);
+        assert_eq!(store.replay_terminal_archive().unwrap(), n as usize);
+        assert_eq!(store.instance_count(), n as usize);
+    }
+
+    /// #4534 review: a reset that cannot archive the queue fails and keeps the
+    /// live store, whether the archive refuses the copy or is gone.
+    #[test]
+    fn a_reset_that_cannot_archive_the_queue_wipes_nothing() {
+        for missing in [false, true] {
+            let d = dir("reset-refused");
+            let path = d.0.join("read-model.sqlite");
+            close_with_queued_captures(&path, 3);
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().unwrap();
+            if missing {
+                std::fs::remove_file(&archive).unwrap();
+            } else {
+                alter_closed(
+                    &archive,
+                    "CREATE TRIGGER refuse BEFORE INSERT ON process_instances \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                );
+            }
+            assert!(store.reset().is_err(), "missing: {missing}");
+            assert_eq!(store.instance_count(), 3, "missing: {missing}");
+            assert_eq!(store.exported_position(), 6, "missing: {missing}");
+        }
+    }
+
+    /// #4534 review: the incompatible-schema rebuild at open archives the
+    /// queued instances before it drops the old tables.
+    #[test]
+    fn an_incompatible_schema_rebuild_archives_queued_captures_first() {
+        let d = dir("fallback-queued");
+        let path = d.0.join("read-model.sqlite");
+        let n = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64 + 1;
+        close_with_queued_captures(&path, n);
+        alter_closed(&path, INCOMPATIBLE_JOBS);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 0, "the store was rebuilt");
+        assert_eq!(store.replay_terminal_archive().unwrap(), n as usize);
+        assert_eq!(store.instance_count(), n as usize);
+    }
+
+    /// #4534 review: old tables the capture cannot read do not keep the store
+    /// from opening; only a transient failure to write the archive does.
+    #[test]
+    fn an_incompatible_schema_rebuild_opens_despite_unreadable_queued_rows() {
+        let d = dir("fallback-unreadable");
+        let path = d.0.join("read-model.sqlite");
+        close_with_queued_captures(&path, 3);
+        alter_closed(&path, INCOMPATIBLE_JOBS);
+        alter_closed(
+            &path,
+            "PRAGMA writable_schema = ON; \
+             DELETE FROM sqlite_master WHERE type = 'trigger'; \
+             PRAGMA writable_schema = RESET; \
+             DROP TABLE process_instances; \
+             CREATE TABLE process_instances (key INTEGER PRIMARY KEY);",
+        );
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 0, "the store was rebuilt");
+        assert_eq!(store.replay_terminal_archive().unwrap(), 0);
     }
 
     /// An unreadable archive epoch evicts nothing and discards nothing.

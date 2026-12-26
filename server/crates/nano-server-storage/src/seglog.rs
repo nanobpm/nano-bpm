@@ -5108,6 +5108,11 @@ fn rebuild_from_surviving_tail(
         // created below the floor may be missing from every store; the
         // correlation GC could no longer prove absence. Fail closed.
         shard.disable_correlation_gc()?;
+        // #4534 review: instances that completed in that prefix survive only
+        // in the archive. Restored before the cursor is planted, so a crash
+        // in between rebuilds again; the tail exported below then applies its
+        // own deletions to them.
+        restore_terminal_archive_below_floor(shard, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -10510,6 +10515,70 @@ pub(crate) mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&engine_dir);
+    }
+
+    /// #4534 review: a rebuild from the surviving tail cannot replay the
+    /// compacted prefix, so instances that completed there and were still
+    /// queued for the archive must be archived before the wipe and be readable
+    /// afterwards. A deletion in the tail still applies to them.
+    #[test]
+    fn a_tail_rebuild_keeps_completed_instances_still_queued_for_the_archive() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("tail-rebuild-queued-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-model.sqlite");
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let prefix: Vec<Event> = (1..=5)
+            .flat_map(|key| {
+                [
+                    created(key),
+                    Event::ProcessInstanceCompleted { instance_key: key },
+                ]
+            })
+            .collect();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export_at_deferring_capture(None, &prefix.iter().collect::<Vec<_>>())
+                .unwrap();
+            // Ahead of the surviving journal, whose tail was lost.
+            store.advance_exported(100).unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let tail = [
+            created(6),
+            Event::ProcessInstanceHistoryDeleted { instance_key: 5 },
+        ];
+        let surviving: Vec<&Event> = tail.iter().collect();
+        let floor = prefix.len() as u64;
+        assert_eq!(
+            plan_catch_up(store.exported_position() as u64, floor, 2),
+            CatchUpPlan::RebuildFromSurviving
+        );
+        catch_up_shard(&store, floor, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position() as u64, floor + 2);
+        let state = |key| store.process_instance(key).map(|r| r.state);
+        for key in 1..=4 {
+            assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
+        }
+        assert_eq!(state(5), None, "deleted in the surviving tail");
+        assert_eq!(state(6), Some(ProcessInstanceState::Active));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #3247: a below-floor reseed races a definition deletion that is

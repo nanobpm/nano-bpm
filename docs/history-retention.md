@@ -341,7 +341,10 @@ exporter copies the queue in bounded steps. Each step costs an archive fsync,
 so it waits until a full step (64 instances) is pending, 64 batches have
 passed, or the exporter has been idle for 250 ms. While more batches wait, up
 to 4096 instances stay queued, and beyond that one step runs per batch (#4534).
-Queued instances stay in the read model and remain searchable.
+Queued instances stay in the read model and remain searchable. A rebuild that
+wipes the read model archives them first. If it cannot, the rebuild stops,
+except when an incompatible old schema makes them unreadable: then it continues
+and logs how many were not archived.
 
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the export-time capture is deferred and best-effort, so
