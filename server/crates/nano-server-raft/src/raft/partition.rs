@@ -1273,11 +1273,14 @@ impl RaftPartition {
     /// [`DeepthiHandle::lifecycle_enter`]), so retirement is just:
     ///
     /// 1. Shut the Raft core down (no new state-machine work is dispatched).
-    /// 2. Take the engine's lifecycle lock EXCLUSIVE (bounded by
+    /// 2. Close the member's snapshot-receive gate (#4497): chunk writes run on
+    ///    the inbound RPC's task, not under the lifecycle lock, so a started
+    ///    write is drained and every later one is refused.
+    /// 3. Take the engine's lifecycle lock EXCLUSIVE (steps 2 and 3 share the
     ///    [`RETIRE_DRAIN_BOUND`]). Acquiring it retires this member's epoch and
     ///    waits until no shared holder is in flight; any operation that starts
     ///    later is refused before it touches the engine or the snapshot dir.
-    /// 3. For a VOLATILE member (no durable log dir), remove its temp snapshot
+    /// 4. For a VOLATILE member (no durable log dir), remove its temp snapshot
     ///    dir — nothing can still be writing into it. A DURABLE snapshot dir is
     ///    a recovery point and is never touched.
     ///
@@ -1300,8 +1303,16 @@ impl RaftPartition {
     ) -> std::io::Result<LifecycleExclusive> {
         self.orphan_stop.stop();
         self.raft.shutdown().await.ok();
-        let Ok(exclusive) = tokio::time::timeout(bound, self.sm_engine.lifecycle_exclusive()).await
-        else {
+        let gate = self.sm_halt.receive_gate();
+        let drain = async {
+            // The chunk writes of a snapshot being received run on the RPC's
+            // task, outside the lifecycle lock: refuse and drain them first.
+            tokio::task::spawn_blocking(move || gate.close())
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(self.sm_engine.lifecycle_exclusive().await)
+        };
+        let Ok(exclusive) = tokio::time::timeout(bound, drain).await else {
             if self.sm_volatile_snap {
                 tracing::warn!(
                     target: super::LOG_TARGET,
@@ -1314,12 +1325,13 @@ impl RaftPartition {
             }
             return Err(std::io::Error::other(format!(
                 "raft: partition {} still has state-machine work (apply / snapshot build / \
-                 install) holding the engine lifecycle lock {}ms after retirement; refusing \
+                 install / snapshot receive) in flight {}ms after retirement; refusing \
                  to rebuild over it yet (#1473)",
                 self.partition_id,
                 bound.as_millis(),
             )));
         };
+        let exclusive = exclusive?;
         if self.sm_volatile_snap {
             let _ = std::fs::remove_dir_all(&self.sm_snapshot_dir);
         }
@@ -1332,8 +1344,9 @@ impl RaftPartition {
     /// Halts the state machine first, so an install that has not published
     /// yet (including one parked on an [`InstallBarrier`](super::InstallBarrier))
     /// refuses to publish, then [`retire`](Self::retire)s the member, which
-    /// shuts the core down and joins every apply, detached snapshot build and
-    /// install through the engine lifecycle lock. A durable directory is left
+    /// shuts the core down, drains and refuses received snapshot chunk writes,
+    /// and joins every apply, detached snapshot build and install through the
+    /// engine lifecycle lock. A durable directory is left
     /// exactly as the crash found it.
     pub async fn crash(&self) -> std::io::Result<()> {
         // Halt under the snapshot publication lock: an install already inside
@@ -1370,6 +1383,12 @@ impl RaftPartition {
     /// Whether this member's lifecycle epoch has been retired.
     pub fn is_retired(&self) -> bool {
         self.sm_engine.lifecycle_epoch() != self.sm_epoch
+    }
+
+    /// Test-only: the gate this member's snapshot-receive writes run under.
+    #[cfg(test)]
+    pub(crate) fn receive_gate(&self) -> Arc<super::halt::ReceiveGate> {
+        self.sm_halt.receive_gate()
     }
 
     /// Test-only: this member's snapshot directory (for the volatile-reclaim

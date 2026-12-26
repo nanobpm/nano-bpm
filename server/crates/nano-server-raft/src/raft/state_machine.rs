@@ -740,7 +740,10 @@ impl PartitionStateMachine {
                 "install a Raft snapshot",
             )
         })?;
-        let (file, path, in_flight) = snapshot.into_parts();
+        let (std_file, path, in_flight) = snapshot
+            .into_parts()
+            .await
+            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -753,7 +756,6 @@ impl PartitionStateMachine {
         // chunk-by-chunk, so the receive side never holds more than one chunk in
         // flight before it is folded into the rebuilt state. openraft leaves the
         // write cursor at the end, so rewind first.
-        let std_file = file.into_std().await;
         // Bind the handle to the path (#3925 review): the body is read through
         // `std_file` but promoted by renaming `path`, so record the handle's
         // on-disk identity now and refuse the rename below if `path` no longer
@@ -2028,8 +2030,17 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .truncate(true)
             .open(&path)
             .await
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
-        Ok(Box::new(SnapshotFile::receiving(file, path, in_flight)))
+            .map_err(|e| StorageIOError::write_snapshot(None, &e))?
+            .into_std()
+            .await;
+        // The chunks are written after this lifecycle guard is gone, so they
+        // run under the member's receive gate, which retirement closes (#4497).
+        Ok(Box::new(SnapshotFile::receiving(
+            file,
+            path,
+            in_flight,
+            self.halt.receive_gate(),
+        )))
     }
 
     async fn install_snapshot(

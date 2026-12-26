@@ -13,10 +13,12 @@ use super::*;
 /// state machine can persist / reopen the exact file openraft hands back through
 /// [`install_snapshot`](RaftStateMachine::install_snapshot).
 ///
-/// All three async traits simply delegate to the inner file, which is `Unpin`, so
-/// the wrapper is `Unpin` too and can be pin-projected with [`Pin::new`].
+/// A body opened for reading delegates to a tokio file. A body being received is
+/// a [`GatedFile`], whose writes the owning member can refuse and drain at
+/// retirement (#4497). Both are `Unpin`, so the wrapper is `Unpin` too and can be
+/// pin-projected with [`Pin::new`].
 pub struct SnapshotFile {
-    file: tokio::fs::File,
+    body: SnapshotBody,
     path: PathBuf,
     /// Set on the RECEIVE path only (#1488 review): the in-flight registration
     /// for this `incoming-*.tmp` file, taken by `install_snapshot` so the file
@@ -25,25 +27,37 @@ pub struct SnapshotFile {
     in_flight: Option<InFlightSnapshot>,
 }
 
+enum SnapshotBody {
+    /// Build/serve path: read-only.
+    Serving(tokio::fs::File),
+    /// Receive path: write-only, through the member's receive gate.
+    Receiving(GatedFile),
+}
+
 impl SnapshotFile {
     /// A snapshot body opened for reading (build/serve path): never in flight.
     pub(crate) fn open(file: tokio::fs::File, path: PathBuf) -> Self {
         Self {
-            file,
+            body: SnapshotBody::Serving(file),
             path,
             in_flight: None,
         }
     }
 
     /// A receive-path `incoming-*.tmp` body, registered in flight from its
-    /// creation until its promotion rename.
+    /// creation until its promotion rename, and written only through `gate`.
     pub(super) fn receiving(
-        file: tokio::fs::File,
+        file: std::fs::File,
         path: PathBuf,
         in_flight: InFlightSnapshot,
+        gate: Arc<super::halt::ReceiveGate>,
     ) -> Self {
         Self {
-            file,
+            body: SnapshotBody::Receiving(GatedFile {
+                file: Arc::new(file),
+                gate,
+                pending: None,
+            }),
             path,
             in_flight: Some(in_flight),
         }
@@ -55,10 +69,64 @@ impl SnapshotFile {
         &self.path
     }
 
-    /// Splits into `(file, path, in_flight)` by value, keeping the in-flight
-    /// registration alive in the caller until it drops it.
-    pub(super) fn into_parts(self) -> (tokio::fs::File, PathBuf, Option<InFlightSnapshot>) {
-        (self.file, self.path, self.in_flight)
+    /// Splits into `(file, path, in_flight)` by value once every acknowledged
+    /// write has landed, keeping the in-flight registration alive in the
+    /// caller until it drops it. Fails if the last write did.
+    pub(super) async fn into_parts(
+        self,
+    ) -> std::io::Result<(std::fs::File, PathBuf, Option<InFlightSnapshot>)> {
+        let file = match self.body {
+            SnapshotBody::Serving(file) => file.into_std().await,
+            SnapshotBody::Receiving(mut file) => {
+                std::future::poll_fn(|cx| file.poll_drain(cx)).await?;
+                Arc::try_unwrap(file.file).or_else(|shared| shared.try_clone())?
+            }
+        };
+        Ok((file, self.path, self.in_flight))
+    }
+}
+
+/// The largest single write a [`GatedFile`] buffers.
+const MAX_GATED_WRITE: usize = 2 * 1024 * 1024;
+
+/// A received snapshot body whose every write runs under the member's
+/// [`ReceiveGate`](super::halt::ReceiveGate) (#4497).
+///
+/// openraft writes the chunks of an inbound snapshot from the RPC task, outside
+/// the engine lifecycle lock, and `tokio::fs::File` acknowledges a write before
+/// its detached blocking operation has run. So neither the lifecycle lock nor
+/// the handle can tell a retirement that the last write is over. Here the
+/// blocking operation itself holds the gate: closing the gate waits for a
+/// started write, and one that starts later is refused.
+///
+/// Like the tokio file, a write is acknowledged once it is handed to the
+/// blocking pool; its error surfaces on the next operation.
+struct GatedFile {
+    file: Arc<std::fs::File>,
+    gate: Arc<super::halt::ReceiveGate>,
+    pending: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl GatedFile {
+    /// Resolves once the outstanding write, if any, is over.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let done = std::task::ready!(Pin::new(pending).poll(cx));
+        self.pending = None;
+        Poll::Ready(done.map_err(std::io::Error::other).flatten())
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        std::task::ready!(self.poll_drain(cx))?;
+        let chunk = buf.get(..MAX_GATED_WRITE).unwrap_or(buf).to_vec();
+        let len = chunk.len();
+        let (file, gate) = (Arc::clone(&self.file), Arc::clone(&self.gate));
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            gate.write(|| (&*file).write_all(&chunk))
+        }));
+        Poll::Ready(Ok(len))
     }
 }
 
@@ -114,7 +182,14 @@ impl tokio::io::AsyncRead for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_read(cx, buf)
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).poll_read(cx, buf),
+            // The install reads the body back through `into_parts`.
+            SnapshotBody::Receiving(_) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a snapshot being received is write-only",
+            ))),
+        }
     }
 }
 
@@ -124,25 +199,50 @@ impl tokio::io::AsyncWrite for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().file).poll_write(cx, buf)
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).poll_write(cx, buf),
+            SnapshotBody::Receiving(file) => file.poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_flush(cx)
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).poll_flush(cx),
+            SnapshotBody::Receiving(file) => file.poll_drain(cx),
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).poll_shutdown(cx),
+            SnapshotBody::Receiving(file) => file.poll_drain(cx),
+        }
     }
 }
 
 impl tokio::io::AsyncSeek for SnapshotFile {
     fn start_seek(self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
-        Pin::new(&mut self.get_mut().file).start_seek(position)
+        use std::io::Seek as _;
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).start_seek(position),
+            // As for the tokio file: the caller drains with `poll_complete`
+            // first, so a seek can never move an outstanding write.
+            SnapshotBody::Receiving(file) if file.pending.is_some() => Err(std::io::Error::other(
+                "a write is outstanding; call poll_complete before start_seek",
+            )),
+            SnapshotBody::Receiving(file) => (&*file.file).seek(position).map(drop),
+        }
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-        Pin::new(&mut self.get_mut().file).poll_complete(cx)
+        use std::io::Seek as _;
+        match &mut self.get_mut().body {
+            SnapshotBody::Serving(file) => Pin::new(file).poll_complete(cx),
+            SnapshotBody::Receiving(file) => {
+                std::task::ready!(file.poll_drain(cx))?;
+                Poll::Ready((&*file.file).stream_position())
+            }
+        }
     }
 }
 

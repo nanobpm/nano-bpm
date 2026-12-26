@@ -11,16 +11,46 @@
 //! ([`RaftPartition::crash`](super::RaftPartition::crash)): once halted, an
 //! install that has not published yet refuses to publish, and an install
 //! parked on the test-only install barrier is released into that refusal.
+//!
+//! [`ReceiveGate`] covers the other work outside the lifecycle lock: the chunk
+//! writes of a snapshot still being received, which run on the RPC's task.
 
-#[cfg(any(test, feature = "test-hooks"))]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Gate every write to a member's `incoming-*.tmp` files runs under (#4497).
+/// Closing it drains a write already started and refuses every later one.
+#[derive(Default)]
+pub(crate) struct ReceiveGate {
+    closed: Mutex<bool>,
+}
+
+impl ReceiveGate {
+    /// Runs one blocking file write under the gate, or refuses it once closed.
+    pub(crate) fn write(&self, write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        // Held across the write, so `close` cannot return while it runs.
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return Err(std::io::Error::other(
+                "refusing to write a received snapshot chunk: the raft member is retired",
+            ));
+        }
+        write()
+    }
+
+    /// Closes the gate, waiting for a write already under way. Idempotent.
+    /// Blocks: call it from a blocking task.
+    pub(crate) fn close(&self) {
+        *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
 
 /// Cancellation shared by a member's state machine and its partition handle.
 #[derive(Default)]
 pub(crate) struct SmHalt {
     halted: AtomicBool,
     notify: tokio::sync::Notify,
+    receive_gate: Arc<ReceiveGate>,
     /// The test-only install barrier armed on this member, if any.
     #[cfg(any(test, feature = "test-hooks"))]
     install_barrier: Mutex<Option<InstallBarrier>>,
@@ -31,6 +61,11 @@ impl SmHalt {
     pub(crate) fn halt(&self) {
         self.halted.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
+    }
+
+    /// The gate this member's snapshot-receive writes run under.
+    pub(crate) fn receive_gate(&self) -> Arc<ReceiveGate> {
+        Arc::clone(&self.receive_gate)
     }
 
     /// Whether [`halt`](Self::halt) ran.
@@ -115,8 +150,6 @@ impl InstallBarrier {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     #[tokio::test]
