@@ -227,16 +227,14 @@ test("the classification guard runs on every PR, behind no path filter (#3307)",
   );
 });
 
-test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
-  const read = (path) =>
-    readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-  const runs = Object.values(config.workflows)
-    .filter(runsOnPullRequests)
-    .flatMap((workflow) => Object.values(workflow.jobs))
-    .flatMap((job) => job.steps ?? [])
+/** The `*.test.mjs` files that ci.yml-shaped `workflow` runs on pull requests. */
+function testsRunOnPullRequests(workflow, makefile) {
+  const runs = Object.keys(workflow.jobs)
+    .filter((id) => jobRunsOnPullRequests(workflow, id))
+    .flatMap((id) => workflow.jobs[id].steps ?? [])
+    .filter((step) => step.if == null)
     .map((step) => step.run ?? "");
   // A step may run a test through a make target: add that target's recipe.
-  const makefile = read("Makefile");
   const recipes = runs
     .flatMap((run) => [...run.matchAll(/\bmake ([\w-]+)/g)])
     .map(
@@ -244,12 +242,42 @@ test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
         makefile.match(new RegExp(`^${target}:.*\\n((?:\\t.*\\n)*)`, "m"))?.[1] ??
         "",
     );
-  const executed = new Set(
+  return new Set(
     [...runs, ...recipes]
       .flatMap((text) => text.split("\n"))
       .filter((line) => /^\s*[^#]*\bnode --test\b/.test(line))
       .flatMap((line) => line.match(/[\w.-]+\.test\.mjs/g) ?? []),
   );
+}
+
+/**
+ * Whether a job can run on a pull request. Fails closed: the only `if` it
+ * accepts is a plain `a || b` list with a path-filter clause
+ * (`needs.changes.outputs.<x> == 'true'`), and every job it needs must run too,
+ * since a skipped dependency skips the job. A step with any `if` is not counted.
+ */
+function jobRunsOnPullRequests(workflow, id) {
+  const job = workflow.jobs[id];
+  if (!job) return false;
+  if (job.if != null) {
+    const condition = String(job.if).replace(/^\s*\$\{\{|\}\}\s*$/g, "");
+    if (/&&|[()]/.test(condition)) return false;
+    const pathFiltered = condition
+      .split("||")
+      .some((clause) =>
+        /^needs\.changes\.outputs\.\w+ == 'true'$/.test(clause.trim()),
+      );
+    if (!pathFiltered) return false;
+  }
+  return [job.needs ?? []]
+    .flat()
+    .every((need) => jobRunsOnPullRequests(workflow, need));
+}
+
+test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
+  assert.ok(runsOnPullRequests(config.workflow), "ci.yml must run on PRs");
+  const makefile = readFileSync(new URL("../Makefile", import.meta.url), "utf8");
+  const executed = testsRunOnPullRequests(config.workflow, makefile);
   const tests = readdirSync(new URL(".", import.meta.url)).filter((file) =>
     file.endsWith(".test.mjs"),
   );
@@ -257,8 +285,44 @@ test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
   assert.deepEqual(
     tests.filter((file) => !executed.has(file)),
     [],
-    "add a `node --test scripts/<file>` step to ci.yml for each",
+    "add an unconditional `node --test scripts/<file>` step to a ci.yml job that runs on PRs for each",
   );
+});
+
+test("a test behind a condition that keeps it off pull requests is not counted (#4526)", () => {
+  const step = { run: "node --test scripts/a.test.mjs" };
+  const filter = "needs.changes.outputs.code == 'true'";
+  const counted = (job, others = {}) =>
+    testsRunOnPullRequests(
+      { jobs: { changes: {}, ...others, j: { steps: [step], ...job } } },
+      "guard:\n\tnode --test scripts/a.test.mjs\n",
+    ).has("a.test.mjs");
+
+  assert.ok(counted({}));
+  assert.ok(counted({ steps: [{ run: "make guard" }] }));
+  assert.ok(
+    counted({
+      needs: "changes",
+      if: `\${{ github.event_name == 'merge_group' || ${filter} }}`,
+    }),
+  );
+  for (const condition of [
+    false,
+    "github.event_name == 'push'",
+    "${{ github.event_name != 'pull_request' }}",
+    `github.event_name == 'push' && ${filter}`,
+    `(github.ref == 'x' || ${filter} || github.ref == 'y') && github.event_name == 'push'`,
+  ])
+    assert.ok(!counted({ if: condition }), `job if: ${condition}`);
+  for (const condition of [false, "github.event_name == 'push'"]) {
+    for (const run of [step.run, "make guard"])
+      assert.ok(
+        !counted({ steps: [{ run, if: condition }] }),
+        `step if: ${condition}`,
+      );
+  }
+  const pushOnly = { if: "github.event_name == 'push'" };
+  assert.ok(!counted({ needs: ["changes", "up"] }, { up: pushOnly }));
 });
 
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
