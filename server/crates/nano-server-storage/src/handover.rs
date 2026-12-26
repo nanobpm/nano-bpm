@@ -1,0 +1,245 @@
+//! The durable `handover.json` of a planned go-live (ADR 0074 section 5,
+//! #4333), and the rules on which node may serve a data directory.
+//!
+//! Each side keeps one record in its own data directory. The source's
+//! [`Record::Fenced`] is the commit point of the handover: once it is durable
+//! the source never leads again without an operator's rollback. The standby
+//! leads only after it recorded the source's proof of that fence. The phases
+//! and their transitions are the kernel in `nano-server-runtime`'s
+//! `takeover` module; this file is what survives a crash.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use crate::basecopy_transfer::write_atomic;
+
+/// The record's file name in the data directory.
+pub const HANDOVER_NAME: &str = "handover.json";
+
+/// What both sides name when they speak of one drain: a random id that no
+/// other drain reuses, the fence position `F`, and the standby it is for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Ticket {
+    /// The source's drain attempt. A later drain gets another one, so an
+    /// acknowledgement of an aborted attempt never fences.
+    pub attempt: String,
+    /// The number of journal events at the fence, `F`.
+    pub position: u64,
+    /// The standby the fence is for; no other node may lead on it.
+    pub standby_id: String,
+}
+
+/// A data directory's place in a handover.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Record {
+    /// Source: fenced at `ticket.position` for `ticket.standby_id`.
+    Fenced {
+        ticket: Ticket,
+        /// Where clients find the new leader.
+        new_leader: String,
+    },
+    /// Standby: applied and synced through `F`; does not know of a fence.
+    Applied { ticket: Ticket, new_leader: String },
+    /// Standby: holds the source's reply that it is fenced for this ticket.
+    FenceProof { ticket: Ticket },
+    /// Standby: leads from `F` on.
+    Leading {
+        ticket: Ticket,
+        /// The operator confirmed the source is stopped; no fence was proved.
+        source_unreachable: bool,
+    },
+    /// Former standby: gave the lead back before it wrote anything.
+    RolledBack { ticket: Ticket },
+    /// Source: leads again after the rollback of this ticket.
+    Resumed { ticket: Ticket },
+}
+
+impl fmt::Display for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fenced { new_leader, .. } => {
+                write!(f, "it handed over to {new_leader} and is fenced")
+            }
+            Self::Applied { .. } => write!(f, "it waits for its source's fence"),
+            Self::FenceProof { .. } => write!(f, "its go-live is not finished"),
+            Self::Leading { .. } => write!(f, "it leads after a go-live"),
+            Self::RolledBack { .. } => write!(f, "it gave the lead back to its source"),
+            Self::Resumed { .. } => write!(f, "it leads again after a rollback"),
+        }
+    }
+}
+
+/// Whether a node may serve a directory with this record; `attached` is
+/// whether it holds a standby's attach record. The reason otherwise.
+pub fn may_serve(record: Option<&Record>, attached: bool) -> Result<(), String> {
+    match record {
+        Some(Record::Leading { .. }) => Ok(()),
+        // Neither is ever a standby's directory.
+        Some(Record::Resumed { .. }) | None if !attached => Ok(()),
+        Some(Record::Resumed { .. }) | None => Err(
+            "this is an attached standby whose source may still lead; run `standby go-live` first"
+                .into(),
+        ),
+        Some(r @ (Record::Applied { .. } | Record::FenceProof { .. })) => {
+            Err(format!("{r}; run `standby go-live` again"))
+        }
+        Some(r @ (Record::Fenced { .. } | Record::RolledBack { .. })) => {
+            Err(format!("{r}; it must not serve"))
+        }
+    }
+}
+
+/// The record in `dir`, `None` when there is none. A record that cannot be
+/// read is an error, never "no handover": it may be a fence.
+pub fn load(dir: &Path) -> io::Result<Option<Record>> {
+    match fs::read(dir.join(HANDOVER_NAME)) {
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", dir.join(HANDOVER_NAME).display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Durably replaces the record in `dir`. After an error the old or the new
+/// record may be the one on disk: the caller must allow for both.
+pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
+    let raw = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
+    write_atomic(dir, HANDOVER_NAME, &raw)
+}
+
+/// The writer lock's file name in a history archive directory.
+pub const ARCHIVE_LOCK_NAME: &str = ".nano-writer.lock";
+
+/// Takes a history archive directory for the returned file's lifetime. A
+/// single node excludes every other; the members of one cluster share it with
+/// each other only. `WouldBlock` when another node holds it.
+pub fn lock_archive(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(ARCHIVE_LOCK_NAME);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    let locked = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match locked {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "another node writes to {} (lock {}); two nodes never share one archive",
+                dir.display(),
+                path.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Durably removes an [`Record::Applied`] whose attempt the source aborted, so
+/// the standby follows the tail again. Any other record stays.
+pub fn forget_applied(dir: &Path) -> io::Result<()> {
+    if matches!(load(dir)?, Some(Record::Applied { .. })) {
+        fs::remove_file(dir.join(HANDOVER_NAME))?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::basecopy::tests::temp_dir;
+
+    #[test]
+    fn an_archive_has_one_single_node_writer() {
+        let dir = temp_dir("archive-lock");
+        let one = lock_archive(&dir, true).unwrap();
+        for exclusive in [true, false] {
+            let e = lock_archive(&dir, exclusive).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        }
+        drop(one);
+        let _member = lock_archive(&dir, false).unwrap();
+        let _other = lock_archive(&dir, false).unwrap();
+        assert!(lock_archive(&dir, true).is_err());
+    }
+
+    fn records() -> Vec<(Record, bool)> {
+        let ticket = Ticket {
+            attempt: "a".into(),
+            position: 7,
+            standby_id: "s".into(),
+        };
+        let t = || ticket.clone();
+        let new_leader = String::from("http://new.example.com");
+        vec![
+            (
+                Record::Fenced {
+                    ticket: t(),
+                    new_leader: new_leader.clone(),
+                },
+                false,
+            ),
+            (
+                Record::Applied {
+                    ticket: t(),
+                    new_leader,
+                },
+                false,
+            ),
+            (Record::FenceProof { ticket: t() }, false),
+            (
+                Record::Leading {
+                    ticket: t(),
+                    source_unreachable: false,
+                },
+                true,
+            ),
+            (Record::RolledBack { ticket: t() }, false),
+            (Record::Resumed { ticket: t() }, true),
+        ]
+    }
+
+    #[test]
+    fn only_a_leader_serves_and_records_survive() {
+        let dir = temp_dir("handover");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), None);
+        assert!(may_serve(None, false).is_ok());
+        assert!(may_serve(None, true).is_err(), "an attached standby");
+        for (record, serves) in records() {
+            store(&dir, &record).unwrap();
+            let back = load(&dir).unwrap();
+            assert_eq!(back.as_ref(), Some(&record));
+            assert_eq!(may_serve(back.as_ref(), false).is_ok(), serves, "{record}");
+            forget_applied(&dir).unwrap();
+            assert_eq!(
+                load(&dir).unwrap().is_none(),
+                matches!(record, Record::Applied { .. })
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_record_is_not_an_absent_one() {
+        let dir = temp_dir("handover");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(HANDOVER_NAME), b"{\"state\":\"fen").unwrap();
+        assert!(load(&dir).is_err());
+        assert!(crate::basecopy_transfer::lock_data_dir_for_serving(&dir).is_err());
+    }
+}

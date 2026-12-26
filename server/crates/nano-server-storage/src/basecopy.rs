@@ -180,6 +180,7 @@ pub fn classify(name: &str) -> Option<Disposition> {
     if name == "raft"
         || name == "external"
         || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
+        || name == crate::handover::HANDOVER_NAME
         || name.ends_with(".promotion-formed-epoch")
     {
         return Some(NotMoved);

@@ -1,0 +1,1065 @@
+//! The planned go-live (ADR 0074 sections 5 to 8, #4333).
+//!
+//! **Source.** Two more routes on the standby listener: `drain` (S1) pauses
+//! writes and names the fence position `F`; `fence` (S3) durably records the
+//! fence, the commit point. A drain that is not fenced in time ends by itself
+//! and the source serves again. Once fenced, the process replaces itself with
+//! a fresh one that finds the fence at boot ([`serve_if_fenced`]): no stream,
+//! timer or background writer of the old leader outlives the fence. That node
+//! answers every request with 503 and the new leader's address, and repeats
+//! the fence reply to the standby.
+//!
+//! **Standby.** `standby go-live` follows the tail until it is ready, drains
+//! the source, applies through `F`, compares the engine digest at `F`, has the
+//! source fenced, records the proof and then the lead. Run again after any
+//! interruption, it continues from its own `handover.json`. The rollback
+//! commands give the lead back while nothing was written.
+//!
+//! Every transition goes through the kernel in
+//! [`nano_server_runtime::takeover`], which is checked exhaustively.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nano_server_runtime::takeover::{
+    SourceAction, SourcePhase, StandbyAction, StandbyPhase, TakeoverTrigger, decide_takeover,
+    source_step, standby_step,
+};
+use nano_server_storage::handover::{self, Record, Ticket};
+use nano_server_storage::seglog;
+
+use super::*;
+
+const DRAIN_PATH: &str = "/standby/v1/handover/drain";
+const ABORT_PATH: &str = "/standby/v1/handover/abort";
+const FENCE_PATH: &str = "/standby/v1/handover/fence";
+/// Names the new leader on every answer of a fenced node.
+const NEW_LEADER_HEADER: &str = "x-nano-new-leader";
+
+/// How long the source pauses writes for one go-live before it resumes.
+const DRAIN_TIMEOUT_ENV: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Test hook (honoured only with `NANOBPMN_DEBUG_BASE_COPY=1`): the process
+/// is killed at the named point.
+const CRASH_ENV: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
+
+/// Lets the fence reply leave before the source restarts itself.
+const RESTART_DELAY: Duration = Duration::from_millis(300);
+/// How long the standby asks for the fence before it gives up for this run.
+const FENCE_WAIT: Duration = Duration::from_secs(30);
+
+fn crash_point(at: &str) {
+    if crate::base_copy_trigger::enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at) {
+        eprintln!("nanobpm: {CRASH_ENV}={at}");
+        #[cfg(unix)]
+        // SAFETY: signals this process only; no memory is involved.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        std::process::abort();
+    }
+}
+
+// ----------------------------------------------------------------- source
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DrainRequest {
+    journal: String,
+    standby_id: String,
+    new_leader: String,
+    /// The standby's durable position, and the lag it calls ready.
+    position: u64,
+    max_lag_events: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FenceRequest {
+    ticket: Ticket,
+    /// The standby's engine digest at `ticket.position`.
+    digest: String,
+}
+
+struct Drain {
+    phase: SourcePhase,
+    /// The current attempt; the fence is only for its ticket.
+    attempt: String,
+    /// Set once the source is drained: the ticket, where clients go next, and
+    /// the engine digest at the fence position.
+    ready: Option<(Ticket, String, String)>,
+    /// The fence write failed: whether it is on disk is unknown, so the
+    /// source neither resumes nor drains again until a retry or a restart.
+    in_doubt: bool,
+}
+
+/// Held across a whole transition, so an abort never interleaves with a fence.
+static DRAIN: tokio::sync::Mutex<Drain> = tokio::sync::Mutex::const_new(Drain {
+    phase: SourcePhase::Serving,
+    attempt: String::new(),
+    ready: None,
+    in_doubt: false,
+});
+
+/// The internal listener's address, which the restarted source binds again.
+static INTERNAL_ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+pub(super) fn note_internal_addr(addr: SocketAddr) {
+    *INTERNAL_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
+}
+
+type Refusal = (StatusCode, String);
+
+fn conflict(why: impl std::fmt::Display) -> Refusal {
+    (StatusCode::CONFLICT, format!("{why}\n"))
+}
+
+fn unavailable(why: impl std::fmt::Display) -> Refusal {
+    (StatusCode::SERVICE_UNAVAILABLE, format!("{why}\n"))
+}
+
+fn internal(why: impl std::fmt::Display) -> Refusal {
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("{why}\n"))
+}
+
+pub(super) fn source_router() -> axum::Router {
+    axum::Router::new()
+        .route(DRAIN_PATH, axum::routing::post(drain_route))
+        .route(ABORT_PATH, axum::routing::post(abort_route))
+        .route(FENCE_PATH, axum::routing::post(fence_route))
+}
+
+/// Runs a transition to its end even when the caller hangs up.
+async fn detached<T: serde::Serialize + Send + 'static>(
+    headers: &HeaderMap,
+    work: impl Future<Output = Result<T, Refusal>> + Send + 'static,
+) -> Response {
+    if let Err(r) = secret_gate(headers) {
+        return r.into_response();
+    }
+    match tokio::spawn(work).await {
+        Ok(Ok(body)) => axum::Json(body).into_response(),
+        Ok(Err(r)) => r.into_response(),
+        Err(e) => internal(e).into_response(),
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
+    serde_json::from_slice(body).map_err(|e| (StatusCode::BAD_REQUEST, format!("{e}\n")))
+}
+
+async fn drain_route(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    detached(&headers, async move { drain(parse(&body)?).await }).await
+}
+
+async fn abort_route(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    detached(&headers, async move {
+        let ticket: Ticket = parse(&body)?;
+        abort(&ticket.attempt).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn fence_route(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    detached(&headers, async move { fence(parse(&body)?).await }).await
+}
+
+fn drain_timeout() -> Duration {
+    std::env::var(DRAIN_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DRAIN_TIMEOUT, Duration::from_millis)
+}
+
+/// S1: pauses writes and ticks, and names the fence position. A new drain
+/// replaces an unfinished one, whose ticket can then never be fenced.
+async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
+    check_journal(Some(&req.journal)).map_err(conflict)?;
+    if crate::base_copy_trigger::local_document_store() {
+        return Err(conflict(
+            "go-live refused: this source keeps documents in a local store \
+             (NANOBPM_DOCUMENT_STORE=local), which the standby does not have",
+        ));
+    }
+    let new_leader = leader_url(&req.new_leader).map_err(conflict)?;
+    let (source, shard) = crate::base_copy_trigger::registered()?;
+    let events = || {
+        source
+            .shared
+            .total_events
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let lag = events().saturating_sub(req.position);
+    if lag > req.max_lag_events {
+        return Err(conflict(format!(
+            "go-live refused: the standby is {lag} events behind (at most {})",
+            req.max_lag_events
+        )));
+    }
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
+    {
+        let mut state = DRAIN.lock().await;
+        if state.in_doubt {
+            return Err(unavailable(
+                "an earlier fence write is in doubt; restart the source",
+            ));
+        }
+        if state.phase == SourcePhase::Draining {
+            state.phase = source_step(state.phase, SourceAction::Abort);
+        }
+        state.phase = source_step(state.phase, SourceAction::BeginDrain);
+        if state.phase != SourcePhase::Draining {
+            return Err(conflict("this source is already fenced"));
+        }
+        state.attempt = attempt.clone();
+        state.ready = None;
+        // Under the lock, so an older attempt's abort cannot lift this hold.
+        let held = source.engine.try_with(|j| j.hold_for_handover()).await;
+        let commit = match held {
+            Some(Ok(commit)) => commit,
+            Some(Err(e)) => {
+                resume(&mut state).await;
+                return Err(unavailable(e));
+            }
+            None => {
+                resume(&mut state).await;
+                return Err(unavailable("the engine stopped"));
+            }
+        };
+        let timer = attempt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(drain_timeout()).await;
+            if abort(&timer).await {
+                tracing::warn!("the go-live was not fenced in time; this source serves again");
+            }
+        });
+        if !commit.wait_durable().await {
+            resume(&mut state).await;
+            return Err(unavailable("the journal could not be made durable"));
+        }
+    }
+    crash_point("source-draining");
+    // Nothing is written from here on, so this is the end of the journal.
+    let position = events();
+    let waited = Instant::now();
+    while (shard.exported_position() as u64) < position {
+        if waited.elapsed() > drain_timeout() {
+            abort(&attempt).await;
+            return Err(unavailable(
+                "the read model did not reach the journal's end",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let digest = source.engine.try_with(|j| j.handover_digest()).await;
+    let Some(digest) = digest.flatten() else {
+        abort(&attempt).await;
+        return Err(unavailable("the engine state could not be digested"));
+    };
+    let ticket = Ticket {
+        attempt: attempt.clone(),
+        position,
+        standby_id: req.standby_id,
+    };
+    let mut state = DRAIN.lock().await;
+    if state.phase != SourcePhase::Draining || state.attempt != attempt {
+        return Err(conflict("this go-live was aborted"));
+    }
+    state.ready = Some((ticket.clone(), new_leader, format!("{digest:032x}")));
+    tracing::info!(position, "drained for a go-live; writes are paused");
+    Ok(ticket)
+}
+
+/// Ends the drain `attempt` before its fence. `false` when there is nothing
+/// to end: another attempt, a fence, or a fence that may be on disk.
+async fn abort(attempt: &str) -> bool {
+    let mut state = DRAIN.lock().await;
+    if state.phase != SourcePhase::Draining || state.in_doubt || state.attempt != attempt {
+        return false;
+    }
+    resume(&mut state).await;
+    true
+}
+
+async fn resume(state: &mut Drain) {
+    state.phase = source_step(state.phase, SourceAction::Abort);
+    state.ready = None;
+    if state.phase == SourcePhase::Serving
+        && let Ok((source, _)) = crate::base_copy_trigger::registered()
+    {
+        let _ = source.engine.try_with(|j| j.release_handover_hold()).await;
+    }
+}
+
+/// S3: durably fences this source for the ticket. Only a success proves the
+/// fence; a 409 proves that this ticket is not and never will be fenced.
+async fn fence(req: FenceRequest) -> Result<Record, Refusal> {
+    let mut state = DRAIN.lock().await;
+    let ready = state.ready.clone();
+    let Some((ticket, new_leader, digest)) = ready.filter(|(t, ..)| *t == req.ticket) else {
+        return Err(conflict("the source serves on: this go-live was aborted"));
+    };
+    let record = Record::Fenced { ticket, new_leader };
+    if state.phase == SourcePhase::Fenced {
+        return Ok(record);
+    }
+    // In doubt, this ticket's digest already matched and its fence may be on
+    // disk: only the fence can follow, also for a standby that restarted and
+    // no longer knows its digest.
+    if !state.in_doubt && digest != req.digest {
+        resume(&mut state).await;
+        return Err(conflict(
+            "the consistency check failed: the standby's engine state differs at the fence \
+             position; the source serves on, take a new base copy",
+        ));
+    }
+    let next = source_step(state.phase, SourceAction::Fence { ack_current: true });
+    if next != SourcePhase::Fenced {
+        return Err(conflict("the source serves on: this go-live was aborted"));
+    }
+    crash_point("source-before-fence");
+    let (source, _) = crate::base_copy_trigger::registered()?;
+    let (dir, written) = (source.shared.dir.clone(), record.clone());
+    state.in_doubt = true;
+    tokio::task::spawn_blocking(move || handover::store(&dir, &written))
+        .await
+        .map_err(|e| unavailable(format!("the fence is in doubt: {e}")))?
+        .map_err(|e| unavailable(format!("the fence is in doubt: {e}")))?;
+    state.in_doubt = false;
+    state.phase = next;
+    crash_point("source-fenced");
+    tracing::warn!("{record}");
+    std::thread::spawn(|| {
+        std::thread::sleep(RESTART_DELAY);
+        restart_fenced();
+    });
+    Ok(record)
+}
+
+/// Replaces this process with a fresh start of itself, which finds the fence.
+/// Where that is impossible it ends, for its supervisor to start again.
+fn restart_fenced() -> ! {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+        command.args(std::env::args_os().skip(1));
+        if let Some(addr) = *INTERNAL_ADDR.lock().unwrap_or_else(|e| e.into_inner()) {
+            command.env("NANOBPMN_INTERNAL_ADDR", addr.to_string());
+        }
+        let e = command.exec();
+        eprintln!("nanobpm: cannot restart as a fenced node: {e}");
+    }
+    std::process::exit(75);
+}
+
+/// Serves as a fenced node, and returns `true` at shutdown, when one of the
+/// data directories was handed over. `false`: this is not a fenced node.
+pub(crate) async fn serve_if_fenced(
+    dirs: &[PathBuf],
+    public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
+) -> bool {
+    let fenced = dirs.iter().find_map(|dir| match handover::load(dir) {
+        Ok(Some(Record::Fenced { ticket, new_leader })) => Some((dir, ticket, new_leader)),
+        _ => None, // An unreadable record is refused with the serving lock.
+    });
+    let Some((dir, ticket, new_leader)) = fenced else {
+        return false;
+    };
+    let _lock =
+        basecopy_transfer::lock_data_dir(dir).unwrap_or_else(|e| refuse_boot(&e.to_string()));
+    if let Err(e) = serve_fenced(ticket, new_leader, public_tls).await {
+        refuse_boot(&e);
+    }
+    true
+}
+
+async fn serve_fenced(
+    ticket: Ticket,
+    new_leader: String,
+    public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
+) -> Result<(), String> {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    if source_enabled()
+        && let Some(addr) = crate::falcon::internal_addr_from_env()?
+    {
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective()
+            .server_config()
+            .map_err(|e| e.to_string())?;
+        let record = Record::Fenced {
+            ticket: ticket.clone(),
+            new_leader: new_leader.clone(),
+        };
+        let routes = axum::Router::new()
+            .route(
+                FENCE_PATH,
+                axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                    fenced_reply(headers, body, ticket, record)
+                }),
+            )
+            .fallback(|| async { conflict("this source handed over and is fenced") });
+        serve_source(addr, routes, tls, stopped.clone()).await?;
+    }
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::new(crate::listen_ip_or_exit(), port);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    let port = listener.local_addr().map_or(port, |a| a.port());
+    println!("LISTENING_PORT={port}\nSTANDBY_FENCED new_leader={new_leader}");
+    let _ = io::Write::flush(&mut io::stdout());
+    tracing::warn!("this node handed over to {new_leader}; it answers 503 only");
+    let app = moved_app(&new_leader);
+    let shutdown = async move {
+        crate::shutdown_signal().await;
+        let _ = stop.send(true);
+    };
+    match public_tls {
+        Some(tls) => {
+            let listener =
+                nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
+                    .map_err(|e| e.to_string())?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        None => {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Repeats the fence reply, whose first copy may have been lost.
+async fn fenced_reply(
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    ticket: Ticket,
+    record: Record,
+) -> Response {
+    detached(&headers, async move {
+        let req: FenceRequest = parse(&body)?;
+        if req.ticket == ticket {
+            Ok(record)
+        } else {
+            Err(conflict("this source is fenced for another go-live"))
+        }
+    })
+    .await
+}
+
+/// Answers every request with 503 and the new leader.
+fn moved_app(new_leader: &str) -> axum::Router {
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": "HANDED_OVER",
+        "status": 503,
+        "detail": format!("This node handed over to {new_leader}. Send requests there."),
+        "newLeader": new_leader,
+    })
+    .to_string();
+    let leader = new_leader.to_string();
+    crate::retry_after::layer(axum::Router::new().fallback(move || async move {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                ("content-type", "application/problem+json".to_string()),
+                (NEW_LEADER_HEADER, leader),
+            ],
+            body,
+        )
+    }))
+}
+
+/// The new leader's client address: an absolute http(s) URL.
+fn leader_url(raw: &str) -> Result<String, String> {
+    match reqwest::Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => {
+            Ok(url.as_str().trim_end_matches('/').to_string())
+        }
+        _ => Err(format!("{raw:?} is not an http(s) URL for the new leader")),
+    }
+}
+
+// ---------------------------------------------------------------- standby
+
+const GO_LIVE_USAGE: &str = "usage: standby go-live --source <source internal listener URL> \
+--data-dir <attached directory> --new-leader <client URL of this node> [--max-lag-events <n>] \
+[--ready-ms <n>] [--serve]\n\n\
+Makes this standby the leader (ADR 0074). It follows the source until its lag stays under the \
+bound (1000 events for 2000 ms by default), has the source stop writes, applies the rest, \
+compares both engines, has the source fence itself durably, and records the lead in <data-dir>. \
+Then start the server on <data-dir>; --serve does so in this process. Run the same command \
+again after any interruption. A failure before the fence returns the source to service; after \
+it the source answers 503 and names <client URL>, also after a restart.\n\n\
+When the source is gone for good: add --source-unreachable --confirm-source-stopped. The second \
+flag is your statement that the source's host is off or its data directory can never be served \
+again. Nothing checks it: a source that comes back would lead too. Events the standby had not \
+received are lost.\n\n\
+To go back while the new leader has written nothing, stop it and run on its host:\n\
+  standby rollback-release --data-dir <new leader's directory> --proof <file to write>\n\
+then stop the fenced source, copy the file to its host, and run there:\n\
+  standby rollback-resume --data-dir <source's directory> --proof <file>\n\
+and start the source again.";
+
+/// Exit code: the fence is unknown; the command must be run again.
+const EXIT_UNKNOWN: i32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoLive {
+    source: String,
+    data_dir: PathBuf,
+    new_leader: String,
+    max_lag_events: u64,
+    ready: Duration,
+    serve: bool,
+    unreachable: bool,
+    confirmed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Handover {
+    GoLive(GoLive),
+    Release { data_dir: PathBuf, proof: PathBuf },
+    Resume { data_dir: PathBuf, proof: PathBuf },
+}
+
+/// Whether `args` run a go-live, which talks to a source as `attach` does.
+pub(super) fn is_go_live(args: &[String]) -> bool {
+    matches!(parse_handover(args), Ok(Some(Handover::GoLive(_))))
+}
+
+/// Parses the handover commands: `Ok(None)` for another command.
+fn parse_handover(args: &[String]) -> Result<Option<Handover>, String> {
+    let sub = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("standby"), Some(sub))
+            if matches!(
+                sub.as_str(),
+                "go-live" | "rollback-release" | "rollback-resume"
+            ) =>
+        {
+            sub.as_str()
+        }
+        _ => return Ok(None),
+    };
+    let usage = || GO_LIVE_USAGE.to_string();
+    let (mut source, mut data_dir, mut leader, mut proof) = (None, None, None, None);
+    let (mut max_lag_events, mut ready_ms) = (1000u64, 2000u64);
+    let (mut serve, mut unreachable, mut confirmed) = (false, false, false);
+    let mut rest = args[2..].iter();
+    while let Some(a) = rest.next() {
+        let mut value = || rest.next().cloned().ok_or_else(usage);
+        match (sub, a.as_str()) {
+            (_, "--data-dir") => data_dir = Some(PathBuf::from(value()?)),
+            // Read by the config loader (cluster secret and TLS).
+            (_, "--config") => drop(value()?),
+            ("go-live", "--source") => source = Some(value()?.trim_end_matches('/').to_string()),
+            ("go-live", "--new-leader") => leader = Some(leader_url(&value()?)?),
+            ("go-live", "--max-lag-events") => {
+                max_lag_events = value()?.parse().map_err(|_| usage())?;
+            }
+            ("go-live", "--ready-ms") => ready_ms = value()?.parse().map_err(|_| usage())?,
+            ("go-live", "--serve") => serve = true,
+            ("go-live", "--source-unreachable") => unreachable = true,
+            ("go-live", "--confirm-source-stopped") => confirmed = true,
+            ("rollback-release" | "rollback-resume", "--proof") => {
+                proof = Some(PathBuf::from(value()?));
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let data_dir = data_dir.ok_or_else(usage)?;
+    Ok(Some(match sub {
+        "go-live" => Handover::GoLive(GoLive {
+            source: source.ok_or_else(usage)?,
+            data_dir,
+            new_leader: leader.ok_or_else(usage)?,
+            max_lag_events,
+            ready: Duration::from_millis(ready_ms),
+            serve,
+            unreachable,
+            confirmed,
+        }),
+        "rollback-release" => Handover::Release {
+            data_dir,
+            proof: proof.ok_or_else(usage)?,
+        },
+        _ => Handover::Resume {
+            data_dir,
+            proof: proof.ok_or_else(usage)?,
+        },
+    }))
+}
+
+/// Why a handover command stopped, with its exit code.
+type Stop = (i32, String);
+
+fn failed(e: impl std::fmt::Display) -> Stop {
+    (1, e.to_string())
+}
+
+/// Runs a handover command, returning the exit code, or `None` for another.
+pub(super) async fn run_cli(args: &[String]) -> Option<i32> {
+    let command = match parse_handover(args) {
+        Ok(None) => return None,
+        Ok(Some(c)) => c,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return Some(2);
+        }
+    };
+    let handle = tokio::runtime::Handle::current();
+    let done = match command {
+        Handover::GoLive(go) => {
+            if let Err(e) = crate::config_file::boot(args) {
+                eprintln!("nanobpm: standby go-live: {e}");
+                return Some(2);
+            }
+            let remote = match Remote::new(go.source.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("nanobpm: standby go-live: {e}");
+                    return Some(2);
+                }
+            };
+            let config = args.iter().position(|a| a == "--config");
+            let config = config.and_then(|i| args.get(i + 1)).cloned();
+            let serve = go.serve.then(|| (go.data_dir.clone(), config));
+            let led = tokio::task::spawn_blocking(move || go_live(&remote, &handle, &go)).await;
+            match (led, serve) {
+                (Ok(Ok(())), Some((dir, config))) => return Some(serve_on(&dir, config)),
+                (led, _) => led,
+            }
+        }
+        Handover::Release { data_dir, proof } => {
+            tokio::task::spawn_blocking(move || release(&data_dir, &proof)).await
+        }
+        Handover::Resume { data_dir, proof } => {
+            tokio::task::spawn_blocking(move || resume_source(&data_dir, &proof)).await
+        }
+    };
+    Some(match done {
+        Ok(Ok(())) => 0,
+        Ok(Err((code, why))) => {
+            eprintln!("nanobpm: standby {}: {why}", args[1]);
+            code
+        }
+        Err(e) => {
+            eprintln!("nanobpm: standby {}: {e}", args[1]);
+            1
+        }
+    })
+}
+
+/// Starts the server on the data directory that now leads.
+fn serve_on(dir: &Path, config: Option<String>) -> i32 {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+    command
+        .env("NANOBPMN_DATA_DIR", dir)
+        .env_remove("NANOBPMN_JOURNAL")
+        .env_remove("NANOBPMN_READ_DB");
+    if let Some(config) = config {
+        command.args(["--config", &config]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = command.exec();
+        eprintln!("nanobpm: this node leads, but the server did not start: {e}");
+        1
+    }
+    #[cfg(not(unix))]
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("nanobpm: this node leads, but the server did not start: {e}");
+            1
+        }
+    }
+}
+
+/// The standby's phase as its directory records it.
+fn standby_phase(record: Option<&Record>) -> Option<StandbyPhase> {
+    match record {
+        None => Some(StandbyPhase::Tailing),
+        Some(Record::Applied { .. }) => Some(StandbyPhase::Applied),
+        Some(Record::FenceProof { .. }) => Some(StandbyPhase::FenceProof),
+        Some(Record::Leading { .. }) => Some(StandbyPhase::Leading),
+        Some(Record::RolledBack { .. }) => Some(StandbyPhase::RolledBack),
+        Some(Record::Fenced { .. } | Record::Resumed { .. }) => None,
+    }
+}
+
+fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Result<(), Stop> {
+    let dir = go.data_dir.as_path();
+    if go.unreachable != go.confirmed {
+        return Err((
+            2,
+            "--source-unreachable and --confirm-source-stopped go together: this node cannot \
+             see whether an unreachable source still serves"
+                .into(),
+        ));
+    }
+    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
+    let record = handover::load(dir).map_err(failed)?;
+    if let Some(r @ (Record::Fenced { .. } | Record::RolledBack { .. } | Record::Resumed { .. })) =
+        &record
+    {
+        return Err(failed(format!("{} cannot go live: {r}", dir.display())));
+    }
+    let proven = matches!(
+        record,
+        Some(Record::FenceProof { .. } | Record::Leading { .. })
+    );
+    if go.unreachable && !proven {
+        return lead_without_source(dir, go);
+    }
+    let ticket = match record {
+        Some(Record::Leading { ticket, .. }) => return Ok(report_leading(&ticket)),
+        Some(Record::FenceProof { ticket }) => ticket,
+        Some(Record::Applied { ticket, .. }) => {
+            // The digest matched before this record was written, but only the
+            // source knows whether it fenced; a fenced one does not compare.
+            prove_fence(remote, handle, dir, ticket, String::new())?
+        }
+        _ => {
+            let (ticket, digest) = apply_through_fence(remote, handle, go)?;
+            handover::store(
+                dir,
+                &Record::Applied {
+                    ticket: ticket.clone(),
+                    new_leader: go.new_leader.clone(),
+                },
+            )
+            .map_err(failed)?;
+            crash_point("standby-applied");
+            prove_fence(remote, handle, dir, ticket, digest)?
+        }
+    };
+    decide_takeover(TakeoverTrigger::Planned {
+        fence_proof: true,
+        applied_through_fence: true,
+        num_partitions: 1,
+    })
+    .map_err(failed)?;
+    lead(dir, ticket, false)
+}
+
+fn lead(dir: &Path, ticket: Ticket, source_unreachable: bool) -> Result<(), Stop> {
+    handover::store(
+        dir,
+        &Record::Leading {
+            ticket: ticket.clone(),
+            source_unreachable,
+        },
+    )
+    .map_err(failed)?;
+    crash_point("standby-leading");
+    report_leading(&ticket);
+    Ok(())
+}
+
+fn report_leading(ticket: &Ticket) {
+    println!("STANDBY_LEADING position={}", ticket.position);
+    let _ = io::Write::flush(&mut io::stdout());
+}
+
+fn post(
+    remote: &Remote,
+    handle: &tokio::runtime::Handle,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
+    let req = remote
+        .request(reqwest::Method::POST, path)
+        .timeout(DRAIN_TIMEOUT)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(body).map_err(|e| (None, e.to_string()))?);
+    handle.block_on(remote.send_status(req))
+}
+
+/// S0 to S2: follows until ready, drains the source and applies through `F`.
+/// Returns the ticket and this standby's engine digest at `F`.
+fn apply_through_fence(
+    remote: &Remote,
+    handle: &tokio::runtime::Handle,
+    go: &GoLive,
+) -> Result<(Ticket, String), Stop> {
+    let dir = go.data_dir.as_path();
+    let journal = basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+    let standby_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut ready_since: Option<Instant> = None;
+    let mut ticket: Option<Ticket> = None;
+    let mut digest = String::new();
+    let followed = follow_blocking(remote, handle, dir, &go.source, &mut |round| {
+        let other = |e: String| FollowError::Other(e);
+        let Some(t) = &ticket else {
+            if round.lag_events > go.max_lag_events {
+                ready_since = None;
+                return Ok(false);
+            }
+            if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
+                return Ok(false);
+            }
+            let raw = post(
+                remote,
+                handle,
+                DRAIN_PATH,
+                &DrainRequest {
+                    journal: journal.clone(),
+                    standby_id: standby_id.clone(),
+                    new_leader: go.new_leader.clone(),
+                    position: round.position,
+                    max_lag_events: go.max_lag_events,
+                },
+            )
+            .map_err(|(_, e)| other(e))?;
+            let drained: Ticket = serde_json::from_slice(&raw).map_err(|e| other(e.to_string()))?;
+            println!("STANDBY_DRAINED position={}", drained.position);
+            ticket = Some(drained);
+            crash_point("standby-draining");
+            return Ok(false);
+        };
+        if round.position > t.position {
+            return Err(other(format!(
+                "the source wrote past its fence position {}; this go-live is over",
+                t.position
+            )));
+        }
+        if round.position < t.position || (round.store.exported_position() as u64) < t.position {
+            return Ok(false);
+        }
+        digest = nanobpmn_engine_core::digest::handover_digest(round.engine.state())
+            .map(|d| format!("{d:032x}"))
+            .map_err(|e| other(e.to_string()))?;
+        Ok(true)
+    });
+    match (followed, ticket) {
+        (Ok(()), Some(ticket)) => Ok((ticket, digest)),
+        (Ok(()), None) => Err(failed("the source was not drained")),
+        (Err(e), ticket) => {
+            // The source resumes now rather than at its timeout.
+            if let Some(ticket) = ticket {
+                let _ = post(remote, handle, ABORT_PATH, &ticket);
+            }
+            Err(match e {
+                FollowError::Recopy(e) => (3, e),
+                FollowError::Stopped(e) => (4, e),
+                FollowError::Other(e) => failed(e),
+            })
+        }
+    }
+}
+
+/// S3: asks for the fence until the source proves it, and records the proof.
+/// Without an answer the standby stays `Applied` and does not lead.
+fn prove_fence(
+    remote: &Remote,
+    handle: &tokio::runtime::Handle,
+    dir: &Path,
+    ticket: Ticket,
+    digest: String,
+) -> Result<Ticket, Stop> {
+    let request = FenceRequest { ticket, digest };
+    let started = Instant::now();
+    loop {
+        let why = match post(remote, handle, FENCE_PATH, &request) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(Record::Fenced { ticket, .. }) if ticket == request.ticket => {
+                    let proof = Record::FenceProof {
+                        ticket: ticket.clone(),
+                    };
+                    handover::store(dir, &proof).map_err(failed)?;
+                    crash_point("standby-fence-proof");
+                    return Ok(ticket);
+                }
+                _ => "the source's answer proves no fence".to_string(),
+            },
+            // This ticket is not fenced and never will be: tail again.
+            Err((Some(StatusCode::CONFLICT), why)) => {
+                handover::forget_applied(dir).map_err(failed)?;
+                return Err(failed(why));
+            }
+            Err((_, why)) => why,
+        };
+        if started.elapsed() > FENCE_WAIT {
+            return Err((
+                EXIT_UNKNOWN,
+                format!(
+                    "no proof that the source is fenced ({why}); this node does not lead. Run the \
+                     command again once the source answers"
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `--source-unreachable`: the disaster path of the takeover kernel. The
+/// operator vouches for the fence; a source that still answers refutes it.
+fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
+    basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+    let reachable = [answers(&go.source)?];
+    decide_takeover(TakeoverTrigger::Disaster {
+        is_observer: true,
+        witness_ids: &[0],
+        witness_reachable: &reachable,
+        num_partitions: 1,
+    })
+    .map_err(|_| {
+        failed("the source still accepts connections; stop it, or go live without --source-unreachable")
+    })?;
+    let (_, recovery) = seglog::recover(dir).map_err(failed)?;
+    let ticket = Ticket {
+        attempt: "source-unreachable".into(),
+        position: recovery.total_events,
+        standby_id: String::new(),
+    };
+    drop(recovery);
+    eprintln!(
+        "nanobpm: leading from position {} without the source's fence; the source must never \
+         serve its data directory again",
+        ticket.position
+    );
+    lead(dir, ticket, true)
+}
+
+/// Whether anything accepts a connection at the source's address.
+fn answers(source: &str) -> Result<bool, Stop> {
+    use std::net::ToSocketAddrs;
+    let url = reqwest::Url::parse(source).map_err(failed)?;
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(80);
+    // A name that no longer resolves is as gone as its host.
+    let addrs = (host, port).to_socket_addrs().into_iter().flatten();
+    Ok(addrs
+        .into_iter()
+        .any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(5)).is_ok()))
+}
+
+// --------------------------------------------------------------- rollback
+
+/// Rollback, first half, on the new leader: gives the lead up for good while
+/// its journal still ends at `F`, and writes the release for the source.
+fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
+    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
+    let record = handover::load(dir).map_err(failed)?;
+    let ticket = match &record {
+        // Released before; only the proof may be missing.
+        Some(Record::RolledBack { ticket }) => ticket.clone(),
+        Some(Record::Leading {
+            ticket,
+            source_unreachable: false,
+        }) => {
+            let (_, recovery) = seglog::recover(dir).map_err(failed)?;
+            let no_writes = recovery.total_events == ticket.position;
+            let next = standby_phase(record.as_ref())
+                .map(|p| standby_step(p, StandbyAction::Release { no_writes }, 1));
+            if next != Some(StandbyPhase::RolledBack) {
+                return Err(failed(format!(
+                    "this node wrote {} events since it took over; going back would lose them",
+                    recovery.total_events.saturating_sub(ticket.position)
+                )));
+            }
+            let released = Record::RolledBack {
+                ticket: ticket.clone(),
+            };
+            handover::store(dir, &released).map_err(failed)?;
+            crash_point("rollback-released");
+            ticket.clone()
+        }
+        _ => {
+            return Err(failed(
+                "only a node that leads after a planned go-live can release the lead",
+            ));
+        }
+    };
+    let raw = serde_json::to_vec_pretty(&Record::RolledBack { ticket }).map_err(failed)?;
+    std::fs::write(proof, raw).map_err(failed)?;
+    println!("STANDBY_RELEASED proof={}", proof.display());
+    Ok(())
+}
+
+/// Rollback, second half, on the old source: lifts exactly the fence that the
+/// release names.
+fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
+    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
+    let raw = std::fs::read(proof).map_err(failed)?;
+    let Ok(Record::RolledBack { ticket: released }) = serde_json::from_slice(&raw) else {
+        return Err(failed(format!("{} is not a release", proof.display())));
+    };
+    match handover::load(dir).map_err(failed)? {
+        Some(Record::Resumed { ticket }) if ticket == released => {}
+        Some(Record::Fenced { ticket, .. }) => {
+            let resumed = SourceAction::Resume {
+                release_current: ticket == released,
+            };
+            if source_step(SourcePhase::Fenced, resumed) != SourcePhase::Serving {
+                return Err(failed("the release is for another handover"));
+            }
+            handover::store(dir, &Record::Resumed { ticket }).map_err(failed)?;
+            crash_point("rollback-resumed");
+        }
+        _ => return Err(failed("this data directory is not fenced")),
+    }
+    println!("STANDBY_RESUMED position={}", released.position);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn parses_the_handover_commands() {
+        let go = "standby go-live --source http://a.example.com:9/ --data-dir /d \
+                  --new-leader https://b.example.com/";
+        let Ok(Some(Handover::GoLive(parsed))) = parse_handover(&args(go)) else {
+            panic!("a go-live");
+        };
+        assert_eq!(parsed.source, "http://a.example.com:9");
+        assert_eq!(parsed.new_leader, "https://b.example.com");
+        assert_eq!((parsed.max_lag_events, parsed.serve), (1000, false));
+        assert!(has_standby_peer(&args(go)));
+        assert!(matches!(
+            parse_handover(&args("standby rollback-release --data-dir d --proof p")),
+            Ok(Some(Handover::Release { .. }))
+        ));
+        assert_eq!(parse_handover(&args("standby follow --source x")), Ok(None));
+        assert_eq!(parse_handover(&args("serve")), Ok(None));
+        for bad in [
+            "standby go-live --source x --data-dir d",
+            "standby go-live --source x --data-dir d --new-leader nowhere",
+            "standby go-live --source x --data-dir d --new-leader http://b --proof p",
+            "standby rollback-resume --data-dir d",
+            "standby rollback-release --data-dir d --proof",
+        ] {
+            assert!(parse_handover(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fenced_node_names_the_new_leader() {
+        let app = moved_app("https://new.example.com");
+        for path in ["/v2/topology", "/v2/jobs/activation", "/"] {
+            let req = axum::http::Request::get(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.headers()[NEW_LEADER_HEADER], "https://new.example.com");
+            assert!(res.headers().contains_key("retry-after"));
+        }
+    }
+}

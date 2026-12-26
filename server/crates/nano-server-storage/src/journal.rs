@@ -887,6 +887,10 @@ pub struct Journal {
     /// persist that partial prefix under the previous applied index, and a
     /// restart would re-execute the entry on top of it.
     fenced: bool,
+    /// A planned handover drains this journal (#4333): writes are refused like
+    /// a fenced journal's, but the live state equals the log, so barriers still
+    /// settle and an aborted handover lifts the hold.
+    held: bool,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -2037,6 +2041,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2092,6 +2097,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2563,6 +2569,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2627,6 +2634,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2699,6 +2707,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2765,6 +2774,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            held: false,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -5038,7 +5048,7 @@ impl Journal {
     /// drop it and act as if the mutation happened.
     #[must_use = "a fenced journal refused the mutation; the caller must not act as if it happened"]
     fn admit_write(&self) -> Result<(), EngineError> {
-        if self.fenced {
+        if self.refuses_writes() {
             return Err(EngineError::PartitionFenced {
                 partition: self.partition_id,
             });
@@ -5576,6 +5586,43 @@ impl Journal {
     /// `fenced` field.
     pub fn is_fenced(&self) -> bool {
         self.fenced
+    }
+
+    /// Whether [`admit_write`](Self::admit_write) refuses every mutation now:
+    /// the journal is fenced, or held for a planned handover (#4333). The
+    /// clock tick skips such a journal.
+    pub fn refuses_writes(&self) -> bool {
+        self.fenced || self.held
+    }
+
+    /// Starts a planned handover's write pause (#4333, ADR 0074 S1): journals
+    /// every soft activation grant, so none is lost to the next leader, then
+    /// refuses every later mutation. The returned commit settles once
+    /// everything this journal ever accepted is durable; the journal's end is
+    /// the fence position from then on. Repeating it while held only waits.
+    pub fn hold_for_handover(&mut self) -> Result<Commit, EngineError> {
+        if !self.held {
+            let grants = Arc::new(self.engine.soft_activation_events());
+            self.persist(&grants)?.detach();
+            self.held = true;
+        }
+        Ok(self.barrier())
+    }
+
+    /// Lifts [`hold_for_handover`](Self::hold_for_handover): the handover was
+    /// aborted before its fence. A fenced (poisoned) journal stays fenced.
+    pub fn release_handover_hold(&mut self) {
+        self.held = false;
+    }
+
+    /// The live state's [`handover_digest`](nanobpmn_engine_core::digest::handover_digest),
+    /// instances held off-heap included; `None` when they cannot be read.
+    pub fn handover_digest(&self) -> Option<u128> {
+        use nanobpmn_engine_core::digest::handover_digest;
+        if self.cold.as_ref().is_some_and(|c| c.index.len() > 0) {
+            return handover_digest(&self.try_engine_snapshot()?.state).ok();
+        }
+        handover_digest(self.engine.state()).ok()
     }
 
     /// Marks (or clears) divergence-recovery mode (#1608 review, #1701) —
@@ -9331,6 +9378,30 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #4333: the handover hold refuses every mutation, keeps barriers
+    /// settling, journals the soft grants first, and can be lifted.
+    #[tokio::test]
+    async fn handover_hold_refuses_writes_until_released() {
+        let mut journal = Journal::in_memory();
+        deploy_and_create(&mut journal);
+        let soft = journal.activate_jobs("demo-work", "soft", 1, 60_000, 0);
+        assert_eq!(soft.len(), 1);
+        let before = journal.handover_digest();
+        assert!(journal.hold_for_handover().unwrap().wait_durable().await);
+        assert!(journal.refuses_writes() && !journal.is_fenced());
+        assert!(matches!(
+            journal.apply_command_at(Command::complete_job(soft[0].key), 1),
+            Err(EngineError::PartitionFenced { .. })
+        ));
+        assert!(journal.activate_jobs("demo-work", "x", 1, 10, 0).is_empty());
+        assert_eq!(journal.handover_digest(), before);
+        assert!(journal.barrier().wait_durable().await);
+        journal.release_handover_hold();
+        let _ = journal
+            .apply_command_at(Command::complete_job(soft[0].key), 2)
+            .expect("serves again");
     }
 
     /// #2847: every job-lock expiry — the leader-local soft sweep and the

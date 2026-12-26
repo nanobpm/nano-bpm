@@ -29,6 +29,8 @@ const EXPORT_WAIT: Duration = Duration::from_secs(60);
 pub(crate) struct Source {
     pub(crate) shared: Arc<SegShared>,
     pub(crate) store: Arc<crate::ReadModel>,
+    /// Partition 0's engine, which a go-live drains (#4333).
+    pub(crate) engine: crate::deepthi::DeepthiHandle,
 }
 
 static SOURCE: OnceLock<Source> = OnceLock::new();
@@ -64,9 +66,17 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Registers the single-partition segmented journal the copy reads.
-pub(crate) fn register(shared: Arc<SegShared>, store: Arc<crate::ReadModel>) {
+pub(crate) fn register(
+    shared: Arc<SegShared>,
+    store: Arc<crate::ReadModel>,
+    engine: crate::deepthi::DeepthiHandle,
+) {
     if enabled() || crate::standby::source_enabled() {
-        let _ = SOURCE.set(Source { shared, store });
+        let _ = SOURCE.set(Source {
+            shared,
+            store,
+            engine,
+        });
     }
 }
 
@@ -75,12 +85,17 @@ pub(crate) struct Query {
     dest: String,
 }
 
+/// Whether this node keeps documents in a local directory, which neither the
+/// base copy nor the tail carries yet (#4454).
+pub(crate) fn local_document_store() -> bool {
+    std::env::var("NANOBPM_DOCUMENT_STORE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
+}
+
 /// The copy's sources: the paths the running node uses (#4329 review).
 /// A `local` document store is refused until the copy captures it: a copy
 /// without it would lose every attachment.
 fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
-    if std::env::var("NANOBPM_DOCUMENT_STORE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"))
-    {
+    if local_document_store() {
         return Err(
             "base copy refused: NANOBPM_DOCUMENT_STORE=local is not captured by the copy yet\n"
                 .into(),
@@ -314,6 +329,47 @@ fn copy_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+/// The history archive's writer lock, held until the process ends.
+static ARCHIVE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+
+/// How long a start waits for another process to let go of the archive: a
+/// source that just handed over still has to restart into its fenced mode.
+const ARCHIVE_WAIT: Duration = Duration::from_secs(10);
+
+/// Takes the history archive directory for this process, so two single nodes
+/// never write one archive (#4333); one that another node holds ends the
+/// process. Where the file system cannot lock, a node that takes part in a
+/// handover refuses to start, any other warns and starts as before.
+fn hold_archive(dir: &Path, single_node: bool, data_dirs: &[PathBuf]) {
+    let started = Instant::now();
+    let lock = loop {
+        match nano_server_storage::handover::lock_archive(dir, single_node) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && started.elapsed() < ARCHIVE_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => break other,
+        }
+    };
+    let handover = || {
+        crate::standby::source_enabled()
+            || data_dirs
+                .iter()
+                .any(|d| !matches!(nano_server_storage::handover::load(d), Ok(None)))
+    };
+    match lock {
+        Ok(lock) => {
+            let _ = ARCHIVE_LOCK.set(lock);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || handover() => {
+            crate::standby::refuse_boot(&format!("history archive: {e}"));
+        }
+        Err(e) => tracing::warn!("cannot lock the history archive {}: {e}", dir.display()),
+    }
+}
+
 /// Checks every directory a base copy may have been restored into, before any
 /// store is opened or changed (#4329). A copy cut off mid-way, or one that
 /// fails its checksums or is not the store the node is configured to open,
@@ -332,6 +388,9 @@ pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
         single_node: crate::cluster::Topology::try_from_env(partitions as u64)
             .is_ok_and(|t| t.is_single_node()),
     };
+    if let Some(crate::ArchiveTarget::Dir(dir)) = crate::archive_target_from_env() {
+        hold_archive(&dir, layout.single_node, &copy_dirs(journal, db));
+    }
     for dir in copy_dirs(journal, db) {
         let checked = basecopy::check_store_paths(&dir, journal, db, layout)
             .and_then(|()| basecopy::startup_check(&dir, archive.as_ref()));

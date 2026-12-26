@@ -171,6 +171,68 @@ pub fn neutral_engine_digest(state: &State) -> Result<u128, serde_json::Error> {
     Ok(hasher.finish())
 }
 
+/// The digest a planned handover compares at its fence position (#4333).
+///
+/// The source computes it from its running engine, the standby from replay, so
+/// it leaves out the two things that legitimately differ between them:
+///
+/// * terminal instances, jobs, timers, incidents and subscriptions, which each
+///   side evicts on its own schedule once projected;
+/// * whether an open job is locked: a soft lock's expiry is not journaled, so
+///   `Created` and `Activated` count as one state.
+///
+/// Like [`neutral_engine_digest`] it hashes only keys and states, so peers on
+/// different releases agree on it.
+pub fn handover_digest(state: &State) -> Result<u128, serde_json::Error> {
+    use crate::state::{
+        IncidentState, JobState, MessageSubscriptionState, ProcessInstanceState, TimerState,
+    };
+    let gone = |instance: u64| {
+        state.instances.get(&instance).is_none_or(|i| {
+            matches!(
+                i.state,
+                ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+            )
+        })
+    };
+    let mut hasher = ConsistencyHasher::new();
+    hasher.update_u64(u64::from(DIGEST_FORMAT));
+    for (key, instance) in state.instances.iter() {
+        if !gone(*key) {
+            neutral_record(&mut hasher, 1, *key, &instance.state)?;
+        }
+    }
+    for (key, job) in state.jobs.iter() {
+        let open = match job.state {
+            JobState::Completed | JobState::Canceled => continue,
+            JobState::Activated => JobState::Created,
+            other => other,
+        };
+        if !gone(job.instance_key) {
+            neutral_record(&mut hasher, 2, *key, &open)?;
+        }
+    }
+    for (key, timer) in state.timers.iter() {
+        if timer.state == TimerState::Created {
+            neutral_record(&mut hasher, 3, *key, &timer.state)?;
+        }
+    }
+    for (key, incident) in state.incidents.iter() {
+        if incident.state == IncidentState::Active {
+            neutral_record(&mut hasher, 4, *key, &incident.state)?;
+        }
+    }
+    for (key, sub) in state.message_subscriptions.iter() {
+        if matches!(
+            sub.state,
+            MessageSubscriptionState::Open | MessageSubscriptionState::Opening
+        ) {
+            neutral_record(&mut hasher, 5, *key, &sub.state)?;
+        }
+    }
+    Ok(hasher.finish())
+}
+
 /// Which engine digest two peers compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineDigestKind {
@@ -242,6 +304,39 @@ mod tests {
         let mut h = ConsistencyHasher::new();
         h.update(b"a");
         assert_eq!(h.finish(), 0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964_u128);
+    }
+
+    /// #4333: a soft lock is not in the journal unless the drain writes it, and
+    /// its expiry never is, so the handover digest ignores the lock but not
+    /// the job. The journaled grant replays to the same locked job.
+    #[test]
+    fn handover_digest_ignores_soft_locks_and_grants_replay() {
+        let mut source = engine_with(3);
+        let mut standby = engine_with(3);
+        let grants = source.activate_jobs("work", "w", 2, 60_000, T0 + 100);
+        assert_eq!(grants.len(), 2);
+        assert_eq!(
+            handover_digest(source.state()).unwrap(),
+            handover_digest(standby.state()).unwrap()
+        );
+        let events = source.soft_activation_events();
+        assert_eq!(events.len(), 2);
+        standby.apply_replayed_events(events);
+        for g in &grants {
+            let (a, b) = (&source.state().jobs[&g.key], &standby.state().jobs[&g.key]);
+            assert_eq!(
+                (a.state, a.deadline, &a.worker),
+                (b.state, b.deadline, &b.worker)
+            );
+        }
+        // A completed job is a real difference.
+        source
+            .apply_command_at(Command::complete_job(grants[0].key), T0 + 200)
+            .expect("complete");
+        assert_ne!(
+            handover_digest(source.state()).unwrap(),
+            handover_digest(standby.state()).unwrap()
+        );
     }
 
     #[test]
