@@ -5216,16 +5216,29 @@ const TERMINAL_CAPTURE_ROTOR_KEY: &str = "terminal_capture_rotor";
 /// three sets are disjoint and each is an index seek, so current `DONE` rows
 /// are never scanned.
 fn pending_capture_sqls() -> [String; 3] {
-    let cols = "SELECT key, stage, cursor, epoch FROM main.terminal_capture";
+    pending_captures_selecting("key, stage, cursor, epoch").map(|sql| format!("{sql} LIMIT ?2"))
+}
+
+/// The keys [`pending_capture_sqls`] selects, without its limit (the caller
+/// stops stepping). The indexes alone supply them: no table row is read, so
+/// counting a deep backlog costs index entries only (#4534).
+fn pending_capture_key_sqls() -> [String; 3] {
+    pending_captures_selecting("key")
+}
+
+/// Selects `cols` of the captures with work left in epoch `?1`: the one
+/// definition of the three sets [`pending_capture_sqls`] describes.
+fn pending_captures_selecting(cols: &str) -> [String; 3] {
+    let select = format!("SELECT {cols} FROM main.terminal_capture");
     let done = TERMINAL_CAPTURE_DONE;
     [
         // `?1` is always referenced so every query binds the same parameters.
         format!(
-            "{cols} WHERE {} AND ?1 IS NOT NULL ORDER BY key LIMIT ?2",
+            "{select} WHERE {} AND ?1 IS NOT NULL ORDER BY key",
             terminal_capture_pending_predicate()
         ),
-        format!("{cols} WHERE stage = {done} AND epoch < ?1 LIMIT ?2"),
-        format!("{cols} WHERE stage = {done} AND epoch > ?1 LIMIT ?2"),
+        format!("{select} WHERE stage = {done} AND epoch < ?1"),
+        format!("{select} WHERE stage = {done} AND epoch > ?1"),
     ]
 }
 
@@ -5388,8 +5401,8 @@ fn capture_incomplete_filter(
 /// never synced) every capture does: no epoch is ever 0.
 fn terminal_captures_pending(conn: &Connection) -> rusqlite::Result<bool> {
     let epoch = live_capture_epoch(conn)?.unwrap_or(0);
-    for sql in pending_capture_sqls() {
-        if conn.prepare_cached(&sql)?.exists(params![epoch, 1])? {
+    for sql in pending_capture_key_sqls() {
+        if conn.prepare_cached(&sql)?.exists(params![epoch])? {
             return Ok(true);
         }
     }
@@ -5405,8 +5418,7 @@ fn count_pending_captures(conn: &Connection, limit: usize) -> rusqlite::Result<u
     }
     let epoch = live_capture_epoch(conn)?.unwrap_or(0);
     let mut pending = 0usize;
-    for sql in pending_capture_sqls() {
-        let sql = sql.replace(" LIMIT ?2", "");
+    for sql in pending_capture_key_sqls() {
         let left = limit.saturating_sub(pending);
         if left == 0 {
             break;
@@ -46905,6 +46917,33 @@ mod terminal_capture_tests {
                 .collect();
             let plan = plan.join("; ");
             assert!(plan.contains("idx_terminal_capture_"), "{sql}: {plan}");
+        }
+    }
+
+    /// #4534: counting the queued captures runs after exported batches, over
+    /// up to [`super::TERMINAL_CAPTURE_BACKLOG_MAX`] of them, so it must take
+    /// the keys from the indexes and never read a table row. The bytecode
+    /// shows it (the plan does not): `IdxRowid` yields the key, while any
+    /// `Column` would first seek the row.
+    #[test]
+    fn counting_pending_captures_reads_no_table_rows() {
+        let d = dir("count-index-only");
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let opcodes = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+            let ops = stmt.query_map(params, |r| r.get(1)).unwrap();
+            ops.map(Result::unwrap).collect()
+        };
+        let reads_rows = |ops: &[String]| ops.iter().any(|op| op == "Column");
+        for sql in super::pending_capture_key_sqls() {
+            let ops = opcodes(&sql, &[&1i64]);
+            assert!(ops.iter().any(|op| op == "IdxRowid"), "{sql}: {ops:?}");
+            assert!(!reads_rows(&ops), "{sql}: {ops:?}");
+        }
+        // The check sees the reads of a query that does select the row.
+        for sql in super::pending_capture_sqls() {
+            assert!(reads_rows(&opcodes(&sql, &[&1i64, &1i64])), "{sql}");
         }
     }
 
