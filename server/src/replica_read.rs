@@ -13,16 +13,28 @@ impl ServerImpl {
     /// instance neither resident nor cold (e.g. evicted once terminal), a cold
     /// row is unreadable, its actor is dead, or its
     /// journal is fenced (an aborted raft entry may have left partial,
-    /// non-durable effects that recovery discards). The first row is `key`'s,
+    /// non-durable effects that recovery discards), or the row reads ACTIVE
+    /// but the member cannot confirm it past a leader-confirmed apply fence. The first row is `key`'s,
     /// followed by its ancestors held by the same engine.
     pub(crate) async fn process_instance_from_replica(
         &self,
         key: u64,
     ) -> Option<Vec<readstore::ProcessInstanceRow>> {
-        self.process_instance_lookup_from_replica(key)
+        let chain = self
+            .process_instance_lookup_from_replica(key)
             .await
             .ok()
-            .flatten()
+            .flatten()?;
+        // #4503 review: the replica engine may not have applied a committed
+        // completion another member already served, so an ACTIVE answer
+        // passes the same leader-confirmed apply fence and member-validity
+        // check as the owner's ACTIVE row (#4502); otherwise no answer (503).
+        if chain[0].state == ProcessInstanceState::Active
+            && !self.owner_active_row_current(key).await
+        {
+            return None;
+        }
+        Some(chain)
     }
 
     /// [`process_instance_from_replica`](Self::process_instance_from_replica)

@@ -122,19 +122,27 @@ impl Watch {
                     partition_of(key)
                 );
             }
-            for &key in &self.done {
-                match instance_state(port, key) {
-                    Seen::Completed => {
-                        self.completed_seen.insert((id, key));
-                    }
-                    Seen::Active => assert!(
-                        !self.completed_seen.contains(&(id, key)),
-                        "{step}: node {id} reactivated COMPLETED instance {key} (partition {})",
-                        partition_of(key)
-                    ),
-                    Seen::Unknown => {}
-                }
+            for key in self.done.clone() {
+                let seen = instance_state(port, key);
+                self.observe_done(id, key, seen, step);
             }
+        }
+    }
+
+    /// Records one member's report of a completed instance, failing when a
+    /// member that reported it COMPLETED reports it ACTIVE again. Shared by
+    /// every read of a done instance ([`Self::poll`], [`Self::deviations`]).
+    fn observe_done(&mut self, id: usize, key: u64, seen: Seen, step: &str) {
+        match seen {
+            Seen::Completed => {
+                self.completed_seen.insert((id, key));
+            }
+            Seen::Active => assert!(
+                !self.completed_seen.contains(&(id, key)),
+                "{step}: node {id} reactivated COMPLETED instance {key} (partition {})",
+                partition_of(key)
+            ),
+            Seen::Unknown => {}
         }
     }
 
@@ -150,19 +158,33 @@ impl Watch {
     /// Every deviation of the running members from the true state, or empty.
     /// Every member serves every parked instance ACTIVE and every done one
     /// COMPLETED.
-    fn deviations(&self, c: &Cluster) -> Vec<String> {
+    fn deviations(&mut self, c: &Cluster, step: &str) -> Vec<String> {
         let mut out = Vec::new();
         for id in c.running() {
             let port = c.port(id);
-            for (keys, want) in [(&self.parked, Seen::Active), (&self.done, Seen::Completed)] {
-                for &k in keys {
-                    let got = instance_state(port, k);
-                    if got != want {
-                        out.push(format!(
-                            "node {id} instance {k} (partition {}): want {want:?}, got {got:?}",
-                            partition_of(k)
-                        ));
-                    }
+            for k in self.parked.clone() {
+                let got = instance_state(port, k);
+                assert_ne!(
+                    got,
+                    Seen::Completed,
+                    "{step}: node {id} reports RUNNING instance {k} (partition {}) as COMPLETED",
+                    partition_of(k)
+                );
+                if got != Seen::Active {
+                    out.push(format!(
+                        "node {id} instance {k} (partition {}): want Active, got {got:?}",
+                        partition_of(k)
+                    ));
+                }
+            }
+            for k in self.done.clone() {
+                let got = instance_state(port, k);
+                self.observe_done(id, k, got, step);
+                if got != Seen::Completed {
+                    out.push(format!(
+                        "node {id} instance {k} (partition {}): want Completed, got {got:?}",
+                        partition_of(k)
+                    ));
                 }
             }
         }
@@ -175,7 +197,7 @@ impl Watch {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             self.poll(c, step);
-            let dev = self.deviations(c);
+            let dev = self.deviations(c, step);
             if dev.is_empty() {
                 return;
             }
@@ -194,7 +216,7 @@ impl Watch {
         let deadline = Instant::now() + dur;
         while Instant::now() < deadline {
             self.poll(c, step);
-            let dev = self.deviations(c);
+            let dev = self.deviations(c, step);
             assert!(
                 dev.is_empty(),
                 "{step}: the true state did not hold: {dev:?}"
