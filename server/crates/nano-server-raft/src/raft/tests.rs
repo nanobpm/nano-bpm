@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
+/// #4497: a gap in the durable log is never applied across.
+mod log_gap;
 
 use nanobpmn_engine_core::ProcessBuilder;
 

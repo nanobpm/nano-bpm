@@ -638,6 +638,40 @@ impl Inner {
                 .is_some_and(|s| s.log_id == published)
     }
 
+    /// The first run of missing indices between the purge point and the end of
+    /// the log.
+    fn first_gap(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        let mut next = self.last_purged.map_or(0, |p| p.index.saturating_add(1));
+        for &index in self.log.keys() {
+            if index > next {
+                return Some(next..=index - 1);
+            }
+            next = index.saturating_add(1);
+        }
+        None
+    }
+
+    /// Fails when the log has a gap, i.e. entries openraft must never apply
+    /// across.
+    fn refuse_uncovered_gap(&self) -> io::Result<()> {
+        let Some(gap) = self.first_gap() else {
+            return Ok(());
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the raft log in {} is missing entries {}..={}, and no published snapshot \
+                 covers them; refusing to start this member rather than skip them. Its later \
+                 entries may already be acknowledged, so do not delete the directory and rejoin \
+                 as the same voter: restore it from a backup, or remove this member from the \
+                 group and re-add it as a new learner",
+                self.dir.display(),
+                gap.start(),
+                gap.end(),
+            ),
+        ))
+    }
+
     /// Advances the durable purge marker as far as the purge gate allows and
     /// unlinks the sealed segments entirely at or below it. The caller persists
     /// the marker.
@@ -1040,7 +1074,7 @@ impl RaftLogStore {
     /// drives it genuinely covers the production append lock — reverting that lock
     /// to `.unwrap()` makes the regression fail.
     #[cfg(test)]
-    fn append_for_test(&mut self, entries: &[Entry<RaftConfig>]) -> io::Result<()> {
+    pub(crate) fn append_for_test(&mut self, entries: &[Entry<RaftConfig>]) -> io::Result<()> {
         self.append_entries(entries.iter().cloned())
     }
 
@@ -1107,13 +1141,32 @@ impl RaftLogStore {
     /// before openraft reads the log state (it would otherwise read the gap).
     /// Entries a snapshot merely covers are NOT purged: a snapshot built from
     /// this log keeps its configured tail (`max_in_snapshot_log_to_keep`).
+    ///
+    /// Any gap left after that is one no published snapshot covers, and the
+    /// boot is refused with an error naming it. openraft would not reliably
+    /// notice: it could skip the missing entries and diverge from its peers.
+    /// Nothing is repaired here, on purpose. The entries above the gap may
+    /// already be acknowledged to a leader and counted in its quorum, so
+    /// dropping them (or hosting a fresh receiver in place of this log) and
+    /// voting again could lose a committed entry. An operator restores the
+    /// directory, or removes the member and re-adds it as a new learner.
     pub fn gate_purge_on_snapshot(&self, snapshot_dir: PathBuf) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let published = crate::raft::published_snapshot_log_id(&snapshot_dir);
         inner.purge_gate = Some(snapshot_dir);
-        let Some(published) = published else {
-            return Ok(());
-        };
+        if let Some(published) = published {
+            self.complete_interrupted_purge(&mut inner, published)?;
+        }
+        inner.refuse_uncovered_gap()
+    }
+
+    /// The boot-time half of the deferred purge (see
+    /// [`Self::gate_purge_on_snapshot`]).
+    fn complete_interrupted_purge(
+        &self,
+        inner: &mut Inner,
+        published: LogId<NodeId>,
+    ) -> io::Result<()> {
         if inner
             .last_purged
             .is_some_and(|p| p.index >= published.index)
@@ -1122,14 +1175,14 @@ impl RaftLogStore {
             return Ok(());
         }
         // The entries the snapshot does not cover must continue it without a
-        // hole; otherwise the log is left for openraft to judge.
+        // hole; otherwise nothing is purged and the boot is refused.
         let continues = inner
             .log
             .range(published.index + 1..)
             .next()
             .is_none_or(|(i, _)| *i == published.index + 1);
         if continues {
-            self.purge_inner(&mut inner, published)
+            self.purge_inner(inner, published)
                 .map_err(io::Error::other)?;
         }
         Ok(())
@@ -2020,10 +2073,10 @@ mod tests {
     }
 
     /// #4497: when the first retained entry above the published snapshot does
-    /// not continue it, the boot-time gate changes nothing: completing the
-    /// purge would hide a hole in the log.
+    /// not continue it, the boot-time gate refuses the log and changes nothing:
+    /// completing the purge would hide the hole.
     #[tokio::test]
-    async fn the_boot_gate_leaves_a_log_with_a_hole_above_the_snapshot() {
+    async fn the_boot_gate_refuses_a_log_with_a_hole_above_the_snapshot() {
         let dir = tmp_dir("gated-purge-boot-hole");
         // The snapshot covers 5, but the next retained entry is 7, not 6.
         write_segment(&dir, 0, &[0, 1, 2]);
@@ -2034,7 +2087,8 @@ mod tests {
         crate::raft::publish_test_snapshot(&snapshots, log_id(5));
 
         let mut store = RaftLogStore::open(&dir).unwrap();
-        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
+        let err = store.gate_purge_on_snapshot(snapshots.clone()).unwrap_err();
+        assert!(err.to_string().contains("missing entries 3..=6"), "{err}");
         let mut reopened = RaftLogStore::open(&dir).unwrap();
         for s in [&mut store, &mut reopened] {
             assert_eq!(
