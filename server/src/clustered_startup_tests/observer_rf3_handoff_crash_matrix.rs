@@ -9,7 +9,7 @@
 //! single-resumer invariant (ADR 0072) at each point. The voting role is
 //! taken with `initialize` on a fresh group, not a snapshot install and
 //! `change_voters_to` from a populated incumbent. The incumbent side is
-//! tracked in #4475.
+//! covered by `observer_rf3_handoff_incumbent_crash_matrix.rs` (#4475).
 //!
 //! - before the voting role commits, the requester holds no lineage, so
 //!   recovery never resumes it as a voter; a re-driven hand-off still makes
