@@ -228,6 +228,13 @@ async fn original_payloads(part: &crate::raft::RaftPartition) -> Vec<Option<Depl
     originals
 }
 
+/// The durable hand-off intent (adoption record entry) of `P` on member `i`.
+fn handoff_intent(pair: &Pair, i: u64) -> Option<crate::adopted_lineage::AdoptedPartition> {
+    crate::adopted_lineage::read_record(pair.roots[i as usize].path())
+        .expect("readable adoption record")
+        .and_then(|r| r.of(P))
+}
+
 fn formed_epoch(node: &ServerImpl) -> Option<u64> {
     let marker = node.formed_epoch_marker(P)?;
     std::fs::read_to_string(marker).ok()?.trim().parse().ok()
@@ -260,9 +267,16 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
     );
     let originals = original_payloads(&inc).await;
 
-    requester
-        .note_assigned_promotion_epoch(P, EPOCH)
+    // The production reservation: it durably records the epoch AND the
+    // hand-off intent (the adoption pin) the requester boots under.
+    let reserved = requester
+        .reserve_handoff_epoch(P, EPOCH, Some(INCUMBENT))
         .expect("reserve");
+    assert_eq!(reserved, EPOCH, "the offered epoch is reserved");
+    assert!(
+        handoff_intent(pair, REQUESTER).is_some_and(|e| e.handoff_reserved),
+        "the reservation records the durable hand-off intent"
+    );
     if stop == CrashPoint::Reservation {
         return (committed, originals);
     }
@@ -317,9 +331,13 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
             .await,
         "the requester leads the transferred lineage"
     );
-    requester
-        .note_assigned_promotion_epoch(P, EPOCH)
-        .expect("complete");
+    // The production completion: it records the epoch and retires the
+    // reservation and its durable adoption pin.
+    requester.handle_handoff_complete(P, EPOCH, REQUESTER).await;
+    assert!(
+        handoff_intent(pair, REQUESTER).is_none(),
+        "the completion retires the durable hand-off intent"
+    );
     (committed, originals)
 }
 
@@ -360,6 +378,16 @@ async fn crash_at(point: CrashPoint) {
         formed_epoch(&pair.nodes[1]).is_some_and(|e| e >= EPOCH),
         "{point:?}: the requester's reservation is durable"
     );
+    // The durable hand-off intent survives every crash before the vote
+    // moves, and is retired once the hand-off completes. At `Confirmation`
+    // the requester may already have retired it on observing its voting
+    // role, so either state is valid there.
+    let intent = handoff_intent(&pair, REQUESTER).is_some();
+    if point < CrashPoint::Confirmation {
+        assert!(intent, "{point:?}: the durable hand-off intent survives");
+    } else if point == CrashPoint::Released {
+        assert!(!intent, "{point:?}: the completion retired the intent");
+    }
 
     // Only a member whose recovered committed membership names it a voter
     // can resume the lineage. Wait for both cores to replay their log.
