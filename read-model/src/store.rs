@@ -4224,7 +4224,9 @@ fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
     discard_abandoned_capture_rows(
         conn,
         "terminal_archive",
-        &format!("SELECT key FROM main.process_instances WHERE {terminal}"),
+        // Correlated with the mark `m`: a primary-key seek per mark, not a
+        // scan of every terminal instance per deleted chunk.
+        &format!("SELECT key FROM main.process_instances WHERE key = m.key AND {terminal}"),
         &[],
         usize::MAX,
     )?;
@@ -5068,12 +5070,16 @@ fn archived_independently(table: &str) -> bool {
     table == "correlated_message_subscriptions"
 }
 
-/// Deletes, at most `limit` rows, the dependent archive rows an abandoned
-/// first capture left behind (#4467 review): rows of keys selected by
-/// `keys_sql` that are marked [`CAPTURE_INCOMPLETE`] while `schema` lacks
-/// their instance row. A stale mark under an archived parent never deletes a
-/// complete history. Correlation rows are archived independently of the
-/// instance and stay. Returns the number of rows deleted.
+/// The most rowids [`discard_abandoned_capture_rows`] holds in memory at once,
+/// whatever its caller's total limit (the bulk copies pass none).
+const DISCARD_CHUNK_ROWS: usize = TERMINAL_CAPTURE_HOLD_ROWS;
+
+#[cfg(test)]
+thread_local! {
+    /// The longest page [`rowids_page`] built on this thread.
+    static LARGEST_ROWIDS_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The first `limit` rowids `sql` yields. The page is cut by stepping the
 /// cursor, never by a bound `LIMIT ?`, which makes SQLite re-prepare the
 /// statement on every run and so defeats the statement cache (#4515).
@@ -5090,9 +5096,21 @@ fn rowids_page(
         let Some(row) = rows.next()? else { break };
         page.push(row.get(0)?);
     }
+    #[cfg(test)]
+    LARGEST_ROWIDS_PAGE.with(|m| m.set(m.get().max(page.len())));
     Ok(page)
 }
 
+/// Deletes, at most `limit` rows, the dependent archive rows an abandoned
+/// first capture left behind (#4467 review): rows of keys selected by
+/// `keys_sql` that are marked [`CAPTURE_INCOMPLETE`] while `schema` lacks
+/// their instance row. A stale mark under an archived parent never deletes a
+/// complete history. Correlation rows are archived independently of the
+/// instance and stay. Returns the number of rows deleted.
+///
+/// The rows go in chunks of [`DISCARD_CHUNK_ROWS`], so memory stays bounded
+/// even without a `limit`. `keys_sql` runs once per chunk: a caller selecting
+/// from a large table correlates it with the mark `m.key` to keep it a seek.
 fn discard_abandoned_capture_rows(
     conn: &Connection,
     schema: &str,
@@ -5108,30 +5126,29 @@ fn discard_abandoned_capture_rows(
         if table == "correlated_message_subscriptions" {
             continue;
         }
-        let left = limit.saturating_sub(deleted);
-        if left == 0 {
-            break;
-        }
         // No bound `LIMIT ?` (SQLite re-prepares such a statement on every
-        // run, #4515): the doomed rowids are read through a cached cursor cut
-        // at `left`, then deleted one by one through a cached statement.
-        let doomed = rowids_page(
-            conn,
-            &format!(
-                "SELECT rowid FROM {schema}.{table} WHERE instance_key IN \
-                 (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) AND NOT EXISTS \
-                 (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key))"
-            ),
-            params,
-            left,
-        )?;
-        let mut delete =
-            conn.prepare_cached(&format!("DELETE FROM {schema}.{table} WHERE rowid = ?1"))?;
-        let mut n = 0usize;
-        for rowid in doomed {
-            n = n.saturating_add(delete.execute(params![rowid])?);
+        // run, #4515): each chunk of doomed rowids is read through a cached
+        // cursor, then deleted one by one through a cached statement.
+        let select = format!(
+            "SELECT rowid FROM {schema}.{table} WHERE instance_key IN \
+             (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) AND NOT EXISTS \
+             (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key))"
+        );
+        let delete = format!("DELETE FROM {schema}.{table} WHERE rowid = ?1");
+        loop {
+            let chunk = limit.saturating_sub(deleted).min(DISCARD_CHUNK_ROWS);
+            if chunk == 0 {
+                return Ok(deleted);
+            }
+            let doomed = rowids_page(conn, &select, params, chunk)?;
+            let mut delete = conn.prepare_cached(&delete)?;
+            for rowid in &doomed {
+                deleted = deleted.saturating_add(delete.execute(params![rowid])?);
+            }
+            if doomed.len() < chunk {
+                break;
+            }
         }
-        deleted = deleted.saturating_add(n);
     }
     Ok(deleted)
 }
@@ -45123,6 +45140,61 @@ mod terminal_capture_tests {
             VARS - 1,
             "an abandoned row was published"
         );
+    }
+
+    /// #4515 review: the bulk copies (reseed and one-time backfill) discard
+    /// without a row limit, but never hold more than one chunk of the
+    /// abandoned rowids in memory, however large the abandoned history is.
+    #[test]
+    fn an_unlimited_discard_is_chunked() {
+        let _no_auto = NoAutoHolds::new();
+        let extra = 2 * super::DISCARD_CHUNK_ROWS as i64 + 5;
+        for backfill in [false, true] {
+            let d = dir(&format!("discard-chunks-{backfill}"));
+            let store = completed_large(&d.0.join("read-model.sqlite"));
+            hold(&store);
+            reset_partial_capture(&store);
+            let archive = store.archive_path.clone().unwrap();
+            {
+                let a = rusqlite::Connection::open(&archive).unwrap();
+                a.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                     INSERT INTO variables (instance_key, scope_key, name, value, \
+                     process_definition_id, process_definition_key) \
+                     SELECT 10, 10, 'gone' || i, '1', 'p', '1' FROM n",
+                    [extra],
+                )
+                .unwrap();
+            }
+            assert!(archived_vars(&store) > extra, "precondition");
+            super::LARGEST_ROWIDS_PAGE.with(|m| m.set(0));
+            if backfill {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM meta WHERE k = 'terminal_archive_backfilled'",
+                        [],
+                    )
+                    .unwrap();
+                store.backfill_terminal_archive();
+            } else {
+                let conn = store.conn.lock().unwrap();
+                super::copy_terminal_to_archive(&conn, &archive, &[10]).unwrap();
+            }
+            assert_eq!(
+                super::LARGEST_ROWIDS_PAGE.with(std::cell::Cell::get),
+                super::DISCARD_CHUNK_ROWS,
+                "backfill: {backfill}"
+            );
+            assert_eq!(archived_parent(&store), 1);
+            assert_eq!(
+                archived_vars(&store),
+                VARS - 1,
+                "an abandoned row was published (backfill: {backfill})"
+            );
+        }
     }
 
     /// #4467 review: a stale mark under an archived parent (an older binary
