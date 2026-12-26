@@ -269,6 +269,7 @@ impl RaftPartition {
             false,
             Arc::new(AtomicU64::new(u64::MAX)),
         )?);
+        state_machine.bind_log_store(&log_store);
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
         let digest = state_machine.digest_ledger();
         let recovering_flag = state_machine.recovering_flag();
@@ -594,6 +595,7 @@ impl RaftPartition {
                 let log_store = crate::raft_logstore::RaftLogStore::open(&dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
                 log_store.gate_purge_on_snapshot(snapshot_dir_of(&dir))?;
+                state_machine.bind_log_store(&log_store);
                 let log_bytes = log_store.bytes_handle();
                 let log_flusher = Some(log_store.flusher_handle());
                 let raft =

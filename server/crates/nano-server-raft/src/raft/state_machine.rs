@@ -53,6 +53,9 @@ pub struct PartitionStateMachine {
     /// The halt seam shared with this member's partition handle (#4497): once
     /// halted, an install that has not published refuses to publish.
     halt: Arc<super::halt::SmHalt>,
+    /// Records the log purge an install deferred once it has published
+    /// (#4497). Unset for a member whose log is in memory.
+    deferred_purge: std::sync::OnceLock<crate::raft_logstore::DeferredPurge>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
@@ -206,6 +209,7 @@ impl PartitionStateMachine {
             current_snapshot: Mutex::new(restored),
             published_builds: Arc::default(),
             halt: Arc::default(),
+            deferred_purge: std::sync::OnceLock::new(),
             in_flight_snapshots: Arc::default(),
             marker: divergence_marker_path(
                 journal_durable_dir.as_deref(),
@@ -323,14 +327,20 @@ impl PartitionStateMachine {
         self.recovering.load(Ordering::SeqCst)
     }
 
-    /// What [`RaftPartition`] needs to retire this member (#1473): the engine
-    /// whose lifecycle lock it takes, the epoch this member is bound to, and
-    /// the snapshot directory (reclaimed when volatile).
+    /// Binds the durable log store whose install-time purge waits for this
+    /// member's snapshot publication (#4497).
+    pub(super) fn bind_log_store(&self, log: &crate::raft_logstore::RaftLogStore) {
+        let _ = self.deferred_purge.set(log.deferred_purge());
+    }
+
     /// The halt seam shared with the partition handle (#4497).
     pub(super) fn halt_handle(&self) -> Arc<super::halt::SmHalt> {
         Arc::clone(&self.halt)
     }
 
+    /// What [`RaftPartition`] needs to retire this member (#1473): the engine
+    /// whose lifecycle lock it takes, the epoch this member is bound to, and
+    /// the snapshot directory (reclaimed when volatile).
     pub(super) fn retirement_handles(&self) -> (DeepthiHandle, u64, PathBuf) {
         (self.engine.clone(), self.epoch, self.snapshot_dir.clone())
     }
@@ -961,6 +971,14 @@ impl PartitionStateMachine {
         let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        // #4497: openraft purged the log this install covers before it was
+        // published, so the store deferred the durable marker. Record it now;
+        // a purge that runs after this point is recorded at once.
+        if let Some(deferred) = self.deferred_purge.get() {
+            deferred
+                .complete()
+                .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        }
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
         // snapshot artifact on this follower — under a catch-up retry loop the
