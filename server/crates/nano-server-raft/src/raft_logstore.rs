@@ -525,6 +525,11 @@ struct Inner {
     durable_purged: Option<LogId<NodeId>>,
     /// The snapshot directory a durable purge marker is gated on (#4497).
     purge_gate: Option<PathBuf>,
+    /// `(segment start, byte end)` of the last entry `purge` dropped from the
+    /// in-memory index (#4497). A truncate that rewrites that segment never cuts
+    /// below this end: a purged prefix that is not yet durable is still
+    /// replayed after a crash, so its bytes must survive.
+    purged_floor: Option<(u64, usize)>,
     committed: Option<LogId<NodeId>>,
     vote: Option<Vote<NodeId>>,
     /// Durability mode (`sync`/`async`), fixed at open from the environment.
@@ -1158,6 +1163,7 @@ impl RaftLogStore {
                 last_purged: state.last_purged,
                 durable_purged: state.last_purged,
                 purge_gate: None,
+                purged_floor: None,
                 committed: state.committed,
                 vote,
                 mode,
@@ -1292,7 +1298,10 @@ impl RaftLogStore {
         };
         let active_start = active.start;
         let path = seg_path(&inner.dir, active_start);
-        let mut cut = 0usize;
+        let mut cut = match inner.purged_floor {
+            Some((seg, end)) if seg == active_start => end,
+            _ => 0usize,
+        };
         let mut last: Option<u64> = None;
         for (idx, stored) in inner.log.range(active_start..) {
             cut = stored.offset + stored.len;
@@ -1532,6 +1541,9 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         inner.durable_purged = durable_upto;
         let keep = inner.log.split_off(&(log_id.index + 1));
         let dropped = std::mem::replace(&mut inner.log, keep);
+        if let Some(stored) = dropped.values().next_back() {
+            inner.purged_floor = Some((stored.seg_start, stored.offset + stored.len));
+        }
         let dropped_bytes: usize = dropped.values().map(|s| s.len).sum();
         let dropped_ram: usize = dropped
             .values()
@@ -1794,6 +1806,29 @@ mod tests {
             again.get_log_state().await.unwrap().last_purged_log_id,
             Some(log_id(2))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4497: a truncate after a gated (not yet durable) purge emptied the
+    /// in-memory log must keep the purged prefix's bytes in the straddled
+    /// segment: a crash before publication still replays them.
+    #[tokio::test]
+    async fn a_truncate_after_a_gated_purge_keeps_the_undurable_prefix() {
+        let dir = tmp_dir("gated-purge-truncate");
+        write_segment(&dir, 0, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let snapshots = dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
+        store.purge(log_id(6)).await.unwrap();
+        store.truncate(log_id(7)).await.unwrap();
+        assert_eq!(indices_in(&mut store).await, Vec::<u64>::new());
+
+        // A crash before publication recovers the un-durably purged prefix.
+        let mut reopened = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(indices_in(&mut reopened).await, vec![0, 1, 2, 3, 4, 5, 6]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
