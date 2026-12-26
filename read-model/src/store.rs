@@ -4201,6 +4201,53 @@ fn copy_terminal_to_archive(
     result
 }
 
+/// The row copies of the one-time terminal backfill (#831); the caller owns
+/// the enclosing savepoint and the archive attachment.
+fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
+    let terminal = terminal_state_predicate("state");
+    // #4467 review: inserting a parent publishes a marked key;
+    // drop what an abandoned first capture copied first.
+    discard_abandoned_capture_rows(
+        conn,
+        "terminal_archive",
+        &format!("SELECT key FROM main.process_instances WHERE {terminal}"),
+        &[],
+        usize::MAX,
+    )?;
+    let pi_cols = shared_column_list(conn, "main", "terminal_archive", "process_instances")?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO terminal_archive.process_instances ({pi_cols}) \
+                 SELECT {pi_cols} FROM main.process_instances WHERE {terminal}"
+        ),
+        [],
+    )?;
+    for table in TERMINAL_ARCHIVE_DEP_TABLES {
+        let cols = shared_column_list(conn, "main", "terminal_archive", table)?;
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO terminal_archive.{table} ({cols}) \
+                     SELECT {cols} FROM main.{table} WHERE instance_key IN \
+                     (SELECT key FROM main.process_instances WHERE {terminal})"
+            ),
+            [],
+        )?;
+    }
+    // #2147: a foreign (message-shard) correlation row has no
+    // instance here, so the terminal filter above misses it.
+    let cols = shared_column_list(
+        conn,
+        "main",
+        "terminal_archive",
+        "correlated_message_subscriptions",
+    )?;
+    conn.execute(
+        &archive_correlation_upsert(&cols, &cols, "main.correlated_message_subscriptions"),
+        [],
+    )?;
+    Ok(())
+}
+
 /// The row copies of [`copy_terminal_to_archive`]; the caller owns the
 /// enclosing savepoint and the archive attachment.
 fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
@@ -4937,8 +4984,8 @@ fn discard_abandoned_capture_rows(
         let n = conn.execute(
             &format!(
                 "DELETE FROM {schema}.{table} WHERE rowid IN (SELECT rowid FROM \
-                 {schema}.{table} WHERE instance_key IN ({keys_sql}) AND instance_key IN \
-                 (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE NOT EXISTS \
+                 {schema}.{table} WHERE instance_key IN \
+                 (SELECT m.key FROM {schema}.{CAPTURE_INCOMPLETE} m WHERE m.key IN ({keys_sql}) AND NOT EXISTS \
                  (SELECT 1 FROM {schema}.process_instances p WHERE p.key = m.key)) \
                  LIMIT {})",
                 i64::try_from(left).unwrap_or(i64::MAX)
@@ -8145,6 +8192,10 @@ impl ReadStore {
         // Fail closed: if the copy fails, abort before the destructive rebuild,
         // since rows missing from the archive could not be reconstructed.
         if let Some(archive) = &self.archive_path {
+            // #4467 review: a queued retraction must reach the archive before
+            // the bulk copy below writes a corrected replacement, or replay
+            // would apply the old retraction to the replacement. Fail closed.
+            drain_archive_retractions(&conn, Some(archive))?;
             copy_correlations_to_archive(&conn, archive, false)?;
             // #2291 review: a terminal instance whose best-effort capture
             // failed lives only here; archive it before the wipe, so the
@@ -8475,55 +8526,27 @@ impl ReadStore {
         }
         let result = (|| -> rusqlite::Result<()> {
             attach_archive(&conn, archive)?;
-            let copy = (|| -> rusqlite::Result<()> {
-                let terminal = terminal_state_predicate("state");
-                // #4467 review: inserting a parent publishes a marked key;
-                // drop what an abandoned first capture copied first.
-                discard_abandoned_capture_rows(
-                    &conn,
-                    "terminal_archive",
-                    &format!("SELECT key FROM main.process_instances WHERE {terminal}"),
-                    &[],
-                    usize::MAX,
-                )?;
-                let pi_cols =
-                    shared_column_list(&conn, "main", "terminal_archive", "process_instances")?;
-                conn.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO terminal_archive.process_instances ({pi_cols}) \
-                         SELECT {pi_cols} FROM main.process_instances WHERE {terminal}"
-                    ),
-                    [],
-                )?;
-                for table in TERMINAL_ARCHIVE_DEP_TABLES {
-                    let cols = shared_column_list(&conn, "main", "terminal_archive", table)?;
-                    conn.execute(
-                        &format!(
-                            "INSERT OR IGNORE INTO terminal_archive.{table} ({cols}) \
-                             SELECT {cols} FROM main.{table} WHERE instance_key IN \
-                             (SELECT key FROM main.process_instances WHERE {terminal})"
-                        ),
-                        [],
-                    )?;
-                }
-                // #2147: a foreign (message-shard) correlation row has no
-                // instance here, so the terminal filter above misses it.
-                let cols = shared_column_list(
-                    &conn,
-                    "main",
-                    "terminal_archive",
-                    "correlated_message_subscriptions",
-                )?;
-                conn.execute(
-                    &archive_correlation_upsert(
-                        &cols,
-                        &cols,
-                        "main.correlated_message_subscriptions",
-                    ),
-                    [],
-                )?;
-                Ok(())
-            })();
+            // #4467 review: cleanup, parent publication and dependent copies
+            // commit together, so a failed dependent insert never leaves a
+            // published parent over an incomplete history.
+            let copy = conn
+                .execute_batch("SAVEPOINT terminal_backfill")
+                .and_then(|()| {
+                    match backfill_terminal_rows(&conn)
+                        .and_then(|()| conn.execute_batch("RELEASE terminal_backfill"))
+                    {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let _ = conn.execute_batch(
+                                "ROLLBACK TO terminal_backfill; RELEASE terminal_backfill",
+                            );
+                            if !conn.is_autocommit() {
+                                let _ = conn.execute_batch("ROLLBACK");
+                            }
+                            Err(e)
+                        }
+                    }
+                });
             detach_archive(&conn);
             copy?;
             conn.execute(
@@ -40730,6 +40753,36 @@ mod history_deletion_tests {
                 assert!(store.process_instance(k).is_none(), "{k} resurrected");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4467 review: the reseed reset drains queued archive retractions before
+    /// its bulk copy, and fails closed when it cannot, so a later archive
+    /// replay never applies an old retraction to a corrected replacement.
+    #[test]
+    fn reseed_reset_drains_the_archive_retraction_outbox_first() {
+        let dir = history_del_dir("reseed-drain");
+        let path = dir.join("read-model.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let prefix = [
+            created(10, None),
+            created(20, Some(10)),
+            Event::ProcessInstanceCompleted { instance_key: 20 },
+            Event::ProcessInstanceTerminated { instance_key: 10 },
+        ];
+        store.export(&prefix.iter().collect::<Vec<_>>()).unwrap();
+        super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 10 }])
+            .unwrap();
+        assert_eq!(pending(&store), vec![10, 20], "outbox not queued");
+        assert!(
+            store.reset_for_reseed().is_err(),
+            "reseed reset proceeded with an undrainable outbox"
+        );
+        super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+        store.reset_for_reseed().unwrap();
+        assert!(pending(&store).is_empty(), "reseed reset did not drain");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
