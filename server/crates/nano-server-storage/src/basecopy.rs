@@ -176,7 +176,12 @@ pub fn classify(name: &str) -> Option<Disposition> {
     }
     // `external/` is the managed layout a restored copy carries (its stores
     // are copied from their configured locations, not from here).
-    if name == "raft" || name == "external" || name.ends_with(".promotion-formed-epoch") {
+    // The data-directory lock is the running process's, never copied.
+    if name == "raft"
+        || name == "external"
+        || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
+        || name.ends_with(".promotion-formed-epoch")
+    {
         return Some(NotMoved);
     }
     None
@@ -1395,6 +1400,14 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
                 continue;
             }
             let ty = entry.file_type().map_err(BaseCopyError::Io)?;
+            // The data-directory lock attach holds through recovery: the
+            // running process's, never read by recovery or the stores.
+            if prefix.is_empty()
+                && ty.is_file()
+                && name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
+            {
+                continue;
+            }
             if ty.is_dir() && (!prefix.is_empty() || name == "external") {
                 stack.push((entry.path(), format!("{rel}/")));
                 continue;

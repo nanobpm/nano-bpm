@@ -19,7 +19,8 @@ Intermittently failing tests must always be root-caused and addressed as a produ
 (`.github/workflows/intermittent-test-watcher.yml`) files every suspected
 intermittent failure as an `intermittent-test` issue. The check
 `intermittent-tests (age gate)` lists every open `intermittent-test` issue
-**older than 3 days**, with its URL and age. Fix the test or the code it
+**older than 3 days**, with its URL and age. The age counts from the issue's
+creation or its latest reopen, whichever is later. Fix the test or the code it
 exercises (red/green), in a PR that closes the issue (`Fixes #N`): that PR is
 exempt for the issues it closes, so the fix can always merge. Never retry or
 re-run to get past it. One implementation, shared by reference:

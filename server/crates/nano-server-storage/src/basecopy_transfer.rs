@@ -133,6 +133,9 @@ pub fn listed<'a>(manifest: &'a Manifest, path: &str) -> Option<&'a ManifestFile
 }
 
 /// Pulls the source's base copy into `dest`, resuming a pull cut off before.
+/// The caller holds [`lock_data_dir`] on `dest` across the pull and the
+/// attach that follows, so no serving node or second attach validates or
+/// writes the same directory meanwhile.
 pub fn pull_base_copy(
     source: &mut dyn CopySource,
     dest: &Path,
@@ -188,7 +191,7 @@ pub fn pull_base_copy(
                     }
                     _ => return Err(PullError::DestinationNotEmpty(dest.to_path_buf())),
                 }
-            } else if fs::read_dir(dest)?.next().is_some() {
+            } else if dir_has_entries_besides_lock(dest)? {
                 return Err(PullError::DestinationNotEmpty(dest.to_path_buf()));
             } else {
                 start(dest, &remote)?;
@@ -462,6 +465,128 @@ pub fn recover_pulled_copy(
     Ok((engine, recovery, manifest))
 }
 
+/// Whether `dest` is not yet a finished attach: a pull or its recovery is
+/// still pending (or nothing was pulled), so the standby may not follow the
+/// tail from it (#4331).
+pub fn adoption_pending(dest: &Path) -> bool {
+    dest.join(IN_PROGRESS_NAME).exists()
+        || dest.join(RECOVERING_NAME).exists()
+        || dest.join(PULL_STATE_NAME).exists()
+        || dest.join(MANIFEST_NAME).is_file()
+        || dest.join(ADOPTING_NAME).is_file()
+        || !dest.join(crate::seglog::ACTIVE_NAME).exists()
+}
+
+/// The completed-attach record: written as the last durable step of
+/// `standby attach`, naming the source it attached to. `standby follow`
+/// requires it, so it never journals into a directory that was not attached
+/// (an ordinary node's data directory, say) or was attached to another
+/// source (#4455 review).
+pub const ATTACHED_NAME: &str = "standby-attached.json";
+
+/// The lock file `standby follow` holds for as long as it runs.
+pub const DATA_DIR_LOCK_NAME: &str = ".data-dir.lock";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AttachedRecord {
+    source: String,
+    /// The source journal identity the copy came from; every tail request
+    /// presents it (#4455 review). Absent from an older record: refused.
+    #[serde(default)]
+    journal_id: Option<String>,
+}
+
+fn same_source(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// Records that the attach at `dest` from `source`, of the journal
+/// `journal_id`, completed.
+pub fn record_attached(dest: &Path, source: &str, journal_id: &str) -> io::Result<()> {
+    let raw = serde_json::to_vec(&AttachedRecord {
+        source: source.to_owned(),
+        journal_id: Some(journal_id.to_owned()),
+    })
+    .map_err(io::Error::other)?;
+    write_atomic(dest, ATTACHED_NAME, &raw)
+}
+
+/// Refuses `dest` unless an attach from `source` completed there; returns
+/// the source journal identity recorded by that attach.
+pub fn check_attached(dest: &Path, source: &str) -> io::Result<String> {
+    let not_attached = || {
+        io::Error::other(format!(
+            "{} is not an attached standby: run `standby attach` first",
+            dest.display()
+        ))
+    };
+    if adoption_pending(dest) {
+        return Err(not_attached());
+    }
+    let raw = match fs::read(dest.join(ATTACHED_NAME)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_attached()),
+        Err(e) => return Err(e),
+    };
+    let rec: AttachedRecord = serde_json::from_slice(&raw)
+        .map_err(|e| io::Error::other(format!("{ATTACHED_NAME}: {e}")))?;
+    if !same_source(&rec.source, source) {
+        return Err(io::Error::other(format!(
+            "{} was attached to {}, not {source}: attach it to this source first",
+            dest.display(),
+            rec.source
+        )));
+    }
+    rec.journal_id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} records no source journal identity: attach it again",
+            dest.display()
+        ))
+    })
+}
+
+/// Takes the exclusive cross-process lock on the data directory `dest`.
+/// Every journal writer holds it for its whole run (`standby follow` and the
+/// serving node), so a second follower, or a node and a follower, are
+/// refused rather than appending to one journal together. Released when the
+/// returned file is dropped (or the process exits).
+pub fn lock_data_dir(dest: &Path) -> io::Result<File> {
+    let path = dest.join(DATA_DIR_LOCK_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{} is already in use by another process (lock {})",
+                dest.display(),
+                path.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Takes the data-directory lock for a serving node and, under it, durably
+/// removes the completed-attach record. A node that serves may append its own
+/// events, so its journal is no longer a prefix of the source's; following
+/// again must then require a fresh `standby attach` rather than trusting the
+/// local cursor (#4455 review). Fails if the record cannot be removed.
+pub fn lock_data_dir_for_serving(dest: &Path) -> io::Result<File> {
+    let lock = lock_data_dir(dest)?;
+    match fs::remove_file(dest.join(ATTACHED_NAME)) {
+        Ok(()) => sync_dir(dest)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(lock)
+}
+
 /// Ends an attach: the recovered copy needs no further resume.
 pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest.join(RECOVERING_NAME)) {
@@ -501,12 +626,23 @@ fn make_private(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `dir` holds anything but the data-directory lock file (which a
+/// caller holding the lock across the pull has already created).
+fn dir_has_entries_besides_lock(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != DATA_DIR_LOCK_NAME {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Removes everything but the in-progress marker and the pull state.
 fn clear_payload(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == IN_PROGRESS_NAME || name == PULL_STATE_NAME {
+        if name == IN_PROGRESS_NAME || name == PULL_STATE_NAME || name == DATA_DIR_LOCK_NAME {
             continue;
         }
         if entry.file_type()?.is_dir() {

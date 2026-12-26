@@ -1,8 +1,10 @@
 // Tests for the intermittent-test watcher (#2528): log/JUnit parsing, the
 // classification, and the idempotent issue upsert.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -980,6 +982,94 @@ test("gate: an unreadable issue list fails closed, never a silent pass", () => {
   // A failing closing-reference lookup propagates too.
   const io2 = { ...gateIo([]), closingIssues: () => { throw new Error("graphql down"); } };
   assert.throws(() => runGate({ repo: "o/r", pr: 1, now: NOW, io: io2 }), /graphql down/);
+});
+
+// Age from the latest reopen (#4533). These drive the real CLI with a fake `gh`
+// on PATH, so they cover the query, its parsing, the decision and the exit code.
+const reopenAt = (...days) => ({ nodes: days.map((d) => ({ createdAt: new Date(Date.now() - d * 86400000).toISOString() })) });
+const gateNode = (number, createdDaysAgo, timelineItems) => ({
+  number,
+  title: `t${number}`,
+  createdAt: new Date(Date.now() - createdDaysAgo * 86400000).toISOString(),
+  timelineItems,
+});
+const gatePage = (nodes) => ({ data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } });
+function gateCli(pages, { enforce = "true", ghFails = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "intermittent-gate-"));
+  try {
+    writeFileSync(join(dir, "pages.json"), JSON.stringify(pages));
+    writeFileSync(
+      join(dir, "gh"),
+      `#!${process.execPath}
+const { readFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (${ghFails}) { console.error("HTTP 502"); process.exit(1); }
+const pages = JSON.parse(readFileSync(${JSON.stringify(join(dir, "pages.json"))}, "utf8"));
+if (args[0] === "issue") console.log(JSON.stringify(pages.flatMap((p) => p.data.repository?.issues.nodes ?? [])));
+else if (args.join(" ").includes("REOPENED_EVENT") && args.includes("--paginate")) console.log(JSON.stringify(pages));
+else { console.error("unexpected gh call: " + args.join(" ")); process.exit(1); }
+`,
+    );
+    chmodSync(join(dir, "gh"), 0o755);
+    const env = { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` };
+    delete env.GITHUB_STEP_SUMMARY;
+    const r = spawnSync(process.execPath, [join(root, "scripts/intermittent-tests.mjs"), "gate", "--repo", "o/r", "--enforce", enforce], { encoding: "utf8", env });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("gate: an old issue reopened an hour ago gets its 3 days again, and the report says so (#4533)", () => {
+  const r = gateCli([gatePage([gateNode(7, 10, reopenAt(1 / 24))])]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^ok:/m);
+  assert.match(r.out, /issues\/7 .*counted from its last reopen/);
+});
+
+test("gate: an issue reopened 4 days ago fails, with its age counted from the reopen (#4533)", () => {
+  const r = gateCli([gatePage([gateNode(7, 10, reopenAt(4))])]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /issues\/7 \(4\.0 days, counted from its last reopen at /);
+  assert.match(r.err, /^::error::.*issues\/7 was last reopened more than 3 days ago/m);
+});
+
+test("gate: of several reopens the latest counts, whatever their order (#4533)", () => {
+  assert.equal(gateCli([gatePage([gateNode(7, 10, reopenAt(8, 5, 1))])]).code, 0);
+  assert.equal(gateCli([gatePage([gateNode(7, 10, reopenAt(1, 5, 8))])]).code, 0);
+  assert.match(gateCli([gatePage([gateNode(7, 10, reopenAt(8, 5))])]).out, /\(5\.0 days, counted/);
+});
+
+test("gate: a never-reopened issue still ages from its creation, on every result page (#4533)", () => {
+  assert.equal(gateCli([gatePage([gateNode(7, 1, reopenAt())])]).code, 0);
+  const r = gateCli([gatePage([gateNode(7, 1, reopenAt())]), gatePage([gateNode(8, 10, reopenAt())])]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /issues\/8 \(10\.0 days\) t8/);
+  assert.match(r.err, /issues\/8 is older than 3 days/);
+  assert.doesNotMatch(r.out + r.err, /reopen/);
+});
+
+test("gate: an unreadable reopen time or issue list fails the enforced check and only warns report-only (#4533)", () => {
+  // The issue is a day old: a fallback to its creation time would pass silently.
+  const cases = {
+    "no timeline": [gatePage([gateNode(7, 1, undefined)])],
+    "null timeline": [gatePage([gateNode(7, 1, null)])],
+    "null event": [gatePage([gateNode(7, 1, { nodes: [null] })])],
+    "event without a time": [gatePage([gateNode(7, 1, { nodes: [{}] })])],
+    "garbage time": [gatePage([gateNode(7, 1, { nodes: [{ createdAt: "garbage" }] })])],
+  };
+  for (const [name, pages] of Object.entries(cases)) {
+    const r = gateCli(pages);
+    assert.equal(r.code, 1, name);
+    assert.match(r.err, /::error::.*failing closed.*last reopen time of issue #7/, name);
+    const ro = gateCli(pages, { enforce: "false" });
+    assert.equal(ro.code, 0, name);
+    assert.match(ro.err, /::warning::.*last reopen time of issue #7/, name);
+  }
+  for (const r of [gateCli([{ data: { repository: null } }]), gateCli([], { ghFails: true })]) {
+    assert.equal(r.code, 1);
+    assert.match(r.err, /::error::.*cannot read the open intermittent-test issues.*failing closed/);
+  }
 });
 
 test("gate: CI runs it as a required, never change-gated check (#2531)", () => {

@@ -230,7 +230,8 @@ fn latest_data_migration() -> MigrationChange {
 
 /// Turns a current store into the shape of the version before the newest
 /// data-changing migration: the column that migration added is dropped and
-/// the version rewound to just below it. Independent of how many additive
+/// the version rewound to just below it (the later additive `export_clock`
+/// table, #4331, is dropped too). Independent of how many additive
 /// versions follow it; returns the rewound version.
 fn downgrade_to_previous_version(path: &Path) -> i64 {
     // The drift guard ties this helper to the migration it undoes: a newer
@@ -262,6 +263,7 @@ fn downgrade_to_previous_version(path: &Path) -> i64 {
     let rewound = latest.version - 1;
     conn.execute_batch(&format!(
         "ALTER TABLE process_definitions DROP COLUMN is_latest; \
+         DROP TABLE IF EXISTS export_clock; \
          UPDATE meta SET v = {rewound} WHERE k = 'schema_version';"
     ))
     .unwrap();

@@ -159,7 +159,7 @@ fn protected_paths(journal: &Path, sources: &BaseCopySources) -> Vec<PathBuf> {
     paths
 }
 
-fn registered()
+pub(crate) fn registered()
 -> Result<(&'static Source, Arc<nanobpmn_read_model::ReadStore>), (axum::http::StatusCode, String)>
 {
     use axum::http::StatusCode;
