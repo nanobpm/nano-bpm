@@ -4346,7 +4346,7 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
 /// means only the instance row is left, and [`TERMINAL_CAPTURE_DONE`] means
 /// the archive holds a copy that is current with the live store.
 ///
-/// A row is (re)set to stage 0 by the `TEMP` triggers
+/// A row is (re)set to stage 0 by the capture triggers
 /// ([`ensure_terminal_capture`]) in the SAME transaction as the projection
 /// write that made the instance terminal or changed a terminal instance's
 /// rows, so the pending capture is durable with the projection and a change
@@ -4451,11 +4451,25 @@ fn capture_pass_holds() -> usize {
     TERMINAL_CAPTURE_EXPORT_HOLDS
 }
 
-/// The name prefix of the capture triggers in `temp`.
+/// The name prefix of the capture triggers.
 const TERMINAL_CAPTURE_TRIGGER_PREFIX: &str = "nano_capture_";
 
-/// The `TEMP` trigger DDL that (re)queues a terminal instance's capture.
-fn terminal_capture_trigger_sql() -> Vec<(String, String)> {
+/// One trigger of the capture tracking ([`terminal_capture_trigger_sql`]).
+struct CaptureTrigger {
+    name: String,
+    /// Stored in the main store's own schema rather than `TEMP`.
+    durable: bool,
+    ddl: String,
+}
+
+/// The triggers that track what a terminal instance's capture must copy.
+///
+/// The ones that (re)queue a capture are durable: they live in the main
+/// store, so a binary without capture tracking (a rollback) fires them too,
+/// including for a write that leaves `exported_position` where it was (a
+/// snapshot reconciliation, #4467 review). The others stay `TEMP`: an older
+/// binary must not queue retractions its own eviction does not consume.
+fn terminal_capture_trigger_sql() -> Vec<CaptureTrigger> {
     let upsert = |key: &str| {
         format!(
             "INSERT INTO terminal_capture (key, stage, cursor) VALUES ({key}, 0, NULL) \
@@ -4467,47 +4481,62 @@ fn terminal_capture_trigger_sql() -> Vec<(String, String)> {
     for (op, tag) in [("INSERT", "ins"), ("UPDATE", "upd")] {
         for table in TERMINAL_ARCHIVE_DEP_TABLES {
             let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}_{table}");
-            out.push((
-                name.clone(),
-                format!(
-                    "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {op} ON main.{table} \
-                     WHEN EXISTS (SELECT 1 FROM main.process_instances \
-                       WHERE key = NEW.instance_key AND {}) \
-                     BEGIN {} END",
-                    evictable_terminal_predicate("state"),
-                    upsert("NEW.instance_key")
-                ),
-            ));
+            let ddl = format!(
+                "CREATE TRIGGER {name} AFTER {op} ON {table} \
+                 WHEN EXISTS (SELECT 1 FROM process_instances \
+                   WHERE key = NEW.instance_key AND {}) \
+                 BEGIN {} END",
+                evictable_terminal_predicate("state"),
+                upsert("NEW.instance_key")
+            );
+            out.push(CaptureTrigger {
+                name,
+                durable: true,
+                ddl,
+            });
         }
-        // #4467 review: an UPDATE between two terminal states (a termination
-        // correcting a settled sweep completion) disproves the archived row:
-        // queue its retraction rather than clearing it. The capture consumes
-        // the entry before it republishes the parent ([`capture_terminal_hold`]).
-        let corrected = if op == "UPDATE" {
-            format!("{} AND OLD.state <> NEW.state", terminal("OLD"))
-        } else {
-            "0".to_owned()
-        };
         let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}_process_instances");
-        out.push((
-            name.clone(),
-            format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {op} ON main.process_instances \
-                 WHEN {} AND NEW.sweep_retired <= 0 BEGIN {} \
-                 INSERT OR REPLACE INTO meta (k, v) \
-                   SELECT '{ARCHIVE_PARENT_RETRACTION_PREFIX}' || NEW.key, NEW.key \
-                   WHERE {corrected}; END",
-                terminal("NEW"),
-                upsert("NEW.key")
-            ),
-        ));
+        let ddl = format!(
+            "CREATE TRIGGER {name} AFTER {op} ON process_instances \
+             WHEN {} AND NEW.sweep_retired <= 0 BEGIN {} END",
+            terminal("NEW"),
+            upsert("NEW.key")
+        );
+        out.push(CaptureTrigger {
+            name,
+            durable: true,
+            ddl,
+        });
     }
-    // A reopened instance: its completion was inferred and is now disproved.
-    let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}reopen");
-    out.push((
-        name.clone(),
+    let mut temp = |tag: &str, body: String| {
+        let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}");
+        let ddl = format!("CREATE TEMP TRIGGER IF NOT EXISTS {name} {body}");
+        out.push(CaptureTrigger {
+            name,
+            durable: false,
+            ddl,
+        });
+    };
+    // #4467 review: an UPDATE between two terminal states (a termination
+    // correcting a settled sweep completion) disproves the archived row:
+    // queue its retraction rather than clearing it. The capture consumes
+    // the entry before it republishes the parent ([`capture_terminal_hold`]).
+    temp(
+        "corrected",
         format!(
-            "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER UPDATE ON main.process_instances \
+            "AFTER UPDATE ON main.process_instances \
+             WHEN {} AND NEW.sweep_retired <= 0 AND {} AND OLD.state <> NEW.state BEGIN \
+             INSERT OR REPLACE INTO meta (k, v) \
+               VALUES ('{ARCHIVE_PARENT_RETRACTION_PREFIX}' || NEW.key, NEW.key); END",
+            terminal("NEW"),
+            terminal("OLD")
+        ),
+    );
+    // A reopened instance: its completion was inferred and is now disproved.
+    temp(
+        "reopen",
+        format!(
+            "AFTER UPDATE ON main.process_instances \
              WHEN {} AND NOT ({}) BEGIN \
              DELETE FROM terminal_capture WHERE key = NEW.key; \
              INSERT OR REPLACE INTO meta (k, v) \
@@ -4515,28 +4544,28 @@ fn terminal_capture_trigger_sql() -> Vec<(String, String)> {
             terminal("OLD"),
             terminal("NEW")
         ),
-    ));
-    let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}position");
-    out.push((
-        name.clone(),
+    );
+    temp(
+        "position",
         format!(
-            "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER UPDATE ON main.meta \
+            "AFTER UPDATE ON main.meta \
              WHEN NEW.k = 'exported_position' BEGIN \
              INSERT OR REPLACE INTO meta (k, v) \
                VALUES ('{TERMINAL_CAPTURE_POSITION_KEY}', NEW.v); END"
         ),
-    ));
+    );
     out
 }
 
-/// Creates (if absent) the `terminal_capture` queue and installs its `TEMP`
-/// triggers on `conn` (#4467). Idempotent and cheap once installed; call it
+/// Creates (if absent) the `terminal_capture` queue and installs its triggers
+/// on `conn` (#4467). Idempotent and cheap once installed; call it
 /// before any projection on a store with a terminal archive (a rebuild drops
 /// the triggers with their tables).
 fn ensure_terminal_capture(conn: &Connection) -> rusqlite::Result<()> {
     let triggers = terminal_capture_trigger_sql();
     let installed: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'trigger' AND name LIKE ?1",
+        "SELECT (SELECT COUNT(*) FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE ?1) \
+         + (SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'trigger' AND name LIKE ?1)",
         params![format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}%")],
         |r| r.get(0),
     )?;
@@ -4559,7 +4588,21 @@ fn ensure_terminal_capture(conn: &Connection) -> rusqlite::Result<()> {
         .optional()
     };
     let exported = position("exported_position")?;
-    if exported != position(TERMINAL_CAPTURE_POSITION_KEY)? {
+    // Likewise when a durable trigger is missing or not this build's.
+    let mut stale = Vec::new();
+    for t in triggers.iter().filter(|t| t.durable) {
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = ?1",
+                params![t.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(t.ddl.as_str()) {
+            stale.push(t);
+        }
+    }
+    if !stale.is_empty() || exported != position(TERMINAL_CAPTURE_POSITION_KEY)? {
         invalidate_terminal_captures(conn)?;
         conn.execute(
             "INSERT OR REPLACE INTO main.meta (k, v) \
@@ -4567,8 +4610,15 @@ fn ensure_terminal_capture(conn: &Connection) -> rusqlite::Result<()> {
             params![TERMINAL_CAPTURE_POSITION_KEY],
         )?;
     }
-    for (_, ddl) in &triggers {
-        conn.execute_batch(ddl)?;
+    // After the invalidation, so a crash in between repeats it.
+    for t in stale {
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS main.{}; {}",
+            t.name, t.ddl
+        ))?;
+    }
+    for t in triggers.iter().filter(|t| !t.durable) {
+        conn.execute_batch(&t.ddl)?;
     }
     Ok(())
 }
@@ -4588,8 +4638,9 @@ fn invalidate_terminal_captures(conn: &Connection) -> rusqlite::Result<()> {
 /// archive, so its writes need no capture); [`ensure_terminal_capture`]
 /// reinstalls them.
 fn drop_terminal_capture_triggers(conn: &Connection) -> rusqlite::Result<()> {
-    for (name, _) in terminal_capture_trigger_sql() {
-        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS temp.{name}"))?;
+    for t in terminal_capture_trigger_sql() {
+        let schema = if t.durable { "main" } else { "temp" };
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {schema}.{}", t.name))?;
     }
     Ok(())
 }
@@ -45577,6 +45628,95 @@ mod terminal_capture_tests {
             77
         );
         assert!(!prune_keeps_10(&store), "a fresh capture is evictable");
+    }
+
+    /// The same for a rolled-back binary whose write leaves the cursor where it
+    /// was (a snapshot reconciliation,
+    /// [`ReadStore::reconcile_from_engine_state`]), whether it updates or
+    /// inserts a row: the main store's own triggers queue the change. An
+    /// instance it did not touch keeps its capture.
+    #[test]
+    fn a_cursor_neutral_write_without_tracking_requeues_its_capture() {
+        for (tag, sql) in [
+            (
+                "update",
+                "UPDATE variables SET value = '77' WHERE instance_key = 10 AND name = 'v0'",
+            ),
+            (
+                "insert",
+                "INSERT OR REPLACE INTO variables (key, instance_key, scope_key, name, value, \
+                   process_definition_id, process_definition_key) \
+                 SELECT key, instance_key, scope_key, name, '77', process_definition_id, \
+                   process_definition_key FROM variables WHERE instance_key = 10 AND name = 'v0'",
+            ),
+        ] {
+            let d = dir(&format!("rollback-neutral-{tag}"));
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            {
+                let store = completed_large(&path);
+                store
+                    .export(&[
+                        &created(30),
+                        &Event::ProcessInstanceCompleted { instance_key: 30 },
+                    ])
+                    .unwrap();
+                finish(&store);
+            }
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(sql, [])
+                .unwrap();
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(prune_keeps_10(&store), "{tag}: evicted the only copy");
+            assert_eq!(stage(&store, 10), Some(0), "{tag}");
+            assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE), "{tag}");
+            finish(&store);
+            assert_eq!(
+                archived(
+                    &store,
+                    "SELECT CAST(value AS INTEGER) FROM variables \
+                     WHERE instance_key = 10 AND name = 'v0'"
+                ),
+                77,
+                "{tag}"
+            );
+            assert!(
+                !prune_keeps_10(&store),
+                "{tag}: a fresh capture is evictable"
+            );
+        }
+    }
+
+    /// Main-store triggers that are missing or differ from this build's (a
+    /// crash during an archive replay, another release) prove no capture:
+    /// every saved one is redone, and the triggers are replaced.
+    #[test]
+    fn missing_or_changed_durable_triggers_make_the_captures_stale() {
+        for (tag, sql) in [
+            ("missing", ""),
+            (
+                "changed",
+                "CREATE TRIGGER nano_capture_upd_variables AFTER UPDATE ON variables \
+                 BEGIN SELECT 1; END;",
+            ),
+        ] {
+            let d = dir(&format!("durable-triggers-{tag}"));
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            finish(&completed_large(&path));
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("DROP TRIGGER nano_capture_upd_variables; {sql}"))
+                .unwrap();
+            assert!(
+                hold(&ReadStore::open(Some(&path)).unwrap()).pending,
+                "{tag}"
+            );
+            finish(&ReadStore::open(Some(&path)).unwrap());
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(!hold(&store).pending, "{tag}: not repaired");
+        }
     }
 
     /// A hold (its commits and its `DETACH`) never copies the archive's WAL
