@@ -153,7 +153,9 @@ pub trait ProjectionSink: Send + Sync {
     /// a leader's Raft snapshot at runtime (#2589), non-destructively and
     /// without moving the cursor (every event before the adoption is already
     /// projected). Returns the net change in Active instance rows, for the
-    /// in-flight gauge. A no-op (`0`) for sinks that hold no local projection.
+    /// in-flight gauge. A sink that keeps only an in-flight index aligns that
+    /// index and returns its net change (#4499); the default (`0`) is for sinks
+    /// that track no instances at all.
     fn reseed_from_adopted_state(
         &self,
         state: &nanobpmn_engine_core::State,

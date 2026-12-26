@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use nanobpmn_engine_core::{Event, Key};
+use nanobpmn_engine_core::{Event, Key, State};
 
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 
@@ -283,6 +283,38 @@ impl InflightIndex {
             terminal_keys,
             inflight_delta,
         }
+    }
+
+    /// Aligns the index with an engine `state` adopted from a leader's Raft
+    /// snapshot at runtime (#4499), returning the net in-flight delta. The
+    /// adopted instances' creates are never exported here, so without this
+    /// they would stay uncounted for good.
+    ///
+    /// Must run in exporter order, after every event journaled before the
+    /// adoption. Each instance `state` holds live becomes Active (`+1` unless
+    /// already tracked); each one it holds terminal stops being Active (`-1`
+    /// if tracked) and is kept as retired, so a terminal that still arrives is
+    /// reported without a second decrement. A tracked key `state` does not
+    /// hold is left to the reconcile sweep, as the local projection does.
+    /// Idempotent: a repeated adoption of the same state returns zero.
+    pub fn adopt(&self, state: &State) -> i64 {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflight_delta: i64 = 0;
+        for inst in state.instances.values() {
+            if crate::journal::live_instance_state(inst.state) {
+                if active.insert(inst.key) {
+                    retired.remove(&inst.key);
+                    inflight_delta += 1;
+                    self.unpublished
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else if active.remove(&inst.key) {
+                retired.insert(inst.key);
+                inflight_delta -= 1;
+            }
+        }
+        inflight_delta
     }
 
     /// An index whose Active set starts at `seed` (#2634): boot recovery seeds
@@ -942,6 +974,11 @@ impl ProjectionSink for RemoteSink {
         self.index.outcome_published();
     }
 
+    fn reseed_from_adopted_state(&self, state: &State) -> anyhow::Result<i64> {
+        // Only the in-flight index: the local shard holds no projection.
+        Ok(self.index.adopt(state))
+    }
+
     fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // #3611: the remote target keeps no journal cursor here; its watermark
         // advances by acknowledged event count, and the in-flight index is
@@ -1075,6 +1112,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nanobpmn_engine_core::Event;
+    use nanobpmn_engine_core::ProcessInstanceState;
 
     use super::*;
 
@@ -2353,5 +2391,124 @@ mod tests {
             "a dropped key replayed at boot was decremented from the gauge"
         );
         assert_eq!(index.active_count(), live.len());
+    }
+
+    /// A state holding `keys`, each in the given instance state.
+    fn adopted(keys: &[(Key, ProcessInstanceState)]) -> State {
+        let mut journal = crate::journal::Journal::in_memory();
+        let process = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .expect("valid process");
+        let _ = journal
+            .apply_synced(nanobpmn_engine_core::Command::DeployProcess(process))
+            .unwrap();
+        let _ = journal
+            .apply_synced(nanobpmn_engine_core::Command::create_instance("p"))
+            .unwrap();
+        let mut state = journal.state().clone();
+        let template = state.instances.values().next().expect("instance").clone();
+        state.instances.clear();
+        for (key, instance_state) in keys {
+            let mut inst = template.clone();
+            inst.key = *key;
+            inst.state = *instance_state;
+            state.instances.insert(*key, inst);
+        }
+        state
+    }
+
+    fn sink_with(events: &[Event]) -> RemoteSink {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
+        sink.export_at(None, &events.iter().collect::<Vec<_>>())
+            .unwrap();
+        sink.outcome_published();
+        sink
+    }
+
+    /// #4499: a snapshot install adopts instances without exporting their
+    /// creates, so the index takes them from the adopted state: every live
+    /// state counts once, a repeated adoption counts nothing, and a later
+    /// terminal is a genuine transition.
+    #[test]
+    fn adopted_live_instances_are_tracked_once() {
+        use ProcessInstanceState::*;
+        let sink = sink_with(&[created(1)]);
+        let state = adopted(&[
+            (1, Active),
+            (2, Active),
+            (3, Suspended),
+            (4, Terminating),
+            (5, Completed),
+            (6, Terminated),
+        ]);
+        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 3);
+        assert_eq!(sink.active_count(), 4);
+        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 0);
+        // A create replicated again after the adoption is not counted twice.
+        let again = sink.export_at(None, &[&created(2)]).unwrap();
+        assert_eq!(again.inflight_delta, 0);
+        let done = sink.export_at(None, &[&completed(2)]).unwrap();
+        assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![2]));
+    }
+
+    /// #4499: an instance the adopted state holds terminal is uncounted once
+    /// (its terminal event is never exported here), by the adoption or by the
+    /// sweep but not both. One it does not hold at all is left to the sweep.
+    #[test]
+    fn adopted_terminal_instances_are_uncounted_once() {
+        let sink = sink_with(&[created(1), created(2), created(3)]);
+        let index = sink.index_handle();
+        let before = index.candidates();
+        let state = adopted(&[
+            (1, ProcessInstanceState::Active),
+            (2, ProcessInstanceState::Completed),
+        ]);
+        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), -1);
+        assert_eq!(sink.active_count(), 2, "key 3 is left to the sweep");
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&before, &live, &live, true, &|_| true),
+            1,
+            "only key 3: key 2 was uncounted by the adoption"
+        );
+        let late = sink.export_at(None, &[&completed(2)]).unwrap();
+        assert_eq!(late.inflight_delta, 0);
+    }
+
+    /// #4499: the sweep must not decrement an adopted key before the exporter
+    /// published its increment.
+    #[test]
+    fn adopted_keys_are_not_candidates_until_published() {
+        let sink = sink_with(&[]);
+        let index = sink.index_handle();
+        let state = adopted(&[(1, ProcessInstanceState::Active)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert!(index.candidates().is_empty());
+        sink.outcome_published();
+        assert_eq!(index.candidates(), vec![1]);
+    }
+
+    /// #4499: an adopted live state overrides an earlier retirement, so the
+    /// key is counted again and its terminal decrements exactly once.
+    #[test]
+    fn adopted_live_key_leaves_the_retired_set() {
+        let sink = sink_with(&[created(1)]);
+        let index = sink.index_handle();
+        let none = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &none, &none, false, &|_| true),
+            1
+        );
+        let state = adopted(&[(1, ProcessInstanceState::Active)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state).unwrap(), 1);
+        assert_eq!(index.retired_count(), 0);
+        let done = sink.export_at(None, &[&completed(1)]).unwrap();
+        assert_eq!((done.inflight_delta, done.terminal_keys), (-1, vec![1]));
     }
 }
