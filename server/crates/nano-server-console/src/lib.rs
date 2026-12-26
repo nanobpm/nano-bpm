@@ -222,6 +222,10 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// Whether Raft replication is enabled on this node.
     fn raft_enabled(&self) -> bool;
 
+    /// This node's live active-instance backlog, the count its `/metrics`
+    /// reports as `nanobpm_active_backlog`.
+    fn active_backlog(&self) -> i64;
+
     /// Per-node recovery counters for the topology dashboard.
     fn recovery_counts(&self) -> RecoveryCounts;
 
@@ -2566,7 +2570,7 @@ pub fn build_local_metrics(server: &dyn ConsoleServer) -> MetricsDto {
         exporter_fill_permille: s.exporter_fill_permille,
         sla_mode: server.sla_mode().as_str().to_string(),
         pending_create_queue: s.pending_create_queue,
-        active_backlog: s.active_backlog,
+        active_backlog: server.active_backlog(),
         admission_backlog_limit: s.admission_backlog_limit,
         admission_create_queue_limit: s.admission_create_queue_limit,
         admission_shed_total: s.admission_shed_total,

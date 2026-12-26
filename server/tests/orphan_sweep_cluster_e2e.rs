@@ -13,8 +13,7 @@
 //!
 //! The in-process tests drive those entrypoints directly; this harness drives
 //! the real binaries of an RF=3 Raft cluster with the sweep running every
-//! 200 ms, on the local SQLite read-model sink (the remote-sink variant is
-//! https://github.com/nanobpm/nano-bpm/issues/4500):
+//! 200 ms, once per read-model sink ([`Sink`]):
 //!
 //! 1. **boot** — parked (never completed) and finished instances on every
 //!    partition.
@@ -35,6 +34,13 @@
 //! must never read ACTIVE there again. After each phase every member serves
 //! every instance in its true state, and keeps serving it while the sweep
 //! runs.
+//!
+//! With `NANOBPMN_READ_EXPORTER=remote` a member keeps no instance rows (reads
+//! by key are the exporter's), so its HTTP observable is the
+//! `nanobpm_active_backlog` gauge, which counts the live instances of the
+//! partition the member projects (#4500). There, a member's gauge must never
+//! fall below the parked instances it already counted, and after each phase it
+//! must equal its partition's parked count and stay there while the sweep runs.
 
 #![allow(
     clippy::unwrap_used,
@@ -44,6 +50,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/mock_exporter.rs"]
+mod mock_exporter;
 #[path = "support/ports.rs"]
 mod ports;
 #[path = "support/raft_cluster.rs"]
@@ -53,6 +61,7 @@ mod server_guard;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use mock_exporter::MockExporter;
 use raft_cluster::{Cluster, partition_of, request, service_task_bpmn, wait_for};
 
 const NODES: usize = 3;
@@ -62,6 +71,27 @@ const DONE: &str = "done";
 /// How long each phase keeps polling after its topology change settled: many
 /// sweeps at the 200 ms cadence below.
 const SETTLE_WATCH: Duration = Duration::from_secs(5);
+
+/// The read-model sink the members project to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sink {
+    /// The local SQLite read model: every instance is readable by key.
+    Local,
+    /// `NANOBPMN_READ_EXPORTER=remote`: only the active-backlog gauge is.
+    Remote,
+}
+
+/// Member `id`'s `nanobpm_active_backlog`, or `None` while it does not answer.
+fn active_backlog(port: u16) -> Option<usize> {
+    let (200, body) = request(port, "GET", "/metrics", None)? else {
+        return None;
+    };
+    let value = body
+        .lines()
+        .find_map(|l| l.strip_prefix("nanobpm_active_backlog "))
+        .expect("/metrics exposes nanobpm_active_backlog");
+    Some(value.trim().parse().expect("an integer gauge"))
+}
 
 /// What one member reports for one instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,20 +119,84 @@ fn instance_state(port: u16, key: u64) -> Seen {
 
 /// The instances under watch and what each member has reported so far.
 struct Watch {
+    sink: Sink,
     parked: Vec<u64>,
     done: Vec<u64>,
     /// `(member, key)` pairs a member has reported COMPLETED.
     completed_seen: HashSet<(usize, u64)>,
+    /// Per member, the parked instances its gauge is known to count
+    /// ([`Sink::Remote`]): nothing completes them, so it may never drop below.
+    counted: [usize; NODES],
     polls: usize,
 }
 
 impl Watch {
-    fn new() -> Self {
+    fn new(sink: Sink) -> Self {
         Self {
+            sink,
             parked: Vec::new(),
             done: Vec::new(),
             completed_seen: HashSet::new(),
+            counted: [0; NODES],
             polls: 0,
+        }
+    }
+
+    /// The parked instances of the partition member `id` projects.
+    fn parked_on(&self, id: usize) -> usize {
+        self.parked
+            .iter()
+            .filter(|&&k| partition_of(k) == id)
+            .count()
+    }
+
+    /// Reads member `id`'s gauge, failing when it lost a parked instance it
+    /// had counted.
+    fn observe_backlog(&self, c: &Cluster, id: usize, step: &str) -> Option<usize> {
+        let got = active_backlog(c.port(id))?;
+        assert!(
+            got >= self.counted[id],
+            "{step}: node {id} counts {got} active instances, but {} RUNNING ones it had \
+             counted are still parked",
+            self.counted[id]
+        );
+        Some(got)
+    }
+
+    /// Waits until every running member's gauge equals its parked instances
+    /// plus its share of `open` (created, not yet completed). First waits for
+    /// each member to apply its partition's whole log: a member still catching
+    /// up can pass through the expected count on its way to it.
+    fn wait_backlog(&mut self, c: &Cluster, step: &str, open: &[u64]) {
+        wait_for(
+            &format!("{step}: every member to apply its partition's log"),
+            Duration::from_secs(60),
+            || {
+                c.running().iter().all(|&id| {
+                    let head = c
+                        .running()
+                        .iter()
+                        .filter_map(|&n| Some(c.raft_field(n, "last_log")?[id]))
+                        .max();
+                    head.is_some() && c.raft_field(id, "applied").map(|applied| applied[id]) == head
+                })
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for id in c.running() {
+            let want = self.parked_on(id) + open.iter().filter(|&&k| partition_of(k) == id).count();
+            loop {
+                let got = self.observe_backlog(c, id, step);
+                if got == Some(want) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{step}: node {id} never counted its {want} active instances: {got:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.counted[id] = self.parked_on(id);
         }
     }
 
@@ -111,6 +205,12 @@ impl Watch {
     /// reported ACTIVE again.
     fn poll(&mut self, c: &Cluster, step: &str) {
         self.polls += 1;
+        if self.sink == Sink::Remote {
+            for id in c.running() {
+                self.observe_backlog(c, id, step);
+            }
+            return;
+        }
         for id in c.running() {
             let port = c.port(id);
             for &key in &self.parked {
@@ -157,9 +257,21 @@ impl Watch {
 
     /// Every deviation of the running members from the true state, or empty.
     /// Every member serves every parked instance ACTIVE and every done one
-    /// COMPLETED.
+    /// COMPLETED; on [`Sink::Remote`], every member's gauge equals the parked
+    /// instances of its partition.
     fn deviations(&mut self, c: &Cluster, step: &str) -> Vec<String> {
         let mut out = Vec::new();
+        if self.sink == Sink::Remote {
+            for id in c.running() {
+                let (want, got) = (self.parked_on(id), self.observe_backlog(c, id, step));
+                if got != Some(want) {
+                    out.push(format!(
+                        "node {id} counts {got:?} active instances, want {want}"
+                    ));
+                }
+            }
+            return out;
+        }
         for id in c.running() {
             let port = c.port(id);
             for k in self.parked.clone() {
@@ -194,6 +306,9 @@ impl Watch {
     /// Polls until the running members serve the true state
     /// ([`Self::deviations`]).
     fn wait_all_true(&mut self, c: &Cluster, step: &str) {
+        if self.sink == Sink::Remote {
+            return self.wait_backlog(c, step, &[]);
+        }
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             self.poll(c, step);
@@ -247,6 +362,11 @@ fn batch(c: &Cluster, w: &mut Watch, step: &str, per_node: usize) {
         }
     }
     w.poll(c, step);
+    if w.sink == Sink::Remote {
+        // Settle on the creates alone, then on the completions alone: with
+        // both in flight the gauge could pass through the expected count.
+        w.wait_backlog(c, step, &new_done);
+    }
     complete_done_jobs(c, step, new_done.len());
     w.done.extend(new_done);
     w.poll(c, step);
@@ -372,6 +492,15 @@ fn stop_while_install_is_held(c: &mut Cluster, w: &mut Watch, follower: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut polls = 0;
     while polls == 0 || Instant::now() < deadline {
+        if w.sink == Sink::Remote {
+            // Settled before the stop, and everything since is in the held
+            // snapshot: exactly the instances it already counted.
+            assert_eq!(
+                active_backlog(port),
+                Some(w.counted[follower]),
+                "{step}: node {follower}'s active backlog"
+            );
+        }
         for &key in &parked {
             assert_ne!(
                 instance_state(port, key),
@@ -410,7 +539,18 @@ fn stop_while_install_is_held(c: &mut Cluster, w: &mut Watch, follower: usize) {
 
 #[test]
 fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuild() {
-    let env = [
+    sweep_across_restart_snapshot_install_and_rebuild(Sink::Local);
+}
+
+/// #4500: the same phases with the read model exported to a remote sink.
+#[test]
+fn remote_sink_backlog_stays_exact_across_restart_snapshot_install_and_rebuild() {
+    sweep_across_restart_snapshot_install_and_rebuild(Sink::Remote);
+}
+
+fn sweep_across_restart_snapshot_install_and_rebuild(sink: Sink) {
+    let exporter = (sink == Sink::Remote).then(MockExporter::start);
+    let mut env = vec![
         // Many sweeps per phase.
         ("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "200".to_string()),
         // Compact the log after every few entries and retain no tail, so a
@@ -422,11 +562,21 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
         // ...chunked through the smallest RPC cap (64 KiB), delaying it.
         ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".to_string()),
     ];
+    if let Some(exporter) = &exporter {
+        env.extend([
+            ("NANOBPMN_READ_EXPORTER", "remote".to_string()),
+            ("NANOBPMN_EXPORTER_ENDPOINT", exporter.endpoint()),
+            (
+                "NANOBPMN_EXPORTER_SECRET",
+                "e2e-exporter-secret".to_string(),
+            ),
+        ]);
+    }
     let mut c = Cluster::new::<NODES>(PARTITIONS, &env);
     for id in 0..NODES {
         c.start(id);
     }
-    let mut w = Watch::new();
+    let mut w = Watch::new(sink);
 
     // 1. boot
     c.wait_converged("the initial cluster to elect leaders");
@@ -499,4 +649,10 @@ fn orphan_sweep_never_flips_instances_across_restart_snapshot_install_and_rebuil
     c.assert_running();
 
     assert!(w.polls > 0);
+    if let Some(exporter) = exporter {
+        assert!(
+            exporter.ingested() > 0,
+            "the members never exported to the remote sink"
+        );
+    }
 }
