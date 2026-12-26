@@ -2844,6 +2844,146 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     follower.raft.shutdown().await.ok();
 }
 
+/// #4462: a follower whose snapshot install is slow must not campaign while
+/// it installs. The install's reply is postponed at the head of openraft's
+/// command queue, so its vote requests cannot be sent and its reply to the
+/// leader is held back too; ticks used to elect() anyway, raising its term once
+/// per election timeout and then flushing every queued vote request at once,
+/// which deposed the healthy leader (and so restarted the install). That holds
+/// too when the follower's core is descheduled for longer than an election
+/// timeout, so that a tick is the first thing it handles afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
+    use crate::raft_net::LocalCluster;
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let boot = |id: u64| {
+        let transport = transport.clone();
+        async move {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let part =
+                RaftPartition::bootstrap_member(id, 0, engine.clone(), transport, None, false)
+                    .await
+                    .expect("boot member");
+            (part, engine)
+        }
+    };
+    let (leader, _) = boot(0).await;
+    let (peer, _) = boot(2).await;
+    cluster.register(0, 0, leader.raft.clone());
+    cluster.register(0, 2, peer.raft.clone());
+    let members = (0..3)
+        .map(|id| (id, BasicNode::new(format!("local-{id}"))))
+        .collect::<BTreeMap<_, _>>();
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(5_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected without the third voter"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    let compacted = leader.compact_to_applied(5_000).await.expect("compact");
+
+    // The third voter starts empty, so it needs the snapshot; the install
+    // adopts it in an engine turn, held here in place of a slow adoption.
+    // Its core runs on a thread of its own, which the test can stall.
+    let (stop_core, core_stopped) = tokio::sync::oneshot::channel::<()>();
+    let core_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("follower runtime");
+    let core = core_rt.handle().clone();
+    std::thread::spawn(move || core_rt.block_on(core_stopped).ok());
+    let (follower, engine) = core.spawn(boot(1)).await.expect("boot the follower");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (holding, held_now) = tokio::sync::oneshot::channel::<()>();
+    let turn = tokio::spawn(async move {
+        engine
+            .with(move |_| {
+                holding.send(()).ok();
+                held.recv().is_err()
+            })
+            .await
+    });
+    held_now.await.expect("the engine turn is held");
+    let term = leader.raft.metrics().borrow().current_term;
+    cluster.register(0, 1, follower.raft.clone());
+    assert!(
+        wait_until(10_000, || {
+            let m = follower.raft.metrics().borrow().clone();
+            m.membership_config.voter_ids().any(|v| v == 1)
+        })
+        .await,
+        "the follower accepted the snapshot and learned it is a voter: {:?}, leader {:?}",
+        follower.raft.metrics().borrow(),
+        leader.raft.metrics().borrow()
+    );
+    // Several election timeouts (at most lease + 1 s each).
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        follower
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .is_none_or(|l| l.index < compacted),
+        "the install is still held"
+    );
+    assert_eq!(
+        follower.raft.metrics().borrow().current_term,
+        term,
+        "the installing follower campaigned"
+    );
+
+    // Deschedule the core for longer than an election timeout (at most lease +
+    // 1 s). Its peers can not reach it, so the first thing it handles once it
+    // resumes is a tick.
+    cluster.unregister(0, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    core.spawn(async { std::thread::sleep(std::time::Duration::from_secs(4)) })
+        .await
+        .expect("stall the follower's core");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        follower.raft.metrics().borrow().current_term,
+        term,
+        "the installing follower campaigned after its core was descheduled"
+    );
+    cluster.register(0, 1, follower.raft.clone());
+    // The leader reaches it again before the install ends.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    drop(release);
+    assert!(turn.await.expect("the held turn ends"));
+    assert!(
+        wait_until(10_000, || follower
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .is_some_and(|l| l.index >= compacted))
+        .await,
+        "the follower catches up once the install finishes"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    for part in [&leader, &peer, &follower] {
+        let m = part.raft.metrics().borrow().clone();
+        assert_eq!(
+            (m.current_term, m.current_leader),
+            (term, Some(0)),
+            "the leader survives the follower's install"
+        );
+    }
+    for part in [leader, peer, follower] {
+        part.raft.shutdown().await.ok();
+    }
+    drop(stop_core);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
     // #2241: an existing snapshot can already sit at the applied index yet

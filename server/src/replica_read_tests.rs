@@ -1,0 +1,322 @@
+//! #4502: a restarting owner whose read model is still projecting its
+//! backlog must never serve an ACTIVE row for an instance its partition has
+//! already completed (a survivor may have served it COMPLETED through the
+//! replica fallback, #4165).
+
+use nanobpmn_engine_core::ProcessInstanceState as S;
+
+use super::*;
+
+#[test]
+fn owner_active_row_servable_is_exhaustively_correct() {
+    use EngineInstanceView::{Active, NotActive, Unknown};
+    for row_active in [false, true] {
+        for awaiting in [false, true] {
+            for replaced in [false, true] {
+                for engine in [Active, NotActive, Unknown] {
+                    let want = !row_active || (!awaiting && !replaced && engine == Active);
+                    assert_eq!(
+                        owner_active_row_servable(row_active, awaiting, replaced, engine),
+                        want,
+                        "row_active={row_active} awaiting={awaiting} replaced={replaced} \
+                         engine={engine:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn one_partition_server() -> ServerImpl {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://127.0.0.1:1".into()],
+        num_partitions: 1,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    build_server_in_memory(vec![Journal::in_memory_partition(0)], topology)
+}
+
+fn process(id: &str, wait: bool) -> ProcessDefinition {
+    let b = ProcessBuilder::new(id).start_event("s").end_event("e");
+    let b = if wait {
+        b.user_task("wait")
+            .connect("s", "wait")
+            .connect("wait", "e")
+    } else {
+        b.connect("s", "e")
+    };
+    b.build().expect("valid process")
+}
+
+fn created(instance_key: u64, process_id: &str) -> Event {
+    Event::ProcessInstanceCreated {
+        instance_key,
+        process_id: process_id.to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 1_700_000_000_000,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 10,
+        version: 1,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }
+}
+
+async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..3000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// A running instance `W` and a completed one `I` on partition 0, with the
+/// read model rebuilt to hold only their creations: the restarting owner's
+/// shard mid-backlog, which has projected `I`'s creation but not yet its
+/// completion, while the engine has already completed it.
+async fn owner_mid_backlog() -> (ServerImpl, u64, u64) {
+    let server = one_partition_server();
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiting".to_string(), "waiting.bpmn".to_string());
+    names.insert("instant".to_string(), "instant.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![process("waiting", true), process("instant", false)],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let create = async |id: &str| {
+        server
+            .create_for_stream(Some(id.into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("create the instance")
+            .0
+    };
+    let running = create("waiting").await;
+    let done = create("instant").await;
+    let row = |k| server.store.process_instance(k).map(|r| r.state);
+    eventually("the completion projects", || {
+        row(done) == Some(S::Completed)
+    })
+    .await;
+    eventually("the running instance projects", || {
+        row(running) == Some(S::Active)
+    })
+    .await;
+    let shard = &server.store.shards()[0].1;
+    shard.reset().expect("reset the shard");
+    shard
+        .export(&[&created(running, "waiting"), &created(done, "instant")])
+        .expect("project the creations");
+    assert_eq!(row(done), Some(S::Active), "the backlog's stale ACTIVE row");
+    (server, running, done)
+}
+
+async fn get(server: &ServerImpl, key: u64) -> apis::process_instance::GetProcessInstanceResponse {
+    let path = models::GetProcessInstancePathParams {
+        process_instance_key: key.to_string(),
+    };
+    server
+        .get_process_instance_impl(&path)
+        .await
+        .expect("the get answers")
+}
+
+fn state_of(body: &Option<serde_json::Value>) -> Option<&str> {
+    body.as_ref()?.get("state")?.as_str()
+}
+
+/// The ordering behind #4502, forced deterministically: the hosted Raft
+/// member has caught up (it leads its own group) and its engine has completed
+/// `I`, but the read model still holds `I`'s creation. The owner must answer
+/// unavailable for `I` (so a survivor's gateway falls back to its replica),
+/// never ACTIVE, and keeps serving the genuinely running `W`.
+#[tokio::test]
+async fn caught_up_owner_never_serves_an_active_row_its_engine_completed() {
+    use apis::process_instance::GetProcessInstanceResponse as Resp;
+
+    use crate::falcon::ReadKind;
+
+    let (server, running, done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine)
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let part = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !part.awaiting_leader_state()).await;
+
+    for kind in [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory] {
+        let (status, body) = server.read_by_key_owner(kind, done).await;
+        assert_eq!(
+            (status, state_of(&body)),
+            (503, None),
+            "{kind:?}: a completed instance never reads ACTIVE"
+        );
+        let (status, body) = server.read_by_key_owner(kind, running).await;
+        assert_eq!((status, state_of(&body)), (200, Some("ACTIVE")), "{kind:?}");
+    }
+    match get(&server, done).await {
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => {
+            assert_eq!(p.status, 503, "{p:?}");
+        }
+        other => panic!("a completed instance never reads ACTIVE: {other:?}"),
+    }
+    match get(&server, running).await {
+        Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
+            assert_eq!(r.state, models::ProcessInstanceStateEnum::Active);
+        }
+        other => panic!("the running instance is served: {other:?}"),
+    }
+}
+
+/// A restarting owner whose member still awaits its leader's state cannot
+/// confirm any ACTIVE row: its engine itself may lag the committed log.
+#[tokio::test]
+async fn owner_awaiting_its_leader_serves_no_active_row() {
+    use crate::falcon::ReadKind;
+
+    let (server, running, done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    // Never formed: no leader has told it the commit index.
+    let part = crate::raft::RaftPartition::bootstrap_member(
+        0,
+        0,
+        engine,
+        server.raft_transport(),
+        None,
+        false,
+    )
+    .await
+    .expect("host an unformed member");
+    assert!(part.awaiting_leader_state());
+    server.raft_registry().insert(Arc::new(part));
+    for key in [done, running] {
+        assert_eq!(
+            server
+                .read_by_key_owner(ReadKind::ProcessInstance, key)
+                .await,
+            (503, None)
+        );
+    }
+}
+
+/// #4503 review: during a restart Raft bootstrap registers the member
+/// asynchronously while HTTP already serves. A replicated owner without its
+/// member cannot confirm an ACTIVE row, so it answers unavailable rather
+/// than letting the guard pass the stale backlog row.
+#[tokio::test]
+async fn replicated_owner_without_its_member_serves_no_active_row() {
+    use crate::falcon::ReadKind;
+
+    let (mut server, running, done) = owner_mid_backlog().await;
+    server.raft_configured = true;
+    assert!(server.raft_registry().get(0).is_none());
+    for kind in [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory] {
+        for key in [done, running] {
+            assert_eq!(server.read_by_key_owner(kind, key).await, (503, None));
+        }
+    }
+}
+
+/// #4503 review: the catch-up latch tolerates a committed but unapplied
+/// entry, so a caught-up member must still prove a leader-confirmed apply
+/// position per read. With that barrier failing (modelling an unapplied
+/// completion), the owner serves no ACTIVE row even though its engine
+/// still runs the instance; terminal rows are unaffected.
+#[tokio::test]
+async fn caught_up_owner_without_a_read_barrier_serves_no_active_row() {
+    use crate::falcon::ReadKind;
+
+    let (server, running, done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine)
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let part = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !part.awaiting_leader_state()).await;
+    assert_eq!(
+        server
+            .read_by_key_owner(ReadKind::ProcessInstance, running)
+            .await
+            .0,
+        200,
+        "the barrier passes on a confirmed leader"
+    );
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for kind in [ReadKind::ProcessInstance, ReadKind::ProcessInstanceHistory] {
+        for key in [done, running] {
+            assert_eq!(server.read_by_key_owner(kind, key).await, (503, None));
+        }
+    }
+}
+
+/// #4503 review: a receiver rebuild between the apply barrier and the engine
+/// lookup retires the member that passed the barrier and reuses its engine
+/// under an empty log. Each step of that rebuild, forced in order after the
+/// barrier passed, must reject the row although the engine reads ACTIVE.
+#[tokio::test]
+async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
+    let (server, running, _done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine.clone())
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let fenced = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !fenced.awaiting_leader_state()).await;
+    server
+        .partition_raft_fence(0, true, ENGINE_HEALTH_PROBE_BOUND)
+        .await
+        .expect("the barrier passes");
+    assert!(
+        server
+            .fenced_member_runs_instance(0, &fenced, running, None)
+            .await,
+        "an undisturbed member confirms the row"
+    );
+
+    // Replaced: another member over the same engine is installed while the
+    // fenced one is still live.
+    let successor = crate::raft::RaftPartition::bootstrap_member(
+        0,
+        0,
+        engine,
+        server.raft_transport(),
+        None,
+        false,
+    )
+    .await
+    .expect("host the replacement receiver");
+    server.raft_registry().insert(Arc::new(successor));
+    assert!(!fenced.awaiting_leader_state());
+    assert!(
+        !server
+            .fenced_member_runs_instance(0, &fenced, running, None)
+            .await,
+        "a replaced member confirms nothing"
+    );
+
+    // Retired: the fenced member is shut down but still installed, as it is
+    // while the rebuild resolves the engine.
+    server.raft_registry().insert(fenced.clone());
+    drop(fenced.retire().await.expect("the member retires"));
+    assert!(
+        !server
+            .fenced_member_runs_instance(0, &fenced, running, None)
+            .await,
+        "a retired member confirms nothing"
+    );
+}

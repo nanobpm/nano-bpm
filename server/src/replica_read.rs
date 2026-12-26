@@ -13,16 +13,28 @@ impl ServerImpl {
     /// instance neither resident nor cold (e.g. evicted once terminal), a cold
     /// row is unreadable, its actor is dead, or its
     /// journal is fenced (an aborted raft entry may have left partial,
-    /// non-durable effects that recovery discards). The first row is `key`'s,
+    /// non-durable effects that recovery discards), or the row reads ACTIVE
+    /// but the member cannot confirm it past a leader-confirmed apply fence. The first row is `key`'s,
     /// followed by its ancestors held by the same engine.
     pub(crate) async fn process_instance_from_replica(
         &self,
         key: u64,
     ) -> Option<Vec<readstore::ProcessInstanceRow>> {
-        self.process_instance_lookup_from_replica(key)
+        let chain = self
+            .process_instance_lookup_from_replica(key)
             .await
             .ok()
-            .flatten()
+            .flatten()?;
+        // #4503 review: the replica engine may not have applied a committed
+        // completion another member already served, so an ACTIVE answer
+        // passes the same leader-confirmed apply fence and member-validity
+        // check as the owner's ACTIVE row (#4502); otherwise no answer (503).
+        if chain[0].state == ProcessInstanceState::Active
+            && !self.owner_active_row_current(key).await
+        {
+            return None;
+        }
+        Some(chain)
     }
 
     /// [`process_instance_from_replica`](Self::process_instance_from_replica)
@@ -73,6 +85,402 @@ impl ServerImpl {
     }
 }
 
+/// Why a leader-confirmed read position could not be obtained. The variants
+/// are told apart only by the ACTIVE by-key check
+/// ([`ServerImpl::owner_active_row_current`]); for every other caller both
+/// are a retryable 503 ([`into_http`](Self::into_http)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFenceError {
+    /// The live leader does not advertise `raft-read-index-v1` (a release
+    /// before v0.25, during a rolling upgrade): it can never confirm one.
+    LeaderPredatesReadIndex {
+        why: String,
+        /// The leader, and the lineage this member was on before it was
+        /// asked. Whoever excuses the missing read index must check that
+        /// both still hold ([`ServerImpl::fenced_member_runs_instance`]).
+        led: LedLineage,
+    },
+    /// Anything else: no live leader, an unreachable leader, a timed-out or
+    /// refused read index, a lagging apply, a changed lineage.
+    Unconfirmed(String),
+}
+
+/// The leader a hosted Raft member followed, and the lineage it was on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LedLineage {
+    pub(crate) leader: u64,
+    pub(crate) lineage: ReadLineage,
+}
+
+/// Why the live leader's read index could not be had
+/// ([`ServerImpl::remote_leader_read_index`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadIndexError {
+    /// The leader does not advertise `raft-read-index-v1`.
+    Unsupported(String),
+    Failed(String),
+}
+
+impl From<String> for ReadIndexError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<String> for ReadFenceError {
+    fn from(why: String) -> Self {
+        Self::Unconfirmed(why)
+    }
+}
+
+impl ReadFenceError {
+    pub(crate) fn into_http(self) -> (u16, String) {
+        match self {
+            Self::LeaderPredatesReadIndex { why, .. } | Self::Unconfirmed(why) => (503, why),
+        }
+    }
+}
+
+/// What the engine of the Raft member this node hosts for a partition says
+/// about one instance, for [`owner_active_row_servable`] (#4502).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineInstanceView {
+    /// The engine runs the instance (resident or cold, non-terminal).
+    Active,
+    /// The engine holds no running instance under the key: it reached a
+    /// terminal state (evicted, or a terminal shell) or never existed.
+    NotActive,
+    /// The lookup could not decide (dead or stalled actor, fenced journal,
+    /// unreadable cold row).
+    Unknown,
+}
+
+/// #4502: whether the owner may serve a by-key read whose read-model row says
+/// the instance is ACTIVE. The read model is a projection that lags the
+/// engine, and after a restart it replays a backlog: it can hold an instance's
+/// creation while the committed log (which a survivor has already served as
+/// COMPLETED through the replica fallback, #4165) has completed it. Such an
+/// ACTIVE row is served only when the hosted member has caught up with its
+/// leader and applied through a leader-confirmed position taken AFTER the
+/// row was read, its engine, consulted after that, still runs the instance,
+/// and that same member is still the installed, live one after the lookup (a
+/// rebuild in between reuses the engine under an empty log, so its answer
+/// proves nothing about the position the member confirmed); otherwise the owner reports itself unavailable, so the gateway
+/// falls back to a survivor's replica engine (or answers a retryable 503).
+/// A terminal row is always servable: the projection never moves a terminal
+/// instance back to ACTIVE. Pure and total, so the decision is tested
+/// exhaustively apart from the engine plumbing.
+pub(crate) fn owner_active_row_servable(
+    row_active: bool,
+    member_awaiting_leader: bool,
+    member_replaced: bool,
+    engine: EngineInstanceView,
+) -> bool {
+    if !row_active {
+        return true;
+    }
+    if member_awaiting_leader || member_replaced {
+        return false;
+    }
+    matches!(engine, EngineInstanceView::Active)
+}
+
+impl ServerImpl {
+    /// The owner side of a forwarded by-key read (`GetByKey`): the local
+    /// read-model answer of [`read_by_key_local`](Self::read_by_key_local),
+    /// except that an instance row reading ACTIVE the Raft member's engine
+    /// does not confirm is answered `503` instead (#4502, see
+    /// [`owner_active_row_servable`]).
+    pub(crate) async fn read_by_key_owner(
+        &self,
+        kind: crate::falcon::ReadKind,
+        key: u64,
+    ) -> (u16, Option<serde_json::Value>) {
+        use crate::falcon::ReadKind;
+        let (status, body) = self.read_by_key_local(kind, key);
+        let instance_read = matches!(
+            kind,
+            ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory
+        );
+        let row_active = status == 200
+            && body
+                .as_ref()
+                .and_then(|b| b.get("state"))
+                .and_then(|v| v.as_str())
+                == Some(ProcessInstanceState::Active.as_str());
+        if instance_read && row_active && !self.owner_active_row_current(key).await {
+            return (503, None);
+        }
+        (status, body)
+    }
+
+    /// Whether this owner's ACTIVE read-model row for `key`, read before the
+    /// call, is still current (#4502). Without Raft there is no replica that
+    /// could have served a newer state, so the row stands. With Raft, a
+    /// member not registered yet (the boot window) cannot confirm the row,
+    /// and a caught-up member must still pass a per-read leader-confirmed
+    /// apply barrier ([`partition_raft_fence`](Self::partition_raft_fence)):
+    /// the catch-up latch alone tolerates a committed but unapplied
+    /// completion (#4503 review).
+    ///
+    /// One exception, for a rolling upgrade: a live leader that does not
+    /// advertise `raft-read-index-v1` (a release before v0.25) can never give
+    /// a read index, so requiring one would make every ACTIVE row of its
+    /// partition unreadable until it is upgraded. Such a partition keeps the
+    /// earlier behaviour: a caught-up member that is not replaced serves the
+    /// row its engine still runs, without the leader fence. The exception
+    /// holds only while that leader still leads the same lineage once the
+    /// engine has answered: after a leader change the new leader may confirm
+    /// a read index, so the row needs one again. The #4502 race
+    /// (a committed completion this member has not applied yet) therefore
+    /// stays possible only while a node older than v0.25 leads the partition,
+    /// as in those releases. Every other fence failure still answers 503.
+    pub(crate) async fn owner_active_row_current(&self, key: u64) -> bool {
+        if !self.raft_replicated() {
+            return true;
+        }
+        let p = partition_of(key);
+        let Some(part) = self.raft.get(p) else {
+            return false;
+        };
+        if part.awaiting_leader_state() {
+            return false;
+        }
+        let fence = Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await;
+        let unfenced_under = match fence {
+            Ok(()) => None,
+            // Rolling upgrade from a release before v0.25: see the doc above.
+            Err(ReadFenceError::LeaderPredatesReadIndex { led, .. }) => Some(led),
+            Err(ReadFenceError::Unconfirmed(_)) => return false,
+        };
+        self.fenced_member_runs_instance(p, &part, key, unfenced_under)
+            .await
+    }
+
+    /// The second half of [`owner_active_row_current`](Self::owner_active_row_current):
+    /// `part`, which passed the apply barrier, has an engine that still runs
+    /// `key`. The member is judged AFTER the engine turn (#4503 review): a
+    /// receiver rebuild retires the member before it reuses its engine under
+    /// an empty log, where an older snapshot can make a completed instance
+    /// ACTIVE again. So a member that is still installed and live once the
+    /// engine has answered proves the answer predates any such reuse.
+    ///
+    /// `unfenced_under` is set when the barrier was excused because that
+    /// leader predates the read index: the excuse must still hold after the
+    /// engine turn, so the member must follow the same live leader on the
+    /// same lineage.
+    pub(crate) async fn fenced_member_runs_instance(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        key: u64,
+        unfenced_under: Option<LedLineage>,
+    ) -> bool {
+        let engine = bounded_engine_turn(part.sm_engine(), move |j| {
+            if j.is_fenced() {
+                return EngineInstanceView::Unknown;
+            }
+            let state = j.engine().state();
+            match j.instance_any(key) {
+                Ok(Some(inst)) => {
+                    match readstore::process_instance_row_from_instance(state, &inst) {
+                        Some(row) if row.state == ProcessInstanceState::Active => {
+                            EngineInstanceView::Active
+                        }
+                        _ => EngineInstanceView::NotActive,
+                    }
+                }
+                Ok(None) => EngineInstanceView::NotActive,
+                Err(_) => EngineInstanceView::Unknown,
+            }
+        })
+        .await
+        .unwrap_or(EngineInstanceView::Unknown);
+        let replaced = self.promotion_adoption_pending(p)
+            || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part));
+        if let Some(led) = unfenced_under {
+            // The lineage first: a term never goes back, so a leader read
+            // after it is the leader of that term or of a newer one.
+            let now = self.local_read_lineage(part, p);
+            let same_leader =
+                live_current_leader(&part.raft.metrics().borrow()) == Some(led.leader);
+            if !follower_fence_lineage_holds(led.lineage, led.lineage, now, same_leader) {
+                return false;
+            }
+        }
+        owner_active_row_servable(true, part.awaiting_leader_state(), replaced, engine)
+    }
+}
+
+impl ServerImpl {
+    /// Partition `p` is applied through a leader-confirmed Raft position on
+    /// this node: on the member that leads the group, `ensure_linearizable`
+    /// proves it applied every entry committed before the call; on a
+    /// follower, the live leader's `RaftReadIndex` answer gives the read
+    /// index and the member waits until it has applied through it (#3529).
+    /// With `replicated` and no registered group (the Raft boot window) it
+    /// fails closed; a genuinely non-Raft deployment passes. Shared by the
+    /// owned-partitions history fence (#2472) and the owner's ACTIVE-row
+    /// check (#4502), so both prove freshness one way.
+    pub(crate) async fn partition_raft_fence(
+        &self,
+        p: u64,
+        replicated: bool,
+        timeout: std::time::Duration,
+    ) -> Result<(), ReadFenceError> {
+        #[cfg(test)]
+        if self
+            .owned_partitions_raft_fence_fault
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(format!("injected: partition {p} lags its leader").into());
+        }
+        let Some(part) = self.raft.get(p) else {
+            if replicated {
+                return Err(format!(
+                    "partition {p}'s Raft group is not registered yet; \
+                         nothing was deleted, retry later"
+                )
+                .into());
+            }
+            return Ok(());
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        let leader = live_current_leader(&part.raft.metrics().borrow());
+        if leader == Some(me) {
+            let before = self.local_read_lineage(&part, p);
+            let adopting_before = self.promotion_adoption_pending(p);
+            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+                Ok(Ok(_)) => {
+                    // #3479 review: the barrier only proves this group's
+                    // own log. A promotion adopted (or a rebuild) around
+                    // it means that log is no longer the partition's.
+                    let same_live_group =
+                        self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                            && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                            && !adopting_before
+                            && !self.promotion_adoption_pending(p);
+                    let after = self.local_read_lineage(&part, p);
+                    if !follower_fence_lineage_holds(before, before, after, same_live_group) {
+                        return Err(format!(
+                            "partition {p}'s Raft lineage changed during the fence; \
+                                 nothing was deleted, retry later"
+                        )
+                        .into());
+                    }
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    return Err(format!(
+                        "partition {p} cannot confirm a leader-applied position ({e}); \
+                             nothing was deleted, retry later"
+                    )
+                    .into());
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "partition {p} did not apply through a leader-confirmed position \
+                             within {} ms; nothing was deleted, retry later",
+                        timeout.as_millis()
+                    )
+                    .into());
+                }
+            }
+        }
+        // #3529: this router owner FOLLOWS its partition (a failover
+        // moved leadership off it). It proves it is caught up through a
+        // read index taken from the live leader, then waits until it has
+        // applied through it, so history listing stays live without
+        // moving leadership back.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let before = self.local_read_lineage(&part, p);
+        let adopting_before = self.promotion_adoption_pending(p);
+        let read_index = match leader {
+            None => Err(ReadIndexError::Failed("it has no live leader".to_string())),
+            // Boxed: polled inline, the peer round-trip's debug-build poll
+            // frames pushed callers of this fence (the forwarded-mutation
+            // and partition-rebuild paths) past the 2 MiB test-thread /
+            // tokio-worker stack (stack overflow in CI, #3533).
+            Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
+        };
+        let (read_index, leader_lineage) = read_index.map_err(|e| {
+            let reason = |why: String| {
+                format!(
+                    "partition {p} cannot confirm a leader-applied position ({why}); \
+                     nothing was deleted, retry later"
+                )
+            };
+            match (e, leader) {
+                (ReadIndexError::Unsupported(why), Some(leader)) if !adopting_before => {
+                    ReadFenceError::LeaderPredatesReadIndex {
+                        why: reason(why),
+                        led: LedLineage {
+                            leader,
+                            lineage: before,
+                        },
+                    }
+                }
+                (ReadIndexError::Unsupported(why) | ReadIndexError::Failed(why), _) => {
+                    ReadFenceError::Unconfirmed(reason(why))
+                }
+            }
+        })?;
+        #[cfg(test)]
+        if self
+            .owned_partitions_raft_fence_promote_during_probe
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Models a promotion adopted while the read-index request ran.
+            let mut map = self
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(p).or_insert((0, leader.unwrap_or(me)));
+            entry.0 = entry.0.saturating_add(1);
+        }
+        #[cfg(test)]
+        let read_index = read_index.map(|i| {
+            i.saturating_add(
+                self.owned_partitions_raft_fence_read_index_lead
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if part
+            .raft
+            .wait(Some(budget))
+            .applied_index_at_least(read_index, "follower read index (#3529)")
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "partition {p} did not apply through a leader-confirmed position \
+                     within {} ms; nothing was deleted, retry later",
+                timeout.as_millis()
+            )
+            .into());
+        }
+        // The local group must still be the registered, live one, led by
+        // the leader that gave the read index, on an unchanged lineage
+        // (#3479 review): a promotion restarts indices.
+        let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+            && live_current_leader(&part.raft.metrics().borrow()) == leader;
+        let after = self.local_read_lineage(&part, p);
+        // A promotion adopted but not yet installed labels the OLD group
+        // with the NEW epoch, so the lineages alone could still match.
+        let same_live_group =
+            same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
+        if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
+            return Err(format!(
+                "partition {p}'s Raft lineage changed during the fence; \
+                     nothing was deleted, retry later"
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// One engine-actor turn on `handle`, bounded by
 /// [`ENGINE_HEALTH_PROBE_BOUND`] for BOTH lifecycle acquisition and dispatch,
 /// cancel-before-start (#3732 review): a job that times out never runs later.
@@ -92,3 +500,7 @@ where
         .await
         .ok_or_else(|| "the partition's engine actor is gone or stalled".to_string())
 }
+
+#[cfg(test)]
+#[path = "replica_read_tests.rs"]
+mod replica_read_tests;
