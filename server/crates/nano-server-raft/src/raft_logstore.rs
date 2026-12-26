@@ -1707,7 +1707,7 @@ mod tests {
         std::fs::create_dir_all(&snapshots).unwrap();
 
         let mut store = RaftLogStore::open(&dir).unwrap();
-        store.gate_purge_on_snapshot(snapshots.clone());
+        store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
         // No snapshot is published: the purge is applied in memory only.
         store.purge(log_id(5)).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![6, 7, 8]);
