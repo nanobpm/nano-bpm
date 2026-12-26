@@ -577,14 +577,43 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
     // lazily). After a snapshot install the follower never held the
     // snapshot's own last index, so reading those stale lines would compare a
     // purged prefix with a gap in it against a peer's live log.
-    let purged = std::fs::read_to_string(dir.join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["last_purged"]["index"].as_u64());
+    let purged = raft_last_purged(data, partition);
     by_index
         .into_iter()
         .filter(|(i, _)| purged.is_none_or(|purged| *i > purged))
         .collect()
+}
+
+/// The index a member's log for `partition` is purged through
+/// (`last_purged` in `state.json`); after a snapshot install, the snapshot's
+/// last index. `None` when nothing was purged.
+fn raft_last_purged(data: &Path, partition: u64) -> Option<u64> {
+    let path = data
+        .join("raft")
+        .join(format!("p{partition}"))
+        .join("state.json");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    state["last_purged"]["index"].as_u64()
+}
+
+/// The variant name of every replicated item in a `payload.Normal` batch
+/// (the externally-tagged key, or the bare string of a unit variant), and
+/// `"<empty batch>"` for a batch with no items (a leader's blank entry).
+fn batch_item_kinds(normal: &serde_json::Value) -> Vec<String> {
+    let mut kinds = Vec::new();
+    for item in normal["items"].as_array().into_iter().flatten() {
+        let kind = match item {
+            serde_json::Value::Object(o) => o.keys().next().cloned(),
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        kinds.push(kind.unwrap_or_else(|| item.to_string()));
+    }
+    if kinds.is_empty() {
+        kinds.push(String::from("<empty batch>"));
+    }
+    kinds
 }
 
 /// Every replicated command in a member's Raft log, each carrying its batch's
@@ -1306,10 +1335,24 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// test whose creates may be refused) it only polls. A missing interval
 /// never passes: it keeps polling until the deadline fails the test, and a
 /// differing interval fails at once.
-fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mut Vec<String>>) {
+fn assert_restarted_matches_prefix(c: &Cluster, id: usize, drive: Option<&mut Vec<String>>) {
+    if let Err(e) = restarted_matches_prefix(c, id, drive, Duration::from_secs(60)) {
+        panic!("{e}");
+    }
+}
+
+/// [`assert_restarted_matches_prefix`] without the panic on a timeout: `Err`
+/// names the partition and the last unmet condition once `limit` passes on
+/// one partition. A differing interval still panics at once.
+fn restarted_matches_prefix(
+    c: &Cluster,
+    id: usize,
+    mut drive: Option<&mut Vec<String>>,
+    limit: Duration,
+) -> Result<(), String> {
     use std::collections::BTreeMap;
     for p in 0..PARTITIONS as usize {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + limit;
         let mut target: Option<i128> = None;
         let mut last = String::from("no /debug/raft answer yet");
         let mut last_drive: Option<Instant> = None;
@@ -1347,29 +1390,26 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mu
                             .collect()
                     })
                     .collect();
-                for (other, theirs) in logs.iter().enumerate() {
-                    if other == id {
-                        continue;
+                // Require a NON-EMPTY shared committed interval with every
+                // peer (see `catch_up_step`); a differing one fails at once.
+                match catch_up_step(&logs, id, drive.is_some()) {
+                    CatchUp::Done => {}
+                    CatchUp::Wait(other) => {
+                        last = format!("no shared committed interval with node {other}");
+                        return None;
                     }
-                    // Require a NON-EMPTY shared committed interval: from the
-                    // later of the two retained-log starts (purge boundary) up
-                    // to the floor, both logs must cover the SAME indices with
-                    // equal payloads. Disjoint or empty logs keep polling.
-                    match shared_interval(&logs[id], theirs) {
-                        SharedInterval::Starved => {
-                            last = format!("no shared committed interval with node {other}");
-                            starved = true;
-                            return None;
-                        }
-                        SharedInterval::Matches => {}
-                        SharedInterval::Differs(lo) => panic!(
-                            "partition {p}: restarted node {id} disagrees with node {other} over \
-                             committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
-                            logs[id].range(lo..).collect::<Vec<_>>(),
-                            theirs.range(lo..).collect::<Vec<_>>(),
-                            tail(&c.all_logs())
-                        ),
+                    CatchUp::Drive(other) => {
+                        last = format!("no shared committed interval with node {other}");
+                        starved = true;
+                        return None;
                     }
+                    CatchUp::Diverged(other, lo) => panic!(
+                        "partition {p}: restarted node {id} disagrees with node {other} over \
+                         committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
+                        logs[id].range(lo..).collect::<Vec<_>>(),
+                        logs[other].range(lo..).collect::<Vec<_>>(),
+                        tail(&c.all_logs())
+                    ),
                 }
                 Some(())
             })();
@@ -1386,14 +1426,15 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize, mut drive: Option<&mu
                 last_drive = Some(Instant::now());
             }
             if Instant::now() >= deadline {
-                panic!(
+                return Err(format!(
                     "partition {p}: restarted node {id} never caught up with the leader: {last}\n{}",
                     tail(&c.all_logs())
-                );
+                ));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    Ok(())
 }
 
 /// How two members' committed logs (already cut at the committed floor)
@@ -1426,6 +1467,69 @@ fn shared_interval(
     }
 }
 
+/// One step of the restarted member's catch-up check over the logs of every
+/// member (cut at the committed floor): `Done` when it shares a non-empty,
+/// matching committed interval with every peer. When it shares none with a
+/// peer it is starved (the snapshot-install case, #4445): a passive check
+/// can only `Wait`, which never passes, so the check must `Drive` fresh
+/// committed entries through the member when it may (#4452).
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    Done,
+    Wait(usize),
+    Drive(usize),
+    Diverged(usize, u64),
+}
+
+fn catch_up_step(
+    logs: &[std::collections::BTreeMap<u64, serde_json::Value>],
+    id: usize,
+    may_drive: bool,
+) -> CatchUp {
+    for (other, theirs) in logs.iter().enumerate() {
+        if other == id {
+            continue;
+        }
+        match shared_interval(&logs[id], theirs) {
+            SharedInterval::Starved if may_drive => return CatchUp::Drive(other),
+            SharedInterval::Starved => return CatchUp::Wait(other),
+            SharedInterval::Differs(lo) => return CatchUp::Diverged(other, lo),
+            SharedInterval::Matches => {}
+        }
+    }
+    CatchUp::Done
+}
+
+/// #4452 red/green on a deterministic log fixture (the live cluster keeps
+/// committing after an install, so it cannot hold a member starved): a member
+/// whose log was purged through an installed snapshot, while a peer retains a
+/// committed entry past it, never passes a passive check, and the driving
+/// check asks for fresh entries; once one is committed through it, it passes.
+#[test]
+fn catch_up_step_drives_a_member_starved_by_snapshot_install() {
+    use std::collections::BTreeMap;
+    let log = |es: &[(u64, i64)]| -> BTreeMap<u64, serde_json::Value> {
+        es.iter().map(|(i, v)| (*i, serde_json::json!(v))).collect()
+    };
+    // Node 2 installed through 10 (log empty); the peers retain 11.
+    let starved = vec![log(&[(11, 11)]), log(&[(11, 11)]), log(&[])];
+    // Red: the passive check (the old behaviour) cannot pass.
+    assert_eq!(catch_up_step(&starved, 2, false), CatchUp::Wait(0));
+    // The fix: the driving check asks for fresh committed entries.
+    assert_eq!(catch_up_step(&starved, 2, true), CatchUp::Drive(0));
+    // Green: an entry committed through node 2 gives a matching interval.
+    let driven = vec![
+        log(&[(11, 11), (12, 12)]),
+        log(&[(11, 11), (12, 12)]),
+        log(&[(12, 12)]),
+    ];
+    assert_eq!(catch_up_step(&driven, 2, true), CatchUp::Done);
+    assert_eq!(catch_up_step(&driven, 2, false), CatchUp::Done);
+    // A differing committed entry still fails at once.
+    let split = vec![log(&[(12, 12)]), log(&[(12, 12)]), log(&[(12, 13)])];
+    assert_eq!(catch_up_step(&split, 2, true), CatchUp::Diverged(0, 12));
+}
+
 #[test]
 fn shared_interval_classifies_starved_matching_and_differing_logs() {
     use std::collections::BTreeMap;
@@ -1456,6 +1560,73 @@ fn shared_interval_classifies_starved_matching_and_differing_logs() {
         shared_interval(&log(&[(5, 5), (6, 7)]), &log(&[(5, 5), (6, 6)])),
         SharedInterval::Differs(5)
     );
+}
+
+/// #4452 (the #4445 cause, on purpose): a member that catches up by snapshot
+/// install while the peers purge eagerly holds no committed Raft entry, so
+/// one read of the logs taken then shows no shared committed interval (red), and
+/// the check that commits fresh entries through it passes (green). Runs only
+/// this build, so it needs no previous release.
+#[test]
+#[ignore = "3-node Raft cluster; run via scripts/upgrade-harness.sh"]
+fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
+    let mut c = Cluster::new("purge-prefix");
+    c.env.extend(PURGE_TUNING);
+    // Snapshot after every applied entry (a later entry overrides the
+    // tuning's 20), so the snapshot a peer ships covers its whole log, the
+    // case the tuning's 20 hits only when the install lands on a boundary.
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"));
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    assert_visible_everywhere(&mut c, &keys);
+
+    let lagging = 2;
+    let up = [0, 1];
+    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    kill_and_await_reelection(&mut c, lagging);
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    await_tip_snapshots(&c, &up, &mut keys);
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_caught_up(&c, lagging);
+
+    // Precondition, judged on one read per partition: node 2 caught up by
+    // snapshot install past its pre-kill applied index (its `last_purged`).
+    // Whether its log is still empty when read depends on what the peers
+    // commit after the install (#4465), so the starvation itself (a passive
+    // check never passes) is proven on a fixture:
+    // `catch_up_step_drives_a_member_starved_by_snapshot_install`.
+    for p in 0..PARTITIONS {
+        let installed = raft_last_purged(&c.members[lagging].data, p)
+            .expect("node 2 purged its log through an installed snapshot");
+        let arrived: Vec<(u64, Vec<String>)> = raft_batches(&c.members[lagging].data, p)
+            .iter()
+            .map(|(i, normal)| (*i, batch_item_kinds(normal)))
+            .collect();
+        eprintln!(
+            "[upgrade] partition {p}: node {lagging} installed through {installed}; entries \
+             that reached it after the install, before any create through it: {arrived:?}"
+        );
+        assert!(
+            i128::from(installed) > behind[p as usize],
+            "partition {p}: node {lagging} purged only through {installed}, not past its \
+             applied {}: it did not catch up by snapshot install",
+            behind[p as usize]
+        );
+    }
+
+    // Green: committing fresh entries through the member gives every pair a
+    // shared interval, which matches.
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the snapshot install");
 }
 
 /// Post-restart digest claims keep verifying, on every partition and member:
@@ -3881,6 +4052,75 @@ fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
     probes
 }
 
+/// Creates `demo` instances through the running members `up` until each has
+/// purged, on every partition, past `behind` (stopped member `lagging`'s
+/// applied indices), so `lagging` can only catch up by snapshot install.
+fn drive_until_purged_past(
+    c: &Cluster,
+    up: &[usize],
+    lagging: usize,
+    behind: &[i128],
+    keys: &mut Vec<String>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut via = 0;
+    loop {
+        let purged: Option<Vec<Vec<i128>>> =
+            up.iter().map(|&j| raft_field(c, j, "purged")).collect();
+        if purged.as_ref().is_some_and(|all| {
+            all.iter()
+                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
+        }) {
+            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running members never purged past node {lagging}'s applied {behind:?} \
+             (purged {purged:?})\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(c, up[via], "demo"));
+        via = (via + 1) % up.len();
+    }
+}
+
+/// Quiesce until every member in `up` holds a snapshot covering its applied
+/// tip on every partition. Snapshot builds run asynchronously and a trigger
+/// that lands during a build is skipped, so `SNAPSHOT_LOGS=1` alone can leave
+/// the last entries outside any snapshot; a peer would then ship a snapshot
+/// plus trailing entries. With writes paused, an uncovered tip that stays
+/// uncovered after the in-flight build settles gets one fresh entry, whose
+/// trigger now finds no build running.
+fn await_tip_snapshots(c: &Cluster, up: &[usize], keys: &mut Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let settle = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle {
+            let covered = up.iter().all(|&j| {
+                let (Some(applied), Some(snap), Some(tip)) = (
+                    raft_field(c, j, "applied"),
+                    raft_field(c, j, "snapshot"),
+                    raft_field(c, j, "last_log"),
+                ) else {
+                    return false;
+                };
+                (0..PARTITIONS as usize).all(|p| applied[p] == tip[p] && snap[p] >= applied[p])
+            });
+            if covered {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "members {up:?} never held a snapshot covering their applied tip\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(c, up[0], "demo"));
+    }
+}
+
 /// One field of every partition's line in member `id`'s `/debug/raft`
 /// (`applied`, `snapshot`, `purged`, ...; -1 when none). `None` while the
 /// member does not answer.
@@ -4121,27 +4361,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
     let mut missed = teardown_round(&mut c, &up, "while a member is down");
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut via = 0;
-    loop {
-        let purged: Option<Vec<Vec<i128>>> =
-            up.iter().map(|&j| raft_field(&c, j, "purged")).collect();
-        if purged.as_ref().is_some_and(|all| {
-            all.iter()
-                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
-        }) {
-            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the running members never purged past node {lagging}'s applied {behind:?} \
-             (purged {purged:?})\n{}",
-            tail(&c.all_logs())
-        );
-        keys.extend(create_on_every_partition(&c, up[via], "demo"));
-        via = (via + 1) % up.len();
-    }
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
     missed.extend(teardown_round(&mut c, &up, "after the purge"));
     c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
     c.start(lagging, Bin::New);
