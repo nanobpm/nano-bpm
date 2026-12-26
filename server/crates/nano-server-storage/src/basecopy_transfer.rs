@@ -616,7 +616,7 @@ fn clear_payload(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == IN_PROGRESS_NAME || name == PULL_STATE_NAME {
+        if name == IN_PROGRESS_NAME || name == PULL_STATE_NAME || name == DATA_DIR_LOCK_NAME {
             continue;
         }
         if entry.file_type()?.is_dir() {

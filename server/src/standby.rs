@@ -1070,6 +1070,10 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             "nanobpm: base copy at B={} pulled ({} bytes this run, {} files resumed)",
             report.manifest.base_position, report.transferred, report.resumed_files
         );
+        // From here to the attach record, hold the data-directory lock a
+        // serving node takes, so no node can serve (and append) between
+        // recovery and the record follow trusts (#4455 review).
+        let _lock = basecopy_transfer::lock_data_dir(&dest).map_err(PullError::Io)?;
         // Recover once (format migration included) and open the read model
         // (read-model migrations included), while the source keeps serving.
         let archive =
