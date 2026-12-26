@@ -189,7 +189,7 @@ async fn scan_blocking_with<T: Send + 'static>(
 /// slow-query threshold, telling the time it waited from the time it worked
 /// (#4392). The generated `stub_impls` wrap every search route in it, and the MCP
 /// tools their direct calls, so a
-/// route that never reports query statistics (an in-memory fallback) is
+/// route that never reports query statistics (some in-memory fallbacks) is
 /// covered too; its counters are then all zero.
 pub(crate) async fn observe_route<F: std::future::Future>(route: &str, handler: F) -> F::Output {
     let started = std::time::Instant::now();
