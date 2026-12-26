@@ -335,8 +335,9 @@ fn a_go_live_under_load_moves_everything_once() {
                 while !stop.load(Ordering::Relaxed) {
                     match create(port) {
                         Some(key) => assert!(keys.insert(key)),
-                        None => std::thread::sleep(Duration::from_millis(5)),
+                        None => {} // The pause, or the fence.
                     }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 keys
             })
@@ -352,6 +353,13 @@ fn a_go_live_under_load_moves_everything_once() {
     source.restarted();
     is_fenced(source.port);
     assert_eq!(pair.leaders(), (false, true));
+    // The history both sides hold at the fence is the same, row for row.
+    let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
+    let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+    assert!(old["process_instances"].len() >= acked.len());
+    for (table, rows) in &old {
+        assert_eq!(Some(rows), new.get(table), "table {table}");
+    }
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
@@ -388,6 +396,151 @@ fn a_go_live_under_load_moves_everything_once() {
             _ => {}
         }
     }
+}
+
+/// Every row of every table of a read model, sorted.
+fn rows(db: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let dump = |table: &String| {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns = stmt.column_count();
+        let mut rows: Vec<String> = stmt
+            .query_map([], |r| {
+                (0..columns)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|v| v.join("|"))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        rows
+    };
+    tables.iter().map(|t| (t.clone(), dump(t))).collect()
+}
+
+const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="d" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="waits" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="t"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT2S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f2" sourceRef="wait" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg"><bpmndi:BPMNPlane id="pl" bpmnElement="waits">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="wait"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="end"><dc:Bounds x="280" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="226" y="118" /><di:waypoint x="280" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// Timers that come due before, during and after the switch each fire once.
+#[test]
+fn timers_around_a_go_live_fire_once() {
+    let pair = Pair::new("timers");
+    let source = pair.source(&[]);
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"waits.bpmn\"\r\n\
+         Content-Type: application/xml\r\n\r\n{TIMER_BPMN}\r\n--b--\r\n"
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
+    let req = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    pair.attach();
+
+    let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
+    let stopped = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let mut n = 0;
+        while !stopped.load(Ordering::Relaxed) {
+            let body = r#"{"processDefinitionId":"waits"}"#;
+            if request(port, "POST", "/v2/process-instances", body).is_some_and(|(s, _)| s == 200) {
+                n += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        n
+    });
+    // Long enough for the first timers to fire on the source.
+    std::thread::sleep(Duration::from_millis(3000));
+    let (code, _, err) = pair.go_live(&[]);
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(code, 0, "{err}");
+    let acked: usize = writer.join().unwrap();
+
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    until("every instance completes on the new leader", || {
+        let body = r#"{"filter":{"state":"COMPLETED"},"page":{"limit":5000}}"#;
+        let (status, raw) =
+            request(leader.port, "POST", "/v2/process-instances/search", body).unwrap();
+        status == 200 && json(&raw)["items"].as_array().unwrap().len() >= acked
+    });
+    drop(leader);
+    let fence = match pair.record(&pair.standby_dir()) {
+        Some(Record::Leading { ticket, .. }) => ticket.position as usize,
+        other => panic!("{other:?}"),
+    };
+    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    assert_eq!(
+        end.events.len() as u64,
+        end.total_events,
+        "the whole journal"
+    );
+    let mut fired = BTreeSet::new();
+    let mut before = 0;
+    for (i, e) in end.events.iter().enumerate() {
+        if let Event::TimerTriggered { timer_key, .. } = e {
+            assert!(fired.insert(*timer_key), "a timer fired twice");
+            before += usize::from(i < fence);
+        }
+    }
+    assert!(before > 0 && before < fired.len(), "timers on both sides");
+    assert!(fired.len() >= acked);
+}
+
+/// Two single nodes never write one history archive directory.
+#[test]
+fn two_nodes_never_share_an_archive() {
+    let pair = Pair::new("archive");
+    let archive = pair.root.join("archive");
+    let env = [("NANOBPMN_HISTORY_ARCHIVE_DIR", archive.to_str().unwrap())];
+    let (one, two) = (pair.root.join("one"), pair.root.join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let first = Node::boot(&one, &env);
+    let mut second = Node::spawn(&two, &env);
+    until("the second node refuses to start", || {
+        second.try_wait().unwrap().is_some()
+    });
+    assert_eq!(second.wait().unwrap().code(), Some(2));
+    drop(first);
+    Node::boot(&two, &env);
 }
 
 /// Runs one crash and its documented recovery. `on_source` picks the side
@@ -447,14 +600,27 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     }
 
     // Run the command again: exactly one node leads.
-    let (code, _, err) = pair.go_live(&[]);
-    let (code, err) = if code == 0 {
-        (code, err)
-    } else {
-        // An aborted attempt is told so once, then tails again.
-        let (code, _, second) = pair.go_live(&[]);
-        (code, format!("{err}\n{second}"))
-    };
+    let mut all = String::new();
+    let mut code = -1;
+    for _ in 0..3 {
+        let (c, _, err) = pair.go_live(&[]);
+        code = c;
+        all += &err;
+        match c {
+            0 => break,
+            // An aborted attempt is told so once, then tails again.
+            1 => {}
+            // A source that restarted without a fence keeps no segments for
+            // the old copy: the documented answer is a new one.
+            3 => {
+                assert!(on_source && on_a, "{point}: {err}");
+                std::fs::remove_dir_all(pair.standby_dir()).unwrap();
+                pair.attach();
+            }
+            _ => panic!("{point}: {c} {err}"),
+        }
+    }
+    let err = all;
     assert_eq!(code, 0, "{point}: {err}");
     assert_eq!(pair.leaders(), (false, true), "{point}");
     until("the source is fenced", || {
@@ -613,25 +779,42 @@ fn a_rollback_after_a_write_is_refused() {
     assert_eq!(pair.leaders(), (false, true));
 }
 
-/// Refused before anything is paused; the source serves on.
+/// Refused at the attach already, and by the drain itself before anything is
+/// paused; the source serves on.
 #[test]
 fn a_source_with_a_local_document_store_is_refused() {
     let pair = Pair::new("documents");
-    let mut source = pair.source(&[]);
-    create_n(source.port, 2);
-    pair.attach();
-    source.kill();
     let store = pair.root.join("documents");
     let source = pair.source(&[
         ("NANOBPM_DOCUMENT_STORE", "local"),
         ("NANOBPM_DOCUMENT_STORE_PATH", store.to_str().unwrap()),
+        // Plain, so the test can send the drain itself.
+        ("NANOBPMN_CLUSTER_TLS", "off"),
     ]);
-    let (code, _, err) = pair.go_live(&[]);
+    create_n(source.port, 1);
+    let plain = [("NANOBPMN_CLUSTER_TLS", "off")];
+    let (code, _, err) = run(pair.command("attach", &[], &plain));
     assert_ne!(code, 0);
+    assert!(err.contains("DOCUMENT_STORE"), "{err}");
+
+    let drain = serde_json::json!({
+        "journal": "any", "standby_id": "s", "new_leader": LEADER,
+        "position": 0, "max_lag_events": 1_000_000,
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", pair.internal)).unwrap();
+    let req = format!(
+        "POST /standby/v1/handover/drain HTTP/1.1\r\nHost: localhost\r\nx-nano-cluster-secret: {SECRET}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{drain}",
+        drain.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
     assert!(
-        err.contains("local store") || err.contains("document"),
-        "{err}"
+        raw.contains(" 409 ") && raw.contains("local store"),
+        "{raw}"
     );
     create_n(source.port, 1);
-    assert_eq!(pair.leaders(), (true, false));
+    assert!(pair.leaders().0);
 }

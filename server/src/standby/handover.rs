@@ -89,6 +89,8 @@ struct Drain {
     /// The fence write failed: whether it is on disk is unknown, so the
     /// source neither resumes nor drains again until a retry or a restart.
     in_doubt: bool,
+    /// When the write pause began.
+    since: Option<Instant>,
 }
 
 /// Held across a whole transition, so an abort never interleaves with a fence.
@@ -97,6 +99,7 @@ static DRAIN: tokio::sync::Mutex<Drain> = tokio::sync::Mutex::const_new(Drain {
     attempt: String::new(),
     ready: None,
     in_doubt: false,
+    since: None,
 });
 
 /// The internal listener's address, which the restarted source binds again.
@@ -173,13 +176,13 @@ fn drain_timeout() -> Duration {
 /// S1: pauses writes and ticks, and names the fence position. A new drain
 /// replaces an unfinished one, whose ticket can then never be fenced.
 async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
-    check_journal(Some(&req.journal)).map_err(conflict)?;
     if crate::base_copy_trigger::local_document_store() {
         return Err(conflict(
             "go-live refused: this source keeps documents in a local store \
              (NANOBPM_DOCUMENT_STORE=local), which the standby does not have",
         ));
     }
+    check_journal(Some(&req.journal)).map_err(conflict)?;
     let new_leader = leader_url(&req.new_leader).map_err(conflict)?;
     let (source, shard) = crate::base_copy_trigger::registered()?;
     let events = || {
@@ -190,10 +193,14 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
     };
     let lag = events().saturating_sub(req.position);
     if lag > req.max_lag_events {
-        return Err(conflict(format!(
-            "go-live refused: the standby is {lag} events behind (at most {})",
-            req.max_lag_events
-        )));
+        // Nothing was paused: the standby follows on and asks again.
+        return Err((
+            StatusCode::TOO_EARLY,
+            format!(
+                "the standby is {lag} events behind (at most {})\n",
+                req.max_lag_events
+            ),
+        ));
     }
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     {
@@ -212,6 +219,7 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
         }
         state.attempt = attempt.clone();
         state.ready = None;
+        state.since = Some(Instant::now());
         // Under the lock, so an older attempt's abort cannot lift this hold.
         let held = source.engine.try_with(|j| j.hold_for_handover()).await;
         let commit = match held {
@@ -327,7 +335,8 @@ async fn fence(req: FenceRequest) -> Result<Record, Refusal> {
     state.in_doubt = false;
     state.phase = next;
     crash_point("source-fenced");
-    tracing::warn!("{record}");
+    let paused_ms = state.since.map(|t| t.elapsed().as_millis() as u64);
+    tracing::warn!(paused_ms, "{record}");
     std::thread::spawn(|| {
         std::thread::sleep(RESTART_DELAY);
         restart_fenced();
@@ -805,7 +814,7 @@ fn apply_through_fence(
             if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
                 return Ok(false);
             }
-            let raw = post(
+            let drained = post(
                 remote,
                 handle,
                 DRAIN_PATH,
@@ -816,8 +825,16 @@ fn apply_through_fence(
                     position: round.position,
                     max_lag_events: go.max_lag_events,
                 },
-            )
-            .map_err(|(_, e)| other(e))?;
+            );
+            let raw = match drained {
+                Ok(raw) => raw,
+                // The source wrote more in the meantime.
+                Err((Some(StatusCode::TOO_EARLY), _)) => {
+                    ready_since = None;
+                    return Ok(false);
+                }
+                Err((_, e)) => return Err(other(e)),
+            };
             let drained: Ticket = serde_json::from_slice(&raw).map_err(|e| other(e.to_string()))?;
             println!("STANDBY_DRAINED position={}", drained.position);
             ticket = Some(drained);
