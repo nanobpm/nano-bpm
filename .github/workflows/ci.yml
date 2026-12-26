@@ -701,6 +701,8 @@ jobs:
         run: node --test scripts/docs-env-drift.test.mjs
       - name: Upgrade notes index links every page (#3924)
         run: node --test scripts/docs-upgrading-index.test.mjs
+      - name: Subscription process id upgrade note names no cluster version number (#4526)
+        run: node --test scripts/docs-upgrading-subscription-process-id.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
         # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).

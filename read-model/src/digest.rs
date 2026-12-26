@@ -212,12 +212,14 @@ pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
 /// version, and rebuilt from the history tables, which the digest covers.
 pub const DERIVED_PREFIX: &str = "qx_";
 
-/// Storage bookkeeping a digest never covers: the `meta` table, SQLite's own
-/// tables, migration scratch tables and derived lookup tables
-/// ([`DERIVED_PREFIX`]): two releases at one schema version may differ in
+/// Storage bookkeeping a digest never covers: the `meta` table, the
+/// per-batch projection clock (`export_clock`, #4331, a bounded record of
+/// when the node projected, not history), SQLite's own tables,
+/// migration scratch tables and derived lookup tables ([`DERIVED_PREFIX`]): two releases at one schema version may differ in
 /// those (#4422).
 pub fn is_bookkeeping_table(name: &str) -> bool {
     name == "meta"
+        || name == "export_clock"
         || name == "reseed_business_ids"
         // #4467: the terminal-archive capture queue is per-store progress,
         // not projected history.
