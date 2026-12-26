@@ -2289,15 +2289,17 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - name: Clippy rust-worker (--all-targets, deny warnings)
-        if: env.RUST_WORKER_CHANGED == 'true'
-        timeout-minutes: 20
-        run: node scripts/clippy-matrix.mjs run --job rust-worker-test
+      # Before Clippy: the matrix runner has no --locked, so it could rewrite a
+      # stale Cargo.lock; `cargo test --locked` rejects it first.
       - name: Test rust-worker
         if: env.RUST_WORKER_CHANGED == 'true'
         working-directory: load-testing/rust-worker
         timeout-minutes: 20
         run: cargo test --locked
+      - name: Clippy rust-worker (--all-targets, deny warnings)
+        if: env.RUST_WORKER_CHANGED == 'true'
+        timeout-minutes: 20
+        run: node scripts/clippy-matrix.mjs run --job rust-worker-test
 
   server:
     name: server (clippy + test)
