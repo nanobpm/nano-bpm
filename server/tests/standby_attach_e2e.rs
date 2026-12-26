@@ -817,3 +817,42 @@ fn a_node_is_refused_on_a_directory_a_follower_holds() {
     assert_eq!(journal_bytes(&data), 0);
     drop(held);
 }
+
+/// #4455 review: a standby attached to one source journal never tails
+/// another one served at the same URL with the same secret. The source is
+/// restarted on a different data directory and a fresh attach installs a
+/// hold there; the old standby is told to take a new base copy and its
+/// journal is left unchanged.
+#[test]
+fn a_source_restarted_on_another_directory_refuses_the_old_standby() {
+    let scratch = Scratch::new("journal-identity");
+    let first = scratch.0.join("source-a");
+    let second = scratch.0.join("source-b");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let mut source = Source::boot(&first, &scratch.0.join("outbox-a"), &[]);
+    load(source.port, 5, 3);
+    let old = scratch.0.join("standby-old");
+    let (code, _, stderr) = run(standby(&source.standby_url, &old, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let url = source.standby_url.clone();
+    source.kill();
+
+    let addr = url.trim_start_matches("http://").to_string();
+    let source = Source::boot(
+        &second,
+        &scratch.0.join("outbox-b"),
+        &[("NANOBPMN_INTERNAL_ADDR", addr.as_str())],
+    );
+    assert_eq!(source.standby_url, url, "the same URL");
+    load(source.port, 5, 3);
+    let fresh = scratch.0.join("standby-fresh");
+    let (code, _, stderr) = run(standby(&source.standby_url, &fresh, &[], &[]));
+    assert_eq!(code, 0, "fresh attach: {stderr}");
+
+    let before = journal_bytes(&old);
+    let (code, _, stderr) = run(follow(&url, &old, &["--until-caught-up"], &[]));
+    assert_eq!(code, 3, "told to take a new base copy: {stderr}");
+    assert!(stderr.contains("different source journal"), "{stderr}");
+    assert_eq!(journal_bytes(&old), before, "nothing appended");
+}

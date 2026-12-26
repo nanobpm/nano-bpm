@@ -490,23 +490,30 @@ pub const DATA_DIR_LOCK_NAME: &str = ".data-dir.lock";
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AttachedRecord {
     source: String,
+    /// The source journal identity the copy came from; every tail request
+    /// presents it (#4455 review). Absent from an older record: refused.
+    #[serde(default)]
+    journal_id: Option<String>,
 }
 
 fn same_source(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
-/// Records that the attach at `dest` from `source` completed.
-pub fn record_attached(dest: &Path, source: &str) -> io::Result<()> {
+/// Records that the attach at `dest` from `source`, of the journal
+/// `journal_id`, completed.
+pub fn record_attached(dest: &Path, source: &str, journal_id: &str) -> io::Result<()> {
     let raw = serde_json::to_vec(&AttachedRecord {
         source: source.to_owned(),
+        journal_id: Some(journal_id.to_owned()),
     })
     .map_err(io::Error::other)?;
     write_atomic(dest, ATTACHED_NAME, &raw)
 }
 
-/// Refuses `dest` unless an attach from `source` completed there.
-pub fn check_attached(dest: &Path, source: &str) -> io::Result<()> {
+/// Refuses `dest` unless an attach from `source` completed there; returns
+/// the source journal identity recorded by that attach.
+pub fn check_attached(dest: &Path, source: &str) -> io::Result<String> {
     let not_attached = || {
         io::Error::other(format!(
             "{} is not an attached standby: run `standby attach` first",
@@ -530,7 +537,12 @@ pub fn check_attached(dest: &Path, source: &str) -> io::Result<()> {
             rec.source
         )));
     }
-    Ok(())
+    rec.journal_id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} records no source journal identity: attach it again",
+            dest.display()
+        ))
+    })
 }
 
 /// Takes the exclusive cross-process lock on the data directory `dest`.

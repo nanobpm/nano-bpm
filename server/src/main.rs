@@ -45572,7 +45572,11 @@ fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> 
     let Some(journal) = journal else {
         return Vec::new();
     };
+    // The directory the file really lives in: a file symlink (the journal's
+    // or `NANOBPMN_READ_DB`'s) is followed first, as opening the file does,
+    // so the lock lands on the target's directory (#4455 review).
     let parent_of = |p: &Path| -> PathBuf {
+        let p = resolve_file_symlinks(p);
         p.parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
@@ -45587,6 +45591,28 @@ fn serving_lock_dirs(journal: Option<&Path>, db: Option<&Path>) -> Vec<PathBuf> 
         }
     }
     dirs
+}
+
+/// `path` with every file-level symlink followed (a chain, a relative or a
+/// dangling target included), so the result names the file a later open
+/// creates or reads. Bounded so a symlink loop stops at the last hop.
+fn resolve_file_symlinks(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&cur) {
+            Ok(target) => {
+                cur = match cur.parent() {
+                    Some(dir) if target.is_relative() => dir.join(target),
+                    _ => target,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    cur
 }
 
 /// The per-partition Raft log directory for this node, or `None` when no data

@@ -391,7 +391,7 @@ fn follow_accepts_only_a_completed_attach_from_the_same_source() {
     finish_recovery(&dest).unwrap();
     // Recovered but the attach did not record completion: refused.
     assert!(check_attached(&dest, "http://a.example.com").is_err());
-    record_attached(&dest, "http://a.example.com/").unwrap();
+    record_attached(&dest, "http://a.example.com/", "j1").unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
     let err = check_attached(&dest, "http://b.example.com").unwrap_err();
     assert!(err.to_string().contains("was attached to"), "{err}");
@@ -416,7 +416,7 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     recover_pulled_copy(&dest, None).unwrap();
     finish_recovery(&dest).unwrap();
-    record_attached(&dest, "http://a.example.com/").unwrap();
+    record_attached(&dest, "http://a.example.com/", "j1").unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
     let held = lock_data_dir_for_serving(&dest).unwrap();
     // A follower is refused while the node serves, and after it stops the
@@ -438,4 +438,23 @@ fn an_attach_holds_the_lock_from_before_the_pull() {
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     recover_pulled_copy(&dest, None).unwrap();
     drop(held);
+}
+
+/// #4455 review: the attach record carries the source journal identity, and
+/// a record without one (an older attach) is refused rather than followed.
+#[test]
+fn attach_record_names_the_source_journal() {
+    let (_node, outbox, _) = source_copy("attach-journal");
+    let dest = temp_dir("attach-journal-dest");
+    pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
+    recover_pulled_copy(&dest, None).unwrap();
+    finish_recovery(&dest).unwrap();
+    record_attached(&dest, "http://a.example.com", "j1").unwrap();
+    assert_eq!(check_attached(&dest, "http://a.example.com").unwrap(), "j1");
+    fs::write(
+        dest.join(ATTACHED_NAME),
+        br#"{"source":"http://a.example.com"}"#,
+    )
+    .unwrap();
+    assert!(check_attached(&dest, "http://a.example.com").is_err());
 }

@@ -294,7 +294,7 @@ async fn base_copy(headers: HeaderMap) -> Response {
         return r.into_response();
     }
     match outbox_manifest().await {
-        Ok(m) => axum::Json(m).into_response(),
+        Ok(m) => ([(JOURNAL_ID_HEADER, journal_id())], axum::Json(m)).into_response(),
         Err((status, msg)) => (status, msg).into_response(),
     }
 }
@@ -312,13 +312,13 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         // again and every attach would end in 410 (#4455 review). Take a new
         // one instead. A copy still held is reused, so a resumed pull keeps
         // its manifest.
-        if hold_released().is_none_or(|released| !released) {
+        if may_reuse_copy(hold_released()) {
             return Ok(m.clone());
         }
         *verified = None;
     }
     let dir = outbox.clone();
-    let reuse_existing = hold_released().is_none_or(|released| !released);
+    let reuse_existing = may_reuse_copy(hold_released());
     let existing = tokio::task::spawn_blocking(move || {
         if reuse_existing && dir.join(basecopy::MANIFEST_NAME).exists() {
             basecopy::verify_base_copy(&dir).ok()
@@ -377,6 +377,37 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     }
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// Whether an outbox copy may be handed out again: only under a live hold
+/// this process installed (#4455 review). With no hold (a restarted source)
+/// the on-disk copy is regenerated: its prefix may since have been
+/// reprojected (a WAL rewind after power loss replays with new times).
+fn may_reuse_copy(hold_released: Option<bool>) -> bool {
+    hold_released == Some(false)
+}
+
+/// The response header naming this source process's journal identity
+/// ([`journal_id`]): `standby attach` records it, and every tail request
+/// must present it (#4455 review).
+pub(crate) const JOURNAL_ID_HEADER: &str = "x-nano-standby-journal";
+
+/// A random identity for the journal this source process serves. Holds
+/// and copies are per process, so a copy (and every standby attached from
+/// it) is only ever tailed from the process, and so the journal, it was
+/// taken from: a source restarted elsewhere at the same URL refuses it.
+fn journal_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// Refuses a tail request from a standby attached to another journal.
+fn check_journal(presented: Option<&str>) -> Result<(), String> {
+    match presented {
+        Some(id) if id == journal_id() => Ok(()),
+        Some(_) => Err("the standby was attached to a different source journal".into()),
+        None => Err("the standby presented no source journal identity".into()),
+    }
 }
 
 // ---------------------------------------------------------------- tail (#4331)
@@ -507,6 +538,9 @@ pub(crate) struct TailQuery {
     after: u64,
     #[serde(default)]
     max: Option<u64>,
+    /// The source journal identity recorded at attach ([`JOURNAL_ID_HEADER`]).
+    #[serde(default)]
+    journal: Option<String>,
 }
 
 fn recopy_reply(why: impl std::fmt::Display) -> (StatusCode, String) {
@@ -531,6 +565,11 @@ async fn tail(
 ) -> Response {
     if let Err(r) = secret_gate(&headers) {
         return r.into_response();
+    }
+    // Before anything is read or the hold moves: a standby of another
+    // journal must never be handed this one's records (#4455 review).
+    if let Err(why) = check_journal(q.journal.as_deref()) {
+        return recopy(why);
     }
     let (source, shard) = match crate::base_copy_trigger::registered() {
         Ok(r) => r,
@@ -1006,6 +1045,38 @@ impl Remote {
         Ok(body)
     }
 
+    /// [`Self::send`] for a base-copy request: also the source's journal
+    /// identity ([`JOURNAL_ID_HEADER`]), which every source names.
+    async fn send_with_journal(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> io::Result<(bytes::Bytes, String)> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+        let id = resp
+            .headers()
+            .get(JOURNAL_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "the source answered {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            )));
+        }
+        let id = id.filter(|i| !i.is_empty()).ok_or_else(|| {
+            io::Error::other("the source named no journal identity for its base copy")
+        })?;
+        Ok((body, id))
+    }
+
     async fn send(&self, req: reqwest::RequestBuilder) -> io::Result<bytes::Bytes> {
         let resp = req
             .send()
@@ -1047,8 +1118,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         "nanobpm: attached to source release {} (snapshot format {})",
         source.release, source.snapshot_format
     );
-    let manifest_raw = remote
-        .send(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
+    let (manifest_raw, journal_id) = remote
+        .send_with_journal(remote.request(reqwest::Method::POST, BASE_COPY_PATH))
         .await
         .map_err(|e| e.to_string())?;
     let _: Manifest = serde_json::from_slice(&manifest_raw)
@@ -1063,7 +1134,11 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         // on it (or a second attach) is refused (#4455 review).
         std::fs::create_dir_all(&dest).map_err(PullError::Io)?;
         let _lock = basecopy_transfer::lock_data_dir(&dest).map_err(PullError::Io)?;
-        let mut source = HttpSource { remote, handle };
+        let mut source = HttpSource {
+            remote,
+            handle,
+            journal_id: journal_id.clone(),
+        };
         let report = basecopy_transfer::pull_base_copy(
             &mut source,
             &dest,
@@ -1117,7 +1192,8 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             .map_err(PullError::Io)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
         // Last durable step: `standby follow` requires it (#4455 review).
-        basecopy_transfer::record_attached(&dest, &source_url).map_err(PullError::Io)?;
+        basecopy_transfer::record_attached(&dest, &source_url, &journal_id)
+            .map_err(PullError::Io)?;
         Ok::<_, PullError>((recovery.total_events.min(manifest.base_position), coverage))
     })
     .await
@@ -1172,7 +1248,7 @@ fn follow_blocking(
     // Held for the whole follow, before recovery: a second follower is
     // refused (#4455 review). Then only a completed attach from this source.
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(|e| other(&e))?;
-    basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
+    let journal = basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
     drop(recovery);
@@ -1199,7 +1275,8 @@ fn follow_blocking(
         let after = (store.exported_position() as u64).min(own);
         let req = remote
             .request(reqwest::Method::GET, TAIL_PATH)
-            .query(&[("after", after), ("max", TAIL_MAX)]);
+            .query(&[("after", after), ("max", TAIL_MAX)])
+            .query(&[("journal", journal.as_str())]);
         let raw = match handle.block_on(remote.send_status(req)) {
             Ok(raw) => raw,
             Err((Some(StatusCode::GONE), msg)) => return Err(FollowError::Recopy(msg)),
@@ -1291,6 +1368,9 @@ fn readiness_line(base: u64, coverage: &HistoryCoverage) -> String {
 struct HttpSource {
     remote: std::sync::Arc<Remote>,
     handle: tokio::runtime::Handle,
+    /// The journal the attach is recorded against: a manifest from any
+    /// other (a source restarted mid-pull) is refused.
+    journal_id: String,
 }
 
 impl HttpSource {
@@ -1306,10 +1386,16 @@ impl HttpSource {
 
 impl CopySource for HttpSource {
     fn manifest(&mut self) -> io::Result<Manifest> {
-        let raw = self.handle.block_on(
-            self.remote
-                .send(self.remote.request(reqwest::Method::POST, BASE_COPY_PATH)),
-        )?;
+        let (raw, id) =
+            self.handle
+                .block_on(self.remote.send_with_journal(
+                    self.remote.request(reqwest::Method::POST, BASE_COPY_PATH),
+                ))?;
+        if id != self.journal_id {
+            return Err(io::Error::other(
+                "the source's journal changed during the attach; attach again",
+            ));
+        }
         serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
@@ -1318,6 +1404,7 @@ impl CopySource for HttpSource {
             source: HttpSource {
                 remote: std::sync::Arc::clone(&self.remote),
                 handle: self.handle.clone(),
+                journal_id: self.journal_id.clone(),
             },
             path: path.to_string(),
             offset,
@@ -1353,6 +1440,24 @@ impl Read for ChunkReader {
 
 #[cfg(test)]
 mod tests {
+    /// #4455 review: an outbox copy is reused only under a live hold this
+    /// process installed; a restarted source (no hold) regenerates it.
+    #[test]
+    fn an_outbox_copy_is_reused_only_under_a_live_hold() {
+        assert!(!may_reuse_copy(None));
+        assert!(!may_reuse_copy(Some(true)));
+        assert!(may_reuse_copy(Some(false)));
+    }
+
+    /// #4455 review: a tail request must present this process's journal
+    /// identity; another journal's, or none, is refused.
+    #[test]
+    fn a_tail_of_another_journal_is_refused() {
+        assert!(check_journal(Some(journal_id())).is_ok());
+        assert!(check_journal(Some("other")).is_err());
+        assert!(check_journal(None).is_err());
+    }
+
     /// A failed preflight (no registered source, or a refused copy such as
     /// a `local` document store) refuses before anything is deleted, even
     /// when the outbox holds an in-progress marker over live data.
