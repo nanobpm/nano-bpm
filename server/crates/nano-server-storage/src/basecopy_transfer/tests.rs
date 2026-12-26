@@ -391,7 +391,7 @@ fn follow_accepts_only_a_completed_attach_from_the_same_source() {
     finish_recovery(&dest).unwrap();
     // Recovered but the attach did not record completion: refused.
     assert!(check_attached(&dest, "http://a.example.com").is_err());
-    record_attached(&dest, "http://a.example.com/", "j1").unwrap();
+    record_attached(&dest, "http://a.example.com/", "j1", Some(7)).unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
     let err = check_attached(&dest, "http://b.example.com").unwrap_err();
     assert!(err.to_string().contains("was attached to"), "{err}");
@@ -416,7 +416,7 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     recover_pulled_copy(&dest, None).unwrap();
     finish_recovery(&dest).unwrap();
-    record_attached(&dest, "http://a.example.com/", "j1").unwrap();
+    record_attached(&dest, "http://a.example.com/", "j1", Some(7)).unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
     // #4333: without a completed go-live its source may still lead.
     let refused = lock_data_dir_for_serving(&dest).unwrap_err().to_string();
@@ -467,8 +467,11 @@ fn attach_record_names_the_source_journal() {
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     recover_pulled_copy(&dest, None).unwrap();
     finish_recovery(&dest).unwrap();
-    record_attached(&dest, "http://a.example.com", "j1").unwrap();
-    assert_eq!(check_attached(&dest, "http://a.example.com").unwrap(), "j1");
+    record_attached(&dest, "http://a.example.com", "j1", Some(7)).unwrap();
+    assert_eq!(
+        check_attached(&dest, "http://a.example.com").unwrap(),
+        ("j1".to_string(), Some(7))
+    );
     fs::write(
         dest.join(ATTACHED_NAME),
         br#"{"source":"http://a.example.com"}"#,

@@ -11,7 +11,8 @@ from backup, which loses the writes since the switch.
 
 - The source is a single node with `NANOBPMN_STANDBY_SOURCE=1`, `NANOBPMN_INTERNAL_ADDR`,
   `NANOBPMN_STANDBY_OUTBOX` and a cluster secret. The standby uses the same secret.
-- A local document store (`NANOBPM_DOCUMENT_STORE=local`) is refused.
+- Go-live refuses a source with a local document store (`NANOBPM_DOCUMENT_STORE=local`): a standby can
+  follow one, but the switch does not hand its documents over yet.
 - Two nodes never share one history archive directory. The second one to start refuses.
 
 ## Go live

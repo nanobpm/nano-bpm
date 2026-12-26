@@ -822,6 +822,15 @@ impl LocalCluster {
             .unwrap_or_else(|e| e.into_inner())
             .insert((partition, node), raft);
     }
+
+    /// Cuts `node` off: peers can no longer reach it until it registers again.
+    #[cfg(test)]
+    pub(crate) fn unregister(&self, partition: u64, node: NodeId) {
+        self.nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(partition, node));
+    }
 }
 
 impl RaftTransport for LocalCluster {

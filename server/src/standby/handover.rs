@@ -184,7 +184,7 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
     if crate::base_copy_trigger::local_document_store() {
         return Err(conflict(
             "go-live refused: this source keeps documents in a local store \
-             (NANOBPM_DOCUMENT_STORE=local), which the standby does not have",
+             (NANOBPM_DOCUMENT_STORE=local), which go-live does not hand over yet",
         ));
     }
     check_journal(Some(&req.journal)).map_err(conflict)?;
@@ -830,7 +830,7 @@ fn apply_through_fence(
     go: &GoLive,
 ) -> Result<(Ticket, String), Stop> {
     let dir = go.data_dir.as_path();
-    let journal = basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
+    let (journal, _) = basecopy_transfer::check_attached(dir, &go.source).map_err(failed)?;
     let standby_id = uuid::Uuid::new_v4().simple().to_string();
     let mut ready_since: Option<Instant> = None;
     let mut ticket: Option<Ticket> = None;

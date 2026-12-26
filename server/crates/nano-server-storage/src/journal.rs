@@ -5632,7 +5632,8 @@ impl Journal {
     /// every soft activation grant, so none is lost to the next leader, then
     /// refuses every later mutation. The returned commit settles once
     /// everything this journal ever accepted is fsynced, also in `async`
-    /// durability mode; the journal's end is the fence position from then on. Repeating it while held only waits.
+    /// durability mode; the journal's end is the fence position from then on.
+    /// Repeating it while held only waits.
     pub fn hold_for_handover(&mut self) -> Result<Commit, EngineError> {
         if !self.held {
             let grants = Arc::new(self.engine.soft_activation_events());

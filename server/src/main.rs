@@ -70,6 +70,7 @@ mod consumers;
 mod decision_instance_filter_date_tests;
 mod definition_catalogue;
 mod deploy_leader_probe;
+mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod handoff_requester;
@@ -11895,6 +11896,22 @@ impl ServerImpl {
         }
         match result {
             Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
+            // #4502: an ACTIVE row the hosted Raft member does not confirm may
+            // lag a completion a survivor already served: unavailable, not stale.
+            Some(instance)
+                if instance.state == ProcessInstanceState::Active
+                    && !self.owner_active_row_current(key).await =>
+            {
+                Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!(
+                            "process instance {key}: this node's read model is catching up \
+                             with its partition; retry"
+                        ),
+                    )),
+                )
+            }
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -20962,147 +20979,9 @@ impl ServerImpl {
             if self.engine.owner_of(p).is_some() {
                 continue;
             }
-            let Some(part) = self.raft.get(p) else {
-                if replicated {
-                    return Err((
-                        503,
-                        format!(
-                            "partition {p}'s Raft group is not registered yet; \
-                             nothing was deleted, retry later"
-                        ),
-                    ));
-                }
-                continue;
-            };
-            let me = u64::from(self.engine.topology().node_id);
-            let leader = live_current_leader(&part.raft.metrics().borrow());
-            if leader == Some(me) {
-                let before = self.local_read_lineage(&part, p);
-                let adopting_before = self.promotion_adoption_pending(p);
-                match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                    Ok(Ok(_)) => {
-                        // #3479 review: the barrier only proves this group's
-                        // own log. A promotion adopted (or a rebuild) around
-                        // it means that log is no longer the partition's.
-                        let same_live_group =
-                            self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-                                && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
-                                && !adopting_before
-                                && !self.promotion_adoption_pending(p);
-                        let after = self.local_read_lineage(&part, p);
-                        if !follower_fence_lineage_holds(before, before, after, same_live_group) {
-                            return Err((
-                                503,
-                                format!(
-                                    "partition {p}'s Raft lineage changed during the fence; \
-                                     nothing was deleted, retry later"
-                                ),
-                            ));
-                        }
-                        continue;
-                    }
-                    Ok(Err(e)) => {
-                        return Err((
-                            503,
-                            format!(
-                                "partition {p} cannot confirm a leader-applied position ({e}); \
-                                 nothing was deleted, retry later"
-                            ),
-                        ));
-                    }
-                    Err(_) => {
-                        return Err((
-                            503,
-                            format!(
-                                "partition {p} did not apply through a leader-confirmed position \
-                                 within {} ms; nothing was deleted, retry later",
-                                timeout.as_millis()
-                            ),
-                        ));
-                    }
-                }
-            }
-            // #3529: this router owner FOLLOWS its partition (a failover
-            // moved leadership off it). It proves it is caught up through a
-            // read index taken from the live leader, then waits until it has
-            // applied through it, so history listing stays live without
-            // moving leadership back.
-            let deadline = tokio::time::Instant::now() + timeout;
-            let before = self.local_read_lineage(&part, p);
-            let adopting_before = self.promotion_adoption_pending(p);
-            let read_index = match leader {
-                None => Err("it has no live leader".to_string()),
-                // Boxed: polled inline, the peer round-trip's debug-build poll
-                // frames pushed callers of this fence (the forwarded-mutation
-                // and partition-rebuild paths) past the 2 MiB test-thread /
-                // tokio-worker stack (stack overflow in CI, #3533).
-                Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
-            };
-            let (read_index, leader_lineage) = read_index.map_err(|why| {
-                (
-                    503,
-                    format!(
-                        "partition {p} cannot confirm a leader-applied position ({why}); \
-                         nothing was deleted, retry later"
-                    ),
-                )
-            })?;
-            #[cfg(test)]
-            if self
-                .owned_partitions_raft_fence_promote_during_probe
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                // Models a promotion adopted while the read-index request ran.
-                let mut map = self
-                    .promotion_epoch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let entry = map.entry(p).or_insert((0, leader.unwrap_or(me)));
-                entry.0 = entry.0.saturating_add(1);
-            }
-            #[cfg(test)]
-            let read_index = read_index.map(|i| {
-                i.saturating_add(
-                    self.owned_partitions_raft_fence_read_index_lead
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                )
-            });
-            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if part
-                .raft
-                .wait(Some(budget))
-                .applied_index_at_least(read_index, "follower read index (#3529)")
+            self.partition_raft_fence(p, replicated, timeout)
                 .await
-                .is_err()
-            {
-                return Err((
-                    503,
-                    format!(
-                        "partition {p} did not apply through a leader-confirmed position \
-                         within {} ms; nothing was deleted, retry later",
-                        timeout.as_millis()
-                    ),
-                ));
-            }
-            // The local group must still be the registered, live one, led by
-            // the leader that gave the read index, on an unchanged lineage
-            // (#3479 review): a promotion restarts indices.
-            let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-                && live_current_leader(&part.raft.metrics().borrow()) == leader;
-            let after = self.local_read_lineage(&part, p);
-            // A promotion adopted but not yet installed labels the OLD group
-            // with the NEW epoch, so the lineages alone could still match.
-            let same_live_group =
-                same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
-            if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
-                return Err((
-                    503,
-                    format!(
-                        "partition {p}'s Raft lineage changed during the fence; \
-                         nothing was deleted, retry later"
-                    ),
-                ));
-            }
+                .map_err(replica_read::ReadFenceError::into_http)?;
         }
         Ok(())
     }
@@ -21118,7 +20997,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), String> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadIndexError> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -21131,7 +21010,8 @@ impl ServerImpl {
             Ok(r) => r,
             Err(_) => Err(format!(
                 "read index from leader {leader} did not answer before the fence deadline"
-            )),
+            )
+            .into()),
         }
     }
 
@@ -21140,7 +21020,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<(Option<u64>, ReadLineage), String> {
+    ) -> Result<(Option<u64>, ReadLineage), replica_read::ReadIndexError> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -21149,9 +21029,9 @@ impl ServerImpl {
             .await
             .map_err(|e| format!("leader {leader} unreachable: {e:?}"))?;
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX) {
-            return Err(format!(
+            return Err(replica_read::ReadIndexError::Unsupported(format!(
                 "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
-            ));
+            )));
         }
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let res = link
@@ -21163,10 +21043,11 @@ impl ServerImpl {
                 "leader {leader} answered {}: {}",
                 res.status,
                 res.body.map(|b| b.to_string()).unwrap_or_default()
-            ));
+            )
+            .into());
         }
         parse_read_index_body(res.body.as_ref())
-            .ok_or_else(|| format!("malformed read index from leader {leader}"))
+            .ok_or_else(|| format!("malformed read index from leader {leader}").into())
     }
 
     /// The local half of the `RaftReadIndex` peer request (#3529): this
@@ -41717,6 +41598,23 @@ fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u6
 }
 
 /// Period of the observer reconciliation loop (ADR 0072).
+/// Default cadence of the runtime read-model orphan sweep.
+const ORPHAN_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The orphan-sweep cadence from `NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS` (#4462:
+/// the multi-process sweep e2e runs it many times per phase). A missing,
+/// unparsable or zero value keeps the 60 s default; values are floored at
+/// 100 ms so a typo cannot spin the sweep.
+fn orphan_sweep_interval(raw: Option<&str>) -> std::time::Duration {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => std::time::Duration::from_millis(ms.max(100)),
+        _ => ORPHAN_SWEEP_INTERVAL,
+    }
+}
+
+#[cfg(test)]
+mod orphan_sweep_interval_tests;
+
 const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Upper bound on one partition's observer-demotion membership change (#3620).
@@ -43987,7 +43885,11 @@ async fn main() {
     {
         let recon_server = server.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(orphan_sweep_interval(
+                std::env::var("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS")
+                    .ok()
+                    .as_deref(),
+            ));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;

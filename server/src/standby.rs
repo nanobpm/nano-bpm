@@ -14,6 +14,10 @@
 //!   verified base copy, taking one if not, and returns its manifest. A
 //!   copy already in the outbox is reused, so a standby that resumes after
 //!   either side restarted pulls the same copy.
+//! - `GET /standby/v1/tail?after=&docs_after=`: the journal records and the
+//!   `local` document store's changes (#4454) after the standby's position.
+//! - `GET /standby/v1/document?seq=&offset=`: up to [`CHUNK_MAX`] bytes of the
+//!   document stored by change `seq`.
 //! - `GET /standby/v1/file?path=&offset=&len=`: up to `len` bytes (at most
 //!   [`CHUNK_MAX`]) of a listed file from `offset`.
 //!
@@ -45,6 +49,8 @@ use nano_server_storage::standby_attach::{
 };
 use nano_server_storage::standby_tail;
 
+use crate::{document_tail, documents};
+
 mod handover;
 pub(crate) use handover::serve_if_fenced;
 
@@ -61,6 +67,7 @@ pub(crate) const ATTACH_PATH: &str = "/standby/v1/attach";
 pub(crate) const BASE_COPY_PATH: &str = "/standby/v1/base-copy";
 pub(crate) const FILE_PATH: &str = "/standby/v1/file";
 pub(crate) const TAIL_PATH: &str = "/standby/v1/tail";
+pub(crate) const DOCUMENT_PATH: &str = "/standby/v1/document";
 /// The most records one tail response carries.
 pub(crate) const TAIL_MAX: u64 = 4096;
 
@@ -187,6 +194,7 @@ pub(crate) fn router() -> axum::Router {
         .route(BASE_COPY_PATH, axum::routing::post(base_copy))
         .route(FILE_PATH, axum::routing::get(file))
         .route(TAIL_PATH, axum::routing::get(tail))
+        .route(DOCUMENT_PATH, axum::routing::get(document))
         .merge(handover::source_router())
 }
 
@@ -312,7 +320,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         // again and every attach would end in 410 (#4455 review). Take a new
         // one instead. A copy still held is reused, so a resumed pull keeps
         // its manifest.
-        if may_reuse_copy(hold_released()) {
+        if may_reuse_copy(hold_released()) && documents_followable(m) {
             return Ok(m.clone());
         }
         *verified = None;
@@ -321,7 +329,9 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
     let reuse_existing = may_reuse_copy(hold_released());
     let existing = tokio::task::spawn_blocking(move || {
         if reuse_existing && dir.join(basecopy::MANIFEST_NAME).exists() {
-            basecopy::verify_base_copy(&dir).ok()
+            basecopy::verify_base_copy(&dir)
+                .ok()
+                .filter(documents_followable)
         } else {
             None
         }
@@ -375,8 +385,30 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
                 .into(),
         ));
     }
+    // The copy holds these changes: free them. A standby that follows an older
+    // copy may have freed later ones meanwhile; this copy cannot be tailed then.
+    if let (Some(tail), Some(seq)) = (documents::store().tail(), manifest.documents_seq)
+        && !tail.acknowledge(seq)
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the document changes after the base copy are no longer held; \
+             attach again to take a new one\n"
+                .into(),
+        ));
+    }
     *verified = Some(manifest.clone());
     Ok(manifest)
+}
+
+/// Whether every document change since the copy `m` can still be sent
+/// (#4454): a standby that already followed it had them freed.
+fn documents_followable(m: &Manifest) -> bool {
+    match (documents::store().tail(), m.documents_seq) {
+        (None, None) => true,
+        (Some(tail), Some(seq)) => tail.covers(seq),
+        _ => false,
+    }
 }
 
 /// Whether an outbox copy may be handed out again: only under a live hold
@@ -474,6 +506,35 @@ fn release_matching(hold: &mut Option<Hold>, generation: u64) {
         && h.generation == generation
     {
         h.released = true;
+        end_documents();
+    }
+}
+
+/// Frees the document changes held for the standby, with its hold.
+fn end_documents() {
+    if let Some(tail) = documents::store().tail() {
+        tail.end();
+    }
+}
+
+/// Ends the recording of document changes unless a hold is in place.
+pub(crate) fn end_unheld_documents() {
+    let hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if hold.is_none_or(|h| h.released) {
+        end_documents();
+    }
+}
+
+/// The document bytes held for the standby; they share the segment budget.
+fn document_bytes() -> u64 {
+    documents::store().tail().map_or(0, |t| t.held_bytes())
+}
+
+/// Applies the hold's budget after a document change (#4454): uploads alone
+/// may pass it, long before the next compaction asks.
+pub(crate) fn check_hold() {
+    if let Ok((source, _)) = crate::base_copy_trigger::registered() {
+        compaction_floor(&source.shared);
     }
 }
 
@@ -503,6 +564,7 @@ fn install_pre_copy_hold() -> Option<Hold> {
 /// Puts back the hold [`install_pre_copy_hold`] replaced, after a failed copy.
 fn restore_hold(previous: Option<Hold>) {
     *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+    end_unheld_documents();
 }
 
 /// The highest position compaction may cover for the standby's sake
@@ -515,6 +577,7 @@ pub(crate) fn compaction_floor(shared: &nano_server_storage::seglog::SegShared) 
         Some(h) if !h.released => match standby_tail::decide_hold_now(
             shared,
             h.acked,
+            document_bytes(),
             standby_tail::hold_budget_from_env(),
         ) {
             standby_tail::HoldDecision::Hold { floor, .. } => floor,
@@ -526,6 +589,7 @@ pub(crate) fn compaction_floor(shared: &nano_server_storage::seglog::SegShared) 
                      it must take a new base copy"
                 );
                 h.released = true;
+                end_documents();
                 u64::MAX
             }
         },
@@ -538,6 +602,9 @@ pub(crate) struct TailQuery {
     after: u64,
     #[serde(default)]
     max: Option<u64>,
+    /// The last document change the standby holds durably (#4454).
+    #[serde(default)]
+    docs_after: Option<u64>,
     /// The source journal identity recorded at attach ([`JOURNAL_ID_HEADER`]).
     #[serde(default)]
     journal: Option<String>,
@@ -578,6 +645,7 @@ async fn tail(
     let shared = Arc::clone(&source.shared);
     let max = q.max.unwrap_or(TAIL_MAX).clamp(1, TAIL_MAX);
     let after = q.after;
+    let docs_after = q.docs_after;
     let (decision, generation) = {
         let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
         match hold.as_mut() {
@@ -586,14 +654,24 @@ async fn tail(
             }
             Some(h) if h.released => return recopy("the segment hold was released"),
             Some(h) => {
+                match (documents::store().tail(), docs_after) {
+                    (None, None) => {}
+                    (Some(tail), Some(seq)) if tail.acknowledge(seq) => {}
+                    _ => {
+                        // Not a release: a newer attach's hold may be fine.
+                        return recopy("the source no longer has the standby's document position");
+                    }
+                }
                 h.acked = after;
                 let d = standby_tail::decide_hold_now(
                     &shared,
                     after,
+                    document_bytes(),
                     standby_tail::hold_budget_from_env(),
                 );
                 if let standby_tail::HoldDecision::Release { held_bytes } = d {
                     h.released = true;
+                    end_documents();
                     tracing::warn!(after, held_bytes, "standby past the segment-hold budget");
                     return recopy(format!("{held_bytes} bytes behind, past the hold budget"));
                 }
@@ -639,6 +717,26 @@ async fn tail(
                     break;
                 }
             }
+            // The document changes are read after the events were chosen: a
+            // document an event may refer to was recorded before the event
+            // (#4454).
+            let mut documents = None;
+            if let (Some(tail), Some(seq)) = (documents::store().tail(), docs_after) {
+                let Some((head, mut changes)) =
+                    tail.changes_after(seq, standby_tail::DOCUMENTS_MAX + 1)
+                else {
+                    return Err(recopy_reply(
+                        "the source no longer has the standby's document position",
+                    ));
+                };
+                let ends: Vec<u64> = batches.iter().map(|(e, _)| *e).collect();
+                let at: Vec<u64> = changes.iter().map(|c| c.at).collect();
+                let (keep_batches, keep_changes) =
+                    standby_tail::select_documents(after, &ends, &at, standby_tail::DOCUMENTS_MAX);
+                batches.truncate(keep_batches);
+                changes.truncate(keep_changes);
+                documents = Some(standby_tail::DocumentBatch { head, changes });
+            }
             let end = batches.last().map_or(after, |(e, _)| *e);
             let mut records = Vec::new();
             let mut from = after;
@@ -680,6 +778,7 @@ async fn tail(
                 lag_bytes,
                 batches,
                 records: standby_tail::encode_tail(&records).map_err(|e| internal(&e))?,
+                documents,
             })
         },
     )
@@ -687,6 +786,46 @@ async fn tail(
     match read {
         Ok(Ok(batch)) => axum::Json(batch).into_response(),
         Ok(Err(r)) => r.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DocumentQuery {
+    seq: u64,
+    offset: u64,
+    #[serde(default)]
+    journal: Option<String>,
+}
+
+/// `GET /standby/v1/document?seq=&offset=`: up to [`CHUNK_MAX`] bytes of the
+/// document stored by change `seq` (#4454). It does not acknowledge
+/// anything. 410 when the change is no longer held.
+async fn document(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<DocumentQuery>,
+) -> Response {
+    if let Err(r) = secret_gate(&headers) {
+        return r.into_response();
+    }
+    if let Err(why) = check_journal(q.journal.as_deref()) {
+        return recopy(why);
+    }
+    let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let tail = documents::store().tail().ok_or(io::ErrorKind::NotFound)?;
+        let mut f = tail.open_content(q.seq)?;
+        io::Seek::seek(&mut f, io::SeekFrom::Start(q.offset))?;
+        let mut buf = Vec::new();
+        f.take(CHUNK_MAX).read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await;
+    match read {
+        Ok(Ok(bytes)) => bytes.into_response(),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            recopy(format!("document change {} is no longer held", q.seq))
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
     }
 }
@@ -792,7 +931,11 @@ fn outbox_holds_only_copy_output(outbox: &Path) -> Result<(), String> {
                 let t = std::fs::symlink_metadata(&p)
                     .map_err(|e| format!("cannot stat {}: {e}\n", p.display()))?
                     .file_type();
-                if !t.is_dir() || sub.file_name() != basecopy::HISTORY_ARCHIVE_LABEL {
+                if !t.is_dir()
+                    || ![basecopy::HISTORY_ARCHIVE_LABEL, basecopy::DOCUMENTS_LABEL]
+                        .iter()
+                        .any(|l| sub.file_name() == *l)
+                {
                     return Err(foreign(&p, "not an external tree a base copy writes"));
                 }
                 dirs.push(p);
@@ -878,7 +1021,8 @@ Needs the source's NANOBPMN_CLUSTER_SECRET and the same replication settings \
 usage: standby follow --source <URL> --data-dir <attached directory> [--until-caught-up]\n\n\
 Follows the source's event tail after the base copy: journals each record in <data-dir> first, \
 applies it and projects it into the read model with the source's projection time, and reports \
-its lag (STANDBY_LAG lines). It stops on an event variant this release cannot decode, and exits \
+its lag (STANDBY_LAG lines). A source with a local document store also sends its document \
+changes, kept in <data-dir>/external/documents. It stops on an event variant this release cannot decode, and exits \
 3 when the source tells it to take a new base copy. With --until-caught-up it exits once it has \
 no lag.\n\n\
 usage: standby go-live | rollback-release | rollback-resume ... (each prints its own usage)";
@@ -1196,7 +1340,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             .map_err(PullError::Io)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
         // Last durable step: `standby follow` requires it (#4455 review).
-        basecopy_transfer::record_attached(&dest, &source_url, &journal_id)
+        basecopy_transfer::record_attached(&dest, &source_url, &journal_id, manifest.documents_seq)
             .map_err(PullError::Io)?;
         Ok::<_, PullError>((recovery.total_events.min(manifest.base_position), coverage))
     })
@@ -1239,7 +1383,7 @@ async fn follow(args: AttachArgs) -> Result<(), FollowError> {
         let _lock = basecopy_transfer::lock_data_dir(&dir)
             .map_err(|e| FollowError::Other(e.to_string()))?;
         follow_blocking(&remote, &handle, &dir, &source, &mut |round| {
-            Ok(until && round.records == 0 && round.lag_events == 0)
+            Ok(until && round.idle && round.lag_events == 0 && round.lag_documents == 0)
         })
     })
     .await
@@ -1251,8 +1395,9 @@ struct Round<'a> {
     /// The standby's durable, applied position.
     position: u64,
     lag_events: u64,
-    /// The records this round received.
-    records: usize,
+    lag_documents: u64,
+    /// This round received neither records nor document changes.
+    idle: bool,
     engine: &'a nanobpmn_engine_core::Engine,
     store: &'a nanobpmn_read_model::ReadStore,
 }
@@ -1270,7 +1415,8 @@ fn follow_blocking(
     use nano_server_storage::seglog;
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
     // Only a completed attach from this source.
-    let journal = basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
+    let (journal, mut docs_seq) =
+        basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
     drop(recovery);
@@ -1298,7 +1444,8 @@ fn follow_blocking(
         let req = remote
             .request(reqwest::Method::GET, TAIL_PATH)
             .query(&[("after", after), ("max", TAIL_MAX)])
-            .query(&[("journal", journal.as_str())]);
+            .query(&[("journal", journal.as_str())])
+            .query(&docs_seq.map(|seq| [("docs_after", seq)]));
         let raw = match handle.block_on(remote.send_status(req)) {
             Ok(raw) => raw,
             Err((Some(StatusCode::GONE), msg)) => return Err(FollowError::Recopy(msg)),
@@ -1316,6 +1463,20 @@ fn follow_blocking(
                 records.len()
             ))
         })?;
+        // The documents first: a record may refer to one. Their changes are
+        // recorded as applied before the source is asked to free them.
+        let mut lag_documents = 0;
+        let mut new_documents = false;
+        if let Some(docs) = &batch.documents {
+            new_documents = !docs.changes.is_empty();
+            let seq = apply_documents(remote, handle, dir, &journal, docs_seq, &docs.changes)?;
+            if new_documents {
+                basecopy_transfer::record_attached(dir, source, &journal, Some(seq))
+                    .map_err(|e| other(&e))?;
+                docs_seq = Some(seq);
+            }
+            lag_documents = docs.head.saturating_sub(seq);
+        }
         // Journal first, then apply: only the records past our own position.
         let skip = usize::try_from(own - after)
             .unwrap_or(usize::MAX)
@@ -1340,7 +1501,7 @@ fn follow_blocking(
         let position = shared.total_events.load(Ordering::Acquire);
         let lag_events = batch.head.saturating_sub(position);
         println!(
-            "STANDBY_LAG position={position} head={} events={lag_events} bytes={}",
+            "STANDBY_LAG position={position} head={} events={lag_events} bytes={} documents={lag_documents}",
             batch.head, batch.lag_bytes
         );
         let _ = io::Write::flush(&mut io::stdout());
@@ -1349,21 +1510,72 @@ fn follow_blocking(
             source_head = batch.head,
             lag_events,
             lag_bytes = batch.lag_bytes,
+            lag_documents,
             "standby tail"
         );
         if stop(&Round {
             position,
             lag_events,
-            records: records.len(),
+            lag_documents,
+            idle: records.is_empty() && !new_documents,
             engine: &engine,
             store: &store,
         })? {
             return Ok(());
         }
-        if records.is_empty() {
+        if records.is_empty() && !new_documents {
             std::thread::sleep(FOLLOW_IDLE);
         }
     }
+}
+
+/// Applies the source's document changes after `seq` to the standby's
+/// documents, durably, and returns the last one's number (#4454). A follower
+/// killed in between applies the same changes again, to the same end.
+fn apply_documents(
+    remote: &Remote,
+    handle: &tokio::runtime::Handle,
+    dir: &Path,
+    journal: &str,
+    seq: Option<u64>,
+    changes: &[standby_tail::DocumentChange],
+) -> Result<u64, FollowError> {
+    let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
+    let mut last =
+        seq.ok_or_else(|| other(&"the source sent documents but the base copy had none"))?;
+    let to = basecopy::documents_dir(dir);
+    std::fs::create_dir_all(&to).map_err(|e| other(&e))?;
+    for change in changes {
+        if last.checked_add(1) != Some(change.seq) {
+            return Err(other(&format!(
+                "the source sent document change {} after {last}",
+                change.seq
+            )));
+        }
+        let mut content = Vec::new();
+        let size = change.put.as_ref().map_or(0, |p| p.bytes);
+        while (content.len() as u64) < size {
+            let req = remote
+                .request(reqwest::Method::GET, DOCUMENT_PATH)
+                .query(&[("seq", change.seq), ("offset", content.len() as u64)])
+                .query(&[("journal", journal)]);
+            let chunk = match handle.block_on(remote.send_status(req)) {
+                Ok(chunk) => chunk,
+                Err((Some(StatusCode::GONE), msg)) => return Err(FollowError::Recopy(msg)),
+                Err((_, msg)) => return Err(FollowError::Other(msg)),
+            };
+            if chunk.is_empty() {
+                return Err(other(&format!("document {} was cut short", change.id)));
+            }
+            content.extend_from_slice(&chunk);
+        }
+        document_tail::apply(&to, change, &content).map_err(|e| other(&e))?;
+        last = change.seq;
+    }
+    if !changes.is_empty() {
+        document_tail::sync_dirs(&to, dir).map_err(|e| other(&e))?;
+    }
+    Ok(last)
 }
 
 /// The standby's readiness status for history (#4397): the position its
@@ -1584,6 +1796,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let outbox = tmp.path().join("copy");
         std::fs::create_dir_all(outbox.join("external/history-archive/a")).unwrap();
+        std::fs::create_dir_all(outbox.join("external/documents")).unwrap();
+        std::fs::write(outbox.join("external/documents/d.bin"), b"x").unwrap();
         std::fs::write(outbox.join("external/history-archive/a/f"), b"x").unwrap();
         std::fs::write(outbox.join("read-model.sqlite"), b"x").unwrap();
         std::fs::write(outbox.join(super::basecopy::IN_PROGRESS_NAME), b"").unwrap();

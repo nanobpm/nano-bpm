@@ -830,8 +830,8 @@ fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
     assert_eq!(pair.leaders(), (true, false));
 }
 
-/// Refused at the attach already, and by the drain itself before anything is
-/// paused; the source serves on.
+/// A standby can follow it, but the drain refuses before anything is paused:
+/// go-live does not hand its documents over yet. The source serves on.
 #[test]
 fn a_source_with_a_local_document_store_is_refused() {
     let pair = Pair::new("documents");
@@ -845,6 +845,12 @@ fn a_source_with_a_local_document_store_is_refused() {
     create_n(source.port, 1);
     let plain = [("NANOBPMN_CLUSTER_TLS", "off")];
     let (code, _, err) = run(pair.command("attach", &[], &plain));
+    assert_eq!(code, 0, "a standby can follow it: {err}");
+    let (code, _, err) = run(pair.command(
+        "go-live",
+        &["--new-leader", LEADER, "--ready-ms", "50"],
+        &plain,
+    ));
     assert_ne!(code, 0);
     assert!(err.contains("DOCUMENT_STORE"), "{err}");
 

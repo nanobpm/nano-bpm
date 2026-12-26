@@ -382,6 +382,7 @@ fn read_state(dest: &Path) -> Result<Option<Manifest>, PullError> {
                 read_model_position: 0,
                 source_history_archive_id: None,
                 read_model_digest: None,
+                documents_seq: None,
                 files: Vec::new(),
             })),
         },
@@ -494,6 +495,10 @@ struct AttachedRecord {
     /// presents it (#4455 review). Absent from an older record: refused.
     #[serde(default)]
     journal_id: Option<String>,
+    /// The last document change of the source this directory holds (#4454);
+    /// `None` when the source keeps no `local` document store.
+    #[serde(default)]
+    documents_seq: Option<u64>,
 }
 
 fn same_source(a: &str, b: &str) -> bool {
@@ -501,19 +506,28 @@ fn same_source(a: &str, b: &str) -> bool {
 }
 
 /// Records that the attach at `dest` from `source`, of the journal
-/// `journal_id`, completed.
-pub fn record_attached(dest: &Path, source: &str, journal_id: &str) -> io::Result<()> {
+/// `journal_id`, completed, and which document change it holds
+/// (`documents_seq`). `standby follow` writes it again after every document
+/// change it applied, so a restart resumes from there (#4454).
+pub fn record_attached(
+    dest: &Path,
+    source: &str,
+    journal_id: &str,
+    documents_seq: Option<u64>,
+) -> io::Result<()> {
     let raw = serde_json::to_vec(&AttachedRecord {
         source: source.to_owned(),
         journal_id: Some(journal_id.to_owned()),
+        documents_seq,
     })
     .map_err(io::Error::other)?;
     write_atomic(dest, ATTACHED_NAME, &raw)
 }
 
 /// Refuses `dest` unless an attach from `source` completed there; returns
-/// the source journal identity recorded by that attach.
-pub fn check_attached(dest: &Path, source: &str) -> io::Result<String> {
+/// the source journal identity recorded by that attach and the last document
+/// change applied.
+pub fn check_attached(dest: &Path, source: &str) -> io::Result<(String, Option<u64>)> {
     let not_attached = || {
         io::Error::other(format!(
             "{} is not an attached standby: run `standby attach` first",
@@ -546,12 +560,13 @@ pub fn check_attached(dest: &Path, source: &str) -> io::Result<String> {
             rec.source
         )));
     }
-    rec.journal_id.filter(|id| !id.is_empty()).ok_or_else(|| {
+    let journal_id = rec.journal_id.filter(|id| !id.is_empty()).ok_or_else(|| {
         io::Error::other(format!(
             "{} records no source journal identity: attach it again",
             dest.display()
         ))
-    })
+    })?;
+    Ok((journal_id, rec.documents_seq))
 }
 
 /// Takes the exclusive cross-process lock on the data directory `dest`.
