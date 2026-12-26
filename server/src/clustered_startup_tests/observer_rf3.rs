@@ -3822,17 +3822,16 @@ async fn a_busy_rebuild_lock_leaves_the_pin_for_the_next_rpc() {
         Some((99, observer)),
         "a busy rebuild lock keeps the pin"
     );
-    drop(busy);
-    assert!(
-        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
-            .await
-            .is_ok()
-    );
+    // Release under the SAME held lock: background RPCs stay excluded (their
+    // `try_lock_owned` fails), so the kept pin is released here and nowhere
+    // else, with no dependence on scheduling after an unlock.
+    assert!(node.release_adoption_pin_locked(p, &receiver).await);
     assert_eq!(
         node.receiver_adopted_for(p),
         None,
-        "the next RPC releases it"
+        "the lock holder releases it"
     );
+    drop(busy);
     shutdown_cluster(&nodes, handles).await;
 }
 
@@ -3853,6 +3852,9 @@ async fn an_inbound_rpc_after_the_commit_retires_the_reservation_first() {
     node.reserve_handoff_epoch(p, 100, Some(observer))
         .expect("reserved");
     let receiver = node.raft_registry().get(p).expect("receiver");
+    // Hold the rebuild lock so background RPCs cannot retire the pin early;
+    // the release below is then the one under test.
+    let held = node.partition_rebuild_lock(p).lock_owned().await;
     let me = 1u64;
     let mut members = std::collections::BTreeMap::new();
     members.insert(me, openraft::BasicNode::new(String::new()));
@@ -3866,11 +3868,14 @@ async fn an_inbound_rpc_after_the_commit_retires_the_reservation_first() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(committed, "the voting role commits");
-    assert!(
-        node.refuse_unadopted_raft_sender(p, &receiver, &vote_from(observer, 1_000))
-            .await
-            .is_ok()
+    assert_eq!(
+        node.receiver_adopted_for(p),
+        Some((99, observer)),
+        "no background RPC released it"
     );
+    // The inbound-RPC release path, run under the held lock.
+    assert!(node.release_adoption_pin_locked(p, &receiver).await);
+    drop(held);
     assert_eq!(node.receiver_adopted_for(p), None, "the RPC released it");
     assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
     std::fs::write(
