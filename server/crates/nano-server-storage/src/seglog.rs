@@ -4182,6 +4182,9 @@ pub fn catch_up_shard_legacy(
             TailRoute::Redeliver => shard.reset()?,
         }
         pos = 0;
+    } else if pos == 0 && route == TailRoute::Local {
+        // #4534 review: as in [`catch_up_shard`]'s `Resume`.
+        shard.retract_replayed_history(events)?;
     }
     if shard.backfill_retained_definition_versions(state)? {
         log_definition_versions_backfill();
@@ -4322,6 +4325,12 @@ pub fn catch_up_shard(
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
         CatchUpPlan::Resume { skip } => {
+            // #4534 review: a store reset by an incompatible schema replays
+            // the journal from its start into an archive that may be ahead of
+            // it, as [`rebuild_from_surviving_tail`] does.
+            if exported == 0 && route == TailRoute::Local {
+                shard.retract_replayed_history(surviving.iter().copied())?;
+            }
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
             // snapshot BEFORE replaying the tail it already reflects (a replayed
@@ -4799,7 +4808,28 @@ pub fn restore_pending_reseeds_before_tail(
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
-    for path in pending_reseeds(dir, partition)? {
+    let pending = pending_reseed_entries(dir, partition)?;
+    // #4534 review: a shard that was reset replays the events after the first
+    // fence at or above the floor (all of them when it needs no such fence),
+    // across every later adoption, and those rebuild the instances they
+    // create. The intervals before that fence are never projected, so what
+    // they created comes back from the archive only and must stay there.
+    let cursor = shard.exported_position() as u64;
+    let replay_from = if cursor < floor {
+        pending
+            .iter()
+            .map(|&(fence, ..)| fence)
+            .find(|&f| f >= floor)
+    } else {
+        (cursor == 0 && !pending.is_empty()).then_some(floor)
+    };
+    if let Some(from) = replay_from {
+        let (_, replayed) = surviving.split_at(span(floor, from.min(end))?);
+        shard
+            .retract_replayed_history(replayed.iter().copied())
+            .map_err(io::Error::other)?;
+    }
+    for (_, _, path) in pending {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
         if cursor > marker.fence {
@@ -4819,12 +4849,7 @@ pub fn restore_pending_reseeds_before_tail(
             // the durable terminal archive. Restore it here, exactly as that
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
-            // #4534 review: the events past the fence are exported later and
-            // rebuild the instances they create.
-            let (skipped, replayed) = surviving.split_at(span(floor, to)?);
-            shard
-                .retract_replayed_history(replayed.iter().copied())
-                .map_err(io::Error::other)?;
+            let (skipped, _) = surviving.split_at(span(floor, to)?);
             restore_terminal_archive_below_floor(shard, skipped).map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
@@ -10778,6 +10803,169 @@ pub(crate) mod tests {
         for key in 1..=3 {
             assert_eq!(state(key), Some(ProcessInstanceState::Completed), "{key}");
             assert_eq!(store.instance_variables(key).len(), 1, "instance {key}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn created_with_x(instance_key: u64) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "demo".to_string(),
+            variables: one_variable("x"),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    fn one_variable(name: &str) -> std::collections::BTreeMap<String, nanobpmn_engine_core::Value> {
+        std::collections::BTreeMap::from([(
+            name.to_string(),
+            nanobpmn_engine_core::Value::Str("1".into()),
+        )])
+    }
+
+    /// #4534 review: a reset store over an uncompacted journal (cursor and
+    /// floor both 0) replays every event, so the archived history of what they
+    /// create is retracted there too, with and without a pending adoption, on
+    /// the segmented and the legacy path.
+    #[test]
+    fn a_reset_store_at_floor_zero_never_restores_the_lost_events() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let completed = Event::ProcessInstanceCompleted { instance_key: 1 };
+        let log = [
+            created_with_x(1),
+            Event::VariablesUpdated {
+                instance_key: 1,
+                variables: one_variable("late"),
+            },
+            completed.clone(),
+        ];
+        // The journal lost everything after the creation.
+        let surviving = [&log[0]];
+        let adopted = nanobpmn_engine_core::State::default();
+        for case in ["adoption", "segmented", "legacy"] {
+            let dir = temp_dir(&format!("floor-zero-{case}-4534"));
+            fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            store.reset().unwrap();
+            if case == "adoption" {
+                let marker = mark_reseed_pending(&dir, 0, 0, &adopted).unwrap();
+                confirm_reseed_based(&marker).unwrap();
+                restore_pending_reseeds_before_tail(
+                    &store,
+                    &dir,
+                    0,
+                    0,
+                    &surviving,
+                    TailRoute::Local,
+                )
+                .unwrap();
+            }
+            if case == "legacy" {
+                catch_up_shard_legacy(&store, &log[..1], &adopted, TailRoute::Local).unwrap();
+            } else {
+                catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).unwrap();
+            }
+            store.export(&[&completed]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            rebuild_from_surviving_tail(&store, 2, &[], "second rebuild").unwrap();
+            assert_eq!(
+                store.process_instance(1).map(|r| r.state),
+                Some(ProcessInstanceState::Completed),
+                "{case}"
+            );
+            assert_eq!(store.instance_variables(1).len(), 1, "{case}");
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4534 review: a pending adoption that ends above the cursor replays the
+    /// events before its fence, so a reset store at floor 0 retracts those
+    /// too, not only the ones past the fence.
+    #[test]
+    fn a_pending_adoption_at_floor_zero_retracts_what_it_replays_below_its_fence() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("floor-zero-fence-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let completed = Event::ProcessInstanceCompleted { instance_key: 1 };
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let late = Event::VariablesUpdated {
+            instance_key: 1,
+            variables: one_variable("late"),
+        };
+        let created = created_with_x(1);
+        store.export(&[&created, &late, &completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        let marker = mark_reseed_pending(&dir, 0, 2, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        let surviving = [&created, &completed];
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        rebuild_from_surviving_tail(&store, 2, &[], "second rebuild").unwrap();
+        assert!(store.process_instance(1).is_some());
+        assert_eq!(store.instance_variables(1).len(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4534 review: pending adoptions on both sides of the compaction floor.
+    /// The events between the floor and the second fence are skipped, so an
+    /// instance they create and complete must come back from the archive.
+    #[test]
+    fn pending_adoptions_straddling_the_floor_keep_the_skipped_history() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("straddling-adoptions-4534");
+        fs::create_dir_all(&dir).unwrap();
+        let completed = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let log = [
+            created_with_x(1),
+            completed(1),
+            created_with_x(2),
+            completed(2),
+            created_with_x(3),
+            completed(3),
+            created_with_x(4),
+            completed(4),
+        ];
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        store.reset().unwrap();
+        let adopted = nanobpmn_engine_core::State::default();
+        for fence in [2, 6] {
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+        }
+        let surviving: Vec<&Event> = log[4..].iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 4, &surviving, TailRoute::Local)
+            .unwrap();
+        catch_up_shard(&store, 4, &surviving, None, TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), log.len());
+        for key in 1..=4 {
+            assert_eq!(
+                store.process_instance(key).map(|r| r.state),
+                Some(ProcessInstanceState::Completed),
+                "instance {key}"
+            );
         }
         drop(store);
         let _ = fs::remove_dir_all(&dir);

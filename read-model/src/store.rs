@@ -2228,14 +2228,23 @@ thread_local! {
 
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
 fn pending_archive_retractions(conn: &Connection) -> rusqlite::Result<Vec<Key>> {
-    let mut stmt = conn.prepare_cached("SELECT v FROM main.meta WHERE k LIKE ?1 ORDER BY v")?;
-    let keys = stmt
-        .query_map(params![format!("{ARCHIVE_RETRACTION_PREFIX}%")], |r| {
-            r.get::<_, i64>(0)
-        })?
-        .map(|r| r.map(|k| k as Key))
-        .collect::<rusqlite::Result<Vec<Key>>>()?;
+    let mut keys = pending_archive_retractions_page(conn, usize::MAX)?;
+    keys.sort_unstable();
     Ok(keys)
+}
+
+/// At most `limit` of [`pending_archive_retractions`], in the order of the
+/// `meta` index, so a deep queue costs only the entries read.
+fn pending_archive_retractions_page(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Key>> {
+    // Every queued entry sorts between the prefix and the prefix with its
+    // final `:` replaced by the next character.
+    let end = ARCHIVE_RETRACTION_PREFIX.replace(':', ";");
+    let sql = format!(
+        "SELECT v FROM main.meta WHERE k >= '{ARCHIVE_RETRACTION_PREFIX}' AND k < '{end}' \
+         ORDER BY k"
+    );
+    let keys = rowids_page(conn, &sql, params![], limit)?;
+    Ok(keys.into_iter().map(|k| k as Key).collect())
 }
 
 /// Queues `keys` in the archive-retraction outbox on `conn` (idempotent).
@@ -2263,33 +2272,52 @@ fn created_instances<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<Key
 
 /// Deletes the whole archived history of `keys`, inside the caller's
 /// archive-only transaction (archive attached): the archive half of a queued
-/// history retraction ([`ARCHIVE_RETRACTION_PREFIX`]).
-fn delete_archived_history(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+/// history retraction ([`ARCHIVE_RETRACTION_PREFIX`]). Deletes at most `limit`
+/// rows and returns how many it deleted and how many of `keys`, from the
+/// first, it finished.
+///
+/// The instance row goes first, so a history a limit cuts short never looks
+/// like a complete one. Its key must stay queued, which keeps every path that
+/// restores archived history from reading the rest.
+fn delete_archived_history(
+    conn: &Connection,
+    keys: &[Key],
+    limit: usize,
+) -> rusqlite::Result<(usize, usize)> {
     if keys.is_empty() {
-        return Ok(());
+        return Ok((0, 0));
     }
     // #4467 review: a full-history retraction ends any first capture for
-    // good, so its mark goes in the same transaction (nothing else would ever
-    // clear it).
-    let mut deletes = Vec::new();
-    if !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
-        deletes.push(format!(
-            "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
-        ));
-    }
-    for table in TERMINAL_ARCHIVE_DEP_TABLES {
-        deletes.push(format!(
-            "DELETE FROM terminal_archive.{table} WHERE instance_key = ?1"
-        ));
-    }
-    deletes.push("DELETE FROM terminal_archive.process_instances WHERE key = ?1".to_string());
-    for sql in &deletes {
-        let mut delete = conn.prepare_cached(sql)?;
-        for &k in keys {
-            delete.execute(params![k as i64])?;
+    // good, so its mark goes too (nothing else would ever clear it).
+    let marked = !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty();
+    let tables = dependent_row_deletes("terminal_archive", |_| true);
+    let mut rows = 0usize;
+    for (finished, &k) in keys.iter().enumerate() {
+        if rows >= limit {
+            return Ok((rows, finished));
+        }
+        rows = rows.saturating_add(
+            conn.prepare_cached("DELETE FROM terminal_archive.process_instances WHERE key = ?1")?
+                .execute(params![k as i64])?,
+        );
+        rows = rows.saturating_add(delete_dependent_rows(
+            conn,
+            &tables,
+            k as i64,
+            limit.saturating_sub(rows),
+            DISCARD_CHUNK_ROWS,
+        )?);
+        if rows >= limit {
+            return Ok((rows, finished));
+        }
+        if marked {
+            conn.prepare_cached(&format!(
+                "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
+            ))?
+            .execute(params![k as i64])?;
         }
     }
-    Ok(())
+    Ok((rows, keys.len()))
 }
 
 /// Removes `keys` from the archive-retraction outbox, once the archive half
@@ -2307,15 +2335,30 @@ fn clear_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Resul
 /// captured again under the same key, so a retraction still queued (its drain
 /// failed) would otherwise delete the NEW copy later, after eviction may have
 /// removed the live one. An error fails the capture hold, which stays queued.
-fn apply_history_retractions_before_capture(conn: &Connection) -> rusqlite::Result<()> {
-    let keys = pending_archive_retractions(conn)?;
+///
+/// It is part of the hold, so it is bounded like one: at most `max_rows` rows
+/// of at most [`TERMINAL_CAPTURE_HOLD_INSTANCES`] instances. Returns the rows
+/// deleted and whether the queue is now empty. Until it is, the hold must copy
+/// nothing. The deletions themselves are the progress: a key leaves the queue
+/// only once nothing of it is archived.
+fn apply_history_retractions_before_capture(
+    conn: &Connection,
+    max_rows: usize,
+) -> rusqlite::Result<(usize, bool)> {
+    let keys = pending_archive_retractions_page(conn, TERMINAL_CAPTURE_HOLD_INSTANCES)?;
     if keys.is_empty() {
-        return Ok(());
+        return Ok((0, true));
     }
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    let body = delete_archived_history(conn, &keys);
-    commit_or_rollback(conn, body)?;
-    clear_archive_retractions(conn, &keys)
+    let body = delete_archived_history(conn, &keys, max_rows);
+    let (rows, finished) = commit_or_rollback(conn, body)?;
+    if let Some(finished) = keys.get(..finished).filter(|f| !f.is_empty()) {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = clear_archive_retractions(conn, finished);
+        commit_or_rollback(conn, body)?;
+    }
+    let done = pending_archive_retractions_page(conn, 1)?.is_empty();
+    Ok((rows, done))
 }
 
 /// `meta` key prefix of the parent-row half of the archive-retraction outbox
@@ -3124,12 +3167,26 @@ fn live_process_instance(conn: &Connection, instance_key: Key) -> rusqlite::Resu
 /// entries queued for the next drain. With no archive file, there is nothing
 /// to retract and the entries are simply cleared.
 fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+    drain_archive_retractions_up_to(conn, archive, usize::MAX).map(|_| ())
+}
+
+/// [`drain_archive_retractions`] deleting at most `max_rows` rows of the
+/// queued whole histories, for a caller that must not hold its locks for a
+/// time proportional to them (#4534 review). Returns whether every queued
+/// history is retracted; the others stay queued for the next export or
+/// capture hold.
+fn drain_archive_retractions_up_to(
+    conn: &Connection,
+    archive: Option<&Path>,
+    max_rows: usize,
+) -> rusqlite::Result<bool> {
     let keys = pending_archive_retractions(conn)?;
     let evaluations = pending_archive_decision_retractions(conn)?;
     let parents = pending_archive_parent_retractions(conn)?;
     if keys.is_empty() && evaluations.is_empty() && parents.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
+    let mut finished = keys.len();
     let present = match archive {
         Some(a) => archive_present(a)?,
         None => false,
@@ -3139,7 +3196,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
         let result = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
-                delete_archived_history(conn, &keys)?;
+                (_, finished) = delete_archived_history(conn, &keys, max_rows)?;
                 for &k in &parents {
                     conn.execute(
                         "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
@@ -3165,7 +3222,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
         detach_archive(conn);
         result?;
     }
-    clear_archive_retractions(conn, &keys)?;
+    clear_archive_retractions(conn, keys.get(..finished).unwrap_or(&keys))?;
     for k in &parents {
         conn.execute(
             "DELETE FROM main.meta WHERE k = ?1",
@@ -3178,7 +3235,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
             params![archive_decision_retraction_key(instance_key, evaluation)],
         )?;
     }
-    Ok(())
+    Ok(finished == keys.len())
 }
 
 /// What [`rebuild_schema_preserving_retractions`] carries across the rebuild
@@ -4910,7 +4967,7 @@ fn forget_terminal_captures(
 /// What one [`capture_terminal_hold`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct CaptureHold {
-    /// Rows written to the archive (at most the hold's row budget, plus one
+    /// Rows written to or deleted from the archive (at most the hold's row budget, plus one
     /// instance row per instance it finished).
     rows: usize,
     /// Whether capture work is left after this hold.
@@ -4952,7 +5009,14 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
     if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
-    apply_history_retractions_before_capture(conn)?;
+    let (cleared, retractions_done) = apply_history_retractions_before_capture(conn, max_rows)?;
+    let max_rows = max_rows.saturating_sub(cleared);
+    if !retractions_done || max_rows == 0 {
+        return Ok(CaptureHold {
+            rows: cleared,
+            pending: true,
+        });
+    }
     let terminal_sql = format!(
         "SELECT 1 FROM main.process_instances WHERE key = ?1 AND {}",
         evictable_terminal_predicate("state")
@@ -5241,7 +5305,7 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
         commit_or_rollback(conn, body)?;
     }
     Ok(CaptureHold {
-        rows,
+        rows: rows.saturating_add(cleared),
         pending: terminal_captures_pending(conn)?,
     })
 }
@@ -5384,34 +5448,65 @@ fn discard_abandoned_in_chunks(
     // No bound `LIMIT ?` (SQLite re-prepares such a statement on every run,
     // #4515): each chunk of doomed rowids is read through a cached cursor,
     // then deleted one by one through a cached statement.
-    let tables: Vec<(String, String)> = TERMINAL_ARCHIVE_DEP_TABLES
+    let tables = dependent_row_deletes(schema, |table| !archived_independently(table));
+    let mut deleted = 0usize;
+    let mut keys = keys.query(params)?;
+    while let Some(row) = keys.next()? {
+        let key: i64 = row.get(0)?;
+        if deleted >= limit {
+            break;
+        }
+        deleted = deleted.saturating_add(delete_dependent_rows(
+            conn,
+            &tables,
+            key,
+            limit.saturating_sub(deleted),
+            chunk_rows,
+        )?);
+    }
+    Ok(deleted)
+}
+
+/// For each dependent archive table `include` accepts, the statement selecting
+/// the rowids of an instance (`?1`) and the one deleting a rowid (`?1`): what
+/// [`delete_dependent_rows`] runs.
+fn dependent_row_deletes(schema: &str, include: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    TERMINAL_ARCHIVE_DEP_TABLES
         .into_iter()
-        .filter(|table| !archived_independently(table))
+        .filter(|table| include(table))
         .map(|table| {
             (
                 format!("SELECT rowid FROM {schema}.{table} WHERE instance_key = ?1"),
                 format!("DELETE FROM {schema}.{table} WHERE rowid = ?1"),
             )
         })
-        .collect();
+        .collect()
+}
+
+/// Deletes at most `limit` dependent rows of instance `key` from `tables`
+/// ([`dependent_row_deletes`]), holding at most `chunk_rows` rowids at once.
+/// Fewer than `limit` deleted means none are left.
+fn delete_dependent_rows(
+    conn: &Connection,
+    tables: &[(String, String)],
+    key: i64,
+    limit: usize,
+    chunk_rows: usize,
+) -> rusqlite::Result<usize> {
     let mut deleted = 0usize;
-    let mut keys = keys.query(params)?;
-    while let Some(row) = keys.next()? {
-        let key: i64 = row.get(0)?;
-        for (select, delete) in &tables {
-            loop {
-                let chunk = limit.saturating_sub(deleted).min(chunk_rows);
-                if chunk == 0 {
-                    return Ok(deleted);
-                }
-                let doomed = rowids_page(conn, select, params![key], chunk)?;
-                let mut delete = conn.prepare_cached(delete)?;
-                for rowid in &doomed {
-                    deleted = deleted.saturating_add(delete.execute(params![rowid])?);
-                }
-                if doomed.len() < chunk {
-                    break;
-                }
+    for (select, delete) in tables {
+        loop {
+            let chunk = limit.saturating_sub(deleted).min(chunk_rows);
+            if chunk == 0 {
+                return Ok(deleted);
+            }
+            let doomed = rowids_page(conn, select, params![key], chunk)?;
+            let mut delete = conn.prepare_cached(delete)?;
+            for rowid in &doomed {
+                deleted = deleted.saturating_add(delete.execute(params![rowid])?);
+            }
+            if doomed.len() < chunk {
+                break;
             }
         }
     }
@@ -9265,7 +9360,13 @@ impl ReadStore {
         // #2478 review: drained on EVERY export, not only one carrying a
         // deletion, so a retraction whose drain failed is retried promptly
         // (a no-op on an empty outbox) instead of waiting for a restart.
-        let drained = drain_archive_retractions(&conn, self.archive_path.as_deref());
+        // Bounded (#4534 review): a large history is retracted over several
+        // exports and capture holds.
+        let drained = drain_archive_retractions_up_to(
+            &conn,
+            self.archive_path.as_deref(),
+            TERMINAL_CAPTURE_HOLD_ROWS,
+        );
         if let Err(e) = &drained {
             // The deletion is committed and queued; the outbox is drained again
             // before anything can restore archived history (open / reset /
@@ -9280,7 +9381,7 @@ impl ReadStore {
         // shard) is written through to the archive as it is projected. #4534
         // review: not while a retraction is queued, which would later delete
         // the rows a replay wrote again; the pending set is kept instead.
-        if drained.is_ok()
+        if matches!(drained, Ok(true))
             && let Err(e) = archive_pending_correlations(&conn, self.archive_path.as_deref())
         {
             tracing::warn!(
@@ -45972,6 +46073,47 @@ mod terminal_capture_tests {
     fn prune_keeps_10(store: &ReadStore) -> bool {
         store.prune_terminal_instances(1, 0).unwrap();
         store.process_instance(10).is_some()
+    }
+
+    /// #4534 review: a retraction whose drain failed is applied by the capture
+    /// holds and the exports, each deleting no more than its row budget. No
+    /// replacement row is archived before the old history is gone.
+    #[test]
+    fn a_queued_retraction_is_applied_within_the_hold_budget() {
+        let d = dir("bounded-retraction");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        finish(&store);
+        assert_eq!(archived_vars(&store), VARS);
+        crate::store::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+        store.reset().unwrap();
+        store.retract_replayed_history([&created(10)]).unwrap();
+        store
+            .export(&[
+                &created(10),
+                &vars(10, 2),
+                &Event::ProcessInstanceCompleted { instance_key: 10 },
+            ])
+            .unwrap();
+        crate::store::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+
+        let first = hold(&store);
+        assert!(first.pending);
+        assert_eq!(first.rows, HOLD_ROWS);
+        // The instance row went first, so the rest never looks complete.
+        assert_eq!(archived_parent(&store), 0);
+        assert_eq!(archived_vars(&store), VARS - HOLD_ROWS as i64 + 1);
+        // An export is bounded too.
+        store.export(&[&created(11)]).unwrap();
+        let budget = crate::store::TERMINAL_CAPTURE_HOLD_ROWS as i64;
+        assert_eq!(archived_vars(&store), VARS - HOLD_ROWS as i64 + 1 - budget);
+        finish(&store);
+        assert_eq!(archived_parent(&store), 1);
+        assert_eq!(archived_vars(&store), 10);
+        assert_eq!(
+            archived(&store, "SELECT COUNT(*) FROM variables WHERE value <> '2'"),
+            0
+        );
     }
 
     /// The completion projects without copying; the copy runs in holds whose
