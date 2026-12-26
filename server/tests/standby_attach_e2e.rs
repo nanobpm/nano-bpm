@@ -761,8 +761,11 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
     let data = scratch.0.join("source");
     let outbox = scratch.0.join("outbox");
     std::fs::create_dir_all(&data).unwrap();
+    // The active segment counts against the hold, so the budget is several
+    // segments: with less than one, a snapshot tick during the copy could
+    // release the hold and refuse the attach. The load below still passes it.
     let env = [
-        ("NANOBPMN_STANDBY_HOLD_BYTES", "4096"),
+        ("NANOBPMN_STANDBY_HOLD_BYTES", "32768"),
         ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
         ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
     ];
