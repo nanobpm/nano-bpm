@@ -3551,9 +3551,16 @@ async fn handle_client_frame_body(
         }
         ClientFrame::GetByKey { corr, kind, key } => {
             // Peer-side of query forwarding: answer a read for a key this node
-            // owns from its local read model.
-            let (status, body) = server.read_by_key_local(kind, key);
-            conn.send(ServerFrame::CommandResult { corr, status, body });
+            // owns from its local read model, never a stale ACTIVE row (#4502).
+            // Spawned: confirming an ACTIVE row takes a bounded engine turn,
+            // which must not stall this connection's read loop. The reply is
+            // `corr`-tagged, so relaxed ordering is safe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let (status, body) = server.read_by_key_owner(kind, key).await;
+                conn.send(ServerFrame::CommandResult { corr, status, body });
+            });
         }
         ClientFrame::ForwardUserTask {
             corr,
