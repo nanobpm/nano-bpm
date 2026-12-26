@@ -7,6 +7,7 @@ import {
   assertLocalGates,
   readMergeGates,
   requiredStatusChecks,
+  runsOnPullRequests,
 } from "./merge-gates.mjs";
 
 const config = readMergeGates();
@@ -223,6 +224,40 @@ test("the classification guard runs on every PR, behind no path filter (#3307)",
   assert.ok(
     protocol.requiredChecks.some((check) => check.name === name),
     `${name} must be a required check`,
+  );
+});
+
+test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
+  const read = (path) =>
+    readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const runs = Object.values(config.workflows)
+    .filter(runsOnPullRequests)
+    .flatMap((workflow) => Object.values(workflow.jobs))
+    .flatMap((job) => job.steps ?? [])
+    .map((step) => step.run ?? "");
+  // A step may run a test through a make target: add that target's recipe.
+  const makefile = read("Makefile");
+  const recipes = runs
+    .flatMap((run) => [...run.matchAll(/\bmake ([\w-]+)/g)])
+    .map(
+      ([, target]) =>
+        makefile.match(new RegExp(`^${target}:.*\\n((?:\\t.*\\n)*)`, "m"))?.[1] ??
+        "",
+    );
+  const executed = new Set(
+    [...runs, ...recipes]
+      .flatMap((text) => text.split("\n"))
+      .filter((line) => /^\s*[^#]*\bnode --test\b/.test(line))
+      .flatMap((line) => line.match(/[\w.-]+\.test\.mjs/g) ?? []),
+  );
+  const tests = readdirSync(new URL(".", import.meta.url)).filter((file) =>
+    file.endsWith(".test.mjs"),
+  );
+  assert.ok(tests.length > 0, "scripts/ must contain tests");
+  assert.deepEqual(
+    tests.filter((file) => !executed.has(file)),
+    [],
+    "add a `node --test scripts/<file>` step to ci.yml for each",
   );
 });
 
