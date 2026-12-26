@@ -127,8 +127,8 @@ fn appended_records_read_back_across_seals() {
     );
     drop(engine);
     // The hold sees every segment after the ack, and none before it.
-    let all = decide_hold_now(&shared, 0, u64::MAX);
-    let tail = decide_hold_now(&shared, 12, u64::MAX);
+    let all = decide_hold_now(&shared, 0, 0, u64::MAX);
+    let tail = decide_hold_now(&shared, 12, 0, u64::MAX);
     match (all, tail) {
         (HoldDecision::Hold { held_bytes: a, .. }, HoldDecision::Hold { held_bytes: t, .. }) => {
             assert!(a > t, "{a} > {t}")
@@ -136,4 +136,69 @@ fn appended_records_read_back_across_seals() {
         other => panic!("{other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4454: held document bytes count against the same budget as segments.
+#[test]
+fn held_documents_share_the_segment_budget() {
+    assert!(matches!(
+        decide_hold(0, &[], &[], 60, 100),
+        HoldDecision::Hold { .. }
+    ));
+    let shared = shared(std::path::Path::new("unused"), 0);
+    assert!(matches!(
+        decide_hold_now(&shared, 0, 100, 100),
+        HoldDecision::Hold {
+            held_bytes: 100,
+            ..
+        }
+    ));
+    assert!(matches!(
+        decide_hold_now(&shared, 0, 101, 100),
+        HoldDecision::Release { held_bytes: 101 }
+    ));
+}
+
+/// #4454: over every small input, the selected documents are exactly those
+/// at or below the selected events' end, unless the limit cuts them, and
+/// then no event is selected past an undelivered document; a round always
+/// makes progress.
+#[test]
+fn selected_events_never_pass_an_undelivered_document() {
+    let after = 10u64;
+    let ends = [12u64, 13, 16];
+    for n_ends in 0..=ends.len() {
+        let ends = &ends[..n_ends];
+        // Every sorted list of up to 4 positions in 10..=17.
+        let mut lists = vec![vec![]];
+        for _ in 0..4 {
+            for l in lists.clone() {
+                for p in l.last().copied().unwrap_or(after)..=17 {
+                    let mut l = l.clone();
+                    l.push(p);
+                    lists.push(l);
+                }
+            }
+        }
+        for at in lists {
+            for max in 1..=3 {
+                let (batches, docs) = select_documents(after, ends, &at, max);
+                assert!(batches <= n_ends && docs <= max && docs <= at.len());
+                let end = if batches == 0 {
+                    after
+                } else {
+                    ends[batches - 1]
+                };
+                let due = at.iter().filter(|p| **p <= end).count();
+                if batches > 0 {
+                    assert_eq!(docs, due, "{at:?} {ends:?} {max}");
+                } else {
+                    assert!(docs >= due.min(max));
+                }
+                if n_ends > 0 {
+                    assert!(batches > 0 || docs > 0, "progress");
+                }
+            }
+        }
+    }
 }

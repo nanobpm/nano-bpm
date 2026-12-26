@@ -1656,3 +1656,53 @@ fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
     .unwrap_err();
     assert_eq!(err.to_string(), "EIO");
 }
+
+/// #4454: the copy holds the pinned documents as `settle` leaves them at
+/// `B`, whether or not the live store lies in the journal directory.
+#[test]
+fn the_copy_holds_the_documents_settled_at_its_position() {
+    let node = Node::loaded("documents", 2);
+    let store = node.dir.join("documents");
+    let pinned = store.join(".pinned");
+    fs::create_dir_all(&pinned).unwrap();
+    fs::write(store.join("live.bin"), b"live").unwrap();
+    fs::write(pinned.join("a.bin"), b"a").unwrap();
+    fs::write(pinned.join("a.json"), b"{}").unwrap();
+    let at = pinned.clone();
+    let documents = |settle: SettleDocuments| BaseCopySources {
+        documents: Some(DocumentsSource {
+            store: store.clone(),
+            pinned: pinned.clone(),
+            settle,
+        }),
+        ..node.sources()
+    };
+    let dest = temp_dir("documents-dest");
+    let settled = documents(std::sync::Arc::new(move |base| {
+        fs::remove_file(at.join("a.bin"))?;
+        fs::remove_file(at.join("a.json"))?;
+        fs::write(at.join("b.bin"), base.to_string())?;
+        Ok(42)
+    }));
+    let manifest = node.copy_with(&dest, &settled, &|_| {}).unwrap();
+    assert_eq!(manifest.documents_seq, Some(42));
+    let names: Vec<String> = fs::read_dir(documents_dir(&dest))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["b.bin"]);
+    assert_eq!(
+        fs::read_to_string(documents_dir(&dest).join("b.bin")).unwrap(),
+        manifest.base_position.to_string()
+    );
+    verify_base_copy(&dest).unwrap();
+    // The documents are checksummed like everything else.
+    fs::write(documents_dir(&dest).join("b.bin"), b"x").unwrap();
+    assert!(verify_base_copy(&dest).is_err());
+
+    // A log that ended meanwhile refuses the copy, rather than write one
+    // without the documents.
+    let refused = documents(std::sync::Arc::new(|_| Err(io::Error::other("ended"))));
+    let dest = temp_dir("documents-refused");
+    assert!(node.copy_with(&dest, &refused, &|_| {}).is_err());
+}

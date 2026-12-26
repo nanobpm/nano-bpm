@@ -161,7 +161,7 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Stored secrets | environment only (`server/src/secrets.rs:80-104`) | Not moved | Nothing on disk. The operator must configure the same environment on the standby. Attach reports whether secret resolution is enabled on each side. |
 | Console settings `console-settings.json` | data dir (`nano-server-console/src/terminal_settings.rs:27`, `:180`) | Copied | Small, operator-facing. |
 | Console workspace and projects (`NANOBPMN_WORKSPACE_DIR`, default `./nanobpm-workspace`) | outside the data dir (`nano-server-console/src/workspace.rs:1-26`; `projects.rs:755`, `extensions.rs:708`, `app_log.rs:60`) | Not moved | It is a separate directory by design, and is source code under the operator's own version control. Documented. |
-| Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position. Catch-up must carry **additions, deletions (`documents.rs:403-432`) and same-id replacements (delete then `create`, `documents.rs:295-335`)**, not only new ids, so a deleted document cannot reappear and a reused id cannot keep stale content after takeover. A final reconciliation pass (id plus content hash, both sides) runs in S1 before `F` is recorded. **(open)** Whether document writes are ordered with the journal at all; the mechanism (change log or full diff) is issue I3. |
+| Document store (`NANOBPM_DOCUMENT_STORE_PATH`) | outside the data dir (`server/src/documents.rs:95-123`) | **Copied** when configured | Running instances refer to documents by id. Without them, completed jobs lose their attachments. It is copied at the base position. Catch-up must carry **additions, deletions (`documents.rs:403-432`) and same-id replacements (delete then `create`, `documents.rs:295-335`)**, not only new ids, so a deleted document cannot reappear and a reused id cannot keep stale content after takeover. A final reconciliation pass (id plus content hash, both sides) runs in S1 before `F` is recorded. **Settled** (https://github.com/nanobpm/nano-bpm/issues/4454): document writes are not journaled, so the source keeps a change log that records each one with the journal position it was made at; see the implementation notes on the document tail. |
 | History archive target | `NANOBPMN_HISTORY_ARCHIVE_DIR` is a local or mounted directory the server writes itself (`ArchiveTarget::Dir`, `main.rs:6894-6898`, `:9094-9102`); the endpoint and S3 targets are remote | Dir: **Copied, then replicated**, unless the operator mounts the same storage on the standby. Endpoint/S3: not moved | A source-local directory is lost with the old host. Attach requires either copying it (base copy plus new archive segments during catch-up) or an operator assertion that the destination mounts the same archive; it refuses otherwise. **(open)** Whether two writers on one shared archive are safe; go-live must stop the source's writer in S1 first. |
 | Raft dirs `raft/p<N>/`, promotion files | data dir (`main.rs:45510`; `server/src/promoted_lineage.rs:32-34`) | Not moved | A single-node source has none. Step 6 creates them fresh on the new leader. |
 | Cluster CA and TLS files | CLI `--out` directory (`nano-server-net/src/cluster_ca.rs:647-649`) | Not moved | The operator provisions them. The standby needs the cluster secret to attach anyway. |
@@ -418,8 +418,8 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
 ## Open questions (summary)
 
 1. Whether the release window can be a minimum release number or needs a semantic check (section 1).
-2. Whether the variable spill, the lean variable store and the document store are kept current by
-   events, or need their own tail (section 2).
+2. Settled: the variable spill and the lean variable store are kept current by events; the document
+   store has its own tail (section 2 and the implementation notes).
 3. Where the terminal archive lives, and whether the rebase floor must be copied (section 2).
 4. Whether a Falcon stream can lose a pushed, unjournaled activation at the switch (section 6).
 5. Measured write pause and source cost on a 9 GB data directory (sections 3 and 5).
@@ -474,18 +474,40 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   values, so neither `var-spill.sqlite` (a derived cache) nor
   `var-store.sqlite` (rewritten at the standby's own checkpoints) needs a
   tail. The document store is not kept current by events (its writes and
-  deletions are file operations), and a `local` document store is still
-  refused at base copy; its tail is https://github.com/nanobpm/nano-bpm/issues/4454.
-- **Lag.** Each round prints `STANDBY_LAG position= head= events= bytes=`
-  and logs the same: events behind the source's journal end, and the bytes
-  of the source's segments after the standby's position.
+  deletions are file operations); it has its own tail, below.
+- **Lag.** Each round prints `STANDBY_LAG position= head= events= bytes= documents=`
+  and logs the same: events behind the source's journal end, the bytes of the
+  source's segments and documents after the standby's position, and the
+  document changes behind.
 - **Segment hold.** A base copy holds compaction at the lower of `R` and
   `B`; each tail request moves the hold to the standby's position. When the
-  held segment bytes pass `NANOBPMN_STANDBY_HOLD_BYTES` (default 512 MiB)
+  held segment and document bytes pass `NANOBPMN_STANDBY_HOLD_BYTES` (default 512 MiB)
   the hold is released, at the next compaction or tail request, and every
   later tail answers 410 until a new base copy. The source never waits on
   the standby. The decision is the pure kernel `standby_tail::decide_hold`
   (Kani harness `decide_hold_is_total_and_bounded`).
+- **Document tail.** (https://github.com/nanobpm/nano-bpm/issues/4454)
+  While a standby is held, the source's `local` document store records every
+  change (stored, deleted, expired) in order, in memory, with the journal
+  head at that moment (`server/src/document_tail.rs`). The content is held
+  by a hard link in a private directory inside the store, so a document that
+  was replaced or deleted since can still be sent; a file system without
+  hard links gets a copy. The base copy links the documents, waits until its
+  position `B` covers them, and replays the changes up to `B` onto the links:
+  `external/documents` holds exactly the documents at `B`, and the manifest
+  names the last change (`documents_seq`). Each tail response carries the
+  changes up to the position its records end at, and no record past a
+  document change still to be sent (`standby_tail::select_documents`). The
+  standby applies them to `<data-dir>/external/documents` before the records
+  and records the last one durably, so a restart resumes there; applying a
+  change twice is harmless. The next request frees them on the source.
+  Documents share the segment-hold budget: past it the source frees
+  everything it held and the standby needs a new base copy. The log is per
+  process, like the hold. It sees only the source process's own writes, so
+  the source must be the only writer of its document directory. A node
+  started on the standby's directory needs
+  `NANOBPM_DOCUMENT_STORE=local` and
+  `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's
