@@ -52,6 +52,7 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
     }
     let mut conn = Connection::open_in_memory()?;
     crate::query::step_budget::install(&mut conn)?;
+    super::size_statement_cache(&conn);
     Ok(conn)
 }
 
