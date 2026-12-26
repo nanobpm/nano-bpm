@@ -662,6 +662,38 @@ pub struct RaftLogStore {
     /// directly; this shared handle is the bridge it reads to make byte-based
     /// snapshot/compaction decisions for the partition.
     bytes: Arc<AtomicI64>,
+    /// Stop-and-join handshake for the background flusher thread (#4497).
+    flusher: Arc<FlusherStop>,
+}
+
+/// The stop-and-join handshake of a store's background flusher (#4497).
+///
+/// The flusher holds only a `Weak` to the store, but it can upgrade it just
+/// before the owning member shuts down and then persist the old `state.json`
+/// after a successor reopened the directory. A crash therefore stops it
+/// explicitly and joins it: once [`stop_and_join`](Self::stop_and_join)
+/// returns, the flusher writes nothing more.
+#[derive(Default)]
+pub struct FlusherStop {
+    stopped: std::sync::atomic::AtomicBool,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl FlusherStop {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stops the flusher and waits for its thread to exit. Idempotent; a store
+    /// that never spawned a flusher returns at once.
+    pub fn stop_and_join(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn log_path(dir: &Path) -> PathBuf {
@@ -784,6 +816,11 @@ impl RaftLogStore {
     /// type, so this is the only way to observe per-partition log bytes).
     pub fn bytes_handle(&self) -> Arc<AtomicI64> {
         self.bytes.clone()
+    }
+
+    /// The stop-and-join handle of this store's background flusher (#4497).
+    pub fn flusher_handle(&self) -> Arc<FlusherStop> {
+        self.flusher.clone()
     }
 
     /// Core append path shared by the openraft [`RaftLogStorage::append`] trait
@@ -1118,6 +1155,7 @@ impl RaftLogStore {
                 defer_committed: defer_committed_marker_enabled(),
             })),
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
+            flusher: Arc::new(FlusherStop::default()),
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -1134,8 +1172,8 @@ impl RaftLogStore {
         // indefinitely). It is needed in `async` mode, and also for a `sync`
         // store that may enter the recovery fsync-relief window: the ticker
         // fsyncs the coalesced tail within `flush.interval`. It holds a `Weak`,
-        // so it exits once the Raft instance drops the store — no explicit
-        // shutdown handshake needed. When neither applies it is not spawned, so
+        // so it exits once the Raft instance drops the store; a crash also
+        // stops and joins it explicitly (`FlusherStop`, #4497). When neither applies it is not spawned, so
         // a pure `sync` store with coalescing disabled keeps its exact prior
         // thread model (no background flusher, every append fsynced inline).
         if mode == DurabilityMode::Async
@@ -1158,15 +1196,25 @@ impl RaftLogStore {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.flush.interval
         };
-        std::thread::Builder::new()
+        let stop = Arc::clone(&self.flusher);
+        let thread_stop = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
             .name("nanobpmn-raft-log-flusher".into())
             .spawn(move || {
                 loop {
                     std::thread::sleep(interval);
+                    if thread_stop.is_stopped() {
+                        break; // crashed member: write nothing more
+                    }
                     let Some(inner) = weak.upgrade() else {
                         break; // store dropped — stop ticking
                     };
                     let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    // Re-check under the store lock: a stop raced past the
+                    // first check must not persist into a reopened directory.
+                    if thread_stop.is_stopped() {
+                        break;
+                    }
                     if let Err(e) = inner.flush_async() {
                         tracing::error!(
                             "raft log flusher fsync failed: {e}; aborting to avoid \
@@ -1177,6 +1225,7 @@ impl RaftLogStore {
                 }
             })
             .ok();
+        *stop.thread.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
     }
 
     /// Rebuilds the on-disk segments from the in-memory index after a `truncate`
@@ -2146,6 +2195,33 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&off_dir);
         let _ = std::fs::remove_dir_all(&on_dir);
+    }
+
+    /// #4497: a stopped-and-joined flusher writes nothing more, so a crashed
+    /// member can never persist its `state.json` over a successor's reopened
+    /// directory, even while the store itself is still alive.
+    #[tokio::test]
+    async fn a_stopped_flusher_never_persists_after_the_join() {
+        use openraft::storage::RaftLogStorage;
+
+        let dir = tmp_dir("flusher-stop-join");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.force_defer_committed(true);
+        store.spawn_flusher();
+        store.flusher_handle().stop_and_join();
+        store.save_committed(Some(log_id(11))).await.unwrap();
+        assert!(store.is_state_dirty(), "the marker is held for the flusher");
+        // Many flush intervals: a live flusher would have persisted it.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            store.is_state_dirty(),
+            "a stopped flusher must not persist the deferred marker"
+        );
+        let on_disk: Option<PersistedState> = read_json(&state_path(&dir)).unwrap();
+        assert!(on_disk.map(|s| s.committed).unwrap_or(None).is_none());
+        // Idempotent.
+        store.flusher_handle().stop_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The sync-mode committed-marker deferral: OFF by default (every commit advance

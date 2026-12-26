@@ -39,6 +39,7 @@ impl SmHalt {
     }
 
     /// Resolves once the member is halted.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn halted(&self) {
         loop {
             let notified = self.notify.notified();

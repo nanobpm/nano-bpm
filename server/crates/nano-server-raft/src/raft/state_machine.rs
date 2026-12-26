@@ -921,6 +921,17 @@ impl PartitionStateMachine {
             _rewritten_handle = Some(rewritten_handle);
         }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
+        // #4497: `crash` halts under this lock, so an install that passed the
+        // earlier halt check while the member was live, then waited here,
+        // refuses to publish once the member is halted.
+        if self.halt.is_halted() {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
+        }
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
         if let Some(d) = self.digest.divergence() {

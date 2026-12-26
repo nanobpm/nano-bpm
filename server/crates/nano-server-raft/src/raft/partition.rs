@@ -91,6 +91,9 @@ pub struct RaftPartition {
     published_builds: Arc<AtomicU64>,
     /// The halt seam shared with this member's state machine (#4497).
     sm_halt: Arc<super::halt::SmHalt>,
+    /// Stop-and-join handle of the durable log store's background flusher
+    /// (#4497); `None` for an in-memory log.
+    log_flusher: Option<Arc<crate::raft_logstore::FlusherStop>>,
 }
 
 impl RaftPartition {
@@ -203,6 +206,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes: Arc::new(AtomicI64::new(0)),
+            log_flusher: None,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -253,6 +257,7 @@ impl RaftPartition {
         refuse_unreplicable_retained_log(&log_store)?;
         log_store.gate_purge_on_snapshot(snapshot_dir.clone())?;
         let log_bytes = log_store.bytes_handle();
+        let log_flusher = Some(log_store.flusher_handle());
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
         let state_machine = Arc::new(PartitionStateMachine::new(
@@ -301,6 +306,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_flusher,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -583,21 +589,22 @@ impl RaftPartition {
         // `Raft` inside each arm avoids needing a common concrete store type. The
         // durable arm also captures the store's live-byte handle for the governor;
         // the volatile arm has none (never byte-triggered).
-        let (raft, log_bytes) = match log_dir {
+        let (raft, log_bytes, log_flusher) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(&dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
                 log_store.gate_purge_on_snapshot(snapshot_dir_of(&dir))?;
                 let log_bytes = log_store.bytes_handle();
+                let log_flusher = Some(log_store.flusher_handle());
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, log_bytes)
+                (raft, log_bytes, log_flusher)
             }
             None => {
                 let log_store = MemLogStore::default();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, Arc::new(AtomicI64::new(0)))
+                (raft, Arc::new(AtomicI64::new(0)), None)
             }
         };
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
@@ -624,6 +631,7 @@ impl RaftPartition {
             partition_id,
             batcher,
             log_bytes,
+            log_flusher,
             snapshot_progress,
             sm_engine,
             sm_epoch,
@@ -1328,8 +1336,22 @@ impl RaftPartition {
     /// install through the engine lifecycle lock. A durable directory is left
     /// exactly as the crash found it.
     pub async fn crash(&self) -> std::io::Result<()> {
-        self.sm_halt.halt();
-        self.retire().await.map(drop)
+        // Halt under the snapshot publication lock: an install already inside
+        // the publication critical section finishes first, and every later one
+        // observes the halt once it takes the lock.
+        {
+            let _publish = self.sm_engine.snapshot_publish_lock().await;
+            self.sm_halt.halt();
+        }
+        let retired = self.retire().await.map(drop);
+        // Stop and join the durable log flusher, so it can never persist this
+        // member's `state.json` over a successor's reopened directory.
+        if let Some(flusher) = self.log_flusher.clone() {
+            tokio::task::spawn_blocking(move || flusher.stop_and_join())
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        retired
     }
 
     /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot

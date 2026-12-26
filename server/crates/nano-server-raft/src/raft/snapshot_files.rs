@@ -611,8 +611,15 @@ pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
 
 /// The log id the snapshot published in `snapshot_dir` covers, iff its
 /// pointer parses and the body it names is present (#4497).
+///
+/// Purge authorization reads this, so the pointer it reads must be durable: a
+/// concurrent publish may have renamed the pointer without yet syncing the
+/// directory. The directory is synced after the read; a sync failure returns
+/// `None`, leaving the durable purge floor unchanged.
 pub(crate) fn published_snapshot_log_id(snapshot_dir: &Path) -> Option<LogId<NodeId>> {
-    read_snapshot_ptr(snapshot_dir).and_then(|s| s.meta.last_log_id)
+    let id = read_snapshot_ptr(snapshot_dir).and_then(|s| s.meta.last_log_id)?;
+    sync_dir(snapshot_dir).ok()?;
+    Some(id)
 }
 
 /// The log index the durable snapshot of the partition whose LOG dir is
