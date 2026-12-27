@@ -63,9 +63,9 @@ because the configuration has no log, and we already run one.
 
 | Part | Contents |
 |---|---|
-| Header | Cluster id, recovery generation, version, partition count, replication mode, history placement |
+| Header | Cluster id, layout generation, version, partition count, replication mode, history placement |
 | Members | Member id, address, role (`voting` or `observer`), state (`joining`, `active`, `draining`, `excluded`, `removed`) and the identity of its data directory |
-| Each partition | Target RF, **voters**, **learners**, **preferred leader**, **projectors**, and an id for each copy |
+| Each partition | Target RF, **voters**, **learners**, **preferred leader**, **projectors**, its own generation, an id for each engine copy, and an id for each set of searchable stores |
 | Layout group | Its voters and learners |
 | Change | None, or the one change in progress: its id, steps, finished steps, and the start record of the current step |
 
@@ -78,8 +78,10 @@ because the configuration has no log, and we already run one.
   after Raft's committed membership shows it, so outside a change the two agree.
 - **Member ids are never reused.** Today's id is an index into `NANOBPMN_NODES`; adopted clusters keep those ids, and a
   new member gets the next unused one.
-- **Copy ids are never reused either.** A copy that is removed and later added again to the same member gets a new id and
-  its own directory.
+- **Copy ids and store ids are never reused either.** A copy that is removed and later added again to the same member
+  gets a new id and its own directory. The searchable stores have an id and a directory of their own, because they can
+  be dropped or copied again while the engine copy keeps voting. Each new attempt to copy them gets a new store id. An
+  id contains the layout generation, so a forced recovery cannot hand one out twice.
 - The data directory identity stops an emptied disk from voting under its old id. Such a voter has forgotten the writes
   it acknowledged, and could help elect a leader without them.
 
@@ -99,8 +101,9 @@ the layout on its own disk. Traffic is a few entries per change.
 | An external store (etcd, Postgres) | It gives up the single binary. |
 | Environment variables | They are today's problem: no order, no history, and no handover. |
 
-**Versions.** Every committed entry raises the version by one. Layouts are compared by `(recovery generation, version)`.
-The generation rises only in a forced recovery (section 3).
+**Versions.** Every committed entry raises the version by one. Layouts are compared by `(layout generation, version)`.
+The layout group and each partition have a **generation** of their own. One rises only when that group is replaced in a
+forced recovery (section 3), so recovering the layout group alone changes nothing for a healthy partition.
 
 **A stale or restarted node** loads the layout from its disk and starts. It resumes the partitions its own Raft logs say
 it holds, then learns the current version from the layout group. Being behind is safe, because votes and leadership come
@@ -123,7 +126,7 @@ A stale `NANOBPMN_NODES` must not stop a start: after a replacement, every node'
 
 | | Invariant |
 |---|---|
-| V1 | For one generation there is one sequence of layouts. Two nodes never hold different layouts with the same generation and version. |
+| V1 | For one layout generation there is one sequence of layouts. Two nodes never hold different layouts with the same generation and version. |
 | V2 | A layout version is durable on a quorum of the layout group before anything acts on it. |
 | V3 | No node votes, leads or accepts a write because of the layout alone. |
 | V4 | Once a layout exists, placement is never computed from settings again. |
@@ -151,16 +154,27 @@ as it was. Three rules close this:
 - **Start record.** Before a step sends anything, its start is committed to the layout, with the id of the membership
   log entry it expects to replace. A deposed runner cannot commit one, so it can never name a newer entry. If the
   membership moves on, for example into a joint one, the runner commits a new start record first.
-- **Requests to a partition** (membership, and moving the leader) carry the generation and that entry id. A leader move
-  also carries the term. The partition leader refuses a request if its current entry or term differs. Openraft 0.9.24 has
-  no such parameter, so our partition leader makes the check, one request at a time. If it loses leadership in between,
-  its append cannot commit.
-- **Requests to a member** (seed, copy stores, delete) carry the generation and the copy id. A late delete can only
-  reach the copy it was meant for, never a later one. A late seed can only fill the directory of a copy that no layout
-  names. That copy is never used, and is deleted once the member's layout shows that its change has ended. A dead member
-  therefore cannot hold up a cancel. A member refuses a seed for a copy that already has its engine, and stores for a
-  copy that is already complete, so a late request never overwrites a copy in use. A delete that has started is finished,
-  never undone.
+- **Requests to a partition** (membership, and moving the leader) carry the partition's generation and that entry id. A
+  leader move also carries the term. The request is refused if the current entry or term differs.
+- **The check and the append are one action.** A check in front of openraft is not enough: `Raft::change_membership`
+  sends two separate requests to the Raft core, one for the joint membership and one for the final one. The caller can
+  stop between them, and continue after a cancel once its node leads again. So the expected entry goes **into** the
+  core's request, and the core compares it in the same uninterrupted turn that appends the entry. This is a small
+  addition to our vendored openraft (`third_party/openraft-0.9.24.patch`). The runner sends each of the two phases as a
+  request of its own, each with its own start record, and never uses the two-phase call.
+- **A leader move is checked where it acts.** The core compares again in the turn that stops the heartbeats, and the
+  target's core in the turn that starts its election. A target that has not yet seen the newer entry cannot win, because
+  a quorum has a newer log.
+- **Requests to a member** (seed, copy stores, delete) carry the layout generation, the partition's generation, and the
+  copy id, or the store id for the searchable stores. A member refuses a generation older than the one it knows. A late
+  delete can only reach the copy it was meant for, never a later one. A late seed or store copy can only fill the
+  directory of an id that no layout names. That directory is never used, and is deleted once the member's layout shows
+  that its change has ended. A dead member therefore cannot hold up a cancel. A member refuses a seed for a copy that
+  already has its engine, and stores for a set that is already complete, so a late request never overwrites one in use.
+  A delete that has started is finished, never undone.
+- **Stores are used only when the layout names their id.** Cancelling S5 on a voter that stays removes the store id from
+  the layout first, and then deletes the files. A store copy that arrives later fills an unnamed directory, as above. The
+  voter keeps voting without a searchable copy, until a new change adds one under a new store id.
 
 **A cancel closes the partition before it completes.** The cancel is committed first, so no new start record can follow,
 except for the steps that settle it. The partition of the current step must then commit a membership entry newer than
@@ -189,11 +203,35 @@ change.
 | Majority of the layout group only | Partitions keep serving. The change pauses | The same |
 | Either, for good | Nothing automatic | **Forced recovery** by the operator |
 
-Forced recovery extends observer promotion and uses the same takeover kernel (`takeover.rs`, ADR 0074 section 7). The
-operator confirms that the lost members are stopped, and supplies a higher recovery generation. The survivor starts a
-new lineage for its partitions and for the layout group, and records both with one commit marker. The unfinished change
-is dropped. Writes acknowledged only by lost members are gone, and the report states the last position kept (M7).
-Members of the old generation that return become empty receivers.
+**Forced recovery works per group.** It replaces only the groups that have lost their majority: the layout group, some
+partitions, or both. A group that still has a quorum keeps its log, its voters and its generation. With layout voters
+`{A,B,C,D,E}`, losing A, B and C loses the layout group, but a partition on `{D,F,G}` still has all its voters. Only the
+layout group is then recovered. Restarting that partition on D alone would let F and G go on committing without it (M2).
+
+It extends observer promotion and the takeover kernel (`takeover.rs`, ADR 0074 section 7), which today refuses if any
+voter is reachable. The rule becomes:
+
+1. The operator names the lost members, confirms that they are stopped, and supplies a higher generation. Every other
+   member must be reachable, and reports its generations, logs and copies.
+2. A group may be replaced only if its remaining voters cannot form a quorum of the **newest** membership that any
+   reachable member has in its log (of both halves, if it is joint). A target that only the layout names does not count:
+   if node 1 is lost before G6 is appended, 2 and 3 are not yet a quorum of anything.
+3. Every remaining member that is a voter in **any** membership found in those logs, in the layout or in its unfinished
+   change first records durably that it has left the old generation. From then on it neither votes nor accepts entries
+   there. If one of them cannot do so, the group is not replaced.
+4. The one with the most recent log, compared as in a Raft election, starts the group's new generation, and records that
+   with one durable marker per group. The others are seeded again from it.
+
+The layout group is recovered first, and then runs the recovery of the partitions as recorded steps, so a crash in
+between can be resumed. The lost members become `excluded` (section 7): peers refuse them, and they return only as new,
+empty members. Writes acknowledged only by lost members are gone, and the report states the last position kept in each
+replaced group (M7).
+
+**The recovered layout may be behind the partitions**, because its last entries can be lost too. So the unfinished change
+is dropped, and before a new change may start, the new layout leader takes over the committed membership and the reported
+copies of every partition. Each partition that kept its generation also completes any joint membership and commits a newer
+membership entry, as in a cancel. Requests from the dropped change are then refused there too (C3). Partitions keep
+serving during this.
 
 Today observer promotion does not know about layouts. Until its slice lands, it is refused once a layout has changed from
 version 1. The refusal must say so, because this **removes a disaster option** for that time. The slice order below keeps
@@ -212,11 +250,11 @@ it from reaching clusters with observers.
 
 | Step | What happens | Inverse |
 |---|---|---|
-| **S1. Reserve** | The member is recorded as a learner-to-be. It checks release compatibility, free disk space (for the searchable stores too) and its data directory | Drop the reservation |
+| **S1. Reserve** | The member is recorded as a learner-to-be. It checks release compatibility, free disk space (for the searchable stores too), its data directory and the document store | Drop the reservation |
 | **S2. Seed** | The target receives an engine snapshot, and nothing else | Delete the snapshot |
 | **S3. Follow** | It joins the Raft group as a learner with a durable log, and catches up | Remove the learner |
 | **S4. Vote** | When its lag is small, the voter set changes. Several new voters of a partition change **together** | Change the voter set back, keeping it as a learner |
-| **S5. Searchable** | In the background, it receives the searchable stores from a voter whose copy is complete, and projects until it is caught up. Only now may it answer reads | Stop projecting, then delete the stores |
+| **S5. Searchable** | In the background, it receives the searchable stores from a voter whose copy is complete, and projects until it is caught up. Only now may it answer reads | Take the store id out of the layout, stop projecting, then delete the stores |
 
 **Order of S4 and S5.** Voting waits for the engine state only. The store copy may start as soon as S3 does, but no step
 before S5 waits for it. A replacement with hundreds of gigabytes of history would otherwise leave the partition one
@@ -228,7 +266,7 @@ Between voters the position is the partition's Raft log index.
 
 | | Engine (S2) | Searchable stores (S5) |
 |---|---|---|
-| Files | The Raft snapshot | Those of the ADR 0074 base copy: the read-model files, and the document store when it is local |
+| Files | The Raft snapshot | The read-model files of the ADR 0074 base copy, **without documents** (see below) |
 | Position | `S`, the snapshot | `R`, the last entry projected into the stores |
 | What must be kept | The source keeps its log from `S` until the learner has caught up | The target keeps the events it produces from `S` onwards until the stores arrive |
 | Past the limit | The source drops the hold, and the engine is seeded again | The target drops the oldest events, and needs stores with a later `R` |
@@ -247,8 +285,22 @@ there is one.
 
 A slow target never blocks writes or fills a disk.
 
+**Documents are not part of a partition copy.** Uploads and deletions do not go through a partition's log
+(`server/src/documents.rs`), and a document belongs to no partition. Replaying entries after `R` could never keep a copied
+document store complete. ADR 0074 needs a separate document tail with its own position (`documents_seq`) for this, and
+that tail follows one source with one writer, which a cluster does not have. So:
+
+- In a cluster, the `local` document store must be one directory that every member mounts, as `documents.rs` already
+  provides for. Adding a copy then has nothing to copy, and a later upload or deletion is visible to every member.
+- S1 checks that the target sees the same document directory as the other members. If it does not, the change is refused
+  before it starts. This includes growing a single node whose document directory is not shared: the operator moves it to
+  shared storage first.
+- The `in-memory` store stays as it is: per process, and lost on restart. The plan says so, and no step copies it.
+- No layout guarantee (D1, D4, R2) covers documents. Replicating them inside the cluster would be a decision of its own.
+
 **A returning voter** uses the same rule. If the log still reaches back to its `R`, it catches up. If not, it copies the
 stores from a complete peer. In both cases it votes at once, and answers reads only after S5.
+Copying again, here or after a gap, first commits a new store id to the layout. The old set stays unused and is deleted.
 
 **Moving the preferred leader** needs a voter that is caught up and complete. The layout entry changes first, then
 leadership moves. Openraft 0.9.24 has no transfer call, and a voter rejects a candidate while the current leader's lease
@@ -262,13 +314,13 @@ learner, then delete the files. The files are deleted only after the membership 
 
 | | Invariant |
 |---|---|
-| M1 | Within one recovery generation, a write acknowledged under quorum is in the log of every later leader, across every step. A forced recovery ends the generation, and M7 applies instead. |
+| M1 | Within one generation of a group, a write acknowledged under quorum is in the log of every later leader, across every step. A forced recovery of that group ends its generation, and M7 applies instead. A group that is not recovered keeps M1. |
 | M2 | A partition never has two leaders that can both commit, including during a joint membership and after a forced recovery. |
 | M3 | A member votes only with a durable log, a caught-up engine and the data directory the layout knows. An emptied, restored or unknown one never votes: it joins again as a new member. |
 | M4 | A step never reduces the number of failures a partition survives below what it was before the change, unless the operator asked for fewer copies. |
 | M5 | A removed or excluded member can neither vote nor disturb an election. Peers refuse its links. |
 | M6 | Between two steps, and in a joint membership, losing one more member never stops a group that would have kept running after that loss both with the voters before the change and with the voters it aims for. |
-| M7 | A forced recovery starts from one unbroken prefix of the old generation's log, and reports where it ends. Every acknowledged write up to there is kept. Later ones may be lost, which the operator accepts beforehand. Nothing the old generation commits afterwards enters the new one. |
+| M7 | A forced recovery replaces a group only when no quorum of its old generation can form again. It starts from one unbroken prefix of the old generation's log, and reports where it ends. Every acknowledged write up to there is kept. Later ones may be lost, which the operator accepts beforehand. Nothing the old generation commits afterwards enters the new one. |
 
 M1–M7 hold for the layout group as well as for partitions. M4 counts failures, and M6 asks **which** member may fail. Both
 are needed: `{1}` and `{1,2}` each survive no failure, but in `{1,2}` the loss of the new node 2 stops a healthy node 1.
@@ -360,8 +412,8 @@ process stops and its disk survives. A new node that loses its disk is replaced 
 | **P5. Searchable** | The other one still has a complete copy. N continues from it | It resumes | Refused |
 | **P6. Mark D `removed`** | The new layout leader repeats it | No effect | Refused for good. It must join as a new, empty member |
 
-- **D is `excluded`** if it was dead when layouts were adopted (section 7). It is then refused in every row, returns
-  only as a new member, and stays excluded if the change is cancelled.
+- **D is `excluded`** if it was dead when layouts were adopted (section 7), or named as lost in a forced recovery. It is then
+  refused in every row, returns only as a new member, and stays excluded if the change is cancelled.
 - Until P4 is committed, a second failure stops the partition but loses no acknowledged write. This is why voting does
   not wait for the history.
 - **D is not removed first.** `{A,B}` also survives no failure, and D could no longer help if it returned.
@@ -383,18 +435,24 @@ process stops and its disk survives. A new node that loses its disk is replaced 
 leader, and has heard from the leader recently. A copy that has not is passed over. "Not found" may only come from a
 complete, caught-up copy. As today, a read may be slightly behind a write.
 
-**Paging across a failover.** D4 compares copies at the same position, and another caught-up voter may still be behind the
-one that issued the cursor. It may not have the cursor's row yet, and today's search then answers `400`
-(`server/src/search/process.rs`). So:
+**Paging across a failover.** D4 compares copies at the same position, and another caught-up voter may still be behind
+the one that issued the cursor. It may not have the cursor's row yet. A voter that is **ahead** is a problem too: a page
+of active instances ends at X, X completes, and X no longer matches the filter. Today's search looks up the cursor's
+row, requires it to match, and answers `400` in both cases (`server/src/search/process.rs`). So:
 
-- A cursor carries the recovery generation, and for each partition searched the position its page was read at. Cursors are
-  opaque to clients, so this does not change the API.
+- **A cursor is a place in the sort order, not a row.** It carries the sort values and the key of the last row, as they
+  were when the page was read. The next page starts after that place. The row is not looked up, so it may have changed,
+  stopped matching or been deleted. This applies to every search, and also on one node.
+- It also carries, for each partition searched, the generation and the position its page was read at. Cursors are opaque
+  to clients, so this does not change the API.
+- Rows may still change between two pages, as today. A row whose sort value moved can be seen twice or not at all.
 - The next page may come from any complete copy that has reached those positions. The same voter is preferred.
 - A copy that is behind may wait briefly. If no copy gets there in time, the answer is `503`, and the client repeats the
   same request.
-- After a forced recovery the positions no longer compare. An older cursor is refused, and the client starts again from
-  the first page.
-- A cursor issued by an older release has no positions. It keeps today's behaviour, `400` included, during the upgrade.
+- After a forced recovery of a partition its positions no longer compare. An older cursor that covers that partition is
+  refused, and the client starts again from the first page.
+- A cursor issued by an older release has neither sort values nor positions. It keeps today's behaviour,
+  `400` included, during the upgrade.
 
 **The layout version is a hint, never a permission.** Links and forwarded requests carry `(generation, version)`. A node
 that sees a higher one fetches it. A node that receives a misdirected request refuses it with its own version, and the
@@ -410,7 +468,7 @@ instances before it can take part in correlation. The layout format leaves room 
 | R1 | A stale layout can cost a retry. It never causes a write on the wrong partition, a false "not found" or a shorter search result. |
 | R2 | Losing one node leaves every search over running instances answerable, if the other voters of its partitions are complete and caught up. With per-node history the same holds for finished instances. |
 | R3 | A read is never answered by a `building` copy, a removed or excluded member, or a voter cut off from the leader. |
-| R4 | A page is never read from a copy that is behind the positions in its cursor. Within one generation, a failover never makes a valid cursor invalid. |
+| R4 | A page is never read from a copy that is behind the positions in its cursor. Within one generation of the partitions searched, neither a failover nor a change to the cursor's row makes a valid cursor invalid. |
 
 ### 7. Existing clusters and rolling upgrades
 
@@ -445,9 +503,17 @@ works from the computed placement, which is the same.
 - `all_peers_support` (`nano-server-raft/src/peer.rs`) asks every voting node in the static list. It must ask the
   current members instead, without `excluded` ones, or a removed node would block new features for ever.
 
-**Downgrade.** Before the first change it is safe, because an older release computes the same placement. Afterwards it is
-not: an older release would compute owners from its settings and might form groups that should not exist. As in ADR 0075,
-the refusal to start on a changed layout must ship **one release before** the first change is possible.
+**Downgrade.** It is safe only while the layout is **version 1 without an `excluded` member**, because an older release
+then computes the same placement. Any other layout is unsafe:
+
+- After a change, an older release would compute owners from its settings and might form groups that should not exist.
+- After an adoption with an exclusion, an older release does not know the exclusion, even though no change has run. It
+  would let the excluded node connect and vote again, against M5.
+- After a forced recovery, the same holds for the lost members.
+- Copying the stores again after a gap also raises the version. An older release would not find the new directory.
+
+As in ADR 0075, the refusal to start on such a layout must ship **one release before** the first change, exclusion or
+forced recovery is possible. It checks the layout itself, not whether a change has run.
 
 **`leader-durable` clusters** adopt version 1, but changes are refused at first. Their writes are acknowledged by one
 node, and failover starts a new lineage, so M1 cannot hold as stated. A later slice defines what "keeps acknowledged
@@ -474,20 +540,30 @@ are suggestions.
 | `plan_change` | Goal and layout to steps, or a refusal | Kani: every state in between, joint ones included, satisfies C5, M4, M6 and D3 |
 | `may_start_change` | Member states and capabilities to yes or no | Kani: a member that can still vote or connect is never skipped, and an `excluded` or `removed` one never blocks |
 | `next_step` | Layout and observed state to do, wait or finished | Kani: repeating it changes nothing (C2). `cover!` for every step |
-| `accept_membership_request` | Expected and current generation and entry, and the term for a leader move, to accept or refuse | Kani: accepted only if all are equal (C3) |
+| `accept_membership_request` | Expected and current generation and entry, and the term for a leader move, to accept or refuse. Called by the Raft core in the turn that appends | Kani: accepted only if all are equal (C3) |
 | `cancel_complete` | Start records and the committed membership entry to done, or rewrite first | Kani: once done, `accept_membership_request` refuses every request the change could have sent (C3) |
-| `accept_copy_request` | Generation, copy id, layout and local copy state to accept or refuse | Kani: never touches a copy other than the one named, and never overwrites one in use (C3) |
+| `accept_copy_request` | Generations, copy or store id, layout and local copy state to accept or refuse | Kani: never touches a copy or store set other than the one named, and never overwrites one in use (C3) |
+| `may_replace_group` | All known memberships of a group, and which voters are lost, fenced or neither, to yes or no | Kani: never yes while a quorum of the newest one remains, or while a remaining voter is not fenced (M2, M7) |
 | `may_vote` | Identity, log and lag to yes or no | Kani: M3 |
+| `may_downgrade` | Version, generations and exclusions to yes or no | Kani: yes only for version 1 of the first generation without exclusions |
 | `choose_reader` | Copy states and the cursor's positions to a voter, or none | Kani: never a `building` or cut-off copy (R3), nor one behind the cursor (R4) |
 | `copy_covers` | `R` and the oldest event the target kept to accept or refuse | Kani: an accepted copy has no gap (D1) |
 
 **TLA+.** One new model covers what a kernel cannot: the layout group and one partition group running together, with
 crashes, two runners, a cancel, a forced recovery, and messages that arrive at any later time. It checks V1, C1–C3, M1
 within a generation, M2, M6, and M7 across generations, and that a change finishes once crashes stop. Joint membership
-is modelled as openraft does it. The model must fail when the check for the expected membership entry is removed, when a
-cancel completes without a newer membership entry, when a runner may send without a start record, when the voter change
-goes by way of two voters, and when an emptied disk may vote. `formal/tla/raft/RaftHandoff.tla` has a constant `Owner`.
-It becomes a variable when `leader-durable` changes are allowed.
+is modelled as openraft does it. The model must fail in each of these cases:
+
+- the check for the expected membership entry is removed, or a runner may send without a start record;
+- the check and the append are two actions: a runner stops between the joint and the final membership, a cancel completes,
+  and the runner continues after its node is elected again;
+- a cancel completes without a newer membership entry;
+- a store copy that arrives after a cancel may fill the stores that the layout names;
+- a forced recovery replaces a partition that still has a quorum, or does not fence a remaining voter;
+- the voter change goes by way of two voters, or an emptied disk may vote.
+
+`formal/tla/raft/RaftHandoff.tla` has a constant `Owner`. It becomes a variable when `leader-durable` changes are
+allowed.
 
 ## Implementation slices
 
@@ -495,11 +571,11 @@ To be filed once this ADR is accepted, and built in this order.
 
 | Slice | Contents | Proves |
 |---|---|---|
-| **1. Stored layout, version 1** | The layout group, `genesis_placement`, adoption, data directory identity, and settings after the first start. All placement questions go to the layout. **A voter may start without preferring any partition.** Also the refusal to start on a changed layout, for the release before slice 2. No changes yet | V1–V5 |
+| **1. Stored layout, version 1** | The layout group, `genesis_placement`, adoption, data directory identity, and settings after the first start. All placement questions go to the layout. **A voter may start without preferring any partition.** Also the refusal to start on any layout but version 1 without exclusions, for the release before slice 2. No changes yet | V1–V5 |
 | **2. Grow 1 to 3** (https://github.com/nanobpm/nano-bpm/issues/4337) | The change slot, runner and cancel; S1–S5 for new voters; G1–G8; the TLA+ model | C1–C6, M1–M4, M6, D1–D3, D5 |
 | **3. Move and remove** | Moving the preferred leader, removing a copy, add and drain a node | M5, and C3, M4, M6 and D3 for moves and removal |
 | **4. Replace a dead node** | P1–P6, adoption without a dead node (`excluded`) | M3 with a lost disk, M5 for a returning node, M6 with a node down |
-| **5. Forced recovery** | A lost majority, the layout group included. Observer promotion on layouts | V1 and M2 across generations, M7 |
+| **5. Forced recovery** | A lost majority, the layout group included. Observer promotion on layouts | V1 and M2 across generations, M7, C3 after a recovery of the layout group alone |
 | **6. Clusters with observers** | Adding and removing observers without a restart. Until slice 5, changes are refused in clusters with observers | |
 | **7. `leader-durable` changes** | What is kept, and the changed `RaftHandoff.tla` | M1 restated for that tier |
 | **8. Shared history** | The second column of section 4, after https://github.com/nanobpm/nano-bpm/issues/4596 | D1–D3 for unacknowledged history |
@@ -523,6 +599,7 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - "Killed at any step" is tested at every row of the crash table, with the disk kept. Losing the first node's disk before
   G6 is documented as a loss, not tested as a guarantee.
 - "Full history after killing the leader" is tested after G8, when all three copies are complete.
+- A document directory on disk must be shared before the first growth step (section 4).
 - It handles the archive lock of https://github.com/nanobpm/nano-bpm/pull/4544 in G1.
 
 ## Consequences
@@ -541,7 +618,9 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - With per-node history, a replaced node is searchable only after all history is copied, although it votes long before.
   Three voters do about three times the projection work and disk writes of one.
 - Growing pauses writes once, in G1.
-- A downgrade after the first change needs a backup.
+- A downgrade after the first change, exclusion or forced recovery needs a backup.
+- Growing needs a document directory that every member can mount, if documents are stored on disk.
+- Our openraft patch grows by the check on the expected membership entry.
 - A voter restored from a backup may not vote again. It must join as a new member.
 
 ## Alternatives considered
