@@ -1928,6 +1928,54 @@ fn a_late_answer_of_the_old_node_is_not_progress_on_the_new_one() {
     );
 }
 
+/// Removes the archive-capture progress from a read model's [`rows`]: the
+/// `terminal_capture` table and the `terminal_capture_*` rows of `meta` (epoch,
+/// rotor, position). Each node captures into its own archive file at its own
+/// pace, so these rows differ between two nodes with the same history.
+fn drop_capture_progress(side: &mut BTreeMap<String, Vec<String>>) {
+    side.remove("terminal_capture");
+    if let Some(meta) = side.get_mut("meta") {
+        meta.retain(|r| !r.starts_with("Text(\"terminal_capture_"));
+    }
+}
+
+/// Two nodes with the same history but different archive-capture progress
+/// compare equal; any other difference still shows.
+#[test]
+fn capture_progress_is_not_part_of_the_compared_history() {
+    let side = |capture: &str, epoch: &str, rotor: &str, instance: &str, exported: &str| {
+        let mut side = BTreeMap::from([
+            ("process_instances".to_string(), vec![instance.to_string()]),
+            ("terminal_capture".to_string(), vec![capture.to_string()]),
+            (
+                "meta".to_string(),
+                vec![
+                    format!("Text(\"exported_position\")|{exported}"),
+                    format!("Text(\"terminal_capture_epoch\")|{epoch}"),
+                    format!("Text(\"terminal_capture_rotor\")|{rotor}"),
+                ],
+            ),
+        ]);
+        drop_capture_progress(&mut side);
+        side
+    };
+    let (done, queued) = (
+        "Integer(1)|Integer(2)|Integer(9)|Integer(111)",
+        "Integer(1)|Integer(0)|Integer(3)|Integer(222)",
+    );
+    let (active, completed) = (
+        "Integer(1)|Text(\"ACTIVE\")",
+        "Integer(1)|Text(\"COMPLETED\")",
+    );
+    let (seven, eight) = ("Integer(7)", "Integer(8)");
+    let source = side(done, "Integer(111)", "Integer(1)", completed, seven);
+    let standby =
+        |instance, exported| side(queued, "Integer(222)", "Integer(2)", instance, exported);
+    assert_eq!(source, standby(completed, seven), "capture progress only");
+    assert_ne!(source, standby(active, seven), "an instance differs");
+    assert_ne!(source, standby(completed, eight), "the position differs");
+}
+
 /// Moves a loaded node, served by `source_bin`, to a standby on this build.
 fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     let pair = Pair::under_load(tag);
@@ -1950,20 +1998,8 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     // The history both sides hold at the fence is the same, row for row.
     let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
     let (mut old, mut new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
-    // The capture epoch names each node's own history archive file, so it
-    // differs by design once instances have been archived: compare it as a
-    // name, wherever it is recorded.
     for side in [&mut old, &mut new] {
-        let tag = "Text(\"terminal_capture_epoch\")|";
-        let epoch = side
-            .get("meta")
-            .and_then(|m| m.iter().find_map(|r| r.strip_prefix(tag)))
-            .map(str::to_string);
-        if let Some(epoch) = epoch {
-            for row in side.values_mut().flatten() {
-                *row = row.replace(&epoch, "EPOCH");
-            }
-        }
+        drop_capture_progress(side);
     }
     // Attaching migrates the standby's store to its own release's schema, so
     // across releases the schema stamps differ by design: compare them apart,
