@@ -35343,7 +35343,7 @@ impl ServerImpl {
         &self,
     ) -> Result<nanobpmn_engine_core::identity::read_scope::ReadScope, (u16, String)> {
         let deadline = self.statistics_read_timeout();
-        tokio::time::timeout(deadline, self.read_scope(ReadFamily::ProcessInstance))
+        tokio::time::timeout(deadline, self.try_read_scope(ReadFamily::ProcessInstance))
             .await
             .map_err(|_| {
                 (
@@ -35352,6 +35352,14 @@ impl ServerImpl {
                         "the engine did not answer within {deadline:?}; cannot read the \
                          caller's authorizations, retry later"
                     ),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    503,
+                    "the engine is unavailable; cannot read the caller's authorizations, \
+                     retry later"
+                        .to_string(),
                 )
             })
     }

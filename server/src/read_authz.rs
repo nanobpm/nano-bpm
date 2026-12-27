@@ -121,6 +121,24 @@ impl ServerImpl {
         .await
     }
 
+    /// [`Self::read_scope`] that answers `None` instead of panicking when the
+    /// engine actor is gone, for a route that must fail with a structured
+    /// unavailable response.
+    pub(crate) async fn try_read_scope(&self, family: ReadFamily) -> Option<ReadScope> {
+        let caller = request_caller();
+        let (rt, perm) = family.requirement();
+        nanobpmn_read_model::hold::waiting_for("the engine actor (read authorization)", async {
+            self.state_read_handle()
+                .await
+                .try_with(move |j| {
+                    let s = &j.engine().state().identity;
+                    read_scope(s, &s.enforcement, caller.as_ref(), rt, perm)
+                })
+                .await
+        })
+        .await
+    }
+
     /// Whether the request's caller may read the aggregate job metrics.
     pub(crate) async fn job_metrics_readable(&self) -> bool {
         self.read_scope(ReadFamily::JobMetrics).await.is_all()
@@ -264,6 +282,28 @@ pub(crate) fn restrict_string_filter(
     }
     advanced.dollar_in = Some(allowed);
     *filter = Some(models::StringFilterProperty::AdvancedStringFilter(advanced));
+}
+
+/// Whether a filter [`restrict_string_filter`] scoped admits no id: the
+/// search can answer an empty page without reading a row, so hidden rows
+/// never count against a scan budget (#4136).
+pub(crate) fn string_filter_admits_nothing(filter: &Option<models::StringFilterProperty>) -> bool {
+    matches!(
+        filter,
+        Some(models::StringFilterProperty::AdvancedStringFilter(a))
+            if a.dollar_in.as_ref().is_some_and(|ids| ids.is_empty())
+    )
+}
+
+/// [`string_filter_admits_nothing`] for the audit-log category.
+pub(crate) fn category_filter_admits_nothing(
+    filter: &Option<models::CategoryFilterProperty>,
+) -> bool {
+    matches!(
+        filter,
+        Some(models::CategoryFilterProperty::AdvancedCategoryFilter(a))
+            if a.dollar_in.as_ref().is_some_and(|ids| ids.is_empty())
+    )
 }
 
 /// [`restrict_string_filter`] for the audit-log category, the resource id of

@@ -855,6 +855,16 @@ impl ServerImpl {
             |r: &models::MessageSubscriptionSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        // #4136: a scope admitting no process reads no row, so hidden rows
+        // never exhaust the candidate budget.
+        if filter.is_some_and(|f| {
+            crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
+        }) {
+            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            return Ok(Resp::Status200_TheMessageSubscriptionSearchResult(
+                models::MessageSubscriptionSearchQueryResult::new(page.response, Vec::new()),
+            ));
+        }
         let pushed = Pushed::open(filter);
         // A sort every source can be walked in (#4142) reads only the page's
         // candidates; any other sort (a joined attribute, `elementId`,
@@ -993,6 +1003,20 @@ impl ServerImpl {
             },
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        // #4136: a scope admitting no process reads no row.
+        if filter.is_some_and(|f| {
+            crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
+        }) {
+            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            return Ok(
+                Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
+                    models::CorrelatedMessageSubscriptionSearchQueryResult::new(
+                        page.response,
+                        Vec::new(),
+                    ),
+                ),
+            );
+        }
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps

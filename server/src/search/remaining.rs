@@ -132,6 +132,14 @@ impl ServerImpl {
                 .filter
                 .get_or_insert_with(models::AuditLogFilter::new);
             crate::read_authz::restrict_category_filter(&mut f.category, &visible);
+            // A scope admitting no category reads no row, so hidden entries
+            // never exhaust the scan bound.
+            if crate::read_authz::category_filter_admits_nothing(&f.category) {
+                return Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
+                    nanobpmn_search::audit_log::search_audit_logs(&[], scoped.as_ref()),
+                    Resp
+                )));
+            }
         }
         let body = &scoped;
         let started = std::time::Instant::now();

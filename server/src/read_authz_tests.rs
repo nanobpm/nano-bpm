@@ -1960,3 +1960,38 @@ fn a_scope_intersects_the_requested_ids() {
     crate::read_authz::restrict_string_filter(&mut untouched, &ReadScope::All);
     assert_eq!(untouched, None);
 }
+
+/// #4136: a scope admitting no id is recognised before any row is read, so
+/// hidden rows never count against a search's scan budget.
+#[test]
+fn a_scope_admitting_nothing_is_detected_before_the_read() {
+    use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
+    use crate::read_authz::{
+        category_filter_admits_nothing, restrict_category_filter, restrict_string_filter,
+        string_filter_admits_nothing,
+    };
+    let only = |ids: &[&str]| ReadScope::Only(ids.iter().map(|s| s.to_string()).collect());
+
+    let mut f = None;
+    restrict_string_filter(&mut f, &ReadScope::none());
+    assert!(string_filter_admits_nothing(&f));
+    let mut f = Some(models::StringFilterProperty::String("pb".into()));
+    restrict_string_filter(&mut f, &only(&["pa"]));
+    assert!(
+        string_filter_admits_nothing(&f),
+        "disjoint eq admits nothing"
+    );
+    let mut f = None;
+    restrict_string_filter(&mut f, &only(&["pa"]));
+    assert!(!string_filter_admits_nothing(&f));
+    assert!(!string_filter_admits_nothing(&None));
+
+    let mut c = None;
+    restrict_category_filter(&mut c, &ReadScope::none());
+    assert!(category_filter_admits_nothing(&c));
+    let mut c = None;
+    restrict_category_filter(&mut c, &only(&["not-a-category"]));
+    assert!(category_filter_admits_nothing(&c));
+    assert!(!category_filter_admits_nothing(&None));
+}

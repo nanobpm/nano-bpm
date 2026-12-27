@@ -433,6 +433,17 @@ impl ServerImpl {
         let visible = self
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
+        // A scope admitting no process reads no wait, so hidden waits never
+        // exhaust the page budget.
+        if matches!(&visible, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
+        {
+            use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+            let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            return Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
+                models::ElementInstanceWaitStateQueryResult::new(page.response, Vec::new()),
+            ));
+        }
         // The search reads SQLite synchronously: never on a Tokio worker
         // (#4392). An unscoped whole-table read is admitted to the scan
         // workers first: the indexed attempt stops before it and asks for it.
