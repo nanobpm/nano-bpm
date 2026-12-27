@@ -185,7 +185,7 @@ pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;
 #[cfg(feature = "serde")]
-pub use event::{decode_record_json, encode_record_json};
+pub use event::{decode_record_json, encode_record_json, may_be_loss_lifecycle_json};
 pub use event::{
     DistributionTarget, MessageStartCorrelation, MigratedChildInstance,
     MigratedCompensationSubscription, MigratedElementInstance, MigratedSubscription,
