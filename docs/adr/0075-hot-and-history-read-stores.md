@@ -121,7 +121,8 @@ its history snapshot and ignores rows with `seq > c`.
 
 So no instance is missing or duplicated for a query, including across a crash. The order of the two
 snapshots matters: history first could miss a batch that commits between them. If the hot commit is lost
-in a power failure, the delete and `handed_off_seq` are lost together, and step 1 repairs it.
+in a power failure, the delete and `handed_off_seq` are lost together, and step 1 repairs it. The loss of the
+whole hot file is a different case (*Loss of the hot file*).
 
 The mover's decision (what to discard, copy or commit from `c` and the stored `seq`) is a pure kernel as
 `AGENTS.md` describes, with an exhaustive test over every interleaving of the steps, a crash and a read.
@@ -135,9 +136,11 @@ is not a counter, so it does not depend on when a node handed the instance off.
   new `revision` commit in one history transaction.
 - The history commit comes first and the hot export cursor second. After a crash between them, the replayed
   event is not newer than `revision`, so it changes nothing.
-- If the bucket was already dropped, there is nothing to amend. The projector creates no local row, since a
+- If retention already dropped the bucket, there is nothing to amend. The projector creates no local row, since a
   variable without its instance would be a fragment. With a sink, the change still reaches it as a `patch`
   (section 4). Without one, the only copy has expired, and the change is discarded and counted in a metric.
+  If a listed bucket file is missing (section 2), the instance may be in it. The change is then queued in the hot
+  store instead, until the file is back or declared lost.
 - A change can also **remove** rows: `DeleteDecisionInstance` deletes one evaluation and leaves its instance. It
   is an amendment like any other. The row deletion is queued in the hot store, hides the rows at once, and is
   kept until history and any sink have applied it.
@@ -193,14 +196,48 @@ retractions and outbox entries (section 4).
 `handed_off_seq` **never decreases** and is never recomputed from the rows in history. Retention, deletion or a
 retraction may have removed the highest batches, and their numbers would then be used again. A query that still
 holds a hot snapshot from before the wipe, with `c = 10`, would accept a new batch 1 and count an instance twice.
-Only if the hot file itself is lost is the value taken from history, as the highest `seq` found there. No old
-snapshot can exist then, because the node has restarted on a new file.
+If the hot file itself is lost, the value comes from the control file (*Loss of the hot file*).
 
 A wipe also raises a `rebuild generation` in the hot store. A query reads it again after it has opened its last
 history snapshot, and starts over if it changed. Otherwise a query with an old hot snapshot could open history
 after a retraction (below) and miss an instance that its snapshot says history owns.
 
-What happens to history depends on what the hot store is rebuilt from:
+**Loss of the hot file.** The hot store holds the only record of what history owns and of what is still pending
+against it. The rows in history cannot replace that record: the newest batch may be a step-2 copy that was never
+validated, and a deleted instance may still have its rows. Each partition therefore has a small **control file**,
+`history.p<N>.control.sqlite`. It is a synced copy of these hot values, all taken from one hot snapshot:
+`handed_off_seq`, the bucket catalogue, the rebuild generation, pending tombstones, row deletions and
+retractions, and the export position `P` of that snapshot.
+
+- It is written only after the hot commit it copies, and all history commits up to `P`, are synced. It can
+  therefore be behind the hot store but never ahead of it. While the hot file exists, the hot file is the authority.
+- **The log is not compacted past `P`.** This is one more lower bound next to the exporter's watermark, which
+  compaction already respects (`compact_multi`). It applies to the Raft log too.
+- **`P` does not pass the position of a copy in flight.** Before step 2 the mover fixes `P` at or below the export
+  position of the snapshot it copies from. `P` moves on only after the control file records the batch as owned, or
+  after step 1 has deleted the copy. The mover does not start the next batch before that. At most one batch is
+  therefore unconfirmed, and every event that could be missing from it is still in the log.
+- A catalogue entry is removed from the control file before the bucket's file is deleted.
+
+When the hot file is lost, recovery runs in this order, before the node serves reads of that partition:
+
+1. Load the control file. Set `handed_off_seq` to the highest of its value and any `seq` in history, so no number
+   is used again. A bucket file the control file does not list is added to the catalogue, with ranges computed from
+   its rows, if it holds a `seq` above the control file's value. Otherwise retention was dropping it, and it is
+   deleted.
+2. Read the log from `P`, and apply to history every amendment, row removal and deletion that concerns an instance
+   history holds. The `revision` check makes changes that are already there harmless. This brings an unconfirmed
+   batch up to date: a variable update that was applied only in the lost hot file is applied again here. The
+   catalogue ranges are widened for the unconfirmed batch and for every event read, even if its rows do not change.
+3. Rebuild the hot store from the engine snapshot or the journal, as the table below says. Only now may a reseed
+   skip the instances history holds.
+
+If the control file is lost too, or the log no longer reaches back to `P`, ownership cannot be proven. The rebuild
+then **stops with an error**, and only an explicit operator command accepts the history as it is. Instances that
+had completed but were not copied yet are lost with the hot file unless the journal can rebuild them, as they are
+today. Lost outbox entries are handled as after a reseed that skips events (section 4).
+
+**What a rebuild does to history** depends on what the hot store is rebuilt from:
 
 | Rebuilt from | Authority | History |
 |---|---|---|
@@ -251,8 +288,7 @@ Buckets follow hand-off order rather than exact end date, so late hand-offs neve
 Amendments and explicit deletions may still write to one.
 
 **Retention.** Retention removes the oldest bucket: first its catalogue entry, in the hot store, then the
-file. A query that already opened the file finishes on it. One that finds a
-listed file missing treats that bucket as expired. The modes keep their meaning:
+file. A query that already opened the file finishes on it. The modes keep their meaning:
 
 | Mode | A sealed bucket is dropped when |
 |---|---|
@@ -267,6 +303,25 @@ keeps its whole bucket. The absence of pending entries proves nothing.
 
 Retention becomes coarser: up to one bucket more than the budget or cap can be kept. The budget now
 covers the hot store and all history, including what the terminal archive used today without a limit.
+
+**Missing files.** A missing file is not proof that its bucket expired. It may have been deleted by accident or
+sit on a volume that is not mounted. Only the catalogue can prove expiry. A query that cannot open a listed file
+therefore reads the **latest** catalogue on a new hot snapshot:
+
+| Latest catalogue | Meaning | The query |
+|---|---|---|
+| The entry is gone | Retention removed the bucket after the query started | Local only: treats the bucket as expired. With proxying: starts again on the new snapshot, since the target may hold those instances |
+| The entry is still there | Storage is missing or unreadable | **Fails** with a `503` that names the bucket. It does not start again |
+
+- This holds in every mode, for searches, totals, lookups by key and cursors. A query that a range allows to skip
+  the bucket still succeeds.
+- A new bucket's file is created and synced before its catalogue entry is committed, so a listed file is never
+  missing in normal operation. Existing files are opened without the option to create them, so a missing one is
+  never replaced by an empty one.
+- The node checks all listed files at startup, logs each missing one and raises an alert metric. If the newest
+  file is missing, the mover stops.
+- The operator restores the file, or declares the bucket lost with an explicit command, which is logged and
+  removes the entry.
 
 **Why not Parquet locally:**
 
@@ -312,8 +367,9 @@ that declaration, not from per-handler code.
 
 1. Every source runs the same compiled `QuerySpec` with the same cursor and a limit of `limit + 1`.
 2. The pages are merged by the full sort key, with the row's identity as the final tie-breaker.
-3. The first `limit` rows are kept, and each is fetched from the source it came from, on the snapshot that
-   selected it.
+3. Before a source's snapshot is released, the **complete response row** of every candidate that is still among
+   the best `limit + 1` is read on that snapshot. The merge works on these finished rows and keeps the first
+   `limit`. Nothing is fetched after the final merge.
 
 A source is skipped when a catalogue range for the filtered resource and column cannot match (section 2).
 A full page is **not** a reason to stop:
@@ -328,8 +384,11 @@ Buckets are separate connections, not `ATTACH`ed, because SQLite attaches at mos
 has not acknowledged, and age seals buckets that are far from full. The work of one query is bounded instead:
 
 - **Connections.** A query reads at most 8 buckets at a time (a starting value), and a cap for the whole process
-  covers all queries. A query over the cap waits, within its time limit. The merge keeps only the best `limit + 1`
-  rows between groups of buckets, so its memory does not grow with their number.
+  covers all queries. A query over the cap waits, within its time limit. Between groups of buckets the merge keeps
+  only the best `limit + 1` finished rows, so its memory does not grow with the number of buckets. No bucket is
+  opened a second time: its row could have been amended or deleted since it was selected. A bucket's part of
+  `totalItems` is therefore counted in the same visit, on the same snapshot. Finished rows that a later group
+  displaces are wasted work, and they are charged to the budget. The hot snapshot stays open throughout.
 - **Budget.** One `RowBudget` and one time limit cover the **whole request**, over all shards, hot stores and
   buckets. Opening a bucket and seeking in it are charged too, so many empty buckets are not free. A budget per
   source would allow the full amount once per bucket.
@@ -361,11 +420,20 @@ key that does not depend on the store.
 
 **Cursors.** The REST cursor carries only the row's key, or the pair of keys for the two resources above, as it
 does today. The query reads that row's sort values
-(`cursor_sort_values`) and seeks from them. With the split, the router resolves the row **once**, across
-both stores under the same `c`, and passes the same values to every source. The cursor never names a
-store or bucket, so an instance that moves between two page requests keeps its place. If the row's bucket
-was dropped in between, the cursor behaves as it does today for an evicted instance. `searchBefore` runs
-the reversed order in every source and reverses the merged page.
+(`cursor_sort_values`) and seeks from them. With the split, the router resolves the row **once**, before any page
+is read, and passes the same values to every source. It looks in every source the query may read:
+
+1. The hot store and the buckets, under the same `c`.
+2. If the row is not held locally and proxying is on (section 4), the target. The same rules apply as for its page
+   rows: a row covered by local membership, a tombstone, a row deletion or a retraction is not accepted. If the
+   target is unreachable, the query fails with `503`. A page can end on a row that only the target holds, and
+   rejecting that cursor would make the next page unreachable.
+
+A row that is held locally but no longer matches the filter is rejected as today, without asking the target, whose
+copy may be older. The cursor never names a store or bucket, so an instance that moves between two page requests
+keeps its place, including a move from a bucket to the target only. If no source holds the row any more, the cursor
+behaves as it does today for an evicted instance. `searchBefore` runs the reversed order in every source and
+reverses the merged page.
 
 **Totals.** `totalItems` is the sum over the sources, using the same `c`. It includes buckets the page did not
 need to open, and they are counted from the same request budget. If the count stops at its bound, the result is a lower bound with `hasMoreTotalItems: true`, as today.
@@ -382,9 +450,11 @@ silently omits a store.
    (hot, mid-hand-off, history, several buckets with overlapping ranges). The single store is the oracle. It
    includes a lookup by each resource's own key, decision evaluations and correlations with equal local numbers
    in different stores, and a correlation whose instance has expired. More buckets than the connection limit must
-   give the same answer, and the request budget must hold across them.
+   give the same answer, and the request budget must hold across them. A listed file that is removed must fail
+   the query in every mode, and one that retention dropped must not.
 2. **Race test.** Pages are read while the mover runs. Walking all pages returns each unchanged instance
-   exactly once. A second case holds a hot snapshot across a wipe, after the newest buckets were removed.
+   exactly once. A second case holds a hot snapshot across a wipe, after the newest buckets were removed. A
+   third amends and deletes rows of a bucket after its group was read, with more buckets than the connection limit.
 3. **Camunda test.** Search scenarios over a mix of active, completed and terminated instances join
    `formal/parity/runtime` and run against a live Camunda. Today its Nano side is the in-process
    `TestEngine`, which has no split, so this needs a backend that drives the real server over REST.
@@ -526,7 +596,9 @@ events. A node in `remote` mode has no local read model and so produces no histo
   retention has deleted an instance. Operators query the target directly.
 - **Proxying is opt-in, for targets that can run the search contract.** Postgres is the only one planned.
   nano-exporter compiles the same resource declarations to Postgres SQL and becomes one more merge
-  source. If the target is unreachable, a query that needs it fails with `503`. It never returns a partial page.
+  source, for pages, totals, lookups by key and cursors. It must order values exactly as SQLite does, text
+  collation and nulls included, or a merged page and a seek from a shared cursor value would be wrong. If the
+  target is unreachable, a query that needs it fails with `503`. It never returns a partial page.
 
 **Which store answers when proxying.** The target also holds every instance that is still local. The rule is
 membership, by instance key: **a target row is discarded if its instance is in the hot snapshot or in a
@@ -541,8 +613,9 @@ bucket a higher position than instances in newer buckets.
   remaining rows or the target is exhausted.
 - `totalItems` counts only target rows that were read and kept. Unless the target was exhausted, it is a lower
   bound with `hasMoreTotalItems: true`.
-- If a listed bucket file has gone missing, a proxied query starts again on a new hot snapshot, which no longer
-  lists it. Treating it as expired would hide instances the target can answer for.
+- If a listed bucket file cannot be opened, the rule in section 2 applies. The query starts again only if the
+  latest catalogue no longer lists the bucket. If it is still listed, the query fails, because a restart would
+  find the same catalogue and the same missing file.
 
 ### 5. Database replication: rejected for our files, supported behind the sink
 
@@ -635,6 +708,40 @@ history. A released binary cannot be fixed afterwards, so the refusal of a newer
 in a release **before** the one that turns the split on. Downgrading further back than that needs a
 backup, and the release notes must say so.
 
+**Copying a live store.** ADR 0074 copies each SQLite file with its own online backup. For a split store that is
+not enough. If history is copied before batch `n` moves and the hot store after it, the copy's `handed_off_seq` says
+history owns `n`, but the rows are in neither file. Replaying the event tail does not repair this, because a move is
+not an event. Every copy of a live store (a standby's base copy, a voter's copy of a peer, an operator's backup) must
+go through one procedure, per partition:
+
+1. **Pin.** Retention deletes no bucket file, migration does not delete the terminal archive, and no wipe or
+   retraction starts. A running one finishes first. The log is held from the hot store's export position. The mover,
+   projection, amendments and user deletions continue.
+2. **Copy the hot store first**, with one online backup. It fixes `handed_off_seq = c`, the catalogue and the export
+   position `R`.
+3. **Then copy every bucket that this hot copy lists**, and the terminal archive if migration still needs it.
+   Record `F`, the source's export position after the last file.
+4. Release the pin once the copy also has the log from `R` to at least `F`.
+
+The copy is complete because only a committed step 3 removes hot rows, and history has their batch before that:
+
+| Change on the source after the hot copy | In the copy |
+|---|---|
+| Batch `n > c` moves | Its instances are in the hot copy. History rows with `seq > c` are ignored, and step 1 deletes them |
+| An amendment or deletion reaches history | The log from `R` repeats it. `revision` makes an amendment harmless, and a deletion writes its tombstone again |
+| A new bucket is created | It holds only `seq > c`, so it is not needed |
+
+- The copy must not serve reads or export before it has applied the log to `F`. Until then its history can be newer
+  than its hot store.
+- The control file is not copied. The destination writes its own from the hot copy, once all files are synced.
+- If the pin is lost (a restart of the source, or ADR 0074's limit on how much log it holds), the copy is discarded
+  and started again. With the pin, disk use can exceed the history budget for the length of a copy.
+- ADR 0074's read-model digest and row counts are computed over hot and history together, under the read rule. The
+  two sides can place an instance differently and still be equal.
+
+Copying files with `cp`, or each database on its own schedule, is not a supported backup of a running node. With the
+node stopped, copying the whole data directory is.
+
 ### 7. Raft
 
 **Today.** Only a partition's owner projects a read model. Followers apply the log to a replica engine and
@@ -662,8 +769,8 @@ In the second case:
 - A new leader first applies all committed entries and projects them, reserves an epoch, reads the sink's
   cursor and resumes. The sink discards what it already has.
 - A voter that rejoins through a snapshot lacks history for the gap. It must copy a peer's hot and history
-  stores, reusing ADR 0074's base copy. Until then it may lead but must not export, and an alert metric
-  shows it.
+  stores, with ADR 0074's base copy and the procedure in section 6 (*Copying a live store*). Until then it may
+  lead but must not export, and an alert metric shows it.
 - Observers keep no history and never export. After a promotion they are subject to
   https://github.com/nanobpm/nano-bpm/issues/4381.
 
@@ -698,6 +805,9 @@ Slice 3 must compare records from two replicas byte for byte.
   one helper that enforces it, and a guard test must reject a direct open of a history file.
 - Downgrading past the release that added the refusal needs a backup.
 - Migration needs free disk space for a second copy of the retained history.
+- A backup can no longer copy each SQLite file independently. Retention pauses while a live copy runs.
+- A lost or unmounted history file makes searches that need it fail, where a shorter answer would hide the loss.
+- The log is kept a little longer, up to the control file's position.
 - With a sink and quorum replication, followers do much more work.
 - A message that correlates across partitions costs one more routed answer.
 - Deleting an instance's history becomes a message to every partition, and message-subscription events grow by
@@ -728,6 +838,11 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
    - crash and interleaving tests for section 1, including a replayed amendment, a change after the bucket was
      dropped, a crash at each step of a retraction, and a wipe after the newest batches were removed, which must
      not reuse their numbers;
+   - loss of the hot file at every step of a move, with a variable update between the copy and the commit, and with
+     a pending tombstone and row deletion. The loss of the control file as well must stop the rebuild;
+   - a live copy taken while the mover, amendments, deletions and retention run holds every instance exactly once
+     after the log is applied to `F`;
+   - a listed file that is missing fails the read, and is never recreated empty;
    - deletion tests for a tree whose intermediate instance has expired, and for a remote correlation that is
      projected after the deletion;
    - a correlation keeps the definition it was consumed under when the instance migrates before and after, and
@@ -746,7 +861,9 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
    several events in one Raft entry that each cause several records. A guard
    test requires every event that can remove a row from `PROCESS_INSTANCE_HISTORY_TABLES` after the instance
    ended to produce a `removed` key or a `delete`.
-4. **Postgres target**, including replica progress by LSN and the opt-in query proxy.
+4. **Postgres target**, including replica progress by LSN and the opt-in query proxy. Tests page forwards and
+   backwards through instances only Postgres holds, with a cursor row that expires locally between two pages, and
+   compare its sort order with SQLite's for text and nulls.
 5. **Parquet target** on S3-compatible storage.
 
 ## Open questions
