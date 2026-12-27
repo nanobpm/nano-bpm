@@ -410,7 +410,7 @@ impl WorkerRegistry {
         true
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     fn slot_for(&self, dir: &Path) -> Slot {
         self.map().entry(dir.to_path_buf()).or_default().clone()
     }
@@ -3010,6 +3010,150 @@ mod windows_tests {
             .expect("suspended launcher was never resumed")
             .unwrap();
         assert!(status.success());
+    }
+
+    /// #2611: cancelling an op mid-exchange (dropping its [`InUse`]) on a
+    /// worker with a child and a grandchild must stop EVERY descendant before
+    /// it releases the project hold (the slot's waiter place) and the
+    /// live-process budget ticket. Otherwise a new op could start while the
+    /// old children still hold the project's files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_op_stops_descendants_before_releasing_holds() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-data-worker-win-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_pid = dir.join("child.pid");
+        let grandchild_pid = dir.join("grandchild.pid");
+        // Launcher (cmd.exe running the `.cmd` shim) -> child (powershell)
+        // -> grandchild (ping). The child records both pids, then lingers.
+        let script = dir.join("worker.ps1");
+        std::fs::write(
+            &script,
+            format!(
+                "$g = Start-Process -PassThru -NoNewWindow -FilePath ping                  -ArgumentList '-n','300','127.0.0.1'
+                 Set-Content -Path '{}' -Value $g.Id
+                 Set-Content -Path '{}' -Value $PID
+                 Start-Sleep -Seconds 300
+",
+                grandchild_pid.display(),
+                child_pid.display()
+            ),
+        )
+        .unwrap();
+        let shim = dir.join("urban.cmd");
+        std::fs::write(
+            &shim,
+            format!(
+                "@echo off
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}"
+",
+                script.display()
+            ),
+        )
+        .unwrap();
+
+        let lim = DataGatewayLimiter::with_timeout(2, 8, Duration::from_secs(10));
+        let slot = lim.workers.slot_for(&dir);
+        let w = spawn_worker(&shim, &dir, 0).unwrap();
+        let launcher = w.child.id().expect("launcher pid");
+
+        // Wait for the whole tree to exist. The child writes its own pid
+        // last, after the grandchild's.
+        let read_pid =
+            |p: &Path| -> Option<u32> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (child, grandchild) = loop {
+            if let (Some(c), Some(g)) = (read_pid(&child_pid), read_pid(&grandchild_pid)) {
+                break (c, g);
+            }
+            assert!(Instant::now() < deadline, "worker tree never started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // Open the processes now: a handle pins each identity, so pid reuse
+        // cannot fake an exit (or a survivor) later.
+        let handles: Vec<(&str, HANDLE)> = [
+            ("launcher", launcher),
+            ("child", child),
+            ("grandchild", grandchild),
+        ]
+        .into_iter()
+        .map(|(name, pid)| {
+            // SAFETY: plain query/synchronize access; checked for null.
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            assert!(!h.is_null(), "open {name} (pid {pid})");
+            (name, h)
+        })
+        .collect();
+        // SAFETY: zero-timeout wait on a live handle we own.
+        let exited = |h: HANDLE| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+        for (name, h) in &handles {
+            assert!(!exited(*h), "{name} exited before the cancellation");
+        }
+        assert_eq!(lim.reaping.count.load(Ordering::Acquire), 0);
+        assert_eq!(slot.waiters.load(Ordering::Acquire), 0);
+
+        // Cancel the op mid-exchange: its future drops its `InUse`.
+        drop(InUse {
+            limiter: &lim,
+            slot: slot.clone(),
+            worker: Some(w),
+        });
+        assert!(
+            lim.reaping.count.load(Ordering::Acquire) > 0,
+            "budget ticket released before the teardown began"
+        );
+        assert!(
+            slot.waiters.load(Ordering::Acquire) > 0,
+            "project hold released before the teardown began"
+        );
+
+        // While any descendant lives, both holds must still be held. Sample
+        // the holds first: once both read released, every descendant must
+        // already have exited.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ticket = lim.reaping.count.load(Ordering::Acquire);
+            let hold = slot.waiters.load(Ordering::Acquire);
+            if ticket == 0 || hold == 0 {
+                for (name, h) in &handles {
+                    assert!(
+                        exited(*h),
+                        "{name} still running after release (ticket={ticket}, hold={hold})"
+                    );
+                }
+                if ticket == 0 && hold == 0 {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "teardown never released its holds"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for (_, h) in handles {
+            // SAFETY: each handle was opened above and is closed once.
+            unsafe { CloseHandle(h) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An empty job is gone; a job whose last handle drops kills its members.
