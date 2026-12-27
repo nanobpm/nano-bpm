@@ -5384,6 +5384,7 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
+        self.arm_local_usage_metrics_activation();
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -6618,6 +6619,7 @@ impl Journal {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
         self.arm_local_start_admission(&Command::TriggerTimers { now });
+        self.arm_local_usage_metrics_activation();
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events)?;
         // Fired timers can release waiters into spill candidates without
@@ -7131,7 +7133,6 @@ impl Journal {
         let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
             && self.disk_pressure.degraded();
         self.engine.set_start_admission_shed(shed);
-        self.arm_local_usage_metrics_activation();
     }
 
     /// Arms the `usage-metrics-v1` activation latch (#4441) on a
@@ -7143,9 +7144,15 @@ impl Journal {
     /// coverage is unknown: a ledger that saw its whole history needs no
     /// bound, and the latch raises the snapshot format, so a fresh node
     /// stays restartable by the previous release. Called only from the
-    /// local-apply arm above, so a replicated journal never arms it outside
-    /// a Raft entry.
+    /// explicitly TIMED local applies (`apply_command_attributed_at`,
+    /// `trigger_timers`): the untimed `apply_command` runs on the engine's
+    /// last clock, which after a snapshot restore is the snapshot's instant,
+    /// so latching there would date coverage before writes the ledger
+    /// never saw.
     fn arm_local_usage_metrics_activation(&mut self) {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return;
+        }
         let usage = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
         let unknown =
             self.engine.state().usage.coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN;
@@ -19973,6 +19980,19 @@ mod tests {
         assert_eq!(
             journal.engine().state().usage.coverage_starts_at,
             COVERAGE_UNKNOWN
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // An untimed apply runs on the restored snapshot's clock, so it must
+        // not latch: coverage would start before writes the ledger missed.
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "an untimed apply never latches: {events:?}"
         );
         assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
 
