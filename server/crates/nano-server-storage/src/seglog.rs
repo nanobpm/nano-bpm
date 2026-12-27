@@ -15785,6 +15785,77 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #4500 review: a checkpointed base holds the variables of instances that
+    /// are spilled when it is taken. Their only copy is a pending var-store row,
+    /// which recovery discards, and the base covers the events that set them.
+    #[test]
+    fn an_interrupted_base_checkpoint_keeps_spilled_variables() {
+        use nanobpmn_engine_core::Value;
+
+        use crate::journal::{BaseStep, FAIL_AFTER_BASE_STEP};
+        let vars = |v: &str| {
+            std::collections::BTreeMap::from([("state".to_string(), Value::Str(v.into()))])
+        };
+        for step in [
+            BaseStep::Staged,
+            BaseStep::Floor,
+            BaseStep::Varstore,
+            BaseStep::Snapshot,
+        ] {
+            let dir = temp_dir(&format!("base-spilled-{step:?}"));
+            let key;
+            {
+                let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+                let varstore = open_var_store(&dir);
+                let (writer, recovery) =
+                    crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, Some(&varstore))
+                        .expect("open multi");
+                let mut engines: std::collections::BTreeMap<u64, Engine> =
+                    recovery.engines.into_iter().collect();
+                let mut j0 = crate::journal::Journal::from_engine_shared(
+                    0,
+                    engines.remove(&0).unwrap(),
+                    true,
+                    &writer,
+                );
+                j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+                j0.set_varstore(Arc::clone(&varstore));
+                let _ = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+                let created = j0
+                    .apply_synced(Command::create_instance_with("demo", vars("old")))
+                    .unwrap();
+                key = created.iter().find_map(|e| e.instance_key()).unwrap();
+                let seg = j0.seg_shared().expect("segmented");
+                let permit = seg.try_checkpoint_permit().expect("gate free");
+                j0.checkpoint_base(Some(&permit)).expect("old base");
+
+                let _ = j0
+                    .apply_synced(Command::set_variables(key, vars("new")))
+                    .unwrap();
+                assert_eq!(j0.shed_variables(0), 1, "the updated instance is spilled");
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(step)));
+                let res = j0.checkpoint_base(Some(&permit));
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
+                assert!(res.is_err(), "{step:?}: the crash is injected");
+                drop((permit, j0, writer));
+                close_var_store(Some(varstore));
+            }
+            for boot in 1..=2 {
+                let varstore = open_var_store(&dir);
+                let recovery = recover_multi(&dir, &[0, 1], 2, Some(&varstore)).expect("recovers");
+                let engine = &recovery.engines.iter().find(|(p, _)| *p == 0).unwrap().1;
+                assert_eq!(
+                    engine.instance(key).map(|i| (*i.variables).clone()),
+                    Some(vars("new")),
+                    "{step:?}: boot {boot}: the spilled update is kept"
+                );
+                drop(recovery);
+                close_var_store(Some(varstore));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #4500: the single-partition layout finishes an interrupted adoption too,
     /// and a staged base that does not carry the floor's identity is never used.
     #[test]

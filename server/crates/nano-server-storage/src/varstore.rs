@@ -26,12 +26,21 @@
 //! map for *every live instance* as of the recorded position. A lean snapshot at
 //! that same position can then be rehydrated by [`load_all`](VarStore::load_all)
 //! plus a replay of the journal tail past the position (which re-applies any
-//! newer creates / variable merges). `synchronous=NORMAL` is safe: position and
-//! contents commit together, so a power-loss rollback leaves them mutually
-//! consistent, and compaction is gated on this position so the journal still
-//! holds every segment needed to replay forward from it. The one exception is an
-//! adopted Raft base, whose variables the journal does not hold: it is committed
-//! through [`checkpoint_durable`](VarStore::checkpoint_durable).
+//! newer creates / variable merges). Position and contents commit together, so
+//! they always agree with each other.
+//!
+//! ## Power loss
+//! A commit at `synchronous=NORMAL` survives a process kill, but a power loss can
+//! roll it back. The periodic checkpoint commits at NORMAL and then publishes its
+//! snapshot, so a power loss can leave a snapshot NEWER than this store. Recovery
+//! does not notice: it starts replay at the snapshot's boundary, so the journal
+//! events before it, though retained, do not restore the lost variables. That is
+//! a known limit (<https://github.com/nanobpm/nano-bpm/issues/4561>).
+//!
+//! An adopted Raft base does not have it: the journal never held its variables,
+//! so they are committed through
+//! [`checkpoint_durable`](VarStore::checkpoint_durable) before its snapshot is
+//! published.
 
 // Phase 1 scaffolding: the public API (open/checkpoint/position/load_all/…) is
 // exercised by unit tests now and wired into the snapshot maintenance + recovery

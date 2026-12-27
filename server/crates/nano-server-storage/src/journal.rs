@@ -2019,6 +2019,27 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The variables of every instance spilled in `snap`, a base about to be staged
+/// (#4500 review). The dirty-var drain skips spilled instances, and a spill row
+/// is still pending until a checkpoint of this process promotes it: a recovery
+/// that finishes the base discards it. So the staged base must carry them.
+/// Empty for an adopted snapshot, which is fully resident. An instance without a
+/// row has already lost its variables, which its quarantine reports.
+fn spilled_variables(
+    snap: &nanobpmn_engine_core::EngineSnapshot,
+    store: &VarStore,
+) -> io::Result<VarUpsertDelta> {
+    let mut spilled = Vec::new();
+    for (key, instance) in snap.state.instances.iter() {
+        if instance.variables_spilled
+            && let Some(vars) = store.try_get(*key).map_err(io::Error::other)?
+        {
+            spilled.push((*key, Arc::new(vars)));
+        }
+    }
+    Ok(spilled)
+}
+
 /// The durable steps of [`Journal::checkpoint_base`], in order, short of the
 /// final one (confirming the read-model reconcile marker).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6040,7 +6061,7 @@ impl Journal {
     /// resident spill-candidate count is back down to `target`. Returns how many
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
-    fn shed_variables(&mut self, target: usize) -> usize {
+    pub(crate) fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.spill_candidate_count();
         self.shed_variables_from(resident, target, Key::MIN).0
     }
@@ -8528,8 +8549,11 @@ impl Journal {
         let refused = || io::Error::other("journal checkpoint refused (fenced or incomplete)");
         let floor_partition = self.floor_partition();
         let varstore = self.varstore.clone();
-        let (snap, covered, upserts, forgets) = if varstore.is_some() {
-            self.snapshot_and_rotate_lean().ok_or_else(refused)?
+        let (snap, covered, upserts, forgets) = if let Some(vs) = varstore.as_ref() {
+            let (snap, covered, mut upserts, forgets) =
+                self.snapshot_and_rotate_lean().ok_or_else(refused)?;
+            upserts.extend(spilled_variables(&snap, vs)?);
+            (snap, covered, upserts, forgets)
         } else {
             let (snap, covered) = self.snapshot_and_rotate().ok_or_else(refused)?;
             (snap, covered, Vec::new(), Vec::new())
