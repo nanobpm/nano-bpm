@@ -79,6 +79,8 @@ struct Disk {
     contents: BTreeMap<u64, Synced>,
     after: Option<String>,
     images: Vec<Image>,
+    /// Whether syncing the directory fails.
+    broken: bool,
 }
 
 impl Disk {
@@ -195,6 +197,7 @@ impl Recorder {
             contents: BTreeMap::new(),
             after: None,
             images: Vec::new(),
+            broken: false,
         };
         disk.entries = disk.listing();
         for (name, ino) in disk.entries.clone() {
@@ -202,6 +205,13 @@ impl Recorder {
         }
         disks().push(disk);
         Self { root }
+    }
+
+    /// Makes every later sync of the directory fail, or succeed again.
+    pub(crate) fn break_dir_syncs(&self, broken: bool) {
+        let mut disks = disks();
+        let disk = disks.iter_mut().find(|d| d.root == self.root).unwrap();
+        disk.broken = broken;
     }
 
     /// The images captured since the last call, the one of this moment included.
@@ -218,6 +228,18 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         disks().retain(|d| d.root != self.root);
     }
+}
+
+/// Fails when `file` is a watched directory whose syncs a test broke.
+pub(crate) fn check_sync(file: &File) -> std::io::Result<()> {
+    let disks = disks();
+    if disks.iter().any(|d| d.broken) {
+        let ino = file.metadata()?.ino();
+        if disks.iter().any(|d| d.broken && d.root_ino == ino) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+    }
+    Ok(())
 }
 
 /// Records that `file`, or the directory it is a handle of, was synced.
@@ -393,7 +415,7 @@ mod tests {
         assert_eq!(last(&images, Loss::Everything), BTreeMap::new());
         assert_eq!(last(&images, Loss::Contents), [("a", &b"one"[..])].into());
 
-        crate::seglog::fsync_dir(&dir);
+        crate::seglog::fsync_dir(&dir).unwrap();
         fs::remove_file(dir.join("a")).unwrap();
         let images = recorder.take_images();
         assert_eq!(last(&images, Loss::Everything), [("a", &b"one"[..])].into());
