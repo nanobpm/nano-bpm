@@ -44,13 +44,48 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
 /// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
 /// `3..`), in process.
 async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
+    start_served_cluster_with_observers(observers).await.0
+}
+
+/// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
+/// `listener`, returning the serve task.
+fn serve_peer_facing(
+    server: &ServerImpl,
+    listener: tokio::net::TcpListener,
+) -> tokio::task::JoinHandle<()> {
+    let registry = falcon::Registry::new();
+    falcon::spawn_dispatcher(server.clone(), registry.clone());
+    let app = peer_facing_app(server.clone(), registry);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    })
+}
+
+/// A second handle to `listener`'s socket. While it lives the port stays
+/// bound, so a node can be stopped and served again on its address without a
+/// parallel test claiming the port in between.
+fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
+    let clone = listener.try_clone().expect("clone listener");
+    clone.set_nonblocking(true).expect("nonblocking listener");
+    tokio::net::TcpListener::from_std(clone).expect("register listener")
+}
+
+/// [`start_cluster_with_observers`], also returning a second handle to each
+/// node's listening socket ([`same_socket`]) and its serve task, so a test can
+/// stop a node's process and serve a restarted one on the same address.
+async fn start_served_cluster_with_observers(
+    observers: &[u32],
+) -> (
+    Vec<ServerImpl>,
+    Vec<std::net::TcpListener>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
     for i in 0..count {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|_| panic!("bind node {i}"));
+        let l =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| panic!("bind node {i}"));
         ports.push(l.local_addr().expect("addr").port());
         listeners.push(l);
     }
@@ -74,18 +109,13 @@ async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
         build_server_in_memory(journals, topology)
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
-    for server in &nodes {
-        let listener = listeners.remove(0);
-        let registry = falcon::Registry::new();
-        falcon::spawn_dispatcher(server.clone(), registry.clone());
-        let app = peer_facing_app(server.clone(), registry);
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
+    let mut handles = Vec::new();
+    for (server, listener) in nodes.iter().zip(&listeners) {
+        handles.push(serve_peer_facing(server, same_socket(listener)));
     }
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    nodes
+    (nodes, listeners, handles)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2298,42 +2328,9 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
 async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
     let nodes = start_cluster_with_observers(&[3, 4]).await;
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
     let (a, b) = (&nodes[3], &nodes[4]);
-    // B cannot reach A, so it misses A's promotion.
-    a.peers.fail_node(4).await;
-    b.peers.fail_node(3).await;
-    for i in 0..3u32 {
-        for (j, node) in nodes.iter().enumerate() {
-            if j as u32 != i {
-                node.peers.fail_node(i).await;
-            }
-        }
-        for o in [3u32, 4] {
-            nodes[i as usize].peers.fail_node(o).await;
-        }
-        for p in 0..3u64 {
-            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
-                part.raft.shutdown().await.ok();
-            }
-        }
-    }
-    let report = a
-        .promote_observer(1)
-        .await
-        .expect("observer A is promoted once every voter is lost");
-    assert!(report.iter().all(|r| r.promoted), "{report:?}");
-    // B reconnects but has not adopted A's lineage yet: it knows only the
-    // original voters.
-    {
-        let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
-        for p in 0..3u64 {
-            map.remove(&p);
-        }
-    }
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
     // While A's boot lineage recovery is not authoritative (bootstrap paused
     // before restoring its marker), it must not report an empty list: B
@@ -2357,6 +2354,7 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
         )),
         "B discovers A's lineage from A and refuses to replace it"
     );
+    assert_b_knows_a_only_by_discovery(b);
     for p in 0..3u64 {
         assert!(a.i_lead_raft(p), "A still leads p{p}");
         assert!(!b.i_lead_raft(p), "B leads nothing");
@@ -2368,6 +2366,249 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
             }
         }
     }
+}
+
+/// Observers A (node 3) and B (node 4) on a cluster from
+/// [`start_cluster_with_observers`]`(&[3, 4])`: cuts A and B apart, kills
+/// every voter, and promotes A. B misses the promotion; A stays unable to
+/// reach B, so it never announces its lineage to it.
+async fn observer_a_promotes_while_b_is_cut_off(nodes: &[ServerImpl]) {
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    a.peers.fail_node(4).await;
+    b.peers.fail_node(3).await;
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = a
+        .promote_observer(1)
+        .await
+        .expect("observer A is promoted once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+}
+
+/// B has not adopted A's lineage: it knows only the original voters, so
+/// only discovery from A can tell it about A's promotion.
+async fn forget_a_promotion_on_b(b: &ServerImpl) {
+    let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+    for p in 0..3u64 {
+        map.remove(&p);
+    }
+}
+
+/// B's own state does not name A as an incumbent, so a refusal naming A can
+/// only have come from asking A. Checked after the refusal: an announcement
+/// from A that reached B at any point before it would still show here.
+fn assert_b_knows_a_only_by_discovery(b: &ServerImpl) {
+    let known = b.current_lineage_incumbents(3);
+    assert!(
+        !known.contains(&3),
+        "B learned A's lineage without discovery: {known:?}"
+    );
+}
+
+async fn shutdown_partitions(nodes: &[&ServerImpl]) {
+    for node in nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
+/// restarted process serves the cluster channel before its bootstrap has
+/// recovered the durable promoted lineage: B's promotion must refuse as
+/// inconclusive then, and must find A's recovered lineage (and refuse to
+/// replace it) once A has booted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(a, root.path());
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    assert!(
+        crate::promoted_lineage::read_marker(root.path())
+            .expect("readable marker")
+            .is_some(),
+        "A's promotion is durable"
+    );
+
+    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
+    // A's port bound until the restarted process serves it.
+    shutdown_partitions(&[a]).await;
+    handles[3].abort();
+    let _ = (&mut handles[3]).await;
+    // Restart it over the same data root and address, serving the cluster
+    // channel before its bootstrap runs (as a booting process does).
+    // Built in Raft mode, as production observers are: its lineage state then
+    // starts out non-authoritative.
+    let restarted = crate::build_in_raft_mode(|| {
+        build_server_in_memory(Vec::new(), a.engine.topology().clone())
+    });
+    set_promotion_root(&restarted, root.path());
+    // The voters are dead, and A still cannot dial B, so it never announces
+    // its resumed lineage to it; B can dial A.
+    for i in [0u32, 1, 2, 4] {
+        restarted.peers.fail_node(i).await;
+    }
+    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
+
+    forget_a_promotion_on_b(b).await;
+    b.peers.heal_node(3).await;
+    // The boot-readiness gate answers B, not the separate check for
+    // partitions that are not hosted yet.
+    let reply = b
+        .peers
+        .link(3)
+        .await
+        .expect("B dials the restarted A")
+        .promotion_lineages()
+        .await
+        .expect("A answers the lineage request");
+    assert_eq!(reply.status, 503);
+    assert_eq!(
+        reply.body,
+        Some(serde_json::json!({ "detail": "lineage recovery in progress" }))
+    );
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "B never trusts a restarting A before its lineage recovery"
+    );
+    for p in 0..3u64 {
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(3u32))).await,
+            "the restarted A leads p{p} again"
+        );
+    }
+    assert_eq!(restarted.promotion_lineages_report().0, 200);
+    forget_a_promotion_on_b(b).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+        "B discovers the restarted A's recovered lineage and refuses"
+    );
+    assert_b_knows_a_only_by_discovery(b);
+    for p in 0..3u64 {
+        assert!(restarted.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+    let mut all: Vec<&ServerImpl> = nodes.iter().collect();
+    all.push(&restarted);
+    shutdown_partitions(&all).await;
+    for h in handles {
+        h.abort();
+    }
+}
+
+/// The peer on `port` answers `promotionLineages` on the wire exactly as the
+/// real decode-failure path answers a frame type nobody knows: an uncorrelated
+/// (`corr: 0`) `malformed frame` 400. B's refusal alone cannot show this, as
+/// discovery treats a dropped request and any non-200 reply alike.
+async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
+    use futures_util::SinkExt;
+    let (mut ws, _) = tokio_tungstenite::connect_async(versioned_cluster_request(&format!(
+        "ws://127.0.0.1:{port}/cluster"
+    )))
+    .await
+    .expect("dial the peer's cluster channel");
+    for frame_type in ["frameTypeNobodyKnows", "promotionLineages"] {
+        let frame = serde_json::json!({ "type": frame_type, "corr": 7 });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            frame.to_string().into(),
+        ))
+        .await
+        .expect("send frame");
+        let reply = next_command_result(&mut ws).await;
+        assert_eq!(reply["corr"], 0, "{frame_type}: {reply}");
+        assert_eq!(reply["status"], 400, "{frame_type}: {reply}");
+        let expected = format!("malformed frame: unknown variant `{frame_type}`");
+        assert!(
+            reply["body"]
+                .as_str()
+                .is_some_and(|b| b.starts_with(&expected)),
+            "{frame_type}: {reply}"
+        );
+    }
+}
+
+/// #4443: a peer observer running a binary that predates the
+/// `PromotionLineages` frame answers the dial but cannot report its lineage.
+/// B must refuse as inconclusive, never read the missing report as "no
+/// incumbents" and promote beside A's lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    a.rebuild_depth_probe
+        .pre_promotion_lineages_peer
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_answers_lineages_like_an_unknown_frame(
+        listeners[3].local_addr().expect("A's address").port(),
+    )
+    .await;
+    forget_a_promotion_on_b(b).await;
+    b.peers.heal_node(3).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "a peer that cannot report its lineage is inconclusive"
+    );
+    for p in 0..3u64 {
+        assert!(a.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+    // Control: the same peer, upgraded, reports and B refuses on it.
+    a.rebuild_depth_probe
+        .pre_promotion_lineages_peer
+        .store(false, std::sync::atomic::Ordering::Release);
+    b.peers.drop_link(3).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+    );
+    assert_b_knows_a_only_by_discovery(b);
+    let all: Vec<&ServerImpl> = nodes.iter().collect();
+    shutdown_partitions(&all).await;
 }
 
 #[test]
