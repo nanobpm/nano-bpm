@@ -458,8 +458,13 @@ impl ServerImpl {
                             query::InvalidCursor { field }.detail(),
                         )));
                     };
+                    // Seek from the sort value the previous page read
+                    // (#4235), not the row's current one: a boundary row
+                    // whose sort value changed since would move the seek
+                    // and skip or repeat the rows in between.
                     let sort_value = match &sort {
-                        Some(s) => instance_sort_value(&row, &s.field),
+                        Some(s) => query::pinned_sort_value(page_request, &s.field)
+                            .or_else(|| instance_sort_value(&row, &s.field)),
                         None => Some(Value::Int(key_value(row.key))),
                     };
                     sort_value.map(|sort_value| Cursor {
@@ -495,11 +500,23 @@ impl ServerImpl {
                 )
             {
                 let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-                let mut response = query::page_response(
-                    page.total,
-                    rows.first().map(|r| r.key),
-                    rows.last().map(|r| r.key),
-                );
+                // Pin a sort value in the cursors (#4235), bound to its field;
+                // key order is immutable and keeps legacy key cursors.
+                let pinned_field = sort_field.as_deref().filter(|f| *f != "processInstanceKey");
+                let mut response = if let Some(field) = pinned_field {
+                    query::pinned_page_response(
+                        page.total,
+                        field,
+                        rows.first().map(|r| r.key).zip(page.sort_values.first()),
+                        rows.last().map(|r| r.key).zip(page.sort_values.last()),
+                    )
+                } else {
+                    query::page_response(
+                        page.total,
+                        rows.first().map(|r| r.key),
+                        rows.last().map(|r| r.key),
+                    )
+                };
                 response.has_more_total_items = page.has_more_total;
                 let items = rows
                     .iter()

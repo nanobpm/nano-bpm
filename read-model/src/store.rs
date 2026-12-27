@@ -22079,6 +22079,7 @@ pub(crate) mod writability_tests {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
                 "DROP INDEX IF EXISTS qx_jobs_last_update;
+                 DROP INDEX IF EXISTS qx_jobs_closed_last_update;
                  DROP INDEX IF EXISTS idx_jobs_archivable;
                  ALTER TABLE jobs DROP COLUMN last_event_identity_ms;
                  ALTER TABLE jobs DROP COLUMN last_update_ms;

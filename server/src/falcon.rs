@@ -692,6 +692,12 @@ impl Registry {
         plan
     }
 
+    /// How many connections are registered.
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Snapshot of all live connections (for the submission-credit top-up pass).
     fn all_connections(&self) -> Vec<Arc<Connection>> {
         self.conns
@@ -993,7 +999,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal, session).await
+        handle_socket(socket, state, worker, principal, session, None).await
     })
 }
 
@@ -1082,12 +1088,16 @@ async fn cluster_ws_handler(
         .server
         .advertise_cluster_version
         .load(std::sync::atomic::Ordering::Relaxed);
+    let fence = PeerFence {
+        advertised: cluster_join::parse_features(header(cluster_join::CLUSTER_FEATURES_HEADER)),
+        required: state.server.peers.watch_required_features(),
+    };
     let worker = params.worker.unwrap_or_default();
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response =
-        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
+        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None, Some(fence)));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -1111,6 +1121,45 @@ async fn cluster_ws_handler(
     response
 }
 
+/// Keeps the join check's feature requirement in force for the life of an
+/// inbound `/cluster` socket (#4304). A feature can become required after the
+/// peer joined (e.g. once this node leaves engine-checked commands to the
+/// engine); the peer's socket must then end, as a new join would be refused,
+/// or it would go on carrying the frames the requirement exists to stop.
+#[derive(Clone)]
+struct PeerFence {
+    /// What the peer advertised on its join handshake.
+    advertised: Vec<String>,
+    /// The features this node requires of every peer, as they grow.
+    required: tokio::sync::watch::Receiver<Vec<&'static str>>,
+}
+
+impl PeerFence {
+    fn first_missing(advertised: &[String], required: &[&'static str]) -> Option<&'static str> {
+        required
+            .iter()
+            .copied()
+            .find(|f| !advertised.iter().any(|a| a == f))
+    }
+
+    /// The required feature the peer lacks now, if any.
+    fn missing(&self) -> Option<&'static str> {
+        Self::first_missing(&self.advertised, &self.required.borrow())
+    }
+
+    /// Resolves once the peer lacks a required feature; never, if it does not.
+    async fn wait_missing(mut self) {
+        let advertised = &self.advertised;
+        let missing = self
+            .required
+            .wait_for(|r| Self::first_missing(advertised, r).is_some());
+        if missing.await.is_err() {
+            // The requirement set is gone: nothing more can become required.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
@@ -1120,6 +1169,7 @@ async fn handle_socket(
     default_worker: String,
     principal: Option<nano_server_net::security::Principal>,
     session: Option<nano_server_net::security::session::SessionHandle>,
+    fence: Option<PeerFence>,
 ) {
     let CsState {
         server,
@@ -1174,6 +1224,13 @@ async fn handle_socket(
         tokio::spawn(session_watchdog(s, registry.clone(), conn.clone()));
     }
 
+    // A fenced peer (#4304) is cut off independently of the reader for the same
+    // reason: a requirement that appears while the reader awaits an inline
+    // command must not wait for that command.
+    if let Some(f) = fence.clone() {
+        tokio::spawn(fence_watchdog(f, registry.clone(), conn.clone()));
+    }
+
     // Announce the connection parameters. `Welcome.submission_credits` IS the
     // initial grant (already counted in `submission_outstanding`); no separate
     // `SubmissionCredits` frame follows, or clients that add it to the Welcome
@@ -1181,7 +1238,7 @@ async fn handle_socket(
     conn.send(welcome_frame(submission_window));
 
     reader_loop(
-        stream,
+        Inbound { stream, fence },
         &server,
         &registry,
         &conn,
@@ -1258,25 +1315,55 @@ async fn drain_outbound<S>(
     }
 }
 
-/// Ends a console-session connection when its session is revoked or expires
-/// (#2706), whatever the reader and writer are doing: unregisters it (no more
-/// dispatched jobs; the writer stops on the disconnect signal) and wakes the
-/// reader to stop after any in-flight command, so already-submitted command
-/// follow-up work is not abandoned mid-way. Exits when the connection goes.
-async fn session_watchdog(
-    session: nano_server_net::security::session::SessionHandle,
+/// Ends a connection when `ended` resolves, whatever its reader and writer are
+/// doing: unregisters it (no more dispatched jobs; the writer stops on the
+/// disconnect signal) and wakes the reader to stop after any in-flight command,
+/// so already-submitted command follow-up work is not abandoned mid-way.
+/// `on_end` runs first. Exits when the connection goes.
+async fn connection_watchdog(
+    ended: impl Future<Output = ()>,
+    on_end: impl FnOnce(),
     registry: Arc<Registry>,
     conn: Arc<Connection>,
 ) {
     let mut disconnected = conn.disconnected.subscribe();
     tokio::select! {
-        _ = disconnected.wait_for(|gone| *gone) => {}
-        () = nano_server_net::security::session::ended(Some(session)) => {
-            crate::metrics::record_stream_frame("session_ended");
+        // First, so the reason is recorded even if the reader noticed it too
+        // and has already disconnected.
+        biased;
+        () = ended => {
+            on_end();
             registry.unregister(conn.id);
             conn.shutdown.notify_one();
         }
+        _ = disconnected.wait_for(|gone| *gone) => {}
     }
+}
+
+/// Ends a console-session connection when its session is revoked or expires
+/// (#2706).
+async fn session_watchdog(
+    session: nano_server_net::security::session::SessionHandle,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+) {
+    let ended = nano_server_net::security::session::ended(Some(session));
+    let on_end = || crate::metrics::record_stream_frame("session_ended");
+    connection_watchdog(ended, on_end, registry, conn).await;
+}
+
+/// Ends an inbound `/cluster` connection when its peer lacks a feature that
+/// became required after it joined ([`PeerFence`], #4304), even if idle or with
+/// a command in flight, so the peer has to rejoin (and is refused).
+async fn fence_watchdog(fence: PeerFence, registry: Arc<Registry>, conn: Arc<Connection>) {
+    let ended = fence.clone().wait_missing();
+    let on_end = || {
+        if let Some(feature) = fence.missing() {
+            let rejection = cluster_join::JoinRejection::MissingFeature(feature);
+            tracing::warn!("closing /cluster link: {rejection}");
+        }
+    };
+    connection_watchdog(ended, on_end, registry, conn).await;
 }
 
 /// The 403 for a parsed frame refused before dispatch. Keeps the frame's
@@ -1303,8 +1390,15 @@ struct ClientAuth<'a> {
     session: Option<&'a nano_server_net::security::session::SessionHandle>,
 }
 
+/// The read half of a connection, with the fence its peer is held to (an
+/// inbound `/cluster` socket only).
+struct Inbound {
+    stream: futures_util::stream::SplitStream<WebSocket>,
+    fence: Option<PeerFence>,
+}
+
 async fn reader_loop(
-    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    inbound: Inbound,
     server: &ServerImpl,
     registry: &Arc<Registry>,
     conn: &Arc<Connection>,
@@ -1312,6 +1406,7 @@ async fn reader_loop(
     channel: Channel,
     auth: ClientAuth<'_>,
 ) {
+    let Inbound { mut stream, fence } = inbound;
     let ClientAuth { principal, session } = auth;
     // A console-session socket (#2706) re-checks its session periodically, so
     // an idle socket also ends after logout or expiry, not just at its next frame.
@@ -1319,7 +1414,8 @@ async fn reader_loop(
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
-            // Reaped as a phantom: stop reading so the connection tears down.
+            // Reaped as a phantom, or ended by a watchdog: stop reading so the
+            // connection tears down.
             _ = conn.shutdown.notified() => break,
             _ = session_check.tick(), if session.is_some() => {
                 if session.is_some_and(|s| !s.is_live()) {
@@ -1334,6 +1430,12 @@ async fn reader_loop(
                 Some(Err(_)) | None => break,
             },
         };
+        // `fence_watchdog` ends the connection, but the select above picks a
+        // ready frame as readily as its wake-up, and it may not have run yet:
+        // check before every frame, so none is executed past the requirement.
+        if fence.as_ref().is_some_and(|f| f.missing().is_some()) {
+            break;
+        }
         // Any inbound frame — command or heartbeat — proves the client is alive.
         conn.last_seen_ms.store(now_millis(), Ordering::Relaxed);
         match message {
@@ -1349,6 +1451,24 @@ async fn reader_loop(
                         continue;
                     }
                 };
+                #[cfg(test)]
+                if matches!(frame, ClientFrame::PromotionLineages { .. })
+                    && server
+                        .rebuild_depth_probe
+                        .pre_promotion_lineages_peer
+                        .load(Ordering::Acquire)
+                {
+                    // #4443: what a pre-#3782 binary answers to a frame type it
+                    // does not know (the decode-failure arm above).
+                    conn.send(ServerFrame::CommandResult {
+                        corr: 0,
+                        status: 400,
+                        body: Some(Value::String(
+                            "malformed frame: unknown variant `promotionLineages`".into(),
+                        )),
+                    });
+                    continue;
+                }
                 // Trust boundary (ADR 0039): the public client channel may only
                 // carry the documented client protocol. Intra-cluster control/
                 // data-plane frames are refused here so a public socket cannot

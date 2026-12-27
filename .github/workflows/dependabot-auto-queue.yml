@@ -64,6 +64,7 @@ on:
       - Parity (live Camunda 8, daily)
       - Parity (mutation, nightly)
       - Publish c8ctl binaries
+      - Raft snapshot durability (native Windows)
       - Security gate (manual check)
       - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
       - Zeebe fuzz (generative differential, nightly)
