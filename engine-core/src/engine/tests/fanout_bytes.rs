@@ -3437,3 +3437,81 @@ fn a_finished_teardown_clears_its_stages_in_batches_then_itself() {
     assert!(!engine.scope_teardown_halts(instance_key, scope));
     assert_eq!(engine.pending_fanout_keys(), vec![30]);
 }
+
+/// #4055 review: a voter that becomes unavailable mid-teardown closes the
+/// per-entry fan-out gates after the cleanup was activated, so the rest of
+/// the broadcast runs on the legacy (unbounded, inline-teardown) path. Its
+/// delivery must still clear the recipient's pending teardown (with its
+/// stages) first, or the uncleared teardown halts the interrupting event
+/// sub-process that finishes in the delivering command, and the later
+/// bookkeeping-only clear never revisits it.
+#[test]
+fn a_gate_closed_mid_teardown_still_clears_the_teardown_before_delivery() {
+    const BUDGET: u64 = 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(4);
+        engine.set_fanout_byte_budget(BUDGET);
+        engine.set_fanout_teardown_continuations(true);
+        engine.set_scope_teardown_stages(true);
+        engine.set_scope_teardown_stage_cleanup(false);
+        engine.set_capability_activation_envelope(vec![
+            crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into(),
+        ]);
+        let mut log = Vec::new();
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(def.clone()))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+        log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+        let spent = |e: &Engine| {
+            e.state().pending_fanouts.iter().any(|(k, c)| {
+                matches!(c, crate::state::FanoutContinuation::ScopeTeardown {
+                    subscription_key, ..
+                } if k == subscription_key && e.has_spent_stages(*k))
+            })
+        };
+        let mut rounds = 0usize;
+        while !spent(&engine) {
+            let keys = engine.pending_fanout_keys();
+            assert!(!keys.is_empty(), "the teardown accumulates spent stages");
+            for key in keys {
+                log.extend(
+                    engine
+                        .apply_command(Command::ContinueFanout { key })
+                        .unwrap(),
+                );
+            }
+            rounds += 1;
+            assert!(rounds < 1_000);
+        }
+        // The gates close: the legacy delivery path takes over.
+        engine.set_fanout_byte_budget(crate::LEGACY_FANOUT_BYTE_BUDGET);
+        engine.set_fanout_teardown_continuations(false);
+        let mut commands = Vec::new();
+        continue_all(&mut engine, &mut commands);
+        for out in commands {
+            log.extend(out);
+        }
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert!(
+            engine
+                .state()
+                .instances
+                .values()
+                .all(|i| i.state == ProcessInstanceState::Completed),
+            "the interrupted instance completes"
+        );
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+    }
+}

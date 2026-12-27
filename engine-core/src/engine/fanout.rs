@@ -605,6 +605,20 @@ impl Engine {
         let element_instance_key = subscription.element_instance_key;
         let element_id: ElementId = subscription.element_id.clone();
         let kind = subscription.kind.clone();
+        // #4055 review: the trigger tears down what is left, so the
+        // recipient's own pending teardown (with its stages) is cleared
+        // first on EVERY delivery path. The byte-bounded path does it when
+        // it plans `Deliver`; a gate closed after activation (an unavailable
+        // voter) routes delivery here through the legacy path instead, and an
+        // uncleared teardown would then halt a scope the trigger finishes.
+        if self.incremental_stage_cleanup()
+            && matches!(
+                self.state.pending_fanouts.get(&subscription_key),
+                Some(state::FanoutContinuation::ScopeTeardown { .. })
+            )
+        {
+            self.clear_fanout(log, subscription_key);
+        }
         if self.subscription_frozen(instance_key, element_instance_key) {
             return;
         }
@@ -2355,7 +2369,7 @@ impl Engine {
     /// (#4055). Delivering first would leave them to the delivering command
     /// (past its byte budget) or behind it (halting the scope while nothing
     /// revisits it once they are gone).
-    fn has_spent_stages(&self, subscription_key: Key) -> bool {
+    pub(super) fn has_spent_stages(&self, subscription_key: Key) -> bool {
         self.incremental_stage_cleanup()
             && self
                 .teardown_stages(subscription_key, true)
