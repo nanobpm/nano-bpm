@@ -236,8 +236,7 @@ function testsRunOnPullRequests(workflow, makefile) {
       const [, args] =
         line.match(/^node --test((?: [\w./-]+\.test\.mjs)+)$/) ?? [];
       for (const arg of args?.trim().split(" ") ?? []) {
-        const [, file] =
-          posix.join(dir, arg).match(/^scripts\/([^/]+)$/) ?? [];
+        const [, file] = posix.join(dir, arg).match(/^scripts\/([^/]+)$/) ?? [];
         if (file) files.add(file);
       }
       // A step may run a test through a make target: read that target's recipe.
@@ -253,6 +252,10 @@ function testsRunOnPullRequests(workflow, makefile) {
     if (!jobRunsOnPullRequests(workflow, id)) continue;
     for (const step of job.steps ?? []) {
       if (step.if != null) continue;
+      // A custom shell (e.g. `bash -n {0}`) may not execute the script.
+      const shell =
+        step.shell ?? job.defaults?.run?.shell ?? workflow.defaults?.run?.shell;
+      if (shell != null && !["bash", "sh"].includes(shell)) continue;
       const dir =
         step["working-directory"] ??
         job.defaults?.run?.["working-directory"] ??
@@ -268,8 +271,9 @@ function testsRunOnPullRequests(workflow, makefile) {
  * The leading lines of a script that are certain to execute as written. Fails
  * closed: comments are dropped, and reading stops at the first line with shell
  * syntax (quotes, pipes, `&&`, heredocs, continuations) or a control-flow or
- * directory-changing word, since later lines may then be text, skipped, or run
- * elsewhere.
+ * directory-changing word, or at a `set` that turns on noexec (`set -n`,
+ * `set -en`, `set -o noexec`), since later lines may then be text, skipped,
+ * only parsed, or run elsewhere.
  */
 function plainCommands(text) {
   const lines = text
@@ -281,7 +285,8 @@ function plainCommands(text) {
       !/^[\w ./=:@-]+$/.test(line) ||
       /^(if|for|while|until|case|select|function|exit|exec|return|cd|pushd)\b/.test(
         line,
-      ),
+      ) ||
+      /^set\b.*(\s-[a-z]*n|\s-o\s+noexec\b)/.test(line),
   );
   return end === -1 ? lines : lines.slice(0, end);
 }
@@ -312,7 +317,10 @@ function jobRunsOnPullRequests(workflow, id) {
 
 test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
   assert.ok(runsOnPullRequests(config.workflow), "ci.yml must run on PRs");
-  const makefile = readFileSync(new URL("../Makefile", import.meta.url), "utf8");
+  const makefile = readFileSync(
+    new URL("../Makefile", import.meta.url),
+    "utf8",
+  );
   const executed = testsRunOnPullRequests(config.workflow, makefile);
   const tests = readdirSync(new URL(".", import.meta.url)).filter((file) =>
     file.endsWith(".test.mjs"),
@@ -409,11 +417,19 @@ test("a test that a script names but does not run is not counted (#4526)", () =>
     "# make guard",
     "echo make guard",
     "make -n guard",
+    `set -n\n${command}`,
+    `set -en\n${command}`,
+    `set -o noexec\n${command}`,
+    `set -e -o noexec\n${command}`,
   ])
     assert.ok(!counted(run), run);
   for (const recipe of [`# ${command}`, `echo '${command}'`])
     assert.ok(!counted("make guard", { recipe }), `recipe: ${recipe}`);
   assert.ok(!counted(command, { "working-directory": "console" }));
+  assert.ok(counted(`set -euo pipefail\n${command}`));
+  assert.ok(counted(command, { shell: "bash" }));
+  assert.ok(!counted(command, { shell: "bash -n {0}" }));
+  assert.ok(!counted("make guard", { recipe: `set -n; ${command}` }));
 });
 
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
