@@ -524,13 +524,6 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
 }
 
-/// Those of `acked` that the journal in `dir` does not recover.
-fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
-    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
-    acked.iter().filter(lost).cloned().collect()
-}
-
 /// The node on `port` holds every write in `acked`, then takes a new one. In
 /// this order: a node that lost writes may give their keys out again, and
 /// would then seem to hold them.
