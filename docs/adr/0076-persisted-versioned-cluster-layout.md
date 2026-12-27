@@ -519,7 +519,12 @@ works from the computed placement, which is the same.
   current members instead, without `excluded` ones, or a removed node would block new features for ever.
 
 **Downgrade.** It is safe only while the layout is **version 1 without an `excluded` member**, because an older release
-then computes the same placement. Any other layout is unsafe:
+then computes the same placement, **and only if the settings the older release starts with reproduce the stored
+placement**. Section 2 lets placement settings differ from the layout without changing it: for example, adopt two nodes
+with three partitions, then add a third address to `NANOBPMN_NODES` for discovery only. The layout still places
+partition 2 on node 0, but an older release computes node 2 (`server/crates/nano-server-runtime/src/cluster.rs`). So
+`may_downgrade` also takes the placement the downgrade settings compute and answers yes only when it equals the stored
+one, and the predecessor-release guard makes the same check at startup. Any other layout is unsafe:
 
 - After a change, an older release would compute owners from its settings and might form groups that should not exist.
 - After an adoption with an exclusion, an older release does not know the exclusion, even though no change has run. It
@@ -562,7 +567,7 @@ are suggestions.
 | `accept_copy_request` | Generations, copy or store id, layout and local copy state to accept or refuse | Kani: never touches a copy or store set other than the one named, and never overwrites one in use (C3) |
 | `may_replace_group` | All known memberships of a group, and which voters are lost, fenced or neither, to yes or no | Kani: never yes while a quorum of the newest one remains, or while a remaining voter is not fenced (M2, M7) |
 | `may_vote` | Identity, log and lag to yes or no | Kani: M3 |
-| `may_downgrade` | Version, generations and exclusions to yes or no | Kani: yes only for version 1 of the first generation without exclusions |
+| `may_downgrade` | Version, generations, exclusions, stored placement and the placement the downgrade settings compute, to yes or no | Kani: yes only for version 1 of the first generation without exclusions whose computed placement equals the stored one |
 | `choose_reader` | Copy states and the cursor's positions to a voter, or none | Kani: never a `building` or cut-off copy (R3), nor one behind the cursor (R4) |
 | `copy_covers` | `R` and the oldest event the target kept to accept or refuse | Kani: an accepted copy has no gap (D1) |
 
