@@ -49,7 +49,10 @@
 //! explicitly configured layout holds, as regular files and directories.
 //! Everything else (a symlink, a socket, a device, a pipe, an unreadable or
 //! missing configured path, a name the inventory does not know) refuses the
-//! copy while it is pinned, before anything is written.
+//! copy while it is pinned, before anything is written. A finished copy holds
+//! only its own regular files: verification refuses a symlink and, on Unix, a
+//! file with more than one hard link (#4382), so a tool that moves a copy must
+//! not hard-link its files.
 //!
 //! Scope: the single-partition segmented layout. The multi-partition layout
 //! (`msnapshot.bin`, `*.ppmeta`) is refused; see ADR 0074 step I2.
@@ -1459,11 +1462,24 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     Ok(manifest)
 }
 
-/// Refuses any file in the copy the manifest does not list (other than the
-/// manifest itself): recovery and the stores read whatever is on disk (an
+/// Root-level names a copy may hold without the manifest listing them: the
+/// manifest itself, the files adoption and recovery write next to it, and the
+/// data-directory lock attach holds through recovery (the running process's,
+/// never read by recovery or the stores).
+const RESERVED_NAMES: [&str; 4] = [
+    MANIFEST_NAME,
+    ADOPTING_TMP_NAME,
+    RECOVERING_NAME,
+    crate::basecopy_transfer::DATA_DIR_LOCK_NAME,
+];
+
+/// Refuses any file in the copy the manifest does not list (other than
+/// [`RESERVED_NAMES`]): recovery and the stores read whatever is on disk (an
 /// extra journal segment or snapshot, a SQLite WAL or rollback journal), so an
 /// unlisted file could change the recovered state without failing the
 /// checksums. Directories are walked; `external/` holds listed files only.
+/// Every file, reserved or listed, must be the copy's own
+/// ([`require_own_file`]).
 fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError> {
     let listed: std::collections::BTreeSet<&str> =
         manifest.files.iter().map(|f| f.path.as_str()).collect();
@@ -1473,37 +1489,44 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
             let entry = entry.map_err(BaseCopyError::Io)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = format!("{prefix}{name}");
-            if prefix.is_empty()
-                && (name == MANIFEST_NAME || name == ADOPTING_TMP_NAME || name == RECOVERING_NAME)
-            {
-                continue;
-            }
             let ty = entry.file_type().map_err(BaseCopyError::Io)?;
-            // The data-directory lock attach holds through recovery: the
-            // running process's, never read by recovery or the stores.
-            if prefix.is_empty()
-                && ty.is_file()
-                && name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
-            {
-                continue;
-            }
             if ty.is_dir() && (!prefix.is_empty() || name == "external") {
                 stack.push((entry.path(), format!("{rel}/")));
                 continue;
             }
-            if ty.is_dir() || !listed.contains(rel.as_str()) {
+            let reserved = prefix.is_empty() && RESERVED_NAMES.contains(&name.as_str());
+            if !reserved && (ty.is_dir() || !listed.contains(rel.as_str())) {
                 return Err(BaseCopyError::Corrupt(format!(
                     "{rel} is not listed in the manifest"
                 )));
             }
-            // A listed name must still be a regular file: checksums follow a
-            // symlink, so a link to the source's journal would verify and then
-            // be opened for append by the restored node.
-            if !ty.is_file() {
-                return Err(BaseCopyError::Corrupt(format!(
-                    "{rel} is not a regular file"
-                )));
-            }
+            // Does not follow a symlink.
+            require_own_file(&rel, &entry.metadata().map_err(BaseCopyError::Io)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a file of the copy that is, or may be, another directory's file
+/// too: anything but a regular file and, on Unix, a file with more than one
+/// hard link (#4382). Checksums follow either link, so a link to the source's
+/// journal would verify and then be appended to by the restored node, and
+/// adoption would write its marker through a linked staging file. The copy
+/// tool only writes fresh files. Off Unix std exposes no link count.
+fn require_own_file(rel: &str, meta: &fs::Metadata) -> Result<(), BaseCopyError> {
+    if !meta.file_type().is_file() {
+        return Err(BaseCopyError::Corrupt(format!(
+            "{rel} is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(BaseCopyError::Corrupt(format!(
+                "{rel} has more than one hard link; copy the directory without preserving hard \
+                 links"
+            )));
         }
     }
     Ok(())

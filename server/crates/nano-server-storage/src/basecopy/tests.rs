@@ -1536,6 +1536,74 @@ fn a_listed_file_replaced_by_a_symlink_is_refused() {
     );
 }
 
+#[cfg(unix)]
+type Link = fn(&Path, &Path) -> io::Result<()>;
+
+/// Plants `target` as a second name of a file outside the copy holding the
+/// same bytes, so checksums still match.
+#[cfg(unix)]
+fn alias(target: &Path, outside: &Path, link: Link) {
+    let bytes = fs::read(target).unwrap_or_else(|_| b"outside".to_vec());
+    let _ = fs::remove_file(target);
+    fs::write(outside, bytes).unwrap();
+    link(outside, target).unwrap();
+}
+
+/// #4382: every file of a copy is the copy's own. Each file on disk in turn,
+/// and each reserved name (the adoption staging file, which adoption writes
+/// through, among them), is replaced by a symlink or a hard link to a
+/// byte-identical file outside the copy: verification and the start refuse
+/// it, and the outside file keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_file_shared_with_another_directory_is_refused() {
+    let (node, sources) = archived_node("shared-file");
+    let dest = temp_dir("shared-file-dest");
+    let manifest = node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let outside_dir = temp_dir("shared-file-outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("outside");
+
+    let mut names: Vec<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
+    assert!(names.iter().any(|n| n == ACTIVE_NAME));
+    assert!(names.iter().any(|n| n.starts_with("external/")));
+    names.extend(RESERVED_NAMES.iter().map(|n| (*n).to_string()));
+    let links: [(&str, Link); 2] = [
+        ("not a regular file", |from, to| {
+            std::os::unix::fs::symlink(from, to)
+        }),
+        ("hard link", |from, to| fs::hard_link(from, to)),
+    ];
+    for name in &names {
+        let target = dest.join(name);
+        let original = fs::read(&target).ok();
+        for (reason, link) in links {
+            alias(&target, &outside, link);
+            let before = fs::read(&outside).unwrap();
+            let err = verify_base_copy(&dest).unwrap_err();
+            assert!(
+                matches!(&err, BaseCopyError::Corrupt(m) if m.contains(name) && m.contains(reason)),
+                "{name}: {err}"
+            );
+            assert!(
+                startup_check(&dest, Some(&copied_binding(&dest))).is_err(),
+                "{name}: {reason}"
+            );
+            assert!(dest.join(MANIFEST_NAME).exists(), "{name}: {reason}");
+            assert_eq!(fs::read(&outside).unwrap(), before, "{name}: {reason}");
+            fs::remove_file(&target).unwrap();
+            fs::remove_file(&outside).unwrap();
+            if let Some(bytes) = &original {
+                fs::write(&target, bytes).unwrap();
+            }
+        }
+    }
+    // Untampered again, the copy is adopted.
+    verify_base_copy(&dest).unwrap();
+    startup_check(&dest, Some(&copied_binding(&dest))).unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
 /// A torn console-settings read (the console writes it in place, outside the
 /// barrier) refuses the copy instead of shipping bytes that fall back to
 /// defaults on the restored node.
