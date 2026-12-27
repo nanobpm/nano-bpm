@@ -92,7 +92,8 @@ the layout means the replicas allowed to take over.
 
 **A dedicated Raft group, the layout group.** It always acknowledges by quorum with a durable log, and holds nothing but
 the layout. Its voters are up to five voting members, and every other member is a learner. Every member therefore has
-the layout on its own disk. Traffic is a few entries per change.
+the layout on its own disk. The first voters are chosen only from members that take part in forming the group, never from
+`excluded` ones (section 7). Traffic is a few entries per change.
 
 | Alternative | Why not |
 |---|---|
@@ -413,7 +414,9 @@ process stops and its disk survives. A new node that loses its disk is replaced 
 | **P6. Mark D `removed`** | The new layout leader repeats it | No effect | Refused for good. It must join as a new, empty member |
 
 - **D is `excluded`** if it was dead when layouts were adopted (section 7), or named as lost in a forced recovery. It is then
-  refused in every row, returns only as a new member, and stays excluded if the change is cancelled.
+  refused in every row, returns only as a new member, and stays excluded if the change is cancelled. If it was excluded at
+  adoption, it is not in the layout group, so P2 adds N there instead of swapping: `{A,B}` becomes `{A,B,N}`. The P2 row
+  holds for that too.
 - Until P4 is committed, a second failure stops the partition but loses no acknowledged write. This is why voting does
   not wait for the history.
 - **D is not removed first.** `{A,B}` also survives no failure, and D could no longer help if it returned.
@@ -451,8 +454,12 @@ row, requires it to match, and answers `400` in both cases (`server/src/search/p
   same request.
 - After a forced recovery of a partition its positions no longer compare. An older cursor that covers that partition is
   refused, and the client starts again from the first page.
-- A cursor issued by an older release has neither sort values nor positions. It keeps today's behaviour,
-  `400` included, during the upgrade.
+- **During a rolling upgrade, nodes keep issuing today's cursor** until every member that can serve a search reads the new
+  one. An older release refuses any other length (`decode_cursor` in `server/crates/nano-search/src/query.rs`), and the
+  next page may reach any node. Every upgraded node reads both formats from the start. Support is announced in the join
+  handshake, like support for layouts (section 7), and an unknown member counts as not supporting it.
+- Today's cursor has neither sort values nor positions, so it keeps today's behaviour, `400` included. R4 covers only the
+  new one. If a node is downgraded later, it refuses new cursors, and the client starts again from the first page.
 
 **The layout version is a hint, never a permission.** Links and forwarded requests carry `(generation, version)`. A node
 that sees a higher one fetches it. A node that receives a misdirected request refuses it with its own version, and the
@@ -468,7 +475,7 @@ instances before it can take part in correlation. The layout format leaves room 
 | R1 | A stale layout can cost a retry. It never causes a write on the wrong partition, a false "not found" or a shorter search result. |
 | R2 | Losing one node leaves every search over running instances answerable, if the other voters of its partitions are complete and caught up. With per-node history the same holds for finished instances. |
 | R3 | A read is never answered by a `building` copy, a removed or excluded member, or a voter cut off from the leader. |
-| R4 | A page is never read from a copy that is behind the positions in its cursor. Within one generation of the partitions searched, neither a failover nor a change to the cursor's row makes a valid cursor invalid. |
+| R4 | A page is never read from a copy that is behind the positions in its cursor. Within one generation of the partitions searched, neither a failover nor a change to the cursor's row makes a valid cursor in the new format invalid. |
 
 ### 7. Existing clusters and rolling upgrades
 
@@ -484,9 +491,15 @@ works from the computed placement, which is the same.
   without a named node, as long as a majority of voting members agrees and supports layouts. Version 1 then lists that
   node as `excluded`.
 - **`excluded` is final.** The node's data directory was never checked, so it may not vote again (M3). Peers refuse its
-  links whatever release it runs, and it returns only as a new, empty member. It stays in the voter sets it had until a
-  change replaces it, so the partitions keep the quorum size they had. The new layout group counts it as a voter in the
-  same way. This costs a new copy if the node was healthy after all.
+  links whatever release it runs, and it returns only as a new, empty member. It stays in the **partition** voter sets it
+  had until a change replaces it, so the partitions keep the quorum size they had. This costs a new copy if the node was
+  healthy after all.
+- **An `excluded` node is never a voter of the new layout group.** Its first voters are up to five of the voting members
+  that agreed to the adoption, lowest ids first. Otherwise version 1 might never commit: with nine voting members and
+  four of them dead, a group of five that included the dead ones would have one voter left.
+- **Only one layout group can form.** The majority is counted over **all** voting members in the settings, the excluded
+  ones included, so any two majorities share a member. Before the group forms, each member durably records the version 1
+  and the first voters it agreed to. It agrees to others only once the earlier group can no longer form (V1).
 - **A partition led by a promoted observer (ADR 0072) blocks adoption**, because version 1 would not describe reality.
   Voting must be handed back first (https://github.com/nanobpm/nano-bpm/issues/4104).
 
@@ -496,6 +509,8 @@ works from the computed placement, which is the same.
   (`server/crates/nano-falcon-protocol/src/cluster_join.rs`).
 - No change starts until every member supports layouts, **not counting `excluded` and `removed` ones**. They can neither
   vote nor connect, so their release does not matter. From the first change on, a node without support is refused.
+- The same goes for every new format that another node must read: it is sent only once all its possible readers support
+  it. For cursors, which travel through the client, those are all members that can serve a search (section 6).
 - Example: with RF=3, A and B are upgraded and D dies on the old release. The operator adopts without D, and the
   replacement of D can start at once.
 - A new member follows the join checks that exist today, including upgrade boundaries (ADR 0066). A rolling upgrade
@@ -537,6 +552,8 @@ are suggestions.
 | Kernel | Decides | Evidence |
 |---|---|---|
 | `genesis_placement` | Version 1 from the settings | Equivalence test against `Topology` for all small clusters |
+| `first_layout_voters` | Voting members, and which agreed or are excluded, to the first voters of the layout group, or a refusal | Kani: only members that agreed, never an excluded one, and never without a majority of all voting members (V1) |
+| `may_issue_new_cursor` | Which members can serve a search, and which read the new cursor, to yes or no | Kani: never yes while one that can serve a search does not support it, or is unknown (R4) |
 | `plan_change` | Goal and layout to steps, or a refusal | Kani: every state in between, joint ones included, satisfies C5, M4, M6 and D3 |
 | `may_start_change` | Member states and capabilities to yes or no | Kani: a member that can still vote or connect is never skipped, and an `excluded` or `removed` one never blocks |
 | `next_step` | Layout and observed state to do, wait or finished | Kani: repeating it changes nothing (C2). `cover!` for every step |
