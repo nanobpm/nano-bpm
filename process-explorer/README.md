@@ -52,6 +52,13 @@ when its method is absent:
   than once (e.g. per breakpoint), put one `DefinitionDeletionHost` above them so
   an open delete dialog survives the controls unmounting; `Explorer` does this.
 
+`InstanceDetail.element_instances` (optional) maps a variable's `scope_key` to
+its element and run. The Variables panel shows one scope at a time: global, or
+one run of the element selected on the diagram or in the Process Trace. When a
+source leaves the field out, global variables and the name filter still work and
+other scopes open by key. When it lists only some runs, it must set
+`element_instances_total` so the panel can say so.
+
 The wire types are generated from `spec-console/console-api.yaml` and
 `spec/rest-api.yaml` into `src/gen` and `src/gen-c8`. This happens as part of
 the console's `npm run gen:api`, and they are types only. Don't edit them by hand.

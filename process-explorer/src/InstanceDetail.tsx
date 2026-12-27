@@ -12,6 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   InstanceDetail as InstanceDetailData,
   InstanceTrace,
+  TraceElement,
   Variable,
 } from "./gen";
 import { useExplorerData, useLiveInvalidation } from "./dataSource.tsx";
@@ -63,9 +64,20 @@ import {
 import {
   callActivityElementIds,
   groupCalledInstances,
-  resolveCallActivitySelection,
+  resolveElementClick,
   type CalledInstanceGroup,
 } from "./calledInstances";
+import {
+  filterByName,
+  isPartial,
+  localCount,
+  resolveScope,
+  selectElement,
+  unmappedScopes,
+  type NoScopeReason,
+  type ScopeSelection,
+  type ScopeView,
+} from "./variableScopes";
 import { stateTone } from "./stateTone";
 
 export default function InstanceDetail({
@@ -92,10 +104,14 @@ export default function InstanceDetail({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // Whose variables are shown (#4583): null is the global scope.
+  const [selection, setSelection] = useState<ScopeSelection>(null);
+  const variablesSectionRef = useRef<HTMLElement>(null);
+
   // Parent->child "Called Process Instances" navigation state. Selecting a
-  // multi-instance call-activity cell filters the section to that cell's
-  // children ("View all" parity); `calledFilter` holds the calling element id
-  // (null = show every called instance). Selecting a call activity that has not
+  // call-activity cell filters the section to that cell's children;
+  // `calledFilter` holds the calling element id (null = show every called
+  // instance). Selecting a call activity that has not
   // spawned a child yet surfaces `noCalledNotice` (the cell's id) as a clear
   // "no called instance" affordance. The section is scrolled into view via
   // `calledSectionRef`.
@@ -144,6 +160,8 @@ export default function InstanceDetail({
     setCalledFilter(null);
     setNoCalledNotice(null);
     setAgentElement(null);
+    setSelection(null);
+    setPanel(null);
   }, [instanceKey]);
 
   // Resizable, reload-persistent model space. Dragging the divider below the
@@ -325,50 +343,74 @@ export default function InstanceDetail({
   const calledInstances = data.called_instances ?? [];
   const calledGroups = groupCalledInstances(calledInstances);
 
-  // Selecting an element on the diagram (BpmnViewer `onElementSelect`, #1114):
-  // resolve it against this parent's called instances, matching Camunda Operate.
-  // A single child navigates straight to it; a multi-instance call activity
-  // reveals its rows; an un-spawned call activity shows a "no called instance"
-  // affordance; a non-call-activity element is ignored (never navigates).
-  const onDiagramElementSelect = (elementId: string) => {
-    // An element that ran an agent opens its session scrubber.
-    if (agentMap.has(elementId)) {
-      if (narrow) setPanel(null);
-      setAgentElement(elementId);
+  const elementInstances = data.element_instances;
+  const scope = resolveScope({
+    instanceKey: instance.key,
+    variables,
+    elementInstances,
+    elementInstancesTotal: data.element_instances_total,
+    selection,
+  });
+
+  // Show a scope's variables. A call activity also filters the called
+  // instances to its children, or says that it has none yet.
+  const showScope = (
+    next: NonNullable<ScopeSelection>,
+    called: "filter" | "none" | null,
+  ) => {
+    setSelection(next);
+    setCalledFilter(called === "filter" ? next.elementId : null);
+    setNoCalledNotice(called === "none" ? next.elementId : null);
+    if (narrow) {
+      setPanel("variables");
       return;
     }
-    const sel = resolveCallActivitySelection(
-      elementId,
-      calledInstances,
-      callActivityIds,
+    // Next frame: the sections above may change height in this commit. The
+    // called instances sit right above the variables, so both show.
+    requestAnimationFrame(() =>
+      (called === "filter"
+        ? calledSectionRef
+        : variablesSectionRef
+      ).current?.scrollIntoView({ behavior: "smooth", block: "start" }),
     );
-    if (sel.kind === "ignore") return;
-    // On mobile the diagram opens full-screen; close it so the navigation /
-    // revealed section / notice is visible underneath.
+  };
+
+  const elementClick = (elementId: string) =>
+    resolveElementClick(elementId, {
+      called: calledInstances,
+      callActivityIds,
+      agentElementIds: agentMap,
+    });
+
+  const onDiagramElementSelect = (elementId: string) => {
+    const click = elementClick(elementId);
+    showScope(
+      selectElement(instance.key, elementId, elementInstances),
+      click.called,
+    );
+    if (click.openAgentSession) setAgentElement(elementId);
+  };
+
+  // A trace row is one exact element instance, so no run has to be picked.
+  const onTraceRowSelect = (el: TraceElement) =>
+    showScope(
+      {
+        instanceKey: instance.key,
+        elementId: el.elementId,
+        scopeKey: el.elementInstanceKey,
+      },
+      elementClick(el.elementId).called,
+    );
+
+  const onBadgeClick = (elementId: string) => {
     if (narrow) setPanel(null);
-    switch (sel.kind) {
-      case "navigate":
-        onNavigateInstance?.(sel.instanceKey);
-        break;
-      case "reveal":
-        setNoCalledNotice(null);
-        setCalledFilter(sel.elementId);
-        // The section renders this same tick, but React commits the DOM after
-        // this handler returns. `queueMicrotask` would run before that commit,
-        // so the ref could still be null; `requestAnimationFrame` defers the
-        // scroll to the next frame, once the section is in the DOM.
-        requestAnimationFrame(() =>
-          calledSectionRef.current?.scrollIntoView({
-            behavior: "smooth",
-            block: "start",
-          }),
-        );
-        break;
-      case "none":
-        setCalledFilter(null);
-        setNoCalledNotice(sel.elementId);
-        break;
-    }
+    setAgentElement(elementId);
+  };
+
+  const onShowGlobal = () => {
+    setSelection(null);
+    setCalledFilter(null);
+    setNoCalledNotice(null);
   };
   // Live token positions drive the overlay. Active element instances cover every
   // wait state — including catch events, timers, receive tasks and event-based
@@ -516,9 +558,10 @@ export default function InstanceDetail({
         xml={xml ?? null}
         activeElementIds={activeEls}
         incidentElementIds={incidentEls}
+        selectedId={scope.elementId}
         onElementSelect={onDiagramElementSelect}
         badges={agentBadges}
-        onBadgeClick={onDiagramElementSelect}
+        onBadgeClick={onBadgeClick}
         fitOnResize
       />
     </div>
@@ -526,8 +569,27 @@ export default function InstanceDetail({
 
   const variablesBody = (
     <VariablesPanel
+      key={instance.key}
       instanceKey={instance.key}
       variables={variables}
+      scope={scope}
+      unmapped={unmappedScopes(instance.key, variables, elementInstances)}
+      listed={
+        isPartial(elementInstances, data.element_instances_total)
+          ? {
+              count: elementInstances?.length ?? 0,
+              total: data.element_instances_total ?? 0,
+            }
+          : null
+      }
+      onShowGlobal={onShowGlobal}
+      onSelectScope={(scopeKey) =>
+        setSelection({
+          instanceKey: instance.key,
+          elementId: scope.elementId,
+          scopeKey,
+        })
+      }
       busy={busy}
       onCreate={source.setVariables && onCreateVariable}
       onSetVariable={source.setVariables && onSetVariable}
@@ -535,7 +597,13 @@ export default function InstanceDetail({
   );
 
   const traceBody = (
-    <TraceContent trace={trace} isLoading={traceLoading} error={traceError} />
+    <TraceContent
+      trace={trace}
+      isLoading={traceLoading}
+      error={traceError}
+      onSelectElement={onTraceRowSelect}
+      selectedElementInstanceKey={scope.scopeKey}
+    />
   );
 
   const incidentsSection = incidents.length > 0 && (
@@ -658,7 +726,17 @@ export default function InstanceDetail({
   if (narrow) {
     const panels = {
       model: { title: `${instance.process_id} · Model`, body: modelBody },
-      variables: { title: "Variables", body: variablesBody },
+      variables: {
+        title: "Variables",
+        body: (
+          <>
+            {actionBanner}
+            {calledNotice}
+            {calledFilter !== null && calledInstancesSection}
+            {variablesBody}
+          </>
+        ),
+      },
       trace: { title: "Process Trace", body: traceBody },
     } as const;
     const openPanel = panel ? panels[panel] : null;
@@ -693,7 +771,8 @@ export default function InstanceDetail({
           {calledInstancesSection}
           {jobsSection}
         </div>
-        {openPanel && (
+        {/* An agent session covers the panel; closing it returns there. */}
+        {openPanel && !agentSession && (
           <FullScreenPanel
             title={openPanel.title}
             onClose={() => setPanel(null)}
@@ -730,9 +809,10 @@ export default function InstanceDetail({
             xml={xml ?? null}
             activeElementIds={activeEls}
             incidentElementIds={incidentEls}
+            selectedId={scope.elementId}
             onElementSelect={onDiagramElementSelect}
             badges={agentBadges}
-            onBadgeClick={onDiagramElementSelect}
+            onBadgeClick={onBadgeClick}
           />
         </div>
 
@@ -752,7 +832,9 @@ export default function InstanceDetail({
           {incidentsSection}
           {calledNotice}
           {calledInstancesSection}
-          <Section title="Variables">{variablesBody}</Section>
+          <Section title="Variables" sectionRef={variablesSectionRef}>
+            {variablesBody}
+          </Section>
           {jobsSection}
           <Section title="Process Trace">{traceBody}</Section>
         </div>
@@ -778,10 +860,14 @@ function TraceContent({
   trace,
   isLoading,
   error,
+  onSelectElement,
+  selectedElementInstanceKey,
 }: {
   trace: InstanceTrace | undefined;
   isLoading: boolean;
   error?: Error | null;
+  onSelectElement: (el: TraceElement) => void;
+  selectedElementInstanceKey: string | null;
 }) {
   if (isLoading) return <p className="text-sm text-fg-muted">Loading…</p>;
   if (error)
@@ -797,7 +883,13 @@ function TraceContent({
         in-memory ring and are not persisted.
       </Empty>
     );
-  return <TraceTimeline trace={trace} />;
+  return (
+    <TraceTimeline
+      trace={trace}
+      onSelectElement={onSelectElement}
+      selectedElementInstanceKey={selectedElementInstanceKey}
+    />
+  );
 }
 
 /** A full-screen overlay for a mobile drill-in (Model / Variables / Trace).
@@ -856,20 +948,44 @@ function FullScreenPanel({
   );
 }
 
-/** The Variables section: an "Add variable" affordance, an optional inline
- * create form, and the existing-variables table (or an empty state that itself
- * offers the add affordance, so a scope with zero variables can still get one).
- * Creating merges through `onCreate` (a `local: true` PUT); editing an existing
- * row goes through `onSetVariable`, exactly as before. */
+/** How many variables render at first, and per "Show more". */
+const VARIABLES_PAGE_SIZE = 50;
+
+const NO_SCOPE_TEXT: Record<NoScopeReason, string> = {
+  "choose-run":
+    "This element has several runs. Choose one to see its variables.",
+  "not-run": "This element has not run in this instance.",
+  "not-listed":
+    "No run of this element is listed. This instance has too many element instances to list them all. A Process Trace row can open an exact run.",
+  unmapped:
+    "This server does not report which variables belong to an element. A Process Trace row or a scope key can open them.",
+};
+
+/** The Variables section (#4583): the variables of exactly one scope, global
+ * unless an element is selected, with a run picker, a name filter and an "Add
+ * variable" form. Creating merges through `onCreate` (a `local: true` PUT) and
+ * defaults to the viewed scope; editing a row writes to the row's own scope. */
 function VariablesPanel({
   instanceKey,
   variables,
+  scope,
+  unmapped,
+  listed,
+  onShowGlobal,
+  onSelectScope,
   busy,
   onCreate,
   onSetVariable,
 }: {
   instanceKey: string;
   variables: Variable[];
+  scope: ScopeView;
+  /** Local scopes the diagram can't lead to, offered by key. */
+  unmapped: { key: string; count: number }[];
+  /** Set when only some element instances are listed. */
+  listed: { count: number; total: number } | null;
+  onShowGlobal: () => void;
+  onSelectScope: (scopeKey: string) => void;
   busy: boolean;
   /** Both absent when the data source can't write variables (read-only). */
   onCreate?: (
@@ -883,74 +999,205 @@ function VariablesPanel({
     value: unknown,
   ) => Promise<unknown>;
 }) {
-  const [adding, setAdding] = useState(false);
-  const scopes = scopeKeyOptions(instanceKey, variables);
-
-  const addButton = onCreate && (
-    <Button
-      size="sm"
-      variant="secondary"
-      disabled={busy}
-      onClick={() => setAdding(true)}
-    >
-      Add variable
-    </Button>
-  );
-
-  const form = adding && onCreate && (
-    <NewVariableForm
-      instanceKey={instanceKey}
-      scopes={scopes}
-      variables={variables}
-      busy={busy}
-      onCreate={onCreate}
-      onDone={() => setAdding(false)}
-    />
-  );
+  // The scope the form was opened on: it closes when another one is shown, so
+  // a draft can't land on a scope the operator is no longer looking at.
+  const [addingTo, setAddingTo] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const { scopeKey } = scope;
+  const adding = scopeKey !== null && addingTo === scopeKey;
+  const matches = filterByName(scope.variables, query);
+  const hidden = localCount(instanceKey, variables);
+  // Counted in their own hint below: selecting an element can't show them.
+  const byKey = unmapped.reduce((sum, u) => sum + u.count, 0);
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-end">
-        {!adding && variables.length > 0 && addButton}
-      </div>
-      {form}
-      {variables.length === 0 ? (
-        !adding && (
-          <div className="flex flex-col items-start gap-2">
-            <Empty>No variables yet.</Empty>
-            {addButton}
-          </div>
-        )
-      ) : (
-        <ScrollX>
-          <Table head={["Name", "Value", "Scope", ""]}>
-            {variables.map((v) => (
-              <VariableRow
-                key={`${v.scope_key}:${v.name}`}
-                name={v.name}
-                value={v.value}
-                scopeKey={v.scope_key}
-                busy={busy}
-                onSave={
-                  onSetVariable &&
-                  ((parsed) => onSetVariable(v.scope_key, v.name, parsed))
-                }
-              />
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="min-w-0 break-words text-sm font-medium text-fg">
+          {scope.heading}
+        </h3>
+        {!scope.isGlobal && (
+          <Button size="sm" variant="ghost" onClick={onShowGlobal}>
+            Show global
+          </Button>
+        )}
+        {scope.runs.length > 1 && (
+          <select
+            aria-label="Run"
+            className={`${inputClass} max-w-full text-xs`}
+            value={scopeKey ?? ""}
+            onChange={(e) => onSelectScope(e.target.value)}
+          >
+            {/* Also what shows for a run opened by key that isn't listed. */}
+            {!scope.runs.some((r) => r.key === scopeKey) && (
+              <option value={scopeKey ?? ""} disabled>
+                {scopeKey ? `Run ${scopeKey}` : "Choose a run…"}
+              </option>
+            )}
+            {scope.runs.map((r) => (
+              <option key={r.key} value={r.key}>
+                {`${r.label} · ${new Date(r.startDateMs).toLocaleString()} · ${r.state}`}
+              </option>
             ))}
-          </Table>
-        </ScrollX>
+          </select>
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {scope.variables.length > 0 && (
+            <Input
+              type="search"
+              aria-label="Filter variables by name"
+              placeholder="Filter by name"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          )}
+          {onCreate && scope.writable && !adding && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setAddingTo(scopeKey)}
+            >
+              Add variable
+            </Button>
+          )}
+        </div>
+      </div>
+      {scope.isGlobal && hidden > byKey && (
+        <p className="text-xs text-fg-faint">
+          {plural(hidden - byKey, "local variable")} hidden. Select an element
+          on the diagram or in the Process Trace to see its own.
+        </p>
+      )}
+      {scope.isGlobal && byKey > 0 && (
+        <label className="flex flex-wrap items-center gap-2 text-xs text-fg-faint">
+          {plural(byKey, "local variable")} hidden in scopes with no known
+          element:
+          <select
+            aria-label="Open a scope by key"
+            className={`${inputClass} font-mono text-xs`}
+            value=""
+            onChange={(e) => onSelectScope(e.target.value)}
+          >
+            <option value="" disabled>
+              Open a scope…
+            </option>
+            {unmapped.map((u) => (
+              <option key={u.key} value={u.key}>
+                {`${u.key} (${u.count})`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {!scope.isGlobal && listed && (
+        <p className="text-xs text-fg-faint">
+          Only {listed.count} of this instance&apos;s {listed.total} element
+          instances are listed, so runs without variables may be missing here.
+        </p>
+      )}
+      {adding && onCreate && scope.writable && (
+        <NewVariableForm
+          key={scopeKey}
+          instanceKey={instanceKey}
+          viewedScopeKey={scopeKey}
+          viewedLabel={scope.heading}
+          scopes={scopeKeyOptions(instanceKey, variables, scopeKey)}
+          variables={variables}
+          busy={busy}
+          onCreate={onCreate}
+          onDone={() => setAddingTo(null)}
+        />
+      )}
+      {scope.noScope ? (
+        <Empty>{NO_SCOPE_TEXT[scope.noScope]}</Empty>
+      ) : scope.variables.length === 0 ? (
+        <Empty>
+          {scope.isGlobal
+            ? "No global variables."
+            : "This element has no local variables."}
+        </Empty>
+      ) : matches.length === 0 ? (
+        <Empty>No variable name contains “{query.trim()}”.</Empty>
+      ) : (
+        <VariableTable
+          key={`${scopeKey}:${query}`}
+          variables={matches}
+          busy={busy}
+          onSetVariable={scope.writable ? onSetVariable : undefined}
+        />
+      )}
+      {scopeKey !== null && !scope.writable && onSetVariable && (
+        <p className="text-xs text-fg-faint">
+          This run has ended, so its variables are read-only.
+        </p>
       )}
     </div>
   );
 }
 
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/** The variables of one scope, a page at a time so hundreds stay usable. */
+function VariableTable({
+  variables,
+  busy,
+  onSetVariable,
+}: {
+  variables: Variable[];
+  busy: boolean;
+  onSetVariable?: (
+    scopeKey: string,
+    name: string,
+    value: unknown,
+  ) => Promise<unknown>;
+}) {
+  const [limit, setLimit] = useState(VARIABLES_PAGE_SIZE);
+  return (
+    <>
+      <ScrollX>
+        <Table head={["Name", "Value", ""]}>
+          {variables.slice(0, limit).map((v) => (
+            <VariableRow
+              key={v.name}
+              name={v.name}
+              value={v.value}
+              busy={busy}
+              onSave={
+                onSetVariable &&
+                ((parsed) => onSetVariable(v.scope_key, v.name, parsed))
+              }
+            />
+          ))}
+        </Table>
+      </ScrollX>
+      {variables.length > limit && (
+        <div className="flex items-center gap-2 text-xs text-fg-faint">
+          Showing {limit} of {variables.length}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setLimit(limit + VARIABLES_PAGE_SIZE)}
+          >
+            Show more
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** Inline form to create a NEW variable: name (text), value (JSON, parsed and
  * validated exactly like inline edit) and a scope selector (defaulting to the
- * process-instance scope). Validation — blank name, duplicate-on-scope, invalid
+ * viewed scope). Validation — blank name, duplicate-on-scope, invalid
  * JSON — runs client-side before the request; on success the parent's
  * `refresh()` surfaces the new row and the form closes. */
 function NewVariableForm({
   instanceKey,
+  viewedScopeKey,
+  viewedLabel,
   scopes,
   variables,
   busy,
@@ -958,6 +1205,8 @@ function NewVariableForm({
   onDone,
 }: {
   instanceKey: string;
+  viewedScopeKey: string;
+  viewedLabel: string;
   scopes: string[];
   variables: Variable[];
   busy: boolean;
@@ -970,7 +1219,7 @@ function NewVariableForm({
 }) {
   const [name, setName] = useState("");
   const [valueDraft, setValueDraft] = useState("");
-  const [scopeKey, setScopeKey] = useState(instanceKey);
+  const [scopeKey, setScopeKey] = useState(viewedScopeKey);
   const [error, setError] = useState<string | null>(null);
   const nameId = useId();
   const valueId = useId();
@@ -1043,7 +1292,11 @@ function NewVariableForm({
           >
             {scopes.map((s) => (
               <option key={s} value={s}>
-                {s === instanceKey ? `${s} (instance)` : s}
+                {s === instanceKey
+                  ? `${s} (global)`
+                  : s === viewedScopeKey
+                    ? `${s} (${viewedLabel})`
+                    : s}
               </option>
             ))}
           </select>
@@ -1072,13 +1325,11 @@ function NewVariableForm({
 function VariableRow({
   name,
   value,
-  scopeKey,
   busy,
   onSave,
 }: {
   name: string;
   value: string;
-  scopeKey: string;
   busy: boolean;
   /** Absent when the data source can't write variables: no Edit button. */
   onSave?: (parsed: unknown) => Promise<unknown>;
@@ -1086,7 +1337,7 @@ function VariableRow({
   const [editing, setEditing] = useState(false);
   // Collapse the row whenever the underlying value changes (switching instances
   // or after a refresh). InstanceDetail stays mounted and VariableRow keys are
-  // stable (`scope_key:name`), so a bare boolean would persist across value
+  // stable within a scope, so a bare boolean would persist across value
   // changes — and deriving `expanded` from the value itself breaks when a value
   // recurs (expand A → switch to B → back to A would auto-expand A). Instead we
   // remember the value we last rendered and reset `expanded` during render when
@@ -1163,7 +1414,6 @@ function VariableRow({
             )}
           </div>
         </Td>
-        <Td className="font-mono text-fg-faint">{scopeKey}</Td>
         <Td className="text-right">
           {onSave && (
             <Button size="sm" variant="ghost" disabled={busy} onClick={start}>
@@ -1178,7 +1428,7 @@ function VariableRow({
   return (
     <tr className="border-b border-edge">
       <Td className="font-medium">{name}</Td>
-      <Td colSpan={2}>
+      <Td>
         <Input
           className="w-full font-mono text-xs"
           value={draft}
@@ -1205,9 +1455,17 @@ function VariableRow({
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({
+  title,
+  sectionRef,
+  children,
+}: {
+  title: string;
+  sectionRef?: RefObject<HTMLElement>;
+  children: ReactNode;
+}) {
   return (
-    <section className="mb-8">
+    <section ref={sectionRef} className="mb-8">
       <SectionLabel>{title}</SectionLabel>
       {children}
     </section>

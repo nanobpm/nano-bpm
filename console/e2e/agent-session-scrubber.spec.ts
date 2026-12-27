@@ -326,7 +326,9 @@ test.describe("agent session scrubber", () => {
     noCrash();
   });
 
-  test("clicking the element itself opens its session", async ({ page }) => {
+  test("clicking the element itself opens its session and selects it", async ({
+    page,
+  }) => {
     const noCrash = assertNoPageCrash(page);
     await setup(page);
     await page
@@ -334,6 +336,9 @@ test.describe("agent session scrubber", () => {
       .first()
       .click();
     await expect(panel(page)).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: `Local to ${ELEMENT_ID}` }),
+    ).toBeVisible();
     noCrash();
   });
 
