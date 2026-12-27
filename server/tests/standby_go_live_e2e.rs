@@ -6,6 +6,9 @@
 //! serve at that moment, then run the documented recovery (start the source
 //! again, run `standby go-live` again) and check that exactly one node leads
 //! and every acknowledged instance is there once.
+//!
+//! A killed process loses nothing it wrote. What a power loss would leave is
+//! tested in [`power_loss`].
 
 #![cfg(unix)]
 #![allow(
@@ -16,9 +19,11 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[cfg(target_os = "linux")]
+mod power_loss;
 mod server_guard;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -45,6 +50,8 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// Set for every server and command of this pair.
+    env: Vec<(String, String)>,
 }
 
 impl Pair {
@@ -58,7 +65,11 @@ impl Pair {
         std::fs::create_dir_all(root.join("source")).unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let internal = free.local_addr().unwrap().port();
-        Self { root, internal }
+        Self {
+            root,
+            internal,
+            env: Vec::new(),
+        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -91,6 +102,15 @@ impl Pair {
         env: &[(&str, &str)],
         budget: Duration,
     ) -> Node {
+        self.with_source_env(env, |all| Node::boot_with(bin, dir, all, budget))
+    }
+
+    /// Calls `run` with the settings of a source, and `env`.
+    fn with_source_env<T>(
+        &self,
+        env: &[(&str, &str)],
+        run: impl FnOnce(&[(&str, &str)]) -> T,
+    ) -> T {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -98,8 +118,13 @@ impl Pair {
             ("NANOBPMN_STANDBY_OUTBOX", outbox.to_str().unwrap()),
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
+        all.extend(self.shared_env());
         all.extend_from_slice(env);
-        Node::boot_with(bin, dir, &all, budget)
+        run(&all)
+    }
+
+    fn shared_env(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -112,6 +137,7 @@ impl Pair {
             .args(extra)
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied())
             .stdin(Stdio::null());
         command
@@ -140,6 +166,7 @@ impl Pair {
             .arg("--proof")
             .arg(self.proof())
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied());
         run(command)
     }
@@ -539,6 +566,21 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
 }
 
+/// The node on `port` holds every write in `acked`, then takes a new one. In
+/// this order: a node that lost writes may give their keys out again, and
+/// would then seem to hold them.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+    holds_all(port, acked);
+    until("it takes a new write", || {
+        let Some(key) = create(port) else {
+            return false;
+        };
+        assert!(acked.insert(key), "a key was given out twice");
+        true
+    });
+    holds_all(port, acked);
+}
+
 /// The fenced source answers 503 and names the new leader.
 fn is_fenced(port: u16) {
     let (status, raw) = request(port, "POST", "/v2/process-instances", "{}").unwrap();
@@ -846,11 +888,23 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     }
     if on_a {
         // Before the fence the source returns to service by itself.
-        until("the source serves again", || {
-            create(source.port).is_some_and(|k| acked.insert(k))
-        });
+        holds_all_and_serves(source.port, &mut acked);
     }
 
+    finish_go_live(&pair, &mut source, acked, point, on_source && on_a);
+}
+
+/// The documented recovery of an interrupted go-live, with the source running:
+/// run the command again until exactly one node leads, with every write in
+/// `acked`. `may_reattach` is whether the source restarted without a fence, so
+/// that the answer may also be a new copy.
+fn finish_go_live(
+    pair: &Pair,
+    source: &mut Node,
+    mut acked: BTreeSet<String>,
+    point: &str,
+    may_reattach: bool,
+) {
     // Run the command again: exactly one node leads.
     let mut all = String::new();
     let mut code = -1;
@@ -866,7 +920,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             // the old copy, and cannot prove that it is not a backup of a
             // fenced one: the documented answer is a new copy.
             3 | 5 => {
-                assert!(on_source && on_a, "{point}: {err}");
+                assert!(may_reattach, "{point}: {err}");
                 std::fs::remove_dir_all(pair.standby_dir()).unwrap();
                 pair.attach();
             }
@@ -883,10 +937,9 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         request(source.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s == 503)
     });
     is_fenced(source.port);
-    let leader = Node::boot(&pair.standby_dir(), &[]);
-    holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
-    holds_all(leader.port, &acked);
+    let env: Vec<_> = pair.shared_env().collect();
+    let leader = Node::boot(&pair.standby_dir(), &env);
+    holds_all_and_serves(leader.port, &mut acked);
 }
 
 #[test]
@@ -1803,8 +1856,27 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
             }
         }
     }
+    // Attaching migrates the standby's store to its own release's schema, so
+    // across releases the schema stamps differ by design: compare them apart,
+    // and the history row for row only when the schemas match.
+    let schema = |side: &mut BTreeMap<String, Vec<String>>| {
+        let meta = side.entry("meta".to_string()).or_default();
+        let (stamps, rest): (Vec<String>, Vec<String>) = meta.drain(..).partition(|r| {
+            r.starts_with("Text(\"schema_version\")|")
+                || r.starts_with("Text(\"schema_fingerprint\")|")
+        });
+        *meta = rest;
+        stamps
+    };
+    let (old_schema, new_schema) = (schema(&mut old), schema(&mut new));
     for (table, rows) in &old {
-        assert_eq!(Some(rows), new.get(table), "table {table}");
+        if old_schema == new_schema {
+            assert_eq!(Some(rows), new.get(table), "table {table}");
+        } else {
+            // A migration may reshape a table's columns, never drop its history.
+            let moved = new.get(table).map(Vec::len);
+            assert_eq!(Some(rows.len()), moved, "table {table} across schemas");
+        }
     }
 
     // The load moves to the new node and keeps running there.
@@ -1848,7 +1920,8 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
         "the whole journal"
     );
     let (mut created, mut finished) = (BTreeSet::new(), BTreeSet::new());
-    let (mut fired, mut jobs, mut tasks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    // Each settlement, keyed by its own key, to the instance that owns it.
+    let (mut fired, mut jobs, mut tasks) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for e in &end.events {
         match e {
             Event::ProcessInstanceCreated { instance_key, .. } => {
@@ -1857,15 +1930,36 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
             Event::ProcessInstanceCompleted { instance_key } => {
                 assert!(finished.insert(instance_key.to_string()), "completed twice");
             }
-            Event::TimerTriggered { timer_key, .. } => {
-                assert!(fired.insert(*timer_key), "a timer fired twice");
-            }
-            Event::JobCompleted { job_key, .. } => {
-                assert!(jobs.insert(job_key.to_string()), "a job completed twice");
-            }
-            Event::UserTaskCompleted { user_task_key, .. } => {
+            Event::TimerTriggered {
+                timer_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
                 assert!(
-                    tasks.insert(user_task_key.to_string()),
+                    fired.insert(timer_key.to_string(), owner).is_none(),
+                    "a timer fired twice"
+                );
+            }
+            Event::JobCompleted {
+                job_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
+                assert!(
+                    jobs.insert(job_key.to_string(), owner).is_none(),
+                    "a job completed twice"
+                );
+            }
+            Event::UserTaskCompleted {
+                user_task_key,
+                instance_key,
+                ..
+            } => {
+                let owner = instance_key.to_string();
+                assert!(
+                    tasks.insert(user_task_key.to_string(), owner).is_none(),
                     "a task completed twice"
                 );
             }
@@ -1877,17 +1971,36 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
         "an acknowledged create was lost"
     );
     assert!(
-        acked.jobs.is_subset(&jobs),
+        acked.jobs.iter().all(|j| jobs.contains_key(j)),
         "an acknowledged job completion was lost"
     );
     assert!(
-        acked.user_tasks.is_subset(&tasks),
+        acked.user_tasks.iter().all(|t| tasks.contains_key(t)),
         "an acknowledged task completion was lost"
     );
-    assert!(listed.is_subset(&finished));
-    assert_eq!(fired.len(), listed.len(), "one timer per instance");
-    assert_eq!(jobs.len(), listed.len(), "one job per instance");
-    assert_eq!(tasks.len(), listed.len(), "one user task per instance");
+    // Every instance the journal created is listed and completed, even one
+    // whose create response was lost; only the final `after` instance is not.
+    let created: BTreeSet<String> = created.difference(&after).cloned().collect();
+    let finished: BTreeSet<String> = finished.difference(&after).cloned().collect();
+    assert_eq!(
+        created, listed,
+        "the journal's instances are the listed ones"
+    );
+    assert_eq!(finished, listed, "every listed instance completed");
+    // Each listed instance settled exactly one timer, job and user task.
+    for (kind, settled) in [("timer", &fired), ("job", &jobs), ("user task", &tasks)] {
+        let mut per: BTreeMap<&String, usize> = listed.iter().map(|k| (k, 0)).collect();
+        for owner in settled.values() {
+            let count = per.get_mut(owner);
+            assert!(count.is_some(), "a {kind} settled for unlisted {owner}");
+            if let Some(count) = count {
+                *count += 1;
+            }
+        }
+        for (instance, count) in per {
+            assert_eq!(count, 1, "{kind} settlements of {instance}");
+        }
+    }
 }
 
 /// The same release on both sides.
