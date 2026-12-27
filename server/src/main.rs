@@ -40296,6 +40296,7 @@ const ENFORCEMENT_METRICS_REFRESH_BOUND: std::time::Duration =
 async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
+    body.push_str(&metrics::active_backlog_text(server.active_backlog()));
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.
@@ -43459,6 +43460,10 @@ async fn main() {
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
+                            // Never compact or prune after a failed write: a failed
+                            // post-rename dir sync leaves either the old or the new
+                            // msnapshot.bin after a crash, and replay from the old
+                            // one needs the prefix the new one covers (#4066).
                             continue;
                         }
                         let exported = store.exported_watermarks(num_partitions as usize);
@@ -44536,7 +44541,6 @@ async fn main() {
                 // point (and how much headroom is left) rather than only a 0/1 LED.
                 crate::metrics::set_admission_signals(
                     monitor_server.engine.pending_create_queue() as i64,
-                    monitor_server.active_backlog(),
                     monitor_server.mem_pressure_bytes.load(Ordering::Relaxed) as i64,
                     monitor_server.runnable_backlog.load(Ordering::Relaxed) as i64,
                 );
