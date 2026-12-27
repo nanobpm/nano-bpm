@@ -9411,12 +9411,17 @@ mod retention_policy_tests;
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
 fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    configured_history_mb()
+        .map(|mb| mb * 1024 * 1024)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
+}
+
+/// `NANOBPMN_HISTORY_RETENTION_MB` when set (`> 0`).
+fn configured_history_mb() -> Option<u64> {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see

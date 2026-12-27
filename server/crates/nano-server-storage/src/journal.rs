@@ -5715,15 +5715,19 @@ impl Journal {
         self.held = false;
     }
 
-    /// The live state's [`HandoverDigest`](nanobpmn_engine_core::digest::HandoverDigest),
-    /// instances held off-heap included; `None` when one cannot be read. It
+    /// The live engine's [`HandoverDigests`](nanobpmn_engine_core::digest::HandoverDigests)
+    /// with the job locks held past `locks_at`, instances held off-heap
+    /// included; `None` when one cannot be read. It
     /// reads those one at a time and no spilled variables, which it does not
     /// cover, so its memory does not grow with the backlog.
-    pub fn handover_digest(&self) -> Option<u128> {
-        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::default();
+    pub fn handover_digests(
+        &self,
+        locks_at: u64,
+    ) -> Option<nanobpmn_engine_core::digest::HandoverDigests> {
+        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::new(locks_at);
         let cold = self.cold.as_ref();
         let held = |key| cold.is_some_and(|c| c.index.contains(key));
-        digest.add_state(self.engine.state(), &held).ok()?;
+        digest.add_engine(&self.engine, &held).ok()?;
         if let Some(cold) = cold {
             for key in cold.index.keys() {
                 match cold.store.try_get_cold(key) {
@@ -9543,7 +9547,7 @@ mod tests {
         deploy_and_create(&mut journal);
         let soft = journal.activate_jobs("demo-work", "soft", 1, 60_000, 0);
         assert_eq!(soft.len(), 1);
-        let before = journal.handover_digest();
+        let before = journal.handover_digests(0);
         assert!(journal.hold_for_handover().unwrap().wait_durable().await);
         assert!(journal.refuses_writes() && !journal.is_fenced());
         assert!(matches!(
@@ -9551,7 +9555,7 @@ mod tests {
             Err(EngineError::PartitionFenced { .. })
         ));
         assert!(journal.activate_jobs("demo-work", "x", 1, 10, 0).is_empty());
-        assert_eq!(journal.handover_digest(), before);
+        assert_eq!(journal.handover_digests(0), before);
         assert!(journal.barrier().wait_durable().await);
         journal.release_handover_hold();
         let _ = journal
@@ -9571,25 +9575,25 @@ mod tests {
                 .apply_synced(Command::create_instance("demo"))
                 .unwrap();
         }
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         assert_eq!(journal.force_cold_spill_all(), 4);
         assert!(journal.state().instances.is_empty());
-        assert_eq!(journal.handover_digest(), Some(resident));
+        assert_eq!(journal.handover_digests(0).as_ref(), Some(&resident));
 
         let path = restart_store_path("handover-digest");
         let (mut journal, keys) = spilled_journal(&path, 2);
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         let cold = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
         journal.set_cold_spill(cold, 1, 0);
         let _ = journal
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
-        let all = journal.handover_digest().unwrap();
+        let all = journal.handover_digests(0).unwrap();
         assert_ne!(all, resident);
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = crate::varspill::VarSpillStore::open(Some(&path)).unwrap();
         store.forget(&keys).unwrap();
-        assert_eq!(journal.handover_digest(), Some(all));
+        assert_eq!(journal.handover_digests(0), Some(all));
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -9602,7 +9606,7 @@ mod tests {
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = Arc::clone(&journal.cold.as_ref().unwrap().store);
         store.forget(&[key]).unwrap();
-        assert_eq!(journal.handover_digest(), None);
+        assert_eq!(journal.handover_digests(0), None);
     }
 
     /// #4333: in `async` durability mode an ordinary barrier settles at the page
