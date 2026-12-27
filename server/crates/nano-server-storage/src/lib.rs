@@ -20,6 +20,7 @@ pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
 pub mod disk_pressure;
+pub mod handover;
 pub mod history_archive;
 pub mod history_archive_s3;
 pub mod history_cold;

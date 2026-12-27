@@ -46,6 +46,21 @@ where C: RaftTypeConfig
         session_id: ReplicationSessionId<C::NodeId>,
     },
 
+    /// The logs a replication request refers to are not in the local log store any more, e.g., they
+    /// are purged after the request is submitted. Nothing is sent to the target.
+    ///
+    /// The target has to be replicated by snapshot.
+    LogsMissing {
+        /// The ID of the target node the logs should have been sent to.
+        target: C::NodeId,
+
+        /// The id of the request that can not be served.
+        request_id: RequestId,
+
+        /// In which session this message is sent. See [`Response::Progress`].
+        session_id: ReplicationSessionId<C::NodeId>,
+    },
+
     /// [`StorageError`] error has taken place locally(not on remote node) when replicating, and
     /// [`RaftCore`](`crate::core::RaftCore`) needs to shutdown. Sent by a replication task
     /// [`crate::replication::ReplicationCore`].
@@ -82,6 +97,17 @@ where C: RaftTypeConfig
                 format!(
                     "UpdateReplicationProgress: target: {}, id: {}, result: {:?}, session_id: {}",
                     target, id, result, session_id,
+                )
+            }
+
+            Self::LogsMissing {
+                target,
+                request_id,
+                session_id,
+            } => {
+                format!(
+                    "ReplicationLogsMissing: target: {}, id: {}, session_id: {}",
+                    target, request_id, session_id
                 )
             }
 

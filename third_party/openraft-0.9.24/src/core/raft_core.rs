@@ -1357,6 +1357,20 @@ where
                         }
                     }
 
+                    replication::Response::LogsMissing {
+                        target,
+                        request_id,
+                        session_id,
+                    } => {
+                        // A task of a stepped-down leader may still be running while this node, as a
+                        // follower, purges logs. The session check drops its report.
+                        if self.does_replication_session_match(&session_id, "ReplicationLogsMissing")
+                            && self.engine.leader.is_some()
+                        {
+                            self.engine.replication_handler().handle_missing_logs(target, request_id);
+                        }
+                    }
+
                     replication::Response::StorageError { error } => {
                         tracing::error!(
                             error = display(&error),
