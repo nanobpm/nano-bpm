@@ -452,3 +452,59 @@ test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
     }
   } finally { f.cleanup(); }
 });
+
+test("the old binary is cached by commit, so a REF that moved is built again (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" }).trim();
+    const commit = (text) => {
+      writeFileSync(resolve(f.dir, "server/marker"), text);
+      git("add", "-A");
+      git("commit", "-qm", text);
+      return git("rev-parse", "HEAD");
+    };
+    // Stand-ins for the build: the "binary" holds the marker of its source.
+    const tools = resolve(f.dir, "tools");
+    mkdirSync(tools);
+    const tool = (name, body) => writeFileSync(resolve(tools, name), `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 });
+    tool("make", ":");
+    tool("cargo", `if [ "$1" = metadata ]; then echo "{\\"target_directory\\":\\"$CARGO_TARGET_DIR\\"}"; exit; fi
+mkdir -p "$CARGO_TARGET_DIR/debug"
+echo built >> "$CARGO_TARGET_DIR/builds"
+install -m 755 marker "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"`);
+    writeFileSync(resolve(f.dir, ".git/info/exclude"), "/tools/\n/out/\n");
+    writeFileSync(resolve(f.dir, "server/Cargo.toml"), '[package]\nversion = "0.2.1"\n');
+    const out = resolve(f.dir, "out");
+    const build = (ref) => {
+      const r = spawnSync("bash", [resolve(f.dir, "scripts/upgrade-harness.sh"), "build-old", out, ref], {
+        env: { ...process.env, PATH: `${tools}:${process.env.PATH}`, NANO_UPGRADE_NEW_VERSION: "0.2.5" },
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return readFileSync(r.stdout.trim(), "utf8");
+    };
+    const builds = () => readFileSync(resolve(out, "old-target/builds"), "utf8").trim().split("\n").length;
+
+    const one = commit("one");
+    const two = commit("two");
+    commit("three");
+    assert.equal(build("HEAD~1"), "two");
+    commit("four");
+    assert.equal(build("HEAD~1"), "three");
+
+    git("tag", "v0.2.1", one);
+    assert.equal(build("v0.2.1"), "one");
+    git("tag", "-f", "-a", "-m", "corrected", "v0.2.1", two);
+    assert.equal(build("v0.2.1"), "two");
+    // One build per commit, whatever names it.
+    assert.equal(builds(), 3);
+  } finally { f.cleanup(); }
+});
+
+test("CI caches the old binary by commit, not by a tag that can move (#4568)", () => {
+  const yml = readFileSync(resolve(root, ".github/workflows/upgrade-harness-nightly.yml"), "utf8");
+  const keys = yml.match(/key: upgrade-harness-old-bin-.*/g);
+  assert.ok(keys?.length >= 4);
+  for (const key of keys) assert.match(key, /steps\.old\.outputs\.commit \}\}$/);
+  assert.equal(yml.match(/echo "commit=\$commit" >> "\$GITHUB_OUTPUT"/g)?.length, keys.length, "each job sets it");
+});

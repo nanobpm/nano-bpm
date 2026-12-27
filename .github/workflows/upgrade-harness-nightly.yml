@@ -151,6 +151,10 @@ jobs:
           tag="$INPUT_TAG"
           [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh old-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            commit=$(git rev-parse --verify "$tag^{commit}")
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
       - name: Cache the old release binary
         # Empty tag: no release lacking the feature can roll to HEAD across the
         # upgrade-boundaries.json ledger (#2132); the run step then skips.
@@ -158,7 +162,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
-          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate HEAD's codegen and stub the console
@@ -210,12 +214,16 @@ jobs:
           tag="$INPUT_TAG"
           [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh tls-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            commit=$(git rev-parse --verify "$tag^{commit}")
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
       - name: Cache the old release binary
         if: steps.old.outputs.tag != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
-          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate HEAD's codegen and stub the console
@@ -267,11 +275,13 @@ jobs:
         run: |
           tag=$(scripts/upgrade-harness.sh downgrade-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify "$tag^{commit}")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Cache the previous release binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
-          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate HEAD's codegen and stub the console
@@ -321,11 +331,13 @@ jobs:
         run: |
           tag=$(scripts/upgrade-harness.sh go-live-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify "$tag^{commit}")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Cache the older binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
-          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate HEAD's codegen and stub the console

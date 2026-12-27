@@ -42,8 +42,8 @@
 # previous-build <-> HEAD rolling upgrade (the build just before the latch
 # landed), instead of being skipped until the next release.
 #
-# OUTDIR/bin/<tag>/nanobpm-gateway-rest-server is reused when present, so CI
-# caches OUTDIR/bin keyed by the tag.
+# OUTDIR/bin/<commit>/nanobpm-gateway-rest-server is reused when present, so CI
+# caches OUTDIR/bin keyed by REF's commit (a tag or `HEAD~1` can move).
 #
 # The old tag must also be rolling-upgradable to HEAD: if it and HEAD's
 # workspace version straddle a boundary in the determinism ledger
@@ -221,14 +221,17 @@ cmd_build_old() {
   build_ref "$out" "$tag"
 }
 
-# Builds REF's server into OUTDIR/bin/REF (reused when present) and prints its
-# path. No rolling-upgrade check: callers that mix it into a cluster check first.
+# Builds REF's server into OUTDIR/bin/<its commit> (reused when present) and
+# prints its path. REF is resolved once, so the check, the build and the cache
+# all use the same commit. No rolling-upgrade check: callers that mix it into a
+# cluster check first.
 # Every scenario gets its older binary here, so this is where a REF that is
 # HEAD itself (passed explicitly) is refused: it would pair the build with
 # itself and pass without testing two builds.
 build_ref() {
-  local out="$1" tag="$2"
-  if is_head "$tag"; then
+  local out="$1" tag="$2" commit
+  commit=$(commit_of "$tag")
+  if is_head "$commit"; then
     echo "::error::$tag is HEAD itself, so it is not an older build" >&2
     exit 1
   fi
@@ -237,16 +240,16 @@ build_ref() {
   case "$out" in
     *" "*) echo "::error::OUTDIR contains a space ($out); tikv-jemalloc-sys cannot build (#1716)" >&2; exit 1 ;;
   esac
-  local dest="$out/bin/$tag/$BIN_NAME"
+  local dest="$out/bin/$commit/$BIN_NAME"
   if [ -x "$dest" ]; then
-    echo "old binary ($tag) cached at $dest" >&2
+    echo "old binary ($tag, $commit) cached at $dest" >&2
     echo "$dest"
     return 0
   fi
   local src="$out/old-src"
   git -C "$ROOT" worktree remove --force "$src" 2>/dev/null || true
   rm -rf "$src"
-  git -C "$ROOT" worktree add --detach "$src" "$tag" >&2
+  git -C "$ROOT" worktree add --detach "$src" "$commit" >&2
   # Isolated target dir: a shared absolute CARGO_TARGET_DIR would let the old
   # build overwrite HEAD's binary (same trap as determinism-ci.sh prev-release).
   local target="$out/old-target"
@@ -290,11 +293,16 @@ cmd_run() {
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
-# Whether REF names HEAD's own commit. A REF that does not resolve is an error.
+# The commit REF names now. A REF that does not resolve is an error.
+commit_of() {
+  git -C "$ROOT" rev-parse --verify "$1^{commit}"
+}
+
+# Whether REF names HEAD's own commit.
 is_head() {
   local commit head
-  commit=$(git -C "$ROOT" rev-parse --verify "$1^{commit}") || exit 1
-  head=$(git -C "$ROOT" rev-parse --verify HEAD) || exit 1
+  commit=$(commit_of "$1") || exit 1
+  head=$(commit_of HEAD) || exit 1
   [ "$commit" = "$head" ]
 }
 

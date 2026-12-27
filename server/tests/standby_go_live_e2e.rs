@@ -426,6 +426,14 @@ impl Drop for Writers {
 
 /// Activates up to `max` jobs and returns their keys.
 fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
+    activate_jobs(port, max, lock_ms)
+        .into_iter()
+        .map(|(job, _)| job)
+        .collect()
+}
+
+/// Activates up to `max` jobs and returns each one's key and instance.
+fn activate_jobs(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
     let body = format!(
         r#"{{"type":"demo-work","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
@@ -435,8 +443,25 @@ fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|j| j["jobKey"].as_str().unwrap().to_string())
+        .map(|j| {
+            let key = |name: &str| j[name].as_str().unwrap().to_string();
+            (key("jobKey"), key("processInstanceKey"))
+        })
         .collect()
+}
+
+/// Every acknowledged instance has a job among `jobs` (key and instance), and
+/// no job or instance is there twice. An instance that is not in `acked` is
+/// fine: its create was committed, but the reply was lost with the source.
+fn one_job_each(jobs: &[(String, String)], acked: &BTreeSet<String>) {
+    let (mut keys, mut instances) = (BTreeSet::new(), BTreeSet::new());
+    for (job, instance) in jobs {
+        assert!(keys.insert(job), "job {job} was handed out twice");
+        assert!(instances.insert(instance), "{instance} has two jobs");
+    }
+    for instance in acked {
+        assert!(instances.contains(instance), "{instance} has no job");
+    }
 }
 
 fn complete(port: u16, job: &str) -> u16 {
@@ -588,6 +613,29 @@ fn a_key_given_to_two_writers_is_not_counted_once() {
     assert!(message.contains("given out twice"), "{message}");
 }
 
+/// A create whose reply was lost may leave a job. A lost job, and a second one
+/// for the same instance or under the same key, still fail the test.
+#[test]
+fn only_acknowledged_creates_must_have_a_job() {
+    let check = |jobs: &[(&str, &str)]| {
+        let own = |(job, instance): &(&str, &str)| (job.to_string(), instance.to_string());
+        let jobs: Vec<_> = jobs.iter().map(own).collect();
+        let acked = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        std::panic::catch_unwind(|| one_job_each(&jobs, &acked))
+            .map_err(|e| *e.downcast::<String>().unwrap())
+    };
+    assert_eq!(check(&[("1", "a"), ("2", "b")]), Ok(()));
+    assert_eq!(check(&[("1", "a"), ("2", "b"), ("3", "unacked")]), Ok(()));
+    // As many jobs as acknowledged creates, yet one of those has none.
+    for (jobs, why) in [
+        ([("1", "a"), ("2", "unacked")], "b has no job"),
+        ([("1", "a"), ("2", "a")], "a has two jobs"),
+        ([("1", "a"), ("1", "b")], "job 1 was handed out twice"),
+    ] {
+        assert_eq!(check(&jobs), Err(why.to_string()));
+    }
+}
+
 /// A rollback command dies with the test that runs it, also when the runner
 /// kills the test, so that no guard is dropped.
 #[test]
@@ -637,8 +685,9 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let mut source = pair.source(&[]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
-    let locked = activate(source.port, 10, 600_000);
-    assert_eq!(locked.len(), 10);
+    let mut jobs = activate_jobs(source.port, 10, 600_000);
+    assert_eq!(jobs.len(), 10);
+    let locked: Vec<String> = jobs.iter().map(|(job, _)| job.clone()).collect();
 
     let writers = Writers::start(3, source.port, "demo", Duration::from_millis(5));
     // The load is real: a background create is acknowledged after the attach
@@ -675,12 +724,8 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    let others = activate(leader.port, 5000, 600_000);
-    assert!(
-        others.is_disjoint(&locked),
-        "a locked job was handed out again"
-    );
-    assert_eq!(others.len() + locked.len(), acked.len(), "one job each");
+    jobs.extend(activate_jobs(leader.port, 5000, 600_000));
+    one_job_each(&jobs, &acked);
     for job in &locked {
         assert_eq!(complete(leader.port, job), 204);
         assert_ne!(complete(leader.port, job), 204, "completed twice");
