@@ -4768,6 +4768,73 @@ async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
     }
 }
 
+/// #4517 review: a promoted observer keeps the ended instances it backfilled
+/// its in-memory shard from, whatever retirement frames another member sends.
+/// Once it no longer leads the partition its exporter is detached, and the
+/// same frames reap them like on any other replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_keeps_backfilled_shells_while_it_projects() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let leader = &nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize];
+    deploy_obs(leader).await;
+    assert!(
+        await_observer_learner(leader, 0).await,
+        "the observer learns"
+    );
+    let part = leader.raft_registry().get(0).expect("leader hosts p0");
+    create_obs_instance(&part, 0).await;
+    let key = part
+        .sm_engine()
+        .with(|j| j.engine().state().instances.keys().copied().next())
+        .await
+        .expect("the instance is resident");
+    let item = part
+        .propose_result(Command::cancel_instance(key), now_millis())
+        .await
+        .expect("the cancel commits");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    let index = part.raft.metrics().borrow().last_log_index;
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("observer hosts p0")
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(index, "the observer applies the end")
+        .await
+        .expect("the observer catches up");
+    kill_every_voter(&nodes).await;
+    observer.promote_observer(1).await.expect("promoted");
+    assert!(observer.projects_promoted_partition(0));
+
+    let promoted = observer.raft_registry().get(0).expect("promoted p0");
+    let engine = promoted.sm_engine().clone();
+    let resident = || engine.with(move |j| j.instance(key).is_some());
+    assert!(resident().await, "the backfill keeps the shell");
+    observer.apply_retirement_watermark(0, u64::MAX, None);
+    observer.apply_retirement_digest(0, vec![key]);
+    assert!(resident().await, "a projecting member ignores both frames");
+
+    promoted.raft.shutdown().await.expect("clean shutdown");
+    let mut detached = false;
+    for _ in 0..500 {
+        detached = !engine.with(|j| j.has_exporter()).await;
+        if detached {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(detached, "the exporter of a lost projection is detached");
+    assert!(!observer.holds_promoted_shard(0));
+    observer.apply_retirement_watermark(0, u64::MAX, None);
+    assert!(!resident().await, "a plain replica reaps it");
+}
+
 /// Polls `f` exactly once and asserts it is still pending: it is queued on
 /// whatever it waits for, in FIFO order for a Tokio mutex.
 async fn assert_queued<F: std::future::Future>(f: std::pin::Pin<&mut F>, what: &str) {

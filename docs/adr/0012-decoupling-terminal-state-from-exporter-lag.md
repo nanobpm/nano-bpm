@@ -133,6 +133,10 @@ Every replica now keeps the shell until the instance is projected:
   covers. The lineage is needed because a repeated self-promotion restarts terms and indices under
   the same leader. A mark with no lineage or another one reaps nothing. The mark is resent every
   tick, so a lost one only delays reaping.
+- A member that projects the partition ignores the digest and the mark: only its own exporter evicts
+  there. A promoted observer keeps the ended shells it backfilled from, because its in-memory shard
+  is rebuilt from them after a restart. When it stops leading the partition its exporter is
+  detached, and it reaps like any other replica again.
 - Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
   projects the partition.
 

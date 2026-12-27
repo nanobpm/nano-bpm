@@ -4818,6 +4818,20 @@ impl Journal {
         }
     }
 
+    /// Detaches this partition's exporter: the member no longer projects the
+    /// partition, so it keeps and reaps ended instances like any other replica
+    /// (#4517 review).
+    pub fn clear_exporter(&mut self) {
+        if let Some(cell) = self.shared_exporter.as_ref() {
+            cell.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.partition_id);
+        } else {
+            self.exporter = None;
+            self.export_position = None;
+        }
+    }
+
     /// The batch `persist()` forwards for `events` (#3624: stamped with its
     /// end position on a single-partition segmented journal).
     fn local_export_batch(&mut self, events: &Arc<Vec<Event>>) -> ExportBatch {
@@ -4863,7 +4877,15 @@ impl Journal {
     /// fail-stop on a replica divergence (#1908). A cold-spilled instance is
     /// dormant, i.e. live, by construction, so the cold tier is never touched:
     /// it is rehydrated and evicted through the log like any live instance.
+    ///
+    /// A no-op on a member that projects the partition, like every out-of-band
+    /// reap (#4517 review): only its own exporter evicts there. The shells it
+    /// backfilled a read model from are in no ledger, and an in-memory shard is
+    /// rebuilt from them after a restart.
     pub fn retire_instances(&mut self, keys: &[Key]) -> usize {
+        if self.has_exporter() {
+            return 0;
+        }
         let cold = self.cold.as_ref().map(|c| &c.index);
         let reaped = self
             .engine
@@ -4936,13 +4958,17 @@ impl Journal {
     /// passing an instance that still awaits projection. `projected` is `None`
     /// from a member that predates it, and ignored above this replica's own
     /// applied index; every recorded instance is then kept for the per-key
-    /// digest, which names projected instances only.
+    /// digest, which names projected instances only. A no-op on a member that
+    /// projects the partition (see [`retire_instances`](Self::retire_instances)).
     pub fn retire_projected(
         &mut self,
         projected: Option<u64>,
         low_water: Key,
         max_remove: usize,
     ) -> usize {
+        if self.has_exporter() {
+            return 0;
+        }
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         // A mark ahead of this replica's apply names entries it cannot place.
         let projected = projected.filter(|&p| p <= applied);
@@ -5041,7 +5067,13 @@ impl Journal {
     /// over resident instances only, so it passes live cold-spilled backlog
     /// instances, and reaping them here would make this replica answer later
     /// activations and completions differently from the leader (#1908).
+    ///
+    /// A no-op on a member that projects the partition (see
+    /// [`retire_instances`](Self::retire_instances)).
     pub fn retire_below(&mut self, low_water: Key, max_remove: usize) -> usize {
+        if self.has_exporter() {
+            return 0;
+        }
         let cold = self.cold.as_ref().map(|c| &c.index);
         let reaped = self.engine.retire_below_with(low_water, max_remove, &|k| {
             cold.is_some_and(|i| i.contains(k))
@@ -20265,6 +20297,45 @@ mod tests {
                 .unwrap();
             apply_raft_entry(&mut member, 6, Command::cancel_instance(next));
             assert_eq!(member.projected_through(), Some(5), "{case}");
+        }
+    }
+
+    /// #4517 review: a member that projects the partition ignores every
+    /// out-of-band reap (digest, mark, low-water sweep). Its backfilled shells
+    /// rebuild an in-memory shard after a restart, and no ledger entry protects
+    /// them. Once it stops projecting it reaps like any other replica.
+    #[test]
+    fn out_of_band_reaping_skips_a_projecting_member() {
+        type Reap = fn(&mut Journal, Key) -> usize;
+        let paths: [(&str, Reap); 5] = [
+            ("rejected mark", |j, _| {
+                j.retire_projected(None, Key::MAX, 100)
+            }),
+            ("accepted mark", |j, _| {
+                j.retire_projected(Some(4), Key::MAX, 100)
+            }),
+            ("low-water sweep", |j, _| j.retire_below(Key::MAX, 100)),
+            ("digest", |j, key| j.retire_instances(&[key])),
+            ("owned digest", |j, key| j.retire_instances_owned(vec![key])),
+        ];
+        for (path, reap) in paths {
+            let mut member = Journal::in_memory();
+            let key = ended_at_entry_three(&mut member);
+            member.acknowledge_backfill();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            member.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            assert_eq!(reap(&mut member, key), 0, "{path}");
+
+            // A snapshot and a restart still hold the history.
+            let restarted = Engine::from_snapshot(member.engine_snapshot());
+            assert!(
+                restarted.state().instances.contains_key(&key),
+                "{path}: the shell survives the restart"
+            );
+
+            member.clear_exporter();
+            assert!(!member.has_exporter());
+            assert_eq!(reap(&mut member, key), 1, "{path}: a plain replica again");
         }
     }
 
