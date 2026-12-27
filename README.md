@@ -661,8 +661,12 @@ is **3** (quorum 2, tolerates 1).
 ### What happens when a node is lost
 
 nanobpmn is **CP** (consistency over availability): a partition without a quorum
-refuses to commit rather than diverge — so there is **no split-brain and no data
-loss**, ever. Behaviour depends on which side of the cut you are on:
+refuses to commit rather than diverge — so there is **no split-brain and no loss
+of acknowledged work**. This holds for the server's default `quorum` replication,
+**not** for `leader-durable`, which `c8ctl nano start` uses unless you set
+`NANOBPMN_REPLICATION=quorum`. For operating steps, see the
+[three-machine cluster runbook](docs/runbook-cluster.md). Behaviour depends on
+which side of the cut you are on:
 
 - **Majority side (e.g. lose 1 of 3, `RF=3`).** The survivors hold quorum (2/3),
   **re-elect a new leader for the lost node's partitions within the election

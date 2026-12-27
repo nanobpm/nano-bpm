@@ -709,6 +709,9 @@ handles the wiring — `c8ctl nano start 3 --rf 3` brings up a 3-node,
 Raft-replicated cluster and configures every node for you. Use
 `c8ctl nano status`, `logs`, `pause`, and `resume` to operate it.
 
+To put each node on its own machine, and for upgrades, repairs, backups and
+timing, follow the [three-machine cluster runbook](docs/runbook-cluster.md).
+
 A few rules of thumb if you configure topology yourself:
 
 - **Partitions ≥ nodes, always.** Each partition has exactly one writer node; the
@@ -885,7 +888,11 @@ have already replicated; they differ only in *when* the ack is returned.
   its own disk — no loss. Only if the leader is lost **permanently and
   simultaneously** (disk failure, or the VM destroyed) *before* followers catch up
   is the un-replicated tail — acks the client already saw — lost, and a follower
-  is promoted from the most complete log it holds.
+  is promoted from the most complete log it holds. Known exceptions lose more:
+  some restarts during an outage
+  ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)) and a network
+  split. The [cluster runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)
+  says how to avoid them.
 
 **Why relaxed is a latency trade, not a correctness hole.** Nano is at-least-once
 end to end. A dropped completion just means the job's lease expires and it is
@@ -911,7 +918,8 @@ means "persisted and will survive a crash". On restart the journal replays to
 reconstruct state exactly.
 
 - **What persists:** deployments, instances, element progress, jobs, incidents,
-  variables, completed history, and armed timers.
+  variables, completed history, and armed timers. In a cluster, completed history
+  is stored only on the node that owns the partition, so back up every node.
 - **What doesn't:** job **activation locks** are deliberately volatile. A restart
   forfeits every lock, returning in-progress jobs to the activatable pool, so a
   worker simply re-activates after recovery. (Worker handlers should be idempotent
