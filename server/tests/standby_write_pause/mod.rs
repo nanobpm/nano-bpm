@@ -77,16 +77,16 @@ fn fill(port: u16, dir: &Path, bytes: u64) {
                         std::thread::sleep(Duration::from_millis(20));
                         continue;
                     };
-                    if n % 500 == 0 {
+                    if n.is_multiple_of(500) {
                         // Do not run ahead of the read model without bound.
                         projected(port, json(&raw)["processInstanceKey"].as_str().unwrap());
                     }
-                    if n % ACTIVE_EVERY != 0 {
+                    if !n.is_multiple_of(ACTIVE_EVERY) {
                         for job in activate(port, 1, 600_000) {
                             assert_eq!(complete(port, &job), 204);
                         }
                     }
-                    if n % 2000 == 0 {
+                    if n.is_multiple_of(2000) {
                         let size = dir_bytes(dir);
                         println!("generated {n} instances, {size} bytes");
                         full.store(size >= bytes, Ordering::Relaxed);

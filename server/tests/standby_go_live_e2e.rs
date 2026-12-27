@@ -449,9 +449,9 @@ fn a_go_live_under_load_moves_everything_once() {
 
     // In the journals: one creation per instance, one completion per job.
     drop((source, leader));
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let events = whole_journal(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
-    for e in &end.events {
+    for e in &events {
         match e {
             Event::ProcessInstanceCreated { instance_key, .. } => {
                 assert!(created.insert(*instance_key));
@@ -516,6 +516,19 @@ const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
+/// Every event of `dir` from the first: go-live moves the ones before its
+/// checkpoint to the cold archive.
+fn whole_journal(dir: &Path) -> Vec<Event> {
+    let (mut events, archived) = seglog::read_cold_prefix(dir).unwrap();
+    let (_, hot) = seglog::recover(dir).unwrap();
+    let first = hot.total_events - hot.events.len() as u64;
+    assert!(first <= archived || first == 0, "a gap in the journal");
+    events.truncate(first as usize);
+    events.extend(hot.events);
+    assert_eq!(events.len() as u64, hot.total_events, "the whole journal");
+    events
+}
+
 /// Timers that come due before, during and after the switch each fire once.
 #[test]
 fn timers_around_a_go_live_fire_once() {
@@ -570,15 +583,10 @@ fn timers_around_a_go_live_fire_once() {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
-    assert_eq!(
-        end.events.len() as u64,
-        end.total_events,
-        "the whole journal"
-    );
+    let events = whole_journal(&pair.standby_dir());
     let mut fired = BTreeSet::new();
     let mut before = 0;
-    for (i, e) in end.events.iter().enumerate() {
+    for (i, e) in events.iter().enumerate() {
         if let Event::TimerTriggered { timer_key, .. } = e {
             assert!(fired.insert(*timer_key), "a timer fired twice");
             before += usize::from(i < fence);
