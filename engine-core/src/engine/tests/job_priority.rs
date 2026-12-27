@@ -226,16 +226,25 @@ fn ad_hoc_tools_take_a_priority_but_the_container_does_not() {
         .required_model_capabilities()
         .contains(&JOB_PRIORITY_CAPABILITY));
     let mut engine = engine_with(&xml);
-    assert_eq!(job_priority(&start(&mut engine, &[])), 0, "the agent job");
-    let tools = &engine.state().definitions.values().next().unwrap().adhoc[0].tools;
-    let declared: Vec<_> = tools
-        .iter()
-        .map(|t| match &t.kind {
-            crate::model::AdHocToolKind::ServiceTask { priority, .. } => priority.as_deref(),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(declared, [Some("70"), Some("40")]);
+    start(&mut engine, &[]);
+    let agent = &engine.activate_jobs("agent", "w", 1, 60_000, 0)[0];
+    assert_eq!(agent.priority, 0, "the agent job");
+    let result = crate::model::AdHocJobResult {
+        activate_elements: vec![activate_element("plain"), activate_element("own")],
+        ..Default::default()
+    };
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            result,
+        ))
+        .unwrap();
+    let mut priorities = Vec::new();
+    for job in engine.activate_jobs("work", "w", 5, 60_000, 0) {
+        priorities.push(job.priority);
+    }
+    assert_eq!(priorities, [70, 40], "own first, then the process default");
 }
 
 /// Before every member supports it, a replica must mint what the previous
