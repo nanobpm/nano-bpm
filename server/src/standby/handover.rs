@@ -46,7 +46,8 @@ const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long the standby asks for the fence before it gives up for this run.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 
-fn crash_point(at: &str) {
+/// Test hook: SIGKILLs this process when [`handover::hooked`] names `at`.
+pub(crate) fn crash_point(at: &str) {
     if handover::hooked(at) {
         eprintln!("nanobpm: {}={at}", handover::CRASH_ENV);
         #[cfg(unix)]

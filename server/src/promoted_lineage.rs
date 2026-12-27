@@ -28,6 +28,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::standby::crash_point;
+
 /// File name of the committed promotion marker under `<data_dir>/raft`.
 const MARKER_FILE: &str = "observer-promotion.json";
 /// File name of the staging record under `<data_dir>/raft`.
@@ -327,12 +329,17 @@ pub(crate) fn retire_partition_locked(
         return sync_dir_if_present(&dir);
     }
     marker.partitions.retain(|e| e.partition != p);
+    // Reached only by a real retirement: the two sides of its durable write.
+    crash_point("promotion-marker-retiring");
     if marker.partitions.is_empty() {
         remove_file_if_present(&marker_path(root))?;
-        return sync_dir(&raft_dir(root));
+        sync_dir(&raft_dir(root))?;
+    } else {
+        let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
+        write_atomic(&marker_path(root), &bytes)?;
     }
-    let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
-    write_atomic(&marker_path(root), &bytes)
+    crash_point("promotion-marker-retired");
+    Ok(())
 }
 
 /// Reads the committed marker, `None` when there is none.

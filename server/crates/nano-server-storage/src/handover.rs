@@ -21,7 +21,8 @@ pub const HANDOVER_NAME: &str = "handover.json";
 /// The source's list of every drain attempt it ended unfenced ([`note_abort`]).
 pub const ABORTS_NAME: &str = "handover-aborts.json";
 
-/// Enables the test hooks of the base copy and the handover (`1` or `true`).
+/// Enables the test hooks of the base copy, the handover and an observer's
+/// promotion marker (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
 /// Test hook, honoured only with [`DEBUG_ENV`]: the named point is where the
 /// process is killed, or where the named fault happens.

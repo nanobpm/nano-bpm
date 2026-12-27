@@ -14,8 +14,9 @@
 //!   the sole leader of every partition.
 //! - [`a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_lineage`]:
 //!   a second observer supersedes the first at a higher generation; the first
-//!   returns, is killed while it adopts the newer lineage (retiring its marker)
-//!   and restarted. Once it has adopted, a further kill and restart never
+//!   returns and is killed while it adopts the newer lineage, once just before
+//!   it retires a partition from its marker and once just after, before it
+//!   adopts (the server's own crash hook kills it there), then restarted. Once it has adopted, a further kill and restart never
 //!   brings its superseded lineage back: it never leads again, and every write
 //!   the newer lineage acknowledged is served on both observers.
 
@@ -102,6 +103,39 @@ impl Cluster {
     }
 
     fn start(&mut self, id: usize) {
+        self.start_with(id, &[]);
+    }
+
+    /// Starts `id` so that it SIGKILLs itself at the crash point `at`, waits
+    /// until it did, and reaps it.
+    fn crash_at(&mut self, id: usize, at: &str) {
+        self.start_with(
+            id,
+            &[
+                ("NANOBPMN_DEBUG_BASE_COPY", "1"),
+                ("NANOBPMN_DEBUG_HANDOVER_CRASH", at),
+            ],
+        );
+        let guard = self.members[id].guard.as_mut().unwrap();
+        let mut status = None;
+        wait_for(
+            &format!("node {id} to crash at {at}"),
+            Duration::from_secs(60),
+            || {
+                status = guard.exited();
+                status.is_some()
+            },
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status.unwrap()),
+            Some(libc::SIGKILL),
+            "node {id} must die at {at}, not exit by itself: {status:?}"
+        );
+        self.kill(id);
+    }
+
+    fn start_with(&mut self, id: usize, env: &[(&str, &str)]) {
         let observer = id >= VOTERS;
         let m = &mut self.members[id];
         assert!(m.guard.is_none(), "node {id} already running");
@@ -129,7 +163,8 @@ impl Cluster {
             .env_remove("NANOBPMN_CLUSTER_TLS_CERT")
             .env_remove("NANOBPMN_CLUSTER_TLS_KEY")
             .env_remove("NANOBPMN_CLUSTER_TLS_CA")
-            .env_remove("NANOBPMN_REPLICATION");
+            .env_remove("NANOBPMN_REPLICATION")
+            .envs(env.iter().copied());
         if observer {
             cmd.env(
                 "NANOBPMN_RAFT_SNAPSHOT_LOGS",
@@ -174,6 +209,20 @@ impl Cluster {
             .data
             .join("raft")
             .join("observer-promotion.json")
+    }
+
+    /// The partitions the marker of `id` still covers, sorted.
+    fn marked_partitions(&self, id: usize) -> Vec<u64> {
+        let bytes = std::fs::read(self.marker(id)).expect("the marker is on disk");
+        let marker: serde_json::Value = serde_json::from_slice(&bytes).expect("a whole marker");
+        let mut marked: Vec<u64> = marker["partitions"]
+            .as_array()
+            .expect("partitions")
+            .iter()
+            .map(|e| e["partition"].as_u64().expect("partition"))
+            .collect();
+        marked.sort_unstable();
+        marked
     }
 }
 
@@ -648,19 +697,24 @@ fn a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_l
     ack_creates(&c, SECOND, 1, "second lineage", &mut keys);
 
     // The first returns with its committed marker and adopts the newer
-    // lineage, which retires its marker. SIGKILL it as soon as it serves
-    // (resuming its old lineage or adopting the new one) and restart it.
-    assert!(
-        c.marker(FIRST).is_file(),
-        "the first keeps its marker while down"
+    // lineage, which retires its marker one partition at a time. It dies on
+    // both sides of the first retirement's durable write: before it, the whole
+    // marker is still there; after it, one partition is retired but not yet
+    // adopted, and the marker still covers the others.
+    let every: Vec<u64> = (0..PARTITIONS).collect();
+    assert_eq!(c.marked_partitions(FIRST), every);
+    c.crash_at(FIRST, "promotion-marker-retiring");
+    assert_eq!(
+        c.marked_partitions(FIRST),
+        every,
+        "a crash before the retirement leaves the marker whole"
     );
-    c.start(FIRST);
-    wait_for(
-        "the returning observer to serve its raft view",
-        Duration::from_secs(60),
-        || raft_views(c.port(FIRST)).is_some(),
+    c.crash_at(FIRST, "promotion-marker-retired");
+    assert_eq!(
+        c.marked_partitions(FIRST).len(),
+        every.len() - 1,
+        "a crash after the retirement leaves exactly one partition retired"
     );
-    c.kill(FIRST);
     c.start(FIRST);
     wait_leaders(
         &c,
