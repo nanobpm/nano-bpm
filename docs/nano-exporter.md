@@ -25,15 +25,17 @@ https://github.com/jwulf/c8ctl-plugin-nano/releases. The release's
 attestation, checked the same way as the server:
 
 ```sh
-sha256sum --check --strict --ignore-missing SHA256SUMS
+grep ' nano-exporter-linux-x64$' SHA256SUMS | sha256sum --check --strict
 gh attestation verify nano-exporter-linux-x64 --repo nanobpm/nano-bpm \
   --source-ref refs/tags/v<version> \
   --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml
 ```
 
-Check the version:
+On Linux and macOS, make the verified binary executable (release assets are
+downloaded without the execute bit), then check the version:
 
 ```sh
+chmod +x nano-exporter-linux-x64
 ./nano-exporter-linux-x64 --version   # nano-exporter <version>
 ```
 
