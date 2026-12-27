@@ -7269,6 +7269,22 @@ impl ArchivedInstance {
         Ok(rows)
     }
 
+    /// The archived `element_instances` rows (#4583); `Err` when any of them
+    /// does not decode.
+    pub fn element_instance_rows(&self) -> Result<Vec<ElementInstanceRow>, UndecodableRows> {
+        Self::strict(
+            "element_instances",
+            self.owned(
+                self.decode_rows(
+                    "element_instances",
+                    ELEMENT_INSTANCE_COLS,
+                    map_element_instance,
+                ),
+                |e| e.instance_key,
+            ),
+        )
+    }
+
     /// The archived `incidents` rows; `Err` when any of them does not decode.
     pub fn incident_rows(&self) -> Result<Vec<IncidentRow>, UndecodableRows> {
         Self::strict(

@@ -4,7 +4,7 @@ import {
   callActivityElementIds,
   calledInstancesForElement,
   groupCalledInstances,
-  resolveCallActivitySelection,
+  resolveElementClick,
 } from "./calledInstances.ts";
 import type { CalledInstance } from "./gen";
 
@@ -108,37 +108,51 @@ test("groupCalledInstances keeps unresolved-cell rows under a null group (never 
   );
 });
 
-test("resolveCallActivitySelection: exactly one child -> navigate straight to it", () => {
-  const rows = [called({ key: "child-1", calling_element_id: "Call_A" })];
-  const sel = resolveCallActivitySelection("Call_A", rows, new Set(["Call_A"]));
-  assert.deepEqual(sel, { kind: "navigate", instanceKey: "child-1" });
+const click = (
+  elementId: string,
+  rows: Parameters<typeof resolveElementClick>[1]["called"],
+) =>
+  resolveElementClick(elementId, {
+    called: rows,
+    callActivityIds: new Set(["Call_A", "Call_MI"]),
+    agentElementIds: new Set(["Agent_1"]),
+  });
+
+test("resolveElementClick: an ordinary element only selects its scope", () => {
+  const rows = [called({ key: "c1", calling_element_id: "Call_A" })];
+  assert.deepEqual(click("Task_1", rows), {
+    openAgentSession: false,
+    called: null,
+  });
 });
 
-test("resolveCallActivitySelection: multiple children -> reveal that cell's rows", () => {
+test("resolveElementClick: an agent element also opens its session", () => {
+  assert.deepEqual(click("Agent_1", []), {
+    openAgentSession: true,
+    called: null,
+  });
+});
+
+test("resolveElementClick: a call activity with one child filters, never navigates", () => {
+  const rows = [called({ key: "child-1", calling_element_id: "Call_A" })];
+  assert.deepEqual(click("Call_A", rows), {
+    openAgentSession: false,
+    called: "filter",
+  });
+});
+
+test("resolveElementClick: a multi-instance call activity filters to its cell", () => {
   const rows = [
     called({ key: "c1", calling_element_id: "Call_MI" }),
     called({ key: "c2", calling_element_id: "Call_MI" }),
   ];
-  const sel = resolveCallActivitySelection(
-    "Call_MI",
-    rows,
-    new Set(["Call_MI"]),
-  );
-  assert.deepEqual(sel, { kind: "reveal", elementId: "Call_MI" });
+  assert.equal(click("Call_MI", rows).called, "filter");
 });
 
-test("resolveCallActivitySelection: call activity with no child yet -> none affordance", () => {
-  const sel = resolveCallActivitySelection("Call_A", [], new Set(["Call_A"]));
-  assert.deepEqual(sel, { kind: "none", elementId: "Call_A" });
+test("resolveElementClick: a call activity with no child yet says so", () => {
+  assert.equal(click("Call_A", []).called, "none");
 });
 
-test("resolveCallActivitySelection: non-call-activity element -> ignore (no navigation)", () => {
-  const rows = [called({ key: "c1", calling_element_id: "Call_A" })];
-  const sel = resolveCallActivitySelection("Task_1", rows, new Set(["Call_A"]));
-  assert.deepEqual(sel, { kind: "ignore" });
-});
-
-test("resolveCallActivitySelection: zero matches and unknown call-activity set -> ignore (fail safe)", () => {
-  const sel = resolveCallActivitySelection("Call_A", []);
-  assert.deepEqual(sel, { kind: "ignore" });
+test("resolveElementClick: no notice when the call-activity set is unknown", () => {
+  assert.equal(resolveElementClick("Call_A", { called: [] }).called, null);
 });
