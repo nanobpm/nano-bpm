@@ -1875,7 +1875,8 @@ fn should_parse_an_adhoc_subprocess_as_a_single_job_and_prune_its_tools() {
     assert_eq!(
         cat.tools[0].kind,
         crate::model::AdHocToolKind::ServiceTask {
-            job_type: "io.camunda:http-json:1".to_string()
+            job_type: "io.camunda:http-json:1".to_string(),
+            priority: None,
         }
     );
     assert_eq!(
@@ -8434,13 +8435,15 @@ fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_bou
     assert_eq!(
         kind_of("tool_send"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "send".to_string()
+            job_type: "send".to_string(),
+            priority: None,
         })
     );
     assert_eq!(
         kind_of("tool_rule"),
         Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "tool_rule".to_string()
+            job_type: "tool_rule".to_string(),
+            priority: None,
         })
     );
     assert_eq!(

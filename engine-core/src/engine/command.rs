@@ -2262,6 +2262,7 @@ impl Engine {
                     job_key,
                     Some(retries),
                     None,
+                    None,
                     lease_token.as_deref(),
                 )?;
             }
@@ -2276,6 +2277,7 @@ impl Engine {
                     job_key,
                     None,
                     Some(timeout),
+                    None,
                     lease_token.as_deref(),
                 )?;
             }
@@ -2283,6 +2285,7 @@ impl Engine {
                 job_key,
                 retries,
                 timeout,
+                priority,
                 lease_token,
             } => {
                 self.update_job_properties(
@@ -2290,6 +2293,7 @@ impl Engine {
                     job_key,
                     retries,
                     timeout,
+                    priority,
                     lease_token.as_deref(),
                 )?;
             }
@@ -7984,6 +7988,17 @@ impl Engine {
                 job_key,
                 instance_key,
                 retries,
+                operation_reference: self.operation_reference,
+            },
+            Event::JobPriorityUpdated {
+                job_key,
+                instance_key,
+                priority,
+                operation_reference: _,
+            } => Event::JobPriorityUpdated {
+                job_key,
+                instance_key,
+                priority,
                 operation_reference: self.operation_reference,
             },
             Event::JobTimeoutUpdated {

@@ -604,6 +604,10 @@ pub struct Engine {
     /// identically on every replica. `true` unless a Raft entry says
     /// otherwise; host-set per command, never persisted.
     usage_assigned_at: bool,
+    /// Whether jobs resolve their priority as Camunda does before the
+    /// partition's activation latch is recorded (#4663). `true` unless the
+    /// Raft apply loop says otherwise; never persisted.
+    camunda_job_priority: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

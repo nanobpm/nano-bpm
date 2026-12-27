@@ -326,8 +326,9 @@ impl Check {
         } in tools
         {
             match kind {
-                AdHocToolKind::ServiceTask { job_type } => {
-                    self.field(element_id, job_type, Feel::Marked)
+                AdHocToolKind::ServiceTask { job_type, priority } => {
+                    self.field(element_id, job_type, Feel::Marked);
+                    self.opt(element_id, priority, Feel::Marked);
                 }
                 AdHocToolKind::UserTask(props) => self.user_task(element_id, props),
                 AdHocToolKind::ScriptTask {

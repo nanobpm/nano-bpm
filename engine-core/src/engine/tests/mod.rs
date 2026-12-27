@@ -45,6 +45,7 @@ mod incidents;
 mod install_deployment_command;
 mod intermediate_catch_classification;
 mod job_attribution;
+mod job_priority;
 mod job_settlement;
 mod job_single_delivery;
 mod jobs;

@@ -972,7 +972,6 @@
     "validation:ZeebeExpressionValidator:expected-path-expression-but-not-found",
     "validation:ZeebeFormDefinitionDeploymentBindingValidator:expected-to-find-form-with-id-in-current-deployment-but-not-found",
     "validation:ZeebeFormDefinitionValidator:error-message-one-nonempty-element",
-    "validation:ZeebeJobPriorityDefinitionValidator:expected-priority-to-be-a-literal-integer-or-a-feel-expression-starting-with-but-got",
     "validation:ZeebeLinkedResourceDeploymentBindingValidator:expected-to-find-form-with-id-in-current-deployment-but-not-found",
     "validation:ZeebeLinkedResourceDeploymentBindingValidator:expected-to-find-resource-with-id-in-current-deployment-but-not-found",
     "validation:ZeebeLoopCharacteristicsValidator:attribute-must-be-present-and-not-empty",

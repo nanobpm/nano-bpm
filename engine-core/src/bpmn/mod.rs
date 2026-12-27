@@ -298,7 +298,26 @@ fn is_ignorable_tag(tag: &str) -> bool {
 /// assert_eq!(defs[0].start_event, "s");
 /// ```
 pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
+    parse_bpmn_with_warnings(xml, &mut Vec::new())
+}
+
+/// [`parse_bpmn`], also appending to `warnings` a message for each construct
+/// that is accepted but deprecated, for the host to log at deployment.
+pub fn parse_bpmn_with_warnings(
+    xml: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ProcessDefinition>, ParseError> {
     let parsed = parse_with_captures(xml)?;
+    for (capture, def) in &parsed {
+        for element_id in &capture.legacy_job_priorities {
+            warnings.push(format!(
+                "process {}: element '{element_id}' sets its job priority with \
+                 zeebe:priorityDefinition, which Camunda reads on user tasks only; \
+                 use zeebe:jobPriorityDefinition",
+                def.id
+            ));
+        }
+    }
     // Judge only what the walker captured into the model: a field it ignores
     // is never evaluated, so it is never rejected (#2377).
     for (_, def) in &parsed {

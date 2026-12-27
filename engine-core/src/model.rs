@@ -1674,7 +1674,17 @@ pub enum AdHocImplementationType {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdHocToolKind {
     /// A job-based task; `job_type` is its resolved `zeebe:taskDefinition` type.
-    ServiceTask { job_type: String },
+    /// `priority` is its job-priority expression, if any (#4663): the element
+    /// is pruned, so the catalog must carry it. An older peer would drop it, so
+    /// it requires [`crate::model_capability::JOB_PRIORITY_CAPABILITY`].
+    ServiceTask {
+        job_type: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        priority: Option<String>,
+    },
     /// A native user task (human-in-the-loop tool). Carries the tool's
     /// `zeebe:assignmentDefinition`/`taskSchedule`/`priorityDefinition`
     /// expressions so activating it can create a real user task even though the

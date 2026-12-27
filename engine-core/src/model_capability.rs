@@ -25,11 +25,11 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{ElementKind, ProcessDefinition};
+use crate::model::{AdHocToolKind, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY, JOB_PRIORITY_CAPABILITY];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -37,6 +37,12 @@ pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
 /// name: install fragments are stamped with it like any model shape, and the
 /// sticky fragment latch keeps it required after a fragment-only recovery.
 pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
+
+/// Camunda job priority (#4663): a peer must advertise it to decode the job
+/// priority of an ad-hoc tool, and to apply a priority update. Once every
+/// member of a partition does, the generic activation latch turns on Camunda's
+/// resolution (an undeclared priority is 0, an out-of-range one an incident).
+pub const JOB_PRIORITY_CAPABILITY: &str = "job-priority-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -127,6 +133,21 @@ pub fn collect_definition_capabilities(
         if let Some(cap) = capability_of(&element.kind) {
             push_unique(out, cap);
         }
+    }
+    // Not an element kind: a field an older peer would silently drop.
+    let tool_priority = def.adhoc.iter().any(|adhoc| {
+        adhoc.tools.iter().any(|tool| {
+            matches!(
+                tool.kind,
+                AdHocToolKind::ServiceTask {
+                    priority: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    if tool_priority {
+        push_unique(out, JOB_PRIORITY_CAPABILITY);
     }
 }
 
@@ -355,7 +376,10 @@ mod tests {
 
     #[test]
     fn every_released_shape_needs_no_capability() {
-        assert_eq!(MODEL_CAPABILITIES, &[RECEIVE_TASK_CAPABILITY]);
+        assert_eq!(
+            MODEL_CAPABILITIES,
+            &[RECEIVE_TASK_CAPABILITY, JOB_PRIORITY_CAPABILITY]
+        );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());
     }

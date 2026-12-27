@@ -1128,7 +1128,7 @@ pub enum Event {
     /// is completed. `created_at` is the logical instant it was created (carried
     /// on the event so replay reconstructs the same timestamp). `priority` is the
     /// *resolved* job-activation priority (FEEL evaluated against the instance
-    /// variables, or a literal; default 50) — higher priority is activated first.
+    /// variables, or a literal; 0 when undeclared, 50 before #4663) — higher priority is activated first.
     JobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1182,6 +1182,13 @@ pub enum Event {
             serde(default = "crate::state::types::default_job_retries")
         )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default = "crate::state::types::default_job_priority")
+        )]
+        priority: i32,
     },
     /// A job was activated by a worker and locked until `deadline` (a logical
     /// instant supplied by the caller). Another worker cannot activate it until
@@ -1438,6 +1445,19 @@ pub enum Event {
         operation_reference: Option<i64>,
     },
 
+    /// A job's activation priority was updated (Camunda `PRIORITY_UPDATED`,
+    /// #4663). Does not change job state; a waiting job moves to its new place
+    /// in the activation order.
+    JobPriorityUpdated {
+        job_key: Key,
+        instance_key: Key,
+        priority: i32,
+        /// Caller audit correlation id, derived at `Engine::emit` (see
+        /// [`Event::JobRetriesUpdated`]).
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+    },
+
     /// A job's activation lock was extended: its `deadline` was reset to a later
     /// logical instant while it stayed `Activated` (e.g. a worker holding a
     /// long-running job open). Does not change job state; the holder keeps the
@@ -1555,6 +1575,13 @@ pub enum Event {
             serde(default = "crate::state::types::default_job_retries")
         )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default = "crate::state::types::default_job_priority")
+        )]
+        priority: i32,
     },
     /// A user task began deferring a lifecycle transition behind its task
     /// listeners (ADR 0037 §6). Records the in-flight transition on the task
@@ -3573,6 +3600,7 @@ impl Event {
             | Event::JobSettlementRecorded { instance_key, .. }
             | Event::JobRetriesUpdated { instance_key, .. }
             | Event::JobTimeoutUpdated { instance_key, .. }
+            | Event::JobPriorityUpdated { instance_key, .. }
             | Event::UserTaskCreated { instance_key, .. }
             | Event::UserTaskAssigned { instance_key, .. }
             | Event::UserTaskUpdated { instance_key, .. }
@@ -4222,7 +4250,8 @@ impl Event {
             | Event::JobCompleted { job_key, .. }
             | Event::JobCanceled { job_key, .. }
             | Event::JobRetriesUpdated { job_key, .. }
-            | Event::JobTimeoutUpdated { job_key, .. } => m = m.max(*job_key),
+            | Event::JobTimeoutUpdated { job_key, .. }
+            | Event::JobPriorityUpdated { job_key, .. } => m = m.max(*job_key),
             Event::IncidentRaised {
                 incident_key,
                 element_instance_key,

@@ -478,6 +478,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::IncidentRaised { .. }
         | Event::JobRetriesUpdated { .. }
         | Event::JobTimeoutUpdated { .. }
+        | Event::JobPriorityUpdated { .. }
         | Event::IncidentResolved { .. }
         | Event::JobCanceled { .. } => job::apply_job(state, event),
         Event::UserTaskTransitionDeferred { .. }

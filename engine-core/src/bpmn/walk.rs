@@ -471,7 +471,7 @@ pub(crate) fn parse_with_captures(
                                 }
                             }
                             "serviceTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -489,7 +489,7 @@ pub(crate) fn parse_with_captures(
                             // an unmodelled element (the misleading
                             // "unknown target element" deploy error, #1168).
                             "sendTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -509,7 +509,7 @@ pub(crate) fn parse_with_captures(
                             // be signed for Sebastian Menski, creator of Camunda's
                             // engine-dmn (see docs: engineer-signature naming).
                             "businessRuleTask" | "scriptTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::Service);
+                                let idx = acc.add_job_task(attrs);
                                 if !self_closing {
                                     cur_service_task = idx;
                                     if let Some(i) = idx {
@@ -1134,8 +1134,33 @@ pub(crate) fn parse_with_captures(
                                     acc.nodes[idx].user_task.priority =
                                         attr(attrs, "priority").map(str::to_string);
                                 } else if let Some(idx) = cur_service_task {
+                                    // Legacy spelling: Camunda uses
+                                    // zeebe:jobPriorityDefinition here (#4663).
                                     acc.nodes[idx].job_priority =
                                         attr(attrs, "priority").map(str::to_string);
+                                    let id = acc.nodes[idx].id.clone();
+                                    acc.legacy_job_priorities.push(id);
+                                }
+                            }
+                            "jobPriorityDefinition" if extension_depth > 0 => {
+                                // zeebe:jobPriorityDefinition on a job task (its
+                                // own priority) or on the process (the default),
+                                // #4663. Bound to the element that directly owns
+                                // this extensionElements.
+                                if let [.., (owner_tag, owner_id), _] = attr_owner_stack.as_slice()
+                                {
+                                    let applies = super::build::takes_job_priority(owner_tag);
+                                    acc.job_priorities.push(crate::validate::JobPriorityCapture {
+                                        owner_tag: std::sync::Arc::clone(owner_tag),
+                                        owner_id: std::sync::Arc::clone(owner_id),
+                                        node: ext_owner.filter(|_| applies),
+                                        // Absent and empty both mean the model
+                                        // default, a literal "0".
+                                        priority: attr(attrs, "priority")
+                                            .filter(|p| !p.is_empty())
+                                            .unwrap_or("0")
+                                            .to_string(),
+                                    });
                                 }
                             }
                             "formDefinition" => {
@@ -1988,7 +2013,8 @@ pub(crate) fn parse_with_captures(
                 "process" => {
                     // Non-executable processes never reach here: their whole
                     // subtree is ignored at the start tag (#2771).
-                    if let Some(acc) = current.take() {
+                    if let Some(mut acc) = current.take() {
+                        acc.resolve_job_priorities();
                         processes.push(acc);
                     }
                     cur_service_task = None;

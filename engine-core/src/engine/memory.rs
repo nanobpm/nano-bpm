@@ -230,6 +230,7 @@ impl Engine {
             capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,

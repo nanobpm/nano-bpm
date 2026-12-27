@@ -776,7 +776,7 @@
       "instance_key": 11,
       "job_key": 14,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -971,7 +971,7 @@
       "instance_key": 16,
       "job_key": 19,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -1591,7 +1591,7 @@
       "instance_key": 29,
       "job_key": 34,
       "job_type": "sync-task",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -1968,7 +1968,7 @@
       "instance_key": 37,
       "job_key": 43,
       "job_type": "cancel-job",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -2543,7 +2543,7 @@
       "instance_key": 46,
       "job_key": 55,
       "job_type": "whole-cancel-job",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -3837,7 +3837,7 @@
       "instance_key": 85,
       "job_key": 88,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -3948,7 +3948,7 @@
       "instance_key": 90,
       "job_key": 93,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -4141,7 +4141,7 @@
       "instance_key": 96,
       "job_key": 99,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -4233,7 +4233,7 @@
       "instance_key": 101,
       "job_key": 104,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -4312,7 +4312,7 @@
       "instance_key": 105,
       "job_key": 108,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -4411,7 +4411,7 @@
       "instance_key": 110,
       "job_key": 113,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -4497,7 +4497,7 @@
       "instance_key": 114,
       "job_key": 117,
       "job_type": "payment",
-      "priority": 50,
+      "priority": 0,
       "retries": 3
     }
   },
@@ -5178,6 +5178,7 @@
       "job_key": 136,
       "job_type": "esp-gate",
       "listener_index": 0,
+      "priority": 0,
       "retries": 3,
       "scope": 0
     }
@@ -6015,6 +6016,7 @@
       "job_key": 159,
       "job_type": "gw-end-audit",
       "listener_index": 0,
+      "priority": 0,
       "retries": 3,
       "scope": 0
     }
