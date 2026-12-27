@@ -56,6 +56,11 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   caller attribution, sequence-flow ids) stop as well. Tests:
   `every_latchable_gate_survives_a_voter_down_and_a_leader_change` and
   `a_mixed_version_group_never_latches_a_capability`.
+- **Latch-only capabilities.** `scope-teardown-stage-cleanup-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4055) has no per-entry gate:
+  the engine runs the previous release's stage cleanup until the partition
+  activates it through the same latch, so it never falls back once
+  activated.
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

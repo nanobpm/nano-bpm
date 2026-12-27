@@ -3,8 +3,8 @@
 
 use super::{
     admit_announcement, admit_listener_start, admit_recipient, admit_record, admit_registration,
-    admit_teardown_start, plan_chunk, plan_stage_clear, plan_recipient_teardown, plan_scope_teardown_chunk, truncate,
-    RecipientTeardown,
+    admit_teardown_start, plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk,
+    plan_stage_clear, truncate, RecipientTeardown,
 };
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and

@@ -3280,7 +3280,9 @@ fn stage_keys(log: &[Event]) -> BTreeSet<Key> {
 /// The `FanoutContinuationCleared` records of `out` that clear a stage.
 fn stage_clear_events(out: &[Event], stages: &BTreeSet<Key>) -> Vec<Event> {
     out.iter()
-        .filter(|e| matches!(e, Event::FanoutContinuationCleared { key, .. } if stages.contains(key)))
+        .filter(
+            |e| matches!(e, Event::FanoutContinuationCleared { key, .. } if stages.contains(key)),
+        )
         .cloned()
         .collect()
 }
@@ -3299,7 +3301,11 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
         let (legacy_engine, legacy, log) = drive_sibling_teardown_cleanup(&def, BUDGET, false);
         assert!(legacy_engine.state().pending_fanouts.is_empty());
         let stages = stage_keys(&log);
-        assert!(stages.len() > 20, "many stages accumulated ({})", stages.len());
+        assert!(
+            stages.len() > 20,
+            "many stages accumulated ({})",
+            stages.len()
+        );
         assert!(
             legacy.iter().any(|c| {
                 let clears = stage_clear_events(c, &stages);
@@ -3311,7 +3317,11 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
         let (engine, commands, log) = drive_sibling_teardown_cleanup(&def, BUDGET, true);
         assert!(engine.capability_activated(crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY));
         let stages = stage_keys(&log);
-        assert!(stages.len() > 20, "many stages accumulated ({})", stages.len());
+        assert!(
+            stages.len() > 20,
+            "many stages accumulated ({})",
+            stages.len()
+        );
         let mut clearing = 0usize;
         for out in &commands {
             let clears = stage_clear_events(out, &stages);
@@ -3349,7 +3359,7 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
 fn leftover_stages_keep_the_scope_halted_until_the_last_is_cleared() {
     let mut engine = engine_with(&catch(), 0, 8 * 1024);
     engine.set_capability_activation_envelope(vec![
-        crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into(),
+        crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into()
     ]);
     engine
         .apply_command(Command::create_instance_with(
