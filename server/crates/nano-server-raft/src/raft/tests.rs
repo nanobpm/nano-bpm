@@ -4776,6 +4776,95 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
     );
 }
 
+/// #4059: the snapshot an INSTALL published (not a local build) is a real
+/// restart recovery point: a brand-new engine over the same snapshot dir
+/// adopts its applied index and reads the engine state back from its body.
+#[tokio::test]
+async fn an_installed_snapshot_is_read_back_after_a_restart() {
+    use openraft::CommittedLeaderId;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = DirGuard(unique_log_dir("4059-install-restart"));
+    let snap_dir = dir.0.join("snapshots");
+    let open = |engine: &DeepthiHandle| {
+        Arc::new(
+            PartitionStateMachine::new(
+                engine.clone(),
+                0,
+                snap_dir.clone(),
+                None,
+                0,
+                false,
+                Arc::new(AtomicU64::new(u64::MAX)),
+            )
+            .expect("state machine"),
+        )
+    };
+    let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
+
+    // The leader's snapshot at index 42, as the bytes a transfer delivers.
+    let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    src.with(|j| {
+        j.apply_command_at(deploy_command(), 1)
+            .expect("deploy")
+            .1
+            .blocking_wait();
+    })
+    .await;
+    let mut src_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
+    src_sm
+        .meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_last_applied(Some(applied));
+    let mut builder = src_sm.get_snapshot_builder().await;
+    let mut snap = builder.build_snapshot().await.expect("build snapshot");
+    let mut bytes = Vec::new();
+    snap.snapshot
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read snapshot body");
+
+    // Boot 1: an empty replica receives and installs it, then stops.
+    {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let mut sm = open(&engine);
+        let mut received = sm
+            .begin_receiving_snapshot()
+            .await
+            .expect("begin receiving snapshot");
+        received.write_all(&bytes).await.expect("write body");
+        received.flush().await.expect("flush body");
+        sm.install_snapshot(&snap.meta, received)
+            .await
+            .expect("install snapshot");
+    }
+
+    // Boot 2: nothing survives but the snapshot dir.
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let sm = open(&engine);
+    let (last_applied, _) = sm.clone().applied_state().await.expect("applied state");
+    assert_eq!(
+        last_applied,
+        Some(applied),
+        "the installed index is adopted"
+    );
+    assert!(
+        engine.with(|j| j.state().processes.is_empty()).await,
+        "the fresh engine starts empty"
+    );
+    sm.restore_from_current_snapshot()
+        .await
+        .expect("restore from the installed snapshot");
+    let expected = src.with(|j| j.state().processes.clone()).await;
+    assert!(!expected.is_empty(), "the source has a deployed process");
+    assert_eq!(
+        engine.with(|j| j.state().processes.clone()).await,
+        expected,
+        "the engine state is read back from the installed snapshot"
+    );
+}
+
 /// The purge-hole → snapshot-fallback boot detector (issue #111): a node that
 /// rejoins after being down longer than the leader's log-retention window has
 /// a committed index beyond what its local snapshot covers, and the log entries
@@ -13759,8 +13848,8 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
 }
 
 // Windows (#4059): identity is the volume serial plus the 128-bit
-// FILE_ID_INFO id read from a handle. CI compiles these for the Windows
-// target (cargo xwin clippy --all-targets) but does not run them natively.
+// FILE_ID_INFO id read from a handle. Run natively by
+// .github/workflows/raft-windows.yml.
 #[cfg(windows)]
 #[test]
 fn ensure_path_names_handle_on_windows_accepts_the_original_and_refuses_impostors() {

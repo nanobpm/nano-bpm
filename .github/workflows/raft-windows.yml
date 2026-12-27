@@ -1,0 +1,65 @@
+# Native Windows evidence for the Raft snapshot install path (#4059).
+#
+# `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
+# that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
+# identity works, or that an installed snapshot is read back after a restart.
+# This job runs exactly those tests on a real NTFS volume, and nothing else.
+#
+# NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
+
+name: Raft snapshot durability (native Windows)
+
+on:
+  pull_request:
+    # Not `synchronize` (#3068): open, reopen and mark-ready cover it.
+    types: [opened, reopened, ready_for_review, synchronize]
+    paths:
+      - '.github/workflows/raft-windows.yml'
+      - 'server/crates/nano-server-raft/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raft-windows-${{ github.event.pull_request.number }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  raft-windows:
+    name: nano-server-raft snapshot durability (native Windows)
+    # Not on drafts (including Mergify batch drafts): ready_for_review runs it.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Run the snapshot durability tests on NTFS
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          TESTS: >-
+            ensure_path_names_handle_on_windows_accepts_the_original_and_refuses_impostors
+            sync_dir_propagates_failure
+            install_fails_when_the_snapshot_dir_sync_fails
+            snapshot_captures_compact_state_and_installs_into_a_fresh_replica
+            an_installed_snapshot_is_read_back_after_a_restart
+            durable_log_survives_restart_and_replays
+        run: |
+          set -euo pipefail
+          read -ra names <<<"$TESTS"
+          # nano-server-raft needs no generated code: stub it (no Java / uv).
+          scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+            -p nano-server-raft --lib -- --exact "${names[@]/#/raft::tests::}" 2>&1 | tee "$RUNNER_TEMP/raft.log"
+          # A renamed test matches nothing and libtest still exits 0: count them.
+          grep -qF "test result: ok. ${#names[@]} passed; 0 failed" "$RUNNER_TEMP/raft.log" ||
+            { echo "::error::expected exactly ${#names[@]} tests to run and pass"; exit 1; }
