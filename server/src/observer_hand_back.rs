@@ -150,6 +150,23 @@ impl ServerImpl {
         let n = topology.num_partitions;
         let me = u64::from(topology.node_id);
         let root = self.observer_promotion_root();
+        // Repeat the marker directory's durability barrier before reading
+        // the marker (#4104 review): an earlier retirement may have unlinked
+        // or renamed the marker and then failed its directory sync, so the
+        // retired entry is no longer visible below yet not durable. Syncing
+        // here, unconditionally, makes that retirement durable on every
+        // retry without tracking it separately.
+        if let Some(r) = root.as_deref() {
+            let _guard = crate::promoted_lineage::marker_lock();
+            crate::promoted_lineage::sync_dir_if_present(&crate::promoted_lineage::raft_dir(r))
+                .map_err(|e| ObserverHandBackError::Failed {
+                    partition: 0,
+                    handed_back: Vec::new(),
+                    reason: format!(
+                        "syncing the observer promotion marker directory failed: {e}; retry"
+                    ),
+                })?;
+        }
         // An unreadable marker leaves no partition stale-marked here; the
         // retirement of a led partition below then reports the read error.
         let marker = root
@@ -164,14 +181,18 @@ impl ServerImpl {
             led.push(is_led);
             // Marked, but this node no longer votes: an earlier hand-back
             // moved the vote without retiring the marker (#4104 review).
-            stale_marked.push(
-                !is_led
-                    && marker.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
-                    && self
-                        .raft
-                        .get(p)
-                        .is_some_and(|part| !observer_voting_view(&part).0.contains(&me)),
-            );
+            // Only COMMITTED non-voting membership counts (#4104 review):
+            // the effective membership may already exclude this node while
+            // the joint configuration still requires it.
+            let mut stale = false;
+            if !is_led
+                && marker.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
+                && let Some(part) = self.raft.get(p)
+            {
+                stale = crate::promoted_lineage_server::voting_role_evidence(&part, me).await
+                    == Some(false);
+            }
+            stale_marked.push(stale);
             let target = if is_led {
                 self.raft.get(p).and_then(|part| {
                     let (voters, learners, last_log) = observer_voting_view(&part);
@@ -211,10 +232,15 @@ impl ServerImpl {
                     });
                     if let Err(e) = changed {
                         // A timed-out or errored change may still have
-                        // committed: if this node no longer votes, the vote
-                        // moved, so the marker must still be retired.
-                        let (now, _, _) = observer_voting_view(&part);
-                        if now.contains(&me) {
+                        // committed: only when the COMMITTED membership
+                        // provably excludes this node did the vote move, so
+                        // the marker must still be retired (#4104 review).
+                        // Unproven (an appended but uncommitted change, or
+                        // no evidence) keeps the marker.
+                        let moved = crate::promoted_lineage_server::voting_role_evidence(&part, me)
+                            .await
+                            == Some(false);
+                        if !moved {
                             return Err(ObserverHandBackError::Failed {
                                 partition: p,
                                 handed_back: out.iter().map(|r| r.partition).collect(),
