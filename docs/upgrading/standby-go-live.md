@@ -54,7 +54,7 @@ Start the source again if it stopped, then run the same `go-live` command again.
 | 2 | Wrong usage or configuration. | Correct the command. |
 | 3 | The copy can no longer follow the source, for example because the source restarted. | Remove `<dir>`, attach and go live again. |
 | 4 | The source ended the follow. | Read the message. |
-| 5 | It is unknown whether the source is fenced. This node does not lead. | Start the source on its own data directory, not a backup, and run it again. |
+| 5 | It is unknown whether the source is fenced. This node does not lead. | Start the source on its own data directory, not a backup, and run it again. If the source does run there and serves clients, it restarted before the fence: remove `<dir>`, attach and go live again. |
 
 If the source is gone for good, power it off or detach its volume, then add
 `--source-unreachable --confirm-source-stopped`. **Nothing can check that statement: a source that

@@ -18,8 +18,8 @@ use crate::basecopy_transfer::{write_atomic, write_atomic_with};
 /// The record's file name in the data directory.
 pub const HANDOVER_NAME: &str = "handover.json";
 
-/// The source's list of every drain attempt it announced ([`note_drain`]).
-pub const DRAINS_NAME: &str = "handover-drains.json";
+/// The source's list of every drain attempt it ended unfenced ([`note_abort`]).
+pub const ABORTS_NAME: &str = "handover-aborts.json";
 
 /// Enables the test hooks of the base copy and the handover (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
@@ -195,30 +195,30 @@ pub fn note_activation(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Every drain attempt this data directory announced as a source.
-fn drains(dir: &Path) -> io::Result<Vec<String>> {
-    match fs::read(dir.join(DRAINS_NAME)) {
+/// Every drain attempt this data directory ended unfenced as a source.
+fn aborts(dir: &Path) -> io::Result<Vec<String>> {
+    match fs::read(dir.join(ABORTS_NAME)) {
         Ok(raw) => serde_json::from_slice(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{DRAINS_NAME}: {e}"))),
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{ABORTS_NAME}: {e}"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
 
-/// Durably lists a drain attempt before the source announces it. The caller
-/// allows one attempt at a time.
-pub fn note_drain(dir: &Path, attempt: &str) -> io::Result<()> {
-    let mut all = drains(dir)?;
+/// Durably lists a drain attempt that ended and can never be fenced. Only the
+/// process that ran the drain knows that, and calls this one at a time.
+pub fn note_abort(dir: &Path, attempt: &str) -> io::Result<()> {
+    let mut all = aborts(dir)?;
     all.push(attempt.to_owned());
     let raw = serde_json::to_vec(&all).map_err(io::Error::other)?;
-    write_atomic(dir, DRAINS_NAME, &raw)
+    write_atomic(dir, ABORTS_NAME, &raw)
 }
 
-/// Whether this data directory announced the drain `attempt`. Only then can
-/// it say that the attempt was *not* fenced: any other directory served at
-/// the same address, also an older backup of this one, does not know.
-pub fn drained(dir: &Path, attempt: &str) -> io::Result<bool> {
-    Ok(drains(dir)?.iter().any(|a| a == attempt))
+/// Whether the drain `attempt` is known to have ended unfenced. An abort is
+/// final, so this holds in every copy of the directory too. The absence of a
+/// fence proves nothing: a backup taken before the fence has none either.
+pub fn aborted(dir: &Path, attempt: &str) -> io::Result<bool> {
+    Ok(aborts(dir)?.iter().any(|a| a == attempt))
 }
 
 /// The writer lock's file name in a history archive directory.
@@ -343,19 +343,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_directory_that_drained_knows_the_attempt() {
-        let (dir, other) = (temp_dir("drains"), temp_dir("drains-other"));
+    fn only_a_recorded_abort_is_an_abort() {
+        let (dir, other) = (temp_dir("aborts"), temp_dir("aborts-other"));
         for d in [&dir, &other] {
             fs::create_dir_all(d).unwrap();
         }
-        note_drain(&dir, "a").unwrap();
-        note_drain(&dir, "b").unwrap();
-        assert!(drained(&dir, "a").unwrap() && drained(&dir, "b").unwrap());
-        assert!(!drained(&dir, "c").unwrap());
-        assert!(!drained(&other, "a").unwrap());
-        fs::write(dir.join(DRAINS_NAME), b"[\"a").unwrap();
-        assert!(drained(&dir, "a").is_err(), "unreadable is not unknown");
-        assert!(note_drain(&dir, "c").is_err());
+        note_abort(&dir, "a").unwrap();
+        note_abort(&dir, "b").unwrap();
+        assert!(aborted(&dir, "a").unwrap() && aborted(&dir, "b").unwrap());
+        assert!(!aborted(&dir, "c").unwrap());
+        assert!(!aborted(&other, "a").unwrap());
+        fs::write(dir.join(ABORTS_NAME), b"[\"a").unwrap();
+        assert!(aborted(&dir, "a").is_err(), "unreadable is not unknown");
+        assert!(note_abort(&dir, "c").is_err());
     }
 
     #[test]
