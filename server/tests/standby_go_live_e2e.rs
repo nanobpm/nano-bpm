@@ -25,7 +25,7 @@ mod server_guard;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -39,6 +39,9 @@ use nanobpmn_engine_core::Event;
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
+/// How long one command may run. A go-live under load drains and copies.
+/// Less than the 180 s after which nextest kills the test.
+const COMMAND_BUDGET: Duration = Duration::from_secs(90);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 const LEADER: &str = "http://new.example.com";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
@@ -124,6 +127,14 @@ impl Pair {
         run(self.command("go-live", &args, env))
     }
 
+    /// Starts a go-live that the test does not wait for at once.
+    fn start_go_live(&self) -> ServerGuard {
+        let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+        let mut command = self.command("go-live", &args, &[]);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        ServerGuard::new(command.spawn().expect("start a go-live"))
+    }
+
     fn proof(&self) -> PathBuf {
         self.root.join("release.json")
     }
@@ -164,29 +175,21 @@ impl Drop for Pair {
     }
 }
 
+/// Runs `command` to its end. One that does not end in time (it hangs, or it
+/// serves although it had to refuse) is killed and fails the test.
 fn run(mut command: Command) -> (i32, String, String) {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = command.output().expect("run a standby command");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
-/// [`run`] for a command that must exit although `--serve` would keep it
-/// running: one that serves instead is killed and fails the test.
-fn run_refused(command: Command) -> (i32, String, String) {
-    run_refused_within(command, BUDGET)
-}
-
-fn run_refused_within(mut command: Command, budget: Duration) -> (i32, String, String) {
-    // Its own group, so the guard takes any descendants down with it.
+    // Its own group, so the guard takes any descendants down with it. The
+    // test runner's timeout does not reach that group, so the wait is bounded.
     command
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = ServerGuard::new(command.spawn().expect("run a standby command"));
+    let child = ServerGuard::new(command.spawn().expect("run a standby command"));
+    finish(child, COMMAND_BUDGET)
+}
+
+/// Waits up to `budget` for `child`, whose output is piped, and ends its group.
+fn finish(mut child: ServerGuard, budget: Duration) -> (i32, String, String) {
     // Read while it runs: a full pipe would keep it from exiting.
     let out = drain(child.child_mut().stdout.take().unwrap());
     let err = drain(child.child_mut().stderr.take().unwrap());
@@ -202,7 +205,7 @@ fn run_refused_within(mut command: Command, budget: Duration) -> (i32, String, S
     drop(child);
     let (out, err) = (out.join().unwrap(), err.join().unwrap());
     let Some(status) = status else {
-        panic!("the command was not refused: {command:?}: {err}");
+        panic!("the command did not end within {budget:?}: {err}");
     };
     (status.code().unwrap_or(-1), out, err)
 }
@@ -464,48 +467,49 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
 
 /// Returns what it said on stderr.
 fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) -> String {
-    let (code, _, err) = run_refused(Node::command(bin, dir, env));
+    let (code, _, err) = run(Node::command(bin, dir, env));
     assert_eq!(code, 2, "{err}");
     err
 }
 
-/// A refusal longer than a pipe buffer is still a refusal, not a timeout.
+/// Output longer than a pipe buffer does not keep a command from ending.
 #[test]
-fn a_refused_command_may_say_more_than_a_pipe_holds() {
+fn a_command_may_say_more_than_a_pipe_holds() {
     let mut command = Command::new("sh");
     command.args([
         "-c",
         "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; exit 2",
     ]);
-    let (code, out, err) = run_refused_within(command, Duration::from_secs(20));
+    let (code, out, err) = run(command);
     assert_eq!((code, out.len(), err.len()), (2, 1_000_000, 1_000_000));
 }
 
-/// A command that serves instead leaves none of its descendants behind.
+/// A command that does not end fails the test, and its whole group is killed.
 #[test]
-fn a_command_that_is_not_refused_is_killed_with_its_descendants() {
-    let pair = Pair::new("descendants");
-    let pid_file = pair.root.join("pid");
-    let mut command = Command::new("sh");
+fn a_command_that_does_not_end_is_killed_with_its_group() {
+    let mut command = Command::new("sleep");
     command
-        .args(["-c", r#"sleep 600 & echo $! > "$1"; wait"#, "sh"])
-        .arg(&pid_file);
-    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_refused_within(command, Duration::from_secs(2))
-    }));
-    assert!(served.is_err());
-    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
+        .arg("30")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let hung = ServerGuard::new(command.spawn().unwrap());
+    // The other member of the group is this test's own child, so the test can
+    // reap it and read how it ended. If nothing kills it, it ends by itself.
+    let mut member = Command::new("sleep")
+        .arg("30")
+        .process_group(hung.id() as i32)
+        .spawn()
         .unwrap();
-    // SAFETY: signal 0 only checks that the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    if alive {
-        // SAFETY: `pid` is the live `sleep` started above.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
-    assert!(!alive, "descendant {pid} outlived the command");
+    // Reaped while the guard waits for the group to disappear.
+    let member = std::thread::spawn(move || member.wait().unwrap());
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        finish(hung, Duration::from_millis(200))
+    }));
+    let status = member.join().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    let message = *failed.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("did not end within"), "{message}");
 }
 
 /// A test that fails while the writers run does not leave them running.
@@ -759,13 +763,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     acked.extend(create_n(source.port, 5));
 
     let first = if on_source {
-        let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-        let mut command = pair.command("go-live", &args, &[]);
-        let mut child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut go_live = pair.start_go_live();
         source.died();
         // The reply is lost with the source; the standby must not lead.
         let (_, standby) = pair.leaders();
@@ -780,8 +778,8 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         );
         // The documented recovery: start the source again.
         source = pair.source(&[]);
-        let status = child.wait().unwrap();
-        status.code()
+        until("the go-live ends", || go_live.exited().is_some());
+        go_live.exited().unwrap().code()
     } else {
         let (code, _, err) = pair.go_live(&env[..1]);
         assert_eq!(code, -1, "{point}: killed, {err}");
@@ -869,14 +867,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     let mut source = pair.source(&[(CRASH, "handover-renamed")]);
     let acked = create_n(source.port, 5);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let mut go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut go_live = pair.start_go_live();
     source.died();
     let internal = format!("127.0.0.1:{}", pair.internal);
     let mut restarted = Node::spawn(
@@ -913,14 +904,7 @@ fn a_go_live_asks_only_its_own_source() {
     let _other = other.source(&[]);
     let acked = create_n(source.port, 5);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let go_live = pair.start_go_live();
     source.died();
     drop(go_live);
     let own = std::mem::replace(&mut pair.internal, other.internal);
@@ -954,14 +938,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     copy_dir(&pair.source_dir(), &backup);
     let mut source = pair.source(&[(CRASH, "source-fenced")]);
     pair.attach();
-    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
-    let go_live = ServerGuard::new(
-        pair.command("go-live", &args, &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let go_live = pair.start_go_live();
     source.died();
     drop(go_live);
     // The fence is the only write after the drain, so without it this is a
@@ -1162,7 +1139,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
                 extra,
             ]
             .concat();
-            let (code, out, err) = run_refused(pair.command("go-live", &args, env));
+            let (code, out, err) = run(pair.command("go-live", &args, env));
             assert_eq!(code, 2, "{env:?}: {out} {err}");
             assert!(err.contains(env[0].0), "{env:?}: {err}");
             assert!(!out.contains("STANDBY_DRAINED"), "{out}");
@@ -1204,7 +1181,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
     let standby = pair.standby_dir();
     for env in OTHER_LAYOUTS {
         let args = [&["--new-leader", LEADER][..], &gone].concat();
-        let (code, _, err) = run_refused(pair.command("go-live", &args, env));
+        let (code, _, err) = run(pair.command("go-live", &args, env));
         assert_eq!(code, 2, "{env:?}: {err}");
         assert_eq!(pair.record(&standby), None);
     }
