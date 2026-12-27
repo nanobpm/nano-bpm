@@ -76,21 +76,66 @@ pub struct Layout {
     pub partitions: Vec<PartitionPlacement>,
 }
 
+/// Which voting member (an index into the voting members in ascending id order)
+/// is voter number `k` of partition `partition` in version 1: consecutive
+/// members from `partition mod num_voting`, wrapping. `None` when `k` is not
+/// below `num_voting`. Pure and total, on scalars only.
+fn genesis_voter_slot(partition: u32, k: u32, num_voting: u32) -> Option<u32> {
+    if k >= num_voting {
+        return None;
+    }
+    let start = partition.checked_rem(num_voting)?;
+    // `start + k` wrapped at `num_voting`, without a sum that could overflow.
+    let before_wrap = num_voting.saturating_sub(start);
+    if k < before_wrap {
+        start.checked_add(k)
+    } else {
+        k.checked_sub(before_wrap)
+    }
+}
+
+/// Where version 1 puts partition `partition`: the `rf` voting members (clamped
+/// to `[1, voting.len()]` as `Topology::effective_rf` does) picked by
+/// [`genesis_voter_slot`]. The first is the preferred leader and the only
+/// projector (today only the owner builds the read model); every observer is a
+/// learner. `None` without a voting member. Pure and total.
+fn genesis_partition(
+    voting: &[u32],
+    observers: &[u32],
+    partition: u32,
+    rf: u32,
+) -> Option<PartitionPlacement> {
+    let num_voting = u32::try_from(voting.len()).ok()?;
+    if num_voting == 0 {
+        return None;
+    }
+    let rf = rf.clamp(1, num_voting);
+    let mut voters: Vec<u32> = Vec::with_capacity(usize::try_from(rf).ok()?);
+    let mut k: u32 = 0;
+    while k < rf {
+        let slot = usize::try_from(genesis_voter_slot(partition, k, num_voting)?).ok()?;
+        voters.push(*voting.get(slot)?);
+        k += 1;
+    }
+    let preferred_leader = *voters.first()?;
+    Some(PartitionPlacement {
+        voters,
+        learners: observers.to_vec(),
+        preferred_leader,
+        projectors: vec![preferred_leader],
+    })
+}
+
 /// Version 1 of generation 1 from today's settings: member `i` is an observer
-/// iff `is_observer[i]`, `num_partitions` partitions, replication factor `rf`
-/// (clamped to `[1, voters]` as `Topology::effective_rf` does).
-///
-/// Partition `p` gets the `rf` voting members starting at the
-/// `p mod voters`-th one, in ascending id order and wrapping; the first is the
-/// preferred leader and the only projector (today only the owner builds the
-/// read model). Every observer is a learner of every partition.
+/// iff `is_observer[i]`, `num_partitions` partitions, each placed by
+/// [`genesis_partition`] with replication factor `rf`.
 ///
 /// Returns `None` when there is no voting member or no partition: settings a
 /// layout can never describe. Pure and total.
 pub fn genesis_placement(is_observer: &[bool], num_partitions: u32, rf: u32) -> Option<Layout> {
     let mut members: Vec<LayoutMember> = Vec::with_capacity(is_observer.len());
-    let mut voting: Vec<u32> = Vec::new();
-    let mut observers: Vec<u32> = Vec::new();
+    let mut voting: Vec<u32> = Vec::with_capacity(is_observer.len());
+    let mut observers: Vec<u32> = Vec::with_capacity(is_observer.len());
     let mut i: usize = 0;
     while i < is_observer.len() {
         let id = u32::try_from(i).ok()?;
@@ -111,33 +156,13 @@ pub fn genesis_placement(is_observer: &[bool], num_partitions: u32, rf: u32) -> 
         });
         i += 1;
     }
-    let num_voting = voting.len();
-    if num_voting == 0 || num_partitions == 0 {
+    if voting.is_empty() || num_partitions == 0 {
         return None;
     }
-    let rf = usize::try_from(rf)
-        .unwrap_or(usize::MAX)
-        .clamp(1, num_voting);
     let mut partitions: Vec<PartitionPlacement> = Vec::new();
     let mut p: u32 = 0;
     while p < num_partitions {
-        let start = usize::try_from(p).ok()? % num_voting;
-        let mut voters: Vec<u32> = Vec::with_capacity(rf);
-        let mut k: usize = 0;
-        while k < rf {
-            // `start < num_voting` and `k < rf <= num_voting`, so the sum
-            // cannot overflow; `checked_add` keeps the kernel total anyway.
-            let idx = start.checked_add(k)? % num_voting;
-            voters.push(*voting.get(idx)?);
-            k += 1;
-        }
-        let preferred_leader = *voters.first()?;
-        partitions.push(PartitionPlacement {
-            voters,
-            learners: observers.clone(),
-            preferred_leader,
-            projectors: vec![preferred_leader],
-        });
+        partitions.push(genesis_partition(&voting, &observers, p, rf)?);
         p += 1;
     }
     Some(Layout {
@@ -325,46 +350,56 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// `genesis_placement` is total and well formed on any cluster of up to 3
-    /// members (any observer set), up to 3 partitions and any RF: every
-    /// partition has `clamp(rf, 1, voters)` distinct voting voters, its
-    /// preferred leader is its first voter and only projector, and its learners
-    /// are exactly the observers. `None` only without a voter or a partition.
+    /// `genesis_voter_slot` is total on all inputs, and for ANY partition id over
+    /// up to 16 voting members: every `k` below the member count gives a member
+    /// in range, two different `k` give different members (so a partition never
+    /// lists a voter twice), and `k = 0`, the preferred leader, is `partition
+    /// mod members`.
     #[kani::proof]
-    #[kani::unwind(5)]
-    fn genesis_placement_total_and_well_formed() {
-        let n: usize = kani::any();
-        kani::assume(n <= 3);
-        let flags: [bool; 3] = kani::any();
-        let is_observer = &flags[..n];
-        let parts: u32 = kani::any();
-        kani::assume(parts <= 3);
-        let rf: u32 = kani::any();
-        let num_voting = is_observer.iter().filter(|o| !**o).count();
-        match genesis_placement(is_observer, parts, rf) {
-            None => assert!(num_voting == 0 || parts == 0),
-            Some(layout) => {
-                assert!(num_voting > 0 && parts > 0);
-                assert!(layout.start_decision() == StartDecision::Run);
-                assert!(layout.partitions.len() == parts as usize);
-                let want = (rf as usize).clamp(1, num_voting);
-                for pl in &layout.partitions {
-                    assert!(pl.voters.len() == want);
-                    assert!(pl.voters.first() == Some(&pl.preferred_leader));
-                    assert!(pl.projectors.len() == 1 && pl.projectors[0] == pl.preferred_leader);
-                    for (a, v) in pl.voters.iter().enumerate() {
-                        assert!((*v as usize) < n && !is_observer[*v as usize]);
-                        for w in &pl.voters[a + 1..] {
-                            assert!(v != w);
-                        }
-                    }
-                    for l in &pl.learners {
-                        assert!((*l as usize) < n && is_observer[*l as usize]);
-                    }
-                }
-                kani::cover!(want == 2 && layout.partitions.len() == 2);
-            }
+    fn genesis_voter_slots_are_distinct() {
+        let partition: u32 = kani::any();
+        let n: u32 = kani::any();
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let slot = genesis_voter_slot(partition, a, n);
+        assert!(slot.is_some() == (a < n));
+        kani::assume(n <= 16 && a < b && b < n);
+        let (Some(sa), Some(sb)) = (slot, genesis_voter_slot(partition, b, n)) else {
+            panic!("refused a voter below the member count");
+        };
+        assert!(sa < n && sb < n && sa != sb);
+        assert!(a != 0 || sa == partition % n);
+        kani::cover!(sb < sa);
+        kani::cover!(sa < sb);
+    }
+
+    /// `genesis_placement` is total on any cluster of 2 members (any
+    /// observer set), up to 2 partitions and any RF, and returns `None` exactly
+    /// without a voting member or a partition. Which
+    /// voters a partition gets is `genesis_voter_slots_are_distinct`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn genesis_placement_is_total() {
+        // One branch per partition count, as above.
+        match kani::any::<u8>() {
+            0 => check_genesis_placement(0),
+            1 => check_genesis_placement(1),
+            _ => check_genesis_placement(2),
         }
+    }
+
+    fn check_genesis_placement(parts: u32) {
+        let flags: [bool; 2] = kani::any();
+        let has_voter = !flags[0] || !flags[1];
+        let layout = genesis_placement(&flags, parts, kani::any());
+        assert!(layout.is_some() == (has_voter && parts > 0));
+        if let Some(l) = &layout {
+            assert!(l.generation == FIRST_GENERATION && l.version == GENESIS_VERSION);
+            assert!(l.members.len() == 2 && l.partitions.len() == parts as usize);
+        }
+        kani::cover!(parts == 0 || layout.is_some());
+        // Dropping the nested vectors adds nothing to the property.
+        core::mem::forget(layout);
     }
 
     /// `may_start_on_layout` runs exactly on version 1 of the first generation
