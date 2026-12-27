@@ -7,6 +7,7 @@
 //! The file is the old archive itself, renamed. It is local to the node
 //! wherever the history is, because it is a leftover and not part of it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nanobpmn_engine_core::Key;
@@ -110,6 +111,23 @@ fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "synchronous", sqlite::DURABLE)?;
     Ok(Some(conn))
+}
+
+/// The parent links of the incomplete records beside the store at `base`.
+pub(super) fn parents(base: &Path) -> Result<HashMap<Key, Key>, HistoryError> {
+    let Some(conn) = open(&path_beside(base))? else {
+        return Ok(HashMap::new());
+    };
+    let links = conn
+        .prepare(
+            "SELECT key, parent_process_instance_key FROM process_instances \
+             WHERE parent_process_instance_key IS NOT NULL",
+        )?
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as Key, r.get::<_, i64>(1)? as Key))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(links)
 }
 
 fn count(path: &Path) -> Result<u64, HistoryError> {

@@ -240,6 +240,9 @@ pub struct Ownership {
     pub expired: Vec<Expired>,
     /// Definitions received for remote correlations not yet handed off (H7).
     pub answers: Vec<CorrelationAnswer>,
+    /// Definitions for other partitions they have not acknowledged. An active
+    /// instance does not hold the log, so this is all that repeats them.
+    pub unsent: Vec<CorrelationAnswer>,
 }
 
 /// What the instance's partition tells the message's partition about a
@@ -265,6 +268,8 @@ pub enum Scope {
     All,
     /// Those that may hold this process instance.
     Instance(Key),
+    /// This one.
+    Segment(u64),
 }
 
 /// One unit as a view lists it.
@@ -293,8 +298,14 @@ pub trait HistoryView: Send {
     /// Every copy held, including void ones: the caller applies the ownership
     /// record it opened the view with.
     fn units(&self) -> Result<Vec<HeldUnit>, HistoryError>;
+    /// The copies of the next whole batches above `after`, up to `last`, in
+    /// batch order: as few batches as hold `limit` copies. Empty when there is
+    /// none. Reads no other copy.
+    fn batches(&self, after: u64, last: u64, limit: usize) -> Result<Vec<HeldUnit>, HistoryError>;
     /// The copies of one unit.
     fn find(&self, id: UnitId) -> Result<Vec<HeldUnit>, HistoryError>;
+    /// The instances with a copy here that descend from `ancestor`.
+    fn descendants(&self, ancestor: Key) -> Result<Vec<Key>, HistoryError>;
     /// The full unit of batch `seq`.
     fn read(&self, id: UnitId, seq: u64) -> Result<Option<Unit>, HistoryError>;
 }

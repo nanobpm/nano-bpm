@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use nanobpmn_engine_core::{Event, Key};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::split::{Split, is_visible};
+use super::split::{Split, is_owned};
 use super::{
-    HeldUnit, HistoryError, HistoryView, Ownership, PurgeReason, Scope, UnitId, codec, hot,
+    HeldUnit, HistoryError, HistoryView, Ownership, PurgeReason, Scope, TableRows, UnitId, codec,
+    hot,
 };
 use crate::store::{CORRELATION_PENDING_DDL, partition_of};
 
@@ -35,8 +36,6 @@ pub(in crate::store) struct SplitBatch<'a> {
     split: &'a Split,
     /// Positions up to here may be a replay.
     high: u64,
-    /// The cursor before the batch.
-    base: u64,
     queued: bool,
     /// Instances known to be hot.
     hot: HashMap<Key, Track>,
@@ -47,6 +46,8 @@ pub(in crate::store) struct SplitBatch<'a> {
 /// Where an instance is that is not hot.
 enum Held {
     Yes(HeldUnit),
+    /// Only as a copy that its own or an ancestor's deletion hides.
+    Deleted,
     No,
     Unreadable(HistoryError),
 }
@@ -56,7 +57,6 @@ impl<'a> SplitBatch<'a> {
         Ok(Self {
             split,
             high: hot::control(conn, "high_position")? as u64,
-            base: hot::exported(conn)?,
             queued: conn
                 .prepare_cached("SELECT 1 FROM split_changes")?
                 .exists([])?,
@@ -152,12 +152,18 @@ impl<'a> SplitBatch<'a> {
             self.track(key, position, created);
             return Ok(Route::Project);
         }
+        // Before anything may skip it: a deletion of its ancestor must still
+        // reach the descendants replayed after it.
+        note_lineage(conn, event)?;
         if hot::tombstoned(conn, key, &hot::ancestors(conn, key)?)? {
+            hot::tombstone(conn, key)?;
             return Ok(Route::Skip);
         }
         match self.find(conn, UnitId::Instance(key), key)? {
-            Held::Yes(h) if position <= h.revision => {
-                note_lineage(conn, event)?;
+            Held::Yes(h) if position <= h.revision => Ok(Route::Skip),
+            Held::Deleted => {
+                // The copy that shows it will be removed.
+                hot::tombstone(conn, key)?;
                 Ok(Route::Skip)
             }
             Held::Yes(h) => {
@@ -172,10 +178,7 @@ impl<'a> SplitBatch<'a> {
                 Ok(Route::Skip)
             }
             // Also its creation, when a replay brings that again.
-            Held::No if hot::expired(conn, UnitId::Instance(key))? => {
-                note_lineage(conn, event)?;
-                Ok(Route::Skip)
-            }
+            Held::No if hot::expired(conn, UnitId::Instance(key))? => Ok(Route::Skip),
             Held::No => {
                 self.track(key, position, created);
                 Ok(Route::Project)
@@ -201,7 +204,12 @@ impl<'a> SplitBatch<'a> {
         hot::purge(conn, h.id, PurgeReason::Recalled)?;
         // The rows keep the keys they were given.
         hot::set(conn, "recalling", 1)?;
+        let replayed = take_replayed_audit(conn, &unit.rows)?;
         codec::write_rows(conn, &unit.rows)?;
+        for (audit, remaining) in replayed {
+            conn.prepare_cached("UPDATE main.audit_logs SET remaining = ?2 WHERE key = ?1")?
+                .execute([audit, remaining])?;
+        }
         hot::set(conn, "recalling", 0)?;
         for a in &h.ancestors {
             conn.prepare_cached("INSERT OR IGNORE INTO split_ancestors VALUES (?1, ?2)")?
@@ -267,26 +275,26 @@ impl<'a> SplitBatch<'a> {
     /// holds already, or whose instance was deleted before they arrived.
     fn settle_correlations(&mut self, conn: &Connection) -> Result<(), HistoryError> {
         conn.prepare_cached(CORRELATION_PENDING_DDL)?.execute([])?;
-        let written: Vec<(i64, i64, i64)> = conn
+        let written: Vec<(i64, i64, i64, i64)> = conn
             .prepare_cached(&format!(
-                "SELECT c.message_key, c.subscription_key, c.instance_key \
+                "SELECT c.message_key, c.subscription_key, c.instance_key, p.position \
                  FROM temp._correlation_pending p \
                  JOIN main.correlated_message_subscriptions c USING (message_key, subscription_key) \
                  WHERE {}",
                 hot::foreign("c.instance_key", self.split.config.partition)
             ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (m, s, instance) in written {
+        for (m, s, instance, position) in written {
             let id = UnitId::Correlation(m as Key, s as Key);
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO split_correlation_pins VALUES (?1, ?2, ?3)",
             )?
-            .execute(params![m, s, self.base as i64])?;
+            .execute([m, s, position - 1])?;
             let gone = hot::tombstoned(conn, instance as Key, &[])?
                 || hot::expired(conn, id)?
                 || match self.find(conn, id, instance as Key)? {
-                    Held::Yes(_) => true,
+                    Held::Yes(_) | Held::Deleted => true,
                     Held::No => false,
                     // Committing it could show it twice; the export retries.
                     Held::Unreadable(e) => return Err(e),
@@ -300,8 +308,22 @@ impl<'a> SplitBatch<'a> {
     }
 }
 
-/// Keeps the lineage of an instance whose creation is not projected again: a
-/// deletion of its ancestor must still reach the descendants replayed after it.
+/// Removes the audit entries among `rows` that a replay wrote again, and
+/// returns them with the records of their command still to come. The entry
+/// itself is a record of the log and not of the instance, so a replay projects
+/// it even when the history owns the instance.
+fn take_replayed_audit(conn: &Connection, rows: &[TableRows]) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt =
+        conn.prepare_cached("DELETE FROM main.audit_logs WHERE key = ?1 RETURNING remaining")?;
+    let mut out = Vec::new();
+    for key in codec::ints(rows, "audit_logs", "key") {
+        let remaining: Option<i64> = stmt.query_row([key], |r| r.get(0)).optional()?;
+        out.extend(remaining.map(|r| (key, r)));
+    }
+    Ok(out)
+}
+
+/// Keeps the lineage of an instance whose creation may not be projected again.
 fn note_lineage(conn: &Connection, event: &Event) -> rusqlite::Result<()> {
     if let Event::ProcessInstanceCreated {
         instance_key,
@@ -336,12 +358,17 @@ fn pick(
     view: &dyn HistoryView,
     id: UnitId,
 ) -> Result<Held, HistoryError> {
+    let mut deleted = false;
     for h in view.find(id)? {
-        if is_visible(conn, own, &h)? {
+        if !is_owned(own, &h) {
+            continue;
+        }
+        if !hot::tombstoned(conn, h.instance_key, &h.ancestors)? {
             return Ok(Held::Yes(h));
         }
+        deleted = true;
     }
-    Ok(Held::No)
+    Ok(if deleted { Held::Deleted } else { Held::No })
 }
 
 fn queue(

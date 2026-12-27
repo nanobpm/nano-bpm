@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS answers (
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
     PRIMARY KEY (message_key, subscription_key)
 );
+CREATE TABLE IF NOT EXISTS answers_out (
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
+    PRIMARY KEY (message_key, subscription_key)
+);
 ";
 
 /// See the module documentation.
@@ -515,18 +520,11 @@ impl HistoryStore for SqliteHistory {
         for e in &own.expired {
             super::hot::put_expired(&tx, "expired", e)?;
         }
-        tx.execute("DELETE FROM answers", [])?;
-        for a in &own.answers {
-            tx.execute(
-                "INSERT INTO answers VALUES (?1,?2,?3,?4,?5)",
-                params![
-                    a.message_key as i64,
-                    a.subscription_key as i64,
-                    a.instance_key as i64,
-                    a.definition,
-                    join_keys(&a.ancestors)
-                ],
-            )?;
+        for (table, answers) in [("answers", &own.answers), ("answers_out", &own.unsent)] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+            for a in answers {
+                put_answer(&tx, table, a)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -578,10 +576,8 @@ impl HistoryStore for SqliteHistory {
                 .prepare("SELECT * FROM expired")?
                 .query_map([], expired_row)?
                 .collect::<rusqlite::Result<_>>()?,
-            answers: conn
-                .prepare("SELECT * FROM answers")?
-                .query_map([], answer_row)?
-                .collect::<rusqlite::Result<_>>()?,
+            answers: answers(&conn, "answers")?,
+            unsent: answers(&conn, "answers_out")?,
         }))
     }
 
@@ -667,9 +663,12 @@ impl HistoryStore for SqliteHistory {
     fn view(&self, own: &Ownership, scope: Scope) -> Result<Box<dyn HistoryView>, HistoryError> {
         let mut segments = Vec::new();
         for s in &own.segments {
-            if let Scope::Instance(k) = scope
-                && !(s.min_key..=s.max_key).contains(&(k as i64))
-            {
+            let needed = match scope {
+                Scope::All => true,
+                Scope::Instance(k) => (s.min_key..=s.max_key).contains(&(k as i64)),
+                Scope::Segment(id) => s.id == id,
+            };
+            if !needed {
                 continue;
             }
             let conn = self.open_segment(s.id)?;
@@ -754,6 +753,32 @@ pub(super) fn answer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CorrelationA
     })
 }
 
+/// All of `table`, which has the columns of `answers`.
+pub(super) fn answers(conn: &Connection, table: &str) -> rusqlite::Result<Vec<CorrelationAnswer>> {
+    conn.prepare_cached(&format!("SELECT * FROM {table}"))?
+        .query_map([], answer_row)?
+        .collect()
+}
+
+/// Writes one row [`answers`] reads.
+pub(super) fn put_answer(
+    conn: &Connection,
+    table: &str,
+    a: &CorrelationAnswer,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {table} VALUES (?1,?2,?3,?4,?5)"
+    ))?
+    .execute(params![
+        a.message_key as i64,
+        a.subscription_key as i64,
+        a.instance_key as i64,
+        a.definition,
+        join_keys(&a.ancestors)
+    ])?;
+    Ok(())
+}
+
 struct SqliteView {
     segments: Vec<Connection>,
 }
@@ -803,6 +828,25 @@ impl HistoryView for SqliteView {
         Ok(out)
     }
 
+    fn batches(&self, after: u64, last: u64, limit: usize) -> Result<Vec<HeldUnit>, HistoryError> {
+        let mut out = Vec::new();
+        for conn in &self.segments {
+            out.extend(held(
+                conn,
+                "WHERE seq > ?1 AND seq <= (SELECT MAX(seq) FROM (SELECT seq FROM split_units \
+                 WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)) ORDER BY seq",
+                &[after as i64, last as i64, limit as i64],
+            )?);
+        }
+        // Each segment gave its own next batches: keep what no segment is
+        // still missing a part of.
+        out.sort_by_key(|h| h.seq);
+        if let Some(upto) = out.get(limit.saturating_sub(1)).map(|h| h.seq) {
+            out.retain(|h| h.seq <= upto);
+        }
+        Ok(out)
+    }
+
     fn find(&self, id: UnitId) -> Result<Vec<HeldUnit>, HistoryError> {
         let (kind, key, sub) = id.parts();
         let mut out = Vec::new();
@@ -812,6 +856,20 @@ impl HistoryView for SqliteView {
                 "WHERE kind = ?1 AND key = ?2 AND sub = ?3",
                 &[kind, key, sub],
             )?);
+        }
+        Ok(out)
+    }
+
+    fn descendants(&self, ancestor: Key) -> Result<Vec<Key>, HistoryError> {
+        let mut out = Vec::new();
+        for conn in &self.segments {
+            let keys = conn
+                .prepare_cached(
+                    "SELECT instance_key FROM split_unit_ancestors WHERE ancestor = ?1",
+                )?
+                .query_map([ancestor as i64], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.extend(keys);
         }
         Ok(out)
     }

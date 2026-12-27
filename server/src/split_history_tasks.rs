@@ -41,35 +41,43 @@ pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> Retenti
     }
 }
 
-/// One pass over a shard. Whether anything was done.
+/// How long one pass moves before retention, the mirror, checkpoints and the
+/// shutdown check get their turn.
+const MOVE_BUDGET: Duration = Duration::from_secs(1);
+
+/// Moves batches until nothing is left or `budget` is spent, but at least one.
+/// Whether a backlog may be left.
+fn move_backlog(store: &ReadStore, budget: Duration) -> Result<bool, HistoryError> {
+    let started = Instant::now();
+    loop {
+        if store.move_completed()?.moved == 0 {
+            return Ok(false);
+        }
+        if started.elapsed() >= budget {
+            return Ok(true);
+        }
+    }
+}
+
+/// One pass over a shard. Whether a backlog may be left to move.
 fn pass(
     store: &ReadStore,
     partition: u64,
     archive: Option<&mut BoundedArchive>,
 ) -> Result<bool, HistoryError> {
-    let mut busy = false;
-    let moved = loop {
-        match store.move_completed() {
-            Ok(m) if m.moved == 0 => {
-                busy |= m.refused;
-                break Ok(());
-            }
-            Ok(_) => busy = true,
-            Err(e) => break Err(e),
-        }
-    };
+    let moved = move_backlog(store, MOVE_BUDGET);
     // Retention also runs when moving failed: it is what makes room again.
     let retained = match archive {
         None => store.enforce_retention(None).map(|s| (s, false)),
         Some(a) => {
             if matches!(a.stalled(), Ok(true)) {
                 metrics::set_history_archive_stalled(partition, true);
-                return moved.map(|()| busy);
+                return moved;
             }
             // As the pruner does: no capture while a tombstone sweep holds the
             // archive.
             match a.begin_capture() {
-                Err(_) => return moved.map(|()| busy),
+                Err(_) => return moved,
                 Ok(_capture) => store
                     .enforce_retention(Some(&mut |lines| a.append(lines)))
                     .map(|s| (s, true)),
@@ -82,7 +90,6 @@ fn pass(
         metrics::record_history_archive_success(unix_now_ms() / 1000);
     }
     if summary.segments > 0 {
-        busy = true;
         metrics::record_history_eviction(archived, summary.instances);
         if archived {
             tracing::info!(
@@ -100,7 +107,7 @@ fn pass(
             );
         }
     }
-    moved.map(|()| busy)
+    moved
 }
 
 /// Starts the thread that moves and expires the history of one shard. It ends
@@ -124,13 +131,15 @@ pub(crate) fn spawn_worker(
                     return;
                 }
                 let mut result = pass(&store, partition, archive.as_mut());
-                if result.is_ok() && mirrored.elapsed() >= MIRROR {
+                if let Ok(backlog) = result
+                    && mirrored.elapsed() >= MIRROR
+                {
                     mirrored = Instant::now();
-                    result = store.refresh_split_log_bound().map(|()| false);
+                    result = store.refresh_split_log_bound().map(|()| backlog);
                 }
                 match result {
-                    Ok(_) => {
-                        pause = WAKE;
+                    Ok(backlog) => {
+                        pause = if backlog { Duration::ZERO } else { WAKE };
                         if std::mem::take(&mut failing) {
                             tracing::info!(partition, "moving history works again");
                         }
@@ -141,7 +150,7 @@ pub(crate) fn spawn_worker(
                         if !std::mem::replace(&mut failing, true) {
                             tracing::error!(partition, "moving history failed, retrying: {e}");
                         }
-                        pause = (pause * 2).min(MAX_PAUSE);
+                        pause = pause.max(WAKE).saturating_mul(2).min(MAX_PAUSE);
                     }
                 }
                 if let Some(conn) = &conn {
@@ -259,4 +268,61 @@ pub(crate) fn spawn_exchange(server: ServerImpl) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use nano_server_storage::split_history::{LogRange, SplitConfig};
+    use nanobpmn_engine_core::Event;
+
+    use super::*;
+
+    /// A backlog larger than the budget leaves the pass, so retention, the
+    /// mirror and the shutdown check get their turn under sustained load.
+    #[test]
+    fn a_backlog_does_not_keep_a_pass_from_ending() {
+        let dir = std::env::temp_dir().join(format!("split-move-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events: Vec<Event> = (1..=3)
+            .flat_map(|key| {
+                [
+                    Event::ProcessInstanceCreated {
+                        instance_key: key,
+                        process_id: "p".to_string(),
+                        variables: Default::default(),
+                        created_at: 5,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key: 42,
+                        version: 1,
+                        parent_process_instance_key: None,
+                        parent_element_instance_key: None,
+                    },
+                    Event::ProcessInstanceCompleted { instance_key: key },
+                ]
+            })
+            .collect();
+        let store = ReadStore::open_split(
+            &dir.join("read-model.sqlite"),
+            SplitConfig {
+                batch_units: 1,
+                ..SplitConfig::default()
+            },
+            LogRange { floor: 0, end: 0 },
+            0,
+            Box::new(|| None),
+        )
+        .unwrap();
+        if store.split_rebuilding().unwrap() {
+            store.finish_split_rebuild().unwrap();
+        }
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        // Each call moves one batch of one instance.
+        for backlog in [true, true, true, false] {
+            assert_eq!(move_backlog(&store, Duration::ZERO).unwrap(), backlog);
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -937,6 +937,29 @@ fn correlations(rig: &Rig) -> usize {
     view.correlations().unwrap().len()
 }
 
+/// The cap is what stays: the oldest segment goes only when the newer ones hold
+/// that many without it.
+#[test]
+fn a_fixed_cap_never_retains_fewer_instances_than_configured() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        max_instances: 2,
+        ..SplitConfig::default()
+    });
+    // (instances so far, those that stay)
+    for (upto, kept) in [(2, 1..=2), (3, 1..=3), (4, 3..=4)] {
+        for k in 1..=upto {
+            if !rig.places().contains_key(&k) && k + 1 >= upto {
+                run(&mut rig, k..=k);
+                rig.drain();
+            }
+        }
+        rig.store().enforce_retention(None).unwrap();
+        let places: Vec<Key> = rig.places().keys().copied().collect();
+        assert_eq!(places, kept.collect::<Vec<_>>(), "after {upto}");
+    }
+}
+
 #[test]
 fn a_fixed_cap_counts_the_instances_of_correlations() {
     let config = SplitConfig {
@@ -1523,4 +1546,158 @@ fn a_change_of_an_unknown_instance_may_follow_a_completion_in_one_batch() {
         rig.drain();
         assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [1, 2]);
     }
+}
+
+/// An event of a deleted instance's descendant finds it deleted, whether the
+/// descendant's copy is still in the history or removed, and after a rebuild.
+#[test]
+fn a_late_event_of_a_deleted_descendant_brings_nothing_back() {
+    for removed in [false, true] {
+        for rebuilt in [false, true] {
+            let mut rig = Rig::new();
+            rig.push([created(1, None), created(2, Some(1)), created(3, Some(2))]);
+            rig.push([completed(3), completed(2), completed(1)]);
+            rig.drain();
+            assert_eq!(rig.places()[&3], Place::History);
+            rig.push([deleted(1)]);
+            if removed {
+                rig.drain();
+            }
+            if rebuilt {
+                rig.rebuild().unwrap();
+            }
+            rig.push([updated(3, 9), updated(2, 9)]);
+            rig.drain();
+            assert!(rig.places().is_empty());
+            let conn = rig.store().conn.lock().unwrap();
+            for k in [2, 3] {
+                assert_eq!(
+                    codec::read_rows(&conn, UnitId::Instance(k)).unwrap(),
+                    Vec::new(),
+                    "removed {removed}, rebuilt {rebuilt}"
+                );
+            }
+        }
+    }
+}
+
+/// An answer its peer has not acknowledged survives the loss of the hot store,
+/// although the instance runs on and the log before the loss is compacted.
+#[test]
+fn an_unacknowledged_answer_survives_the_loss_of_the_hot_store() {
+    let mut rig = Rig::with(SplitConfig {
+        partition: 1,
+        ..SplitConfig::default()
+    });
+    let key = compose_key(1, 10);
+    let (_, consumed) = remote(key, compose_key(0, 500));
+    rig.push([created(key, None), consumed]);
+    let update = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    assert_eq!(update.answers.len(), 1);
+    let store = rig.store().clone();
+    store.confirm_split(store.split.as_ref().unwrap()).unwrap();
+    drop(store);
+    rig.floor = rig.store().split_log_bound().unwrap().unwrap();
+    assert_eq!(rig.floor, 2, "nothing holds the log");
+    rig.lose_hot();
+    rig.open().unwrap();
+    let again = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    assert_eq!(again.answers, update.answers);
+}
+
+/// A correlation whose event the log lost leaves the history; its answer stays
+/// for the one that may come again.
+#[test]
+fn a_moved_correlation_the_log_lost_is_withdrawn() {
+    let mut rig = only_correlations(SplitConfig::default(), 2);
+    let view = rig.store().split_view(Scope::All).unwrap();
+    let mut revisions: Vec<(u64, u64)> = view
+        .correlations()
+        .unwrap()
+        .iter()
+        .map(|(id, ..)| {
+            let u = view.read(*id).unwrap().unwrap().1;
+            (u.created, u.revision)
+        })
+        .collect();
+    drop(view);
+    revisions.sort_unstable();
+    assert_eq!(revisions, [(2, 2), (4, 4)]);
+    let lost = rig.log.split_off(3);
+    rig.rebuild().unwrap();
+    assert_eq!(correlations(&rig), 1);
+    rig.push(lost);
+    rig.drain();
+    assert_eq!(correlations(&rig), 2, "the answer was kept");
+}
+
+/// A replay writes an attributed command's audit entry again. The instance that
+/// moved with it can still change, and the entry is there once.
+#[test]
+fn a_replayed_audit_entry_is_not_there_twice() {
+    let attributed = |records| Event::CallerAttributed {
+        command: "create_instance".to_string(),
+        caller: Default::default(),
+        records,
+    };
+    // The rebuild ends before the change, or the change is replayed as well.
+    for late in [false, true] {
+        let mut rig = Rig::new();
+        rig.push([attributed(1), created(1, None), completed(1)]);
+        rig.drain();
+        assert_eq!(rig.places()[&1], Place::History);
+        if late {
+            rig.log.push(updated(1, 7));
+        }
+        rig.rebuild().unwrap();
+        let entries = |rig: &Rig| -> i64 {
+            let conn = rig.store().conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))
+                .unwrap()
+        };
+        if !late {
+            assert_eq!(entries(&rig), 0, "it is in the history");
+            rig.push([updated(1, 7)]);
+        }
+        assert_eq!(entries(&rig), 1);
+        assert!(rig.var(1).contains('7'));
+        rig.check("after the change");
+        rig.drain();
+        rig.check("after it moved again");
+    }
+}
+
+/// The parent of a hot instance may be an incomplete record: the deletion of
+/// that record's own parent still reaches the hot one.
+#[test]
+fn a_takeover_finds_ancestors_in_the_old_archive() {
+    let mut rig = Rig::new();
+    rig.lose_hot();
+    for f in rig.files("ledger") {
+        std::fs::remove_file(f).unwrap();
+    }
+    rig.log = vec![
+        created(1, None),
+        created(2, Some(1)),
+        created(3, Some(2)),
+        completed(3),
+        completed(2),
+        completed(1),
+    ];
+    {
+        let all: Vec<&Event> = rig.log.iter().collect();
+        let old = ReadStore::open(Some(&rig.path())).unwrap();
+        old.export_at_time(None, &all, 1_000).unwrap();
+        drop(old);
+        // The hot store evicted 1 and 2 already.
+        let conn = rusqlite::Connection::open(rig.path()).unwrap();
+        for k in [1, 2] {
+            codec::delete_rows(&conn, UnitId::Instance(k)).unwrap();
+        }
+    }
+    rig.open().unwrap();
+    rig.drain();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+    rig.push([deleted(1)]);
+    assert!(rig.places().is_empty());
 }

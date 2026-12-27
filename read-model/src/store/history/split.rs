@@ -194,12 +194,16 @@ pub(super) fn is_visible(
     own: &Ownership,
     h: &HeldUnit,
 ) -> rusqlite::Result<bool> {
-    Ok(h.seq <= own.committed_seq
+    Ok(is_owned(own, h) && !hot::tombstoned(hot, h.instance_key, &h.ancestors)?)
+}
+
+/// [`is_visible`] without the deletions.
+pub(super) fn is_owned(own: &Ownership, h: &HeldUnit) -> bool {
+    h.seq <= own.committed_seq
         && !own
             .purges
             .iter()
             .any(|p| p.id == h.id && h.seq <= p.upto_seq)
-        && !hot::tombstoned(hot, h.instance_key, &h.ancestors)?)
 }
 
 impl SplitView {
@@ -303,6 +307,27 @@ impl SplitView {
         Ok(out)
     }
 
+    /// The units the history owns in the next whole batches above `after`, up
+    /// to `last`, and the last batch among them. `None` when there is no batch.
+    pub(super) fn next_batches(
+        &self,
+        after: u64,
+        last: u64,
+        limit: usize,
+    ) -> Result<Option<(u64, Vec<HeldUnit>)>, HistoryError> {
+        let held = self.history.batches(after, last, limit)?;
+        let Some(upto) = held.last().map(|h| h.seq) else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for h in held {
+            if is_visible(&self.hot, &self.own, &h)? {
+                out.push(h);
+            }
+        }
+        Ok(Some((upto, out)))
+    }
+
     /// Calls `each` with every unit the history owns.
     pub fn for_each_history_unit(
         &self,
@@ -365,13 +390,23 @@ pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, Hi
                 .query_row(params![m as i64, s as i64], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             let (definition, ancestors) = answer.unwrap_or_default();
+            // One event makes a correlation: the one after its pin. None for a
+            // correlation no event of this log brought.
+            let position = conn
+                .prepare_cached(
+                    "SELECT pin + 1 FROM split_correlation_pins \
+                     WHERE message_key = ?1 AND subscription_key = ?2",
+                )?
+                .query_row(params![m as i64, s as i64], |r| r.get::<_, i64>(0))
+                .optional()?
+                .unwrap_or(0) as u64;
             Ok(Some(Unit {
                 id,
                 instance_key: instance as Key,
                 ancestors: super::sqlite::split_keys(&ancestors),
                 epoch,
-                revision: 0,
-                created: 0,
+                revision: position,
+                created: position,
                 end_ms: int("correlation_time_ms").unwrap_or(0),
                 definition,
                 rows,

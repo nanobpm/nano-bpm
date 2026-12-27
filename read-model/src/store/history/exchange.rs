@@ -5,10 +5,10 @@
 //! acknowledgement is given only for what both ownership records hold.
 
 use nanobpmn_engine_core::Key;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::projection::holds_correlation;
-use super::sqlite::{answer_row, join_keys};
+use super::sqlite::{answer_row, put_answer};
 use super::{CorrelationAnswer, HistoryError, UnitId, codec, hot};
 use crate::store::{ReadStore, partition_of};
 
@@ -21,18 +21,6 @@ pub struct PeerUpdate {
     pub deleted: Vec<Key>,
     /// The sender's removal version `deleted` reaches.
     pub version: u64,
-}
-
-pub(super) fn put_answer(conn: &Connection, a: &CorrelationAnswer) -> rusqlite::Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO split_answers_in VALUES (?1,?2,?3,?4,?5)")?
-        .execute(params![
-            a.message_key as i64,
-            a.subscription_key as i64,
-            a.instance_key as i64,
-            a.definition,
-            join_keys(&a.ancestors)
-        ])?;
-    Ok(())
 }
 
 impl ReadStore {
@@ -103,11 +91,13 @@ impl ReadStore {
                 for a in &update.answers {
                     let id = UnitId::Correlation(a.message_key, a.subscription_key);
                     if hot::tombstoned(tx, a.instance_key, &a.ancestors)? {
+                        // A replay may bring it once more, without the ancestors.
+                        hot::tombstone(tx, a.instance_key)?;
                         codec::delete_rows(tx, id)?;
                         hot::unpin_correlation(tx, id)?;
                     } else if !hot::expired(tx, id)? && !holds_correlation(tx, split, id)? {
                         // It may come before the correlation itself.
-                        put_answer(tx, a)?;
+                        put_answer(tx, "split_answers_in", a)?;
                     }
                 }
                 Ok(())

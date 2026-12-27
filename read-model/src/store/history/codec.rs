@@ -99,6 +99,23 @@ pub(super) fn cell<'a>(rows: &'a [TableRows], table: &str, column: &str) -> Opti
     t.rows.first()?.get(i)
 }
 
+/// The integers in `column` of every row of `table`.
+pub(super) fn ints(rows: &[TableRows], table: &str, column: &str) -> Vec<i64> {
+    let Some(t) = rows.iter().find(|t| t.table == table) else {
+        return Vec::new();
+    };
+    let Some(i) = t.columns.iter().position(|c| c == column) else {
+        return Vec::new();
+    };
+    t.rows
+        .iter()
+        .filter_map(|r| match r.get(i) {
+            Some(Cell::Int(v)) => Some(*v),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Serializes `rows`, to keep a copy a newer batch replaces in its own file.
 pub(super) fn encode(rows: &[TableRows]) -> Vec<u8> {
     fn bytes(out: &mut Vec<u8>, b: &[u8]) {

@@ -14,17 +14,18 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SPLIT: (&str, &str) = ("NANOBPMN_HISTORY_SPLIT", "1");
@@ -52,7 +53,7 @@ impl Drop for Scratch {
 }
 
 struct Server {
-    child: Child,
+    guard: ServerGuard,
     port: u16,
 }
 
@@ -70,7 +71,7 @@ impl Server {
             command.env(k, v);
         }
         Self {
-            child: command.spawn().expect("spawn server"),
+            guard: ServerGuard::new(command.spawn().expect("spawn server")),
             port,
         }
     }
@@ -118,16 +119,6 @@ impl Server {
             done >= n
         });
         keys
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        // SAFETY: the child leads its own process group (common::server_command).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.wait();
     }
 }
 
@@ -254,7 +245,7 @@ fn completed_instances_move_once_and_survive_a_kill_and_the_loss_of_the_read_mod
     let mut off = Server::spawn(&scratch.0, port, &[]);
     let mut status = None;
     wait("the server refuses", || {
-        status = off.child.try_wait().unwrap();
+        status = off.guard.exited();
         status.is_some()
     });
     assert!(!status.unwrap().success());

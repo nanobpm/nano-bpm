@@ -1727,7 +1727,7 @@ fn read_correlation_gc_floors(
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
 /// writes join the projection transaction and roll back with it.
 const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlation_pending( \
-     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, \
+     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
 /// Writes the correlation history rows projected since the last call through
@@ -10391,6 +10391,25 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Projects only the definitions of [`ReadStore::seed_from_engine_state`].
+    /// For a rebuild that replays a tail before it seeds the rest: events copy
+    /// names from definitions deployed below the journal floor. Those the state
+    /// deleted come too; the seed of the rest removes them again.
+    pub fn seed_definitions_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_engine_definitions(&tx, state)?;
+        // The tail may still migrate an instance to one it deletes later.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            project_process_definition(&tx, state, deployed)?;
+        }
+        tx.commit()
+    }
+
     /// Reconciles this LIVE shard with an engine [`State`] adopted from a
     /// leader's Raft snapshot at runtime (#2589), WITHOUT resetting it and
     /// without moving `exported_position`. Unlike the destructive boot reseed
@@ -15846,54 +15865,12 @@ fn project_engine_state(
     tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
-fn project_engine_state_rows(
+/// Projects every definition the engine `state` holds: processes, decision
+/// requirements, decisions, forms and resources. Idempotent.
+fn project_engine_definitions(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
-    now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
-        )?;
-    }
-    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
-    //     snapshot's buffers: they project on a commit the tail may carry.
-    tx.cexecute("DELETE FROM staged_signal_output", [])?;
-    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
-    // The snapshot fence (#3611 review): the adopted state reflects every
-    // event at or below the cursor, so a replay of any staged-output event
-    // there (of any generation, any subscription) is stale. A boot reseed
-    // plants its cursor afterwards and raises the fence with it
-    // ([`stamp_staged_signal_fence_to_cursor`]).
-    stamp_staged_signal_fence_to_cursor(tx)?;
-    for (subscription, staged) in &state.staged_signal_outputs {
-        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
-        // The snapshot replay floor: the buffer above already holds chunks
-        // [0, chunks), so an overlapping replay of any of them is rejected.
-        tx.cexecute(
-            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
-             VALUES (?1, ?2, 0, ?3)",
-            params![
-                *subscription as i64,
-                staged.signal_key as i64,
-                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
-            ],
-        )?;
-    }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
 
@@ -15987,6 +15964,59 @@ fn project_engine_state_rows(
             ],
         )?;
     }
+    Ok(())
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
+        )?;
+    }
+    // 1) - 4b) What is deployed.
+    project_engine_definitions(tx, state)?;
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
     //    same way the create projection does: the version the instance is
@@ -16915,6 +16945,8 @@ type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
 
 /// One instance-scoped `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
+    /// The journal position of the event that made the correlation.
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17006,9 +17038,13 @@ fn insert_correlation_history(
     // #2147: queue the row for the post-commit write-through to the archive.
     tx.cexecute(CORRELATION_PENDING_DDL, [])?;
     tx.cexecute(
-        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key) \
-         VALUES (?1, ?2)",
-        params![h.message_key as i64, h.subscription_key as i64],
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         VALUES (?1, ?2, ?3)",
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
+        ],
     )?;
     Ok(())
 }
@@ -17016,9 +17052,11 @@ fn insert_correlation_history(
 /// Records a message correlation's history row and settles its open wait
 /// row (kept for a non-interrupting boundary, which can correlate again).
 /// `host_key` is the wait's [`wait_host_key`].
+#[allow(clippy::too_many_arguments)]
 fn project_message_correlation(
     tx: &rusqlite::Transaction,
     now_ms: u64,
+    position: u64,
     subscription_key: Key,
     message_key: Key,
     host_key: Key,
@@ -17051,6 +17089,7 @@ fn project_message_correlation(
                 tx,
                 now_ms,
                 CorrelationHistory {
+                    position,
                     subscription_key,
                     message_key,
                     host_key,
@@ -18230,6 +18269,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -18249,6 +18289,7 @@ fn project_event(
             project_message_correlation(
                 tx,
                 now_ms,
+                position,
                 *subscription_key,
                 *message_key,
                 wait_host_key(*instance_key, *element_instance_key),
@@ -18352,6 +18393,7 @@ fn project_event(
                         tx,
                         now_ms,
                         CorrelationHistory {
+                            position,
                             subscription_key: *subscription_key,
                             message_key: *message_key,
                             host_key: *host_key as Key,

@@ -6,14 +6,15 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use nanobpmn_engine_core::{Event, Key};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::projection::{Route, SplitBatch, next_queued};
-use super::split::{LogRange, Split, SplitConfig, is_visible};
+use super::split::{LogRange, Split, SplitConfig, is_owned, is_visible};
 use super::{
-    HistoryError, HistoryStore, Ownership, Purge, PurgeReason, Scope, UnitId, codec, hot,
-    incomplete, sqlite,
+    CorrelationAnswer, HistoryError, HistoryStore, HistoryView, Ownership, Purge, PurgeReason,
+    Scope, UnitId, codec, hot, incomplete, sqlite,
 };
+use crate::audit_log::AUDIT_FAIL_KEY_BASE;
 use crate::store::{ReadStore, now_ms, partition_of, terminal_state_predicate};
 
 fn unproven(why: impl Into<String>) -> HistoryError {
@@ -332,6 +333,7 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
                 settle_seeded(tx, split)?;
+                settle_replayed_audit(tx, split)?;
                 hot::set(tx, "rebuilding", 0)?;
                 hot::set(tx, "recovering", 0)?;
                 Ok(())
@@ -524,7 +526,10 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         hot::put_expired(tx, "split_expired", e)?;
     }
     for a in &own.answers {
-        super::exchange::put_answer(tx, a)?;
+        sqlite::put_answer(tx, "split_answers_in", a)?;
+    }
+    for a in &own.unsent {
+        sqlite::put_answer(tx, "split_answers_out", a)?;
     }
     // A recalled instance was only in the lost store: its old copy counts
     // again, and the log brings the change once more. Not when a newer copy
@@ -560,49 +565,40 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
             )?;
         }
     }
-    // Decision keys are minted from the hot table, which starts empty.
-    let mut minted = 0;
+    // Decision keys are minted from the hot table, and the keys of rejected
+    // commands' audit entries from a counter in it. Both start empty.
+    let (mut minted, mut rejected) = (0, 0);
     let view = split.store.view(&lookup, Scope::All)?;
     for h in view.units()? {
         if let Some(u) = view.read(h.id, h.seq)? {
-            minted = minted.max(max_decision_key(&u.rows));
+            let max = |table, column| {
+                codec::ints(&u.rows, table, column)
+                    .into_iter()
+                    .max()
+                    .unwrap_or(0)
+            };
+            minted = minted.max(max("decision_instances", "decision_instance_key"));
+            rejected = rejected.max(max("audit_logs", "key"));
         }
     }
     hot::set(tx, "decision_key", minted)?;
+    let taken = rejected - AUDIT_FAIL_KEY_BASE as i64 + 1;
+    if taken > 0 {
+        tx.execute(
+            "INSERT INTO meta (k, v) VALUES ('audit_fail_seq', ?1) \
+             ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+            [taken],
+        )?;
+    }
     Ok(())
-}
-
-fn max_decision_key(rows: &[super::TableRows]) -> i64 {
-    let Some(t) = rows.iter().find(|t| t.table == "decision_instances") else {
-        return 0;
-    };
-    let Some(i) = t.columns.iter().position(|c| c == "decision_instance_key") else {
-        return 0;
-    };
-    t.rows
-        .iter()
-        .filter_map(|r| match r.get(i) {
-            Some(super::Cell::Int(v)) => Some(*v),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 /// Takes over a store from before the split (L5): its lineage, deletions and
 /// correlation definitions. Its completed instances move like any others.
-fn adopt_existing(tx: &Connection, split: &Split) -> rusqlite::Result<()> {
+fn adopt_existing(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
+    complete_lineage(tx, None)?;
     tx.execute_batch(
-        "INSERT OR IGNORE INTO split_ancestors
-         WITH RECURSIVE up(key, ancestor) AS (
-             SELECT key, parent_process_instance_key FROM process_instances
-             WHERE parent_process_instance_key IS NOT NULL
-             UNION
-             SELECT up.key, p.parent_process_instance_key FROM up
-             JOIN process_instances p ON p.key = up.ancestor
-             WHERE p.parent_process_instance_key IS NOT NULL
-         ) SELECT key, ancestor FROM up;
-         INSERT OR IGNORE INTO split_tombstones
+        "INSERT OR IGNORE INTO split_tombstones
              SELECT key, 1 FROM deleted_process_instances;",
     )?;
     hot::set(tx, "version", 1)?;
@@ -617,6 +613,63 @@ fn adopt_existing(tx: &Connection, split: &Split) -> rusqlite::Result<()> {
         ),
         [],
     )?;
+    Ok(())
+}
+
+/// Completes the ancestry of the hot instances. A row names only its parent,
+/// and a parent may be in the history or among the incomplete records.
+fn complete_lineage(
+    tx: &Connection,
+    history: Option<(&Ownership, &dyn HistoryView)>,
+) -> Result<(), HistoryError> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO split_ancestors
+         WITH RECURSIVE up(key, ancestor) AS (
+             SELECT key, parent_process_instance_key FROM process_instances
+             WHERE parent_process_instance_key IS NOT NULL
+             UNION
+             SELECT up.key, p.parent_process_instance_key FROM up
+             JOIN process_instances p ON p.key = up.ancestor
+             WHERE p.parent_process_instance_key IS NOT NULL
+         ) SELECT key, ancestor FROM up;",
+    )?;
+    let elsewhere: Vec<Key> = tx
+        .prepare(
+            "SELECT DISTINCT ancestor FROM split_ancestors \
+             WHERE ancestor NOT IN (SELECT key FROM process_instances)",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+        .collect::<rusqlite::Result<_>>()?;
+    if elsewhere.is_empty() {
+        return Ok(());
+    }
+    let incomplete = match tx.path() {
+        Some(p) if !p.is_empty() => incomplete::parents(Path::new(p))?,
+        _ => Default::default(),
+    };
+    for from in elsewhere {
+        let mut above = BTreeSet::new();
+        let mut next = vec![from];
+        while let Some(k) = next.pop() {
+            let mut up = hot::ancestors(tx, k)?;
+            up.extend(incomplete.get(&k));
+            if let Some((own, view)) = history {
+                for h in view.find(UnitId::Instance(k))? {
+                    if is_owned(own, &h) {
+                        up.extend(h.ancestors);
+                    }
+                }
+            }
+            next.extend(up.into_iter().filter(|a| above.insert(*a)));
+        }
+        for a in above {
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO split_ancestors \
+                 SELECT key, ?2 FROM split_ancestors WHERE ancestor = ?1",
+            )?
+            .execute([from as i64, a as i64])?;
+        }
+    }
     Ok(())
 }
 
@@ -641,6 +694,17 @@ fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), His
         }
         if created_lost || replayable {
             hot::purge(tx, h.id, PurgeReason::Retracted)?;
+            // The instance's partition sent this once and will not again.
+            if let UnitId::Correlation(message_key, subscription_key) = h.id {
+                let answer = CorrelationAnswer {
+                    message_key,
+                    subscription_key,
+                    instance_key: h.instance_key,
+                    definition: h.definition,
+                    ancestors: h.ancestors,
+                };
+                sqlite::put_answer(tx, "split_answers_in", &answer)?;
+            }
         }
     }
     Ok(())
@@ -651,6 +715,7 @@ fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), His
 pub(in crate::store) fn settle_seeded(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
     let own = hot::ownership(tx, None)?;
     let view = split.store.view(&own, Scope::All)?;
+    complete_lineage(tx, Some((&own, view.as_ref())))?;
     let hot_keys: Vec<(i64, bool)> = tx
         .prepare(&format!(
             "SELECT key, {} FROM process_instances",
@@ -681,6 +746,56 @@ pub(in crate::store) fn settle_seeded(tx: &Connection, split: &Split) -> Result<
         if doomed {
             codec::delete_rows(tx, id)?;
             hot::forget(tx, k as Key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the audit entries the replay wrote again although they moved, or
+/// expired, with their instance. An open entry stays: records of its command
+/// are still to come.
+fn settle_replayed_audit(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
+    let mut replayed: BTreeMap<Key, Vec<i64>> = BTreeMap::new();
+    for row in tx
+        .prepare(
+            "SELECT process_instance_key, key FROM audit_logs a \
+             WHERE process_instance_key IS NOT NULL AND remaining = 0 AND key < ?1 \
+             AND NOT (operation_type = 'DELETE' AND entity_type = 'PROCESS_INSTANCE') \
+             AND NOT EXISTS (SELECT 1 FROM process_instances p \
+                             WHERE p.key = a.process_instance_key)",
+        )?
+        .query_map([AUDIT_FAIL_KEY_BASE as i64], |r| {
+            Ok((r.get::<_, i64>(0)? as Key, r.get::<_, i64>(1)?))
+        })?
+    {
+        let (instance, key) = row?;
+        replayed.entry(instance).or_default().push(key);
+    }
+    if replayed.is_empty() {
+        return Ok(());
+    }
+    let own = hot::ownership(tx, None)?;
+    let view = split.store.view(&own, Scope::All)?;
+    for (instance, mut keys) in replayed {
+        let id = UnitId::Instance(instance);
+        let expired: Option<i64> = tx
+            .prepare_cached(
+                "SELECT revision FROM split_expired WHERE kind = 0 AND key = ?1 AND revoked = 0",
+            )?
+            .query_row([instance as i64], |r| r.get(0))
+            .optional()?;
+        let mut moved = Vec::new();
+        for h in view.find(id)? {
+            if is_owned(&own, &h)
+                && let Some(u) = view.read(id, h.seq)?
+            {
+                moved.extend(codec::ints(&u.rows, "audit_logs", "key"));
+            }
+        }
+        keys.retain(|k| moved.contains(k) || expired.is_some_and(|revision| *k <= revision));
+        for k in keys {
+            tx.prepare_cached("DELETE FROM audit_logs WHERE key = ?1")?
+                .execute([k])?;
         }
     }
     Ok(())

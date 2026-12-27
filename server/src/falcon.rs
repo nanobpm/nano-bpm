@@ -3326,14 +3326,16 @@ async fn handle_client_frame_body(
             from: _,
             update,
         } => {
-            let (status, body) =
-                match crate::split_history_tasks::receive(server.store.clone(), partition, update)
-                    .await
-                {
+            // Spawned: the write waits for the mover, which retention can hold
+            // for a whole archive upload, and awaiting it inline would stall
+            // every other frame multiplexed on this peer connection.
+            let store = server.store.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match crate::split_history_tasks::receive(store, partition, update).await {
                     Ok(()) => (204, None),
                     Err((status, message)) => (status, Some(Value::String(message))),
-                };
-            conn.send(ServerFrame::CommandResult { corr, status, body });
+                }
+            });
         }
         ClientFrame::PromotionLineages { corr } => {
             // #3782: what this node knows of the partitions' current

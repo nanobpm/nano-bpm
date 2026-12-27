@@ -1,12 +1,15 @@
 //! Moves completed units from the hot store to the history, and removes from
 //! the history what was deleted, recalled or retracted.
 
+use std::collections::BTreeSet;
+
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, params};
 
 use super::split::{Split, is_movable, read_hot};
 use super::{
-    Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Segment, Unit, UnitId, codec, hot,
+    Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
+    codec, hot,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
@@ -275,6 +278,62 @@ impl ReadStore {
         Ok(segment)
     }
 
+    /// The ownership record with the removals that can be carried out now. The
+    /// copies of a deleted instance's descendants are the only thing that says
+    /// they are its descendants, so each gets a tombstone of its own first: a
+    /// late event must find them deleted, not unknown.
+    fn due_removals(&self, split: &Split) -> Result<Ownership, HistoryError> {
+        loop {
+            let own = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut own = hot::ownership(&conn, None)?;
+                let oldest = own.segments.iter().map(|s| s.applied).min().unwrap_or(0);
+                own.tombstones = hot::ownership(&conn, Some(oldest))?.tombstones;
+                // The old copy of a recalled unit is all there is until the hot
+                // store has handed it off again.
+                let mut due = Vec::new();
+                for p in own.purges {
+                    if p.reason == PurgeReason::Retracted || read_hot(&conn, p.id)?.is_none() {
+                        due.push(p);
+                    }
+                }
+                own.purges = due;
+                own
+            };
+            let mut descendants = BTreeSet::new();
+            if !own.tombstones.is_empty() {
+                for s in &own.segments {
+                    let view = match split.store.view(&own, Scope::Segment(s.id)) {
+                        Ok(v) => v,
+                        // Its copies stay, and so does what they say.
+                        Err(HistoryError::Unreadable { .. }) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    for k in own.tombstones.keys() {
+                        descendants.extend(view.descendants(*k)?);
+                    }
+                }
+            }
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let recorded = hot::durably(&mut conn, |tx| {
+                let mut recorded = false;
+                for k in descendants {
+                    // A hot one with this ancestor is gone by now: this is
+                    // another instance, from after the log lost the old one.
+                    let hot = tx
+                        .prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?
+                        .exists([k as i64])?;
+                    recorded |= !hot && hot::tombstone(tx, k)?;
+                }
+                Ok(recorded)
+            })?;
+            if !recorded {
+                return Ok(own);
+            }
+        }
+    }
+
     /// Removes void copies from the segments. Until this has run the hot
     /// store's record hides them, so a crash or an unreadable file only delays
     /// it. The record is mirrored first: what a lost hot store would forget is
@@ -288,24 +347,9 @@ impl ReadStore {
         if !pending {
             return Ok(());
         }
+        let own = self.due_removals(split)?;
         self.confirm_split(split)?;
         split.step("removals mirrored, not applied")?;
-        let own: Ownership = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut own = hot::ownership(&conn, None)?;
-            let oldest = own.segments.iter().map(|s| s.applied).min().unwrap_or(0);
-            own.tombstones = hot::ownership(&conn, Some(oldest))?.tombstones;
-            // The old copy of a recalled unit is all there is until the hot
-            // store has handed it off again.
-            let mut due = Vec::new();
-            for p in own.purges {
-                if p.reason == PurgeReason::Retracted || read_hot(&conn, p.id)?.is_none() {
-                    due.push(p);
-                }
-            }
-            own.purges = due;
-            own
-        };
         let mut failed = None;
         for s in &own.segments {
             if let Err(e) = split.store.apply_removals(&own, s.id) {

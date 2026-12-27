@@ -6006,6 +6006,10 @@ fn rebuild_split_shard(
             state.exporting_revision,
         )?;
     }
+    // The tail may name a definition deployed below the floor.
+    if let Some(state) = state {
+        shard.seed_definitions_from_engine_state(state)?;
+    }
     let end = crate::split_history::ReplayEnd {
         state: state.cloned(),
         completed: surviving
@@ -15669,6 +15673,88 @@ pub(crate) mod tests {
         assert!(!store.split_rebuilding().expect("state"));
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A tail that migrates an instance to a definition deployed below the
+    /// floor, live or deleted since, replays: the definition comes first.
+    #[test]
+    fn a_split_rebuild_restores_definitions_before_the_tail() {
+        use crate::readstore::ReadStore;
+
+        for delete in [false, true] {
+            let dir = temp_dir("split-rebuild-definitions");
+            fs::create_dir_all(&dir).expect("temp dir");
+            let process = ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap();
+            let deploy = Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 42,
+                version: 3,
+                process,
+            };
+            let mut tail = vec![
+                pi_created(7),
+                Event::ProcessInstanceMigrated {
+                    instance_key: 7,
+                    target_process_id: "p".to_string(),
+                    target_process_definition_key: 42,
+                    element_mappings: Vec::new(),
+                    migrated_flow_scopes: Vec::new(),
+                    subscriptions: Vec::new(),
+                    child_instances: Vec::new(),
+                    join_scoped: true,
+                    compensation_subscriptions: Vec::new(),
+                    compensation_migrated: true,
+                },
+                Event::ProcessInstanceCompleted { instance_key: 7 },
+            ];
+            if delete {
+                tail.push(Event::ResourceDeleted {
+                    resource_key: 42,
+                    kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+                    delete_history: false,
+                });
+            }
+            let engine =
+                Engine::replay(std::iter::once(deploy.clone()).chain(tail.iter().cloned()));
+            let surviving: Vec<&Event> = tail.iter().collect();
+            let path = dir.join("read-model.sqlite");
+            let open = |floor: u64, end: u64| {
+                ReadStore::open_split(
+                    &path,
+                    crate::split_history::SplitConfig::default(),
+                    crate::split_history::LogRange { floor, end },
+                    0,
+                    Box::new(|| None),
+                )
+                .expect("open")
+            };
+            // The deployment is compacted, then the hot store is lost.
+            let store = open(0, 1);
+            catch_up_shard(&store, 0, &[&deploy], None, TailRoute::Local).expect("first boot");
+            store.refresh_split_log_bound().expect("mirror");
+            drop(store);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = fs::remove_file(dir.join(format!("read-model.sqlite{suffix}")));
+            }
+            let store = open(1, 1 + tail.len() as u64);
+            catch_up_shard(
+                &store,
+                1,
+                &surviving,
+                Some(engine.state()),
+                TailRoute::Local,
+            )
+            .expect("catch up");
+            assert!(!store.split_rebuilding().expect("state"));
+            assert_eq!(store.process_definition_by_key(42).is_none(), delete);
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2634: the legacy-journal boot path routes the tail identically.

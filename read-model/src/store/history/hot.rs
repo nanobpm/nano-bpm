@@ -4,7 +4,7 @@
 use nanobpmn_engine_core::{Key, LOCAL_BITS, MAX_PARTITION_ID};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::sqlite::{answer_row, expired_row, purge_row, segment_row, split_keys};
+use super::sqlite::{answers, expired_row, purge_row, segment_row, split_keys};
 use super::{Expired, HistoryError, Ownership, PurgeReason, Segment, UnitId};
 
 const DDL: &str = "
@@ -350,10 +350,8 @@ pub(super) fn ownership_in_batch(
                 .collect::<rusqlite::Result<_>>()?,
             None => Vec::new(),
         },
-        answers: conn
-            .prepare_cached("SELECT * FROM split_answers_in")?
-            .query_map([], answer_row)?
-            .collect::<rusqlite::Result<_>>()?,
+        answers: answers(conn, "split_answers_in")?,
+        unsent: answers(conn, "split_answers_out")?,
     })
 }
 
@@ -495,7 +493,8 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
 }
 
 /// Removes the rows `key`'s deletion reaches here: its own, its descendants',
-/// and the remote correlations of all of them. Returns the instances it reached.
+/// and the remote correlations of all of them. Records the deletion of each
+/// instance it reaches, because their lineage goes with the rows. Returns the instances it reached.
 pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
     let mut doomed: Vec<Key> = vec![key];
     doomed.extend(
@@ -512,6 +511,7 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<K
     for (m, s, k, ancestors) in remote {
         if k as Key == key || split_keys(&ancestors).contains(&key) {
             let id = UnitId::Correlation(m as Key, s as Key);
+            tombstone(conn, k as Key)?;
             super::codec::delete_rows(conn, id)?;
             unpin_correlation(conn, id)?;
             conn.execute(
@@ -539,6 +539,7 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<K
         if k != key {
             super::codec::delete_rows(conn, UnitId::Instance(k))?;
         }
+        tombstone(conn, k)?;
         forget(conn, k)?;
     }
     Ok(doomed)

@@ -42,33 +42,48 @@ fn state(s: &Segment) -> SegmentState {
 #[derive(Default)]
 pub(super) struct Live {
     keys: BTreeMap<SegmentState, Vec<Key>>,
-    /// The segments `total` is for.
+    /// The segments `totals` is for.
     of: Vec<SegmentState>,
-    total: u64,
+    /// The distinct instances in all of them, and in all but the oldest.
+    totals: [Option<u64>; 2],
     /// The segment that waits because the archive cannot take a correlation.
     unarchivable: Option<SegmentState>,
 }
 
 impl Split {
-    /// How many process instances the history holds a unit of. An instance
-    /// counts once, however many correlations or replaced copies it has.
-    /// Removals must have been carried out in every segment.
-    fn live_instances(&self, segments: &[Segment], committed: u64) -> Result<u64, HistoryError> {
+    /// How many process instances the history holds a unit of, without those
+    /// only the oldest segment holds when `newer`. An instance counts once,
+    /// however many correlations or replaced copies it has. Removals must have
+    /// been carried out in every segment.
+    fn live_instances(
+        &self,
+        segments: &[Segment],
+        committed: u64,
+        newer: bool,
+    ) -> Result<u64, HistoryError> {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let of: Vec<SegmentState> = segments.iter().map(state).collect();
         if live.of != of {
             live.keys.retain(|k, _| of.contains(k));
-            for s in &of {
-                if !live.keys.contains_key(s) {
-                    let keys = self.store.instance_keys(s.0, committed)?;
-                    live.keys.insert(*s, keys);
-                }
-            }
-            let distinct: HashSet<Key> = live.keys.values().flatten().copied().collect();
-            live.total = distinct.len() as u64;
+            live.totals = [None; 2];
             live.of = of;
         }
-        Ok(live.total)
+        let which = usize::from(newer);
+        if let Some(total) = live.totals[which] {
+            return Ok(total);
+        }
+        let wanted: Vec<SegmentState> = live.of.iter().skip(which).copied().collect();
+        let mut distinct: HashSet<Key> = HashSet::new();
+        for s in wanted {
+            if !live.keys.contains_key(&s) {
+                let keys = self.store.instance_keys(s.0, committed)?;
+                live.keys.insert(s, keys);
+            }
+            distinct.extend(live.keys.get(&s).into_iter().flatten());
+        }
+        let total = distinct.len() as u64;
+        live.totals[which] = Some(total);
+        Ok(total)
     }
 }
 
@@ -112,26 +127,33 @@ impl ReadStore {
                 RetentionMode::Off if config.max_instances == 0 => (0, 0),
                 _ => self.incomplete_records()?,
             };
-            // Never less than the instances, and known without reading a segment.
-            let units: u64 = segments.iter().map(|s| s.units).sum();
-            let instances = if config.max_instances == 0 || units + records <= config.max_instances
-            {
-                units
-            } else {
-                split.live_instances(&segments, committed)?
+            // The cap is what must stay: the oldest goes only when everything
+            // newer than it reaches the cap alone. The units are never fewer
+            // than the instances, and known without reading a segment.
+            let reached = |newer: bool| -> Result<bool, HistoryError> {
+                let units: u64 = segments
+                    .iter()
+                    .skip(usize::from(newer))
+                    .map(|s| s.units)
+                    .sum();
+                Ok(config.max_instances > 0
+                    && units >= config.max_instances
+                    && split.live_instances(&segments, committed, newer)? >= config.max_instances)
             };
             if record_bytes > 0
                 && ((config.mode == RetentionMode::Drop && bytes + record_bytes > config.max_bytes)
-                    || (config.max_instances > 0 && instances + records > config.max_instances))
+                    || (records > 0 && reached(false)?))
             {
                 out.incomplete += self.expire_incomplete(split)?;
                 continue;
             }
             let over_bytes = config.mode != RetentionMode::Off && bytes > config.max_bytes;
-            let over_count = config.max_instances > 0 && instances > config.max_instances;
-            let Some(oldest) = segments.first().filter(|_| over_bytes || over_count) else {
+            let Some(oldest) = segments.first() else {
                 return Ok(out);
             };
+            if !over_bytes && !reached(true)? {
+                return Ok(out);
+            }
             // The old copy of a recalled instance is what recovery needs: the
             // mover hands the instance off again first. A copy that could not
             // be removed yet makes the counts too high.
@@ -226,20 +248,14 @@ impl ReadStore {
                 hot::control(&conn, "archived_seq")? as u64
             };
             // A new view per batch: what was deleted meanwhile is not archived.
-            let view = SplitView::open(path, split, Scope::All)?;
-            let mut due: Vec<_> = view
-                .history_units()?
-                .into_iter()
-                .filter(|h| h.seq > after && h.seq <= segment.last_seq)
-                .collect();
-            due.sort_by_key(|h| h.seq);
+            let view = SplitView::open(path, split, Scope::Segment(segment.id))?;
             // Batches are acknowledged whole, so the position is exact.
-            let Some(cut) = due.get(ARCHIVE_BATCH.min(due.len()).saturating_sub(1)) else {
+            let Some((upto, due)) = view.next_batches(after, segment.last_seq, ARCHIVE_BATCH)?
+            else {
                 return Ok(archived);
             };
-            let upto = cut.seq;
             let mut lines = Vec::new();
-            for h in due.iter().filter(|h| h.seq <= upto) {
+            for h in &due {
                 if let (UnitId::Instance(k), Some((_, unit))) = (h.id, view.read(h.id)?) {
                     lines.push(archive_line(k, &unit.rows));
                 }
