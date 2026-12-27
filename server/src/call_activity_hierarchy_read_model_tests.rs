@@ -2998,3 +2998,145 @@ fn render_observer_lag_emits_per_partition_per_observer_gauge() {
         )
     );
 }
+
+/// #4583: the console's instance detail must let a client resolve every local
+/// variable's `scope_key` to the element and run that owns it, for completed
+/// runs too. Drives the generated `GET /console/api/instances/{key}` handler.
+#[cfg(feature = "console")]
+#[tokio::test]
+async fn console_instance_detail_resolves_variable_scopes_to_runs() {
+    use nanobpm_console_api::{apis as console_apis, models as console_models};
+
+    let srv = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    // A multi-instance task: one body and one run per item.
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d" targetNamespace="t">
+  <bpmn:process id="scopes" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="review" />
+    <bpmn:serviceTask id="review" name="Review PR">
+      <bpmn:extensionElements><zeebe:taskDefinition type="review-work" /></bpmn:extensionElements>
+      <bpmn:multiInstanceLoopCharacteristics>
+        <bpmn:extensionElements>
+          <zeebe:loopCharacteristics inputCollection="=[&quot;a&quot;, &quot;b&quot;]" inputElement="item" />
+        </bpmn:extensionElements>
+      </bpmn:multiInstanceLoopCharacteristics>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="e" />
+    <bpmn:endEvent id="e" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dia">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="scopes">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="340" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="340" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+    deploy(&srv, parse_bpmn(xml).unwrap()).await;
+    let (pi_key, _) = srv
+        .create_for_stream(Some("scopes".into()), None, Default::default())
+        .await
+        .unwrap();
+    // A second instance, whose runs must not leak into the first one's detail.
+    srv.create_for_stream(Some("scopes".into()), None, Default::default())
+        .await
+        .unwrap();
+
+    // Complete one of the two runs.
+    let request: models::JobActivationRequest = serde_json::from_value(serde_json::json!({
+        "type": "review-work", "timeout": 60000, "maxJobsToActivate": 1, "requestTimeout": -1,
+    }))
+    .unwrap();
+    let apis::job::ActivateJobsResponse::Status200_TheListOfActivatedJobs(jobs) =
+        srv.activate_jobs_impl(&request).await.unwrap()
+    else {
+        panic!("expected activated jobs");
+    };
+    let job = serde_json::to_value(&jobs.jobs[0]).unwrap();
+    let done_key = job["elementInstanceKey"].as_str().unwrap().to_string();
+    let path = models::CompleteJobPathParams {
+        job_key: job["jobKey"].as_str().unwrap().to_string(),
+    };
+    assert!(matches!(
+        srv.complete_job_impl(&path, &None).await.unwrap(),
+        apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
+    ));
+
+    let host = headers::Host::from(http::uri::Authority::from_static("localhost"));
+    let mut detail = serde_json::Value::Null;
+    for _ in 0..200 {
+        let response = console_apis::instances::Instances::get_instance(
+            &srv,
+            &http::Method::GET,
+            &host,
+            &axum_extra::extract::CookieJar::new(),
+            &console_models::GetInstancePathParams {
+                key: pi_key.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        if let console_apis::instances::GetInstanceResponse::Status200_InstanceDetail(d) = response
+        {
+            detail = serde_json::to_value(&d).unwrap();
+            let projected = detail["element_instances"].as_array().is_some_and(|runs| {
+                runs.iter()
+                    .any(|r| r["key"] == *done_key && r["state"] == "Completed")
+            });
+            if projected {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let runs = detail["element_instances"].as_array().unwrap();
+    assert_eq!(detail["element_instances_total"], runs.len());
+    // start, multi-instance body and its two runs: nothing of the other instance.
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    // The body carries the activity's own type: clients recognise it as the
+    // parent scope of the element's runs.
+    let body = runs
+        .iter()
+        .find(|r| r["element_id"] == "review" && r["parent_scope_key"].is_null())
+        .expect("the body is listed");
+
+    // Each `item` resolves to its own run of `review`, ended or not.
+    let mut resolved: Vec<(String, String)> = detail["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == "item")
+        .map(|v| {
+            let run = runs
+                .iter()
+                .find(|r| r["key"] == v["scope_key"])
+                .expect("the scope resolves");
+            assert_eq!(run["element_id"], "review");
+            assert_eq!(run["element_name"], "Review PR");
+            assert_eq!(run["element_type"], "SERVICE_TASK");
+            assert_eq!(run["parent_scope_key"], body["key"]);
+            assert_eq!(
+                run["key"] == *done_key,
+                run["state"] == "Completed",
+                "only the completed job's run has ended"
+            );
+            (
+                v["value"].as_str().unwrap().to_string(),
+                run["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    resolved.sort();
+    assert_eq!(
+        resolved.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>(),
+        ["\"a\"", "\"b\""]
+    );
+    assert_eq!(resolved.iter().filter(|(_, s)| s == "Completed").count(), 1);
+}
