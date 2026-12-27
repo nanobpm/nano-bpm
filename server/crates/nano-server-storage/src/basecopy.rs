@@ -1297,6 +1297,39 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     restrict_dest(dest)
 }
 
+/// Removes the base copy at `dir`, whole or cut off, with the directory.
+///
+/// A directory is only known to hold a base copy by its manifest or its
+/// in-progress marker, so one of them must outlive every other entry: the
+/// marker is durable before the first entry goes and is the last to go. A
+/// removal cut off anywhere (process kill or power loss) then leaves a
+/// cut-off copy that can be removed again, never files nobody may delete.
+pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
+    let marker = dir.join(IN_PROGRESS_NAME);
+    File::create(&marker)?.sync_all()?;
+    strict_sync_dir(dir)?;
+    persisted("stale copy marked")?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == IN_PROGRESS_NAME {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        persisted("stale entry removed")?;
+    }
+    strict_sync_dir(dir)?;
+    persisted("stale copy emptied")?;
+    fs::remove_file(&marker)?;
+    strict_sync_dir(dir)?;
+    persisted("stale copy unmarked")?;
+    fs::remove_dir(dir)?;
+    strict_sync_dir(parent_dir_of(dir))
+}
+
 /// Makes `dest` private to its owner before any copied data is written: the
 /// copy holds process variables and history, and a directory created under
 /// the process umask (or a pre-existing empty one) may be readable by other
