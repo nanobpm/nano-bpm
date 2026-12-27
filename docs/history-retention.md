@@ -372,6 +372,7 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
+| `nanobpm_projection_latency_seconds{partition}` | Histogram: time from a command's events being queued for projection to being searchable in the partition's read model. Compare partitions; a higher tail on one means its projection is held up, for example by eviction (#4571). A stall shows once the delayed batch is projected. |
 | `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
 | `nanobpm_history_archive_uploaded_bytes_total` | Compressed bytes acknowledged by object storage |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |

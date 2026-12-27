@@ -117,6 +117,11 @@ pub struct ExportBatch {
     /// ([`crate::seglog::read_partition_chunk`]) instead of holding the batch
     /// in memory. `None` on every other path and on markers.
     pub position: Option<u64>,
+    /// #4571: when the committed events were queued for projection, the start
+    /// of the projection latency the exporter reports per partition
+    /// ([`crate::metrics::record_projection_latency`]). `None` on markers and
+    /// on a batch re-read from the journal after a hard pause.
+    pub queued_at: Option<std::time::Instant>,
 }
 
 impl ExportBatch {
@@ -130,6 +135,7 @@ impl ExportBatch {
             adopted_state: None,
             reseed_pending: None,
             position: None,
+            queued_at: Some(std::time::Instant::now()),
         }
     }
 
@@ -143,6 +149,7 @@ impl ExportBatch {
             adopted_state: None,
             reseed_pending: None,
             position: None,
+            queued_at: None,
         }
     }
 
@@ -161,6 +168,7 @@ impl ExportBatch {
             adopted_state: Some(state),
             reseed_pending,
             position: None,
+            queued_at: None,
         }
     }
 }

@@ -357,3 +357,60 @@ async fn the_exporter_paces_archiving_after_exports_and_when_idle() {
     assert_eq!([next(), next(), next()], ["export", "pace", "idle"]);
     drop(tx);
 }
+
+/// #4571: the exporter reports how long each batch took from being queued to
+/// being searchable, per partition, so one lagging partition is visible. A
+/// marker without events is not a projection and is not counted.
+#[tokio::test]
+async fn the_exporter_reports_projection_latency_per_partition() {
+    const PARTITION: u64 = 4571;
+    let server = ServerImpl::default();
+    let (steps, seen) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let mut batch = ExportBatch::events(Arc::new(tail()), 0);
+    batch.queued_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    assert!(batch.queued_at.is_some());
+    let mut unqueued = ExportBatch::events(Arc::new(tail()), 0);
+    unqueued.queued_at = None;
+    tx.send(batch).unwrap();
+    tx.send(unqueued).unwrap();
+    spawn_exporter(
+        PARTITION,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        Arc::new(StepSink { steps }),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    // The first idle step comes after every queued batch was projected.
+    while seen
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the exporter takes a step")
+        != "idle"
+    {}
+    let metrics = crate::metrics::gather();
+    let series = |suffix: &str| {
+        let name = format!("nanobpm_projection_latency_seconds_{suffix} ");
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(&name)?.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    assert_eq!(series("count{partition=\"4571\"}"), 1.0);
+    assert!(series("sum{partition=\"4571\"}") >= 3.0);
+    drop(tx);
+}

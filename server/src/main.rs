@@ -6573,6 +6573,11 @@ fn spawn_exporter(
                     },
                     std::thread::sleep,
                 );
+                // #4571: the events are searchable from here on.
+                crate::metrics::record_projection_latency(
+                    partition,
+                    batch.iter().filter_map(|b| b.queued_at),
+                );
                 // Projected: this batch no longer occupies the exporter queue, so
                 // release its bytes from the create-admission backpressure gauge.
                 if batch_bytes > 0 {

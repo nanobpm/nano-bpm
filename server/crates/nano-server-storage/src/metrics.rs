@@ -123,6 +123,7 @@ struct Metrics {
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
     history_archive_lag_seconds: prometheus::IntGaugeVec,
+    projection_latency_seconds: prometheus::HistogramVec,
     history_archive_retries_total: IntCounter,
     history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
@@ -723,6 +724,19 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["partition"],
     )
     .expect("valid gauge");
+    let projection_latency_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_projection_latency_seconds",
+            "Time from a command's events being queued for projection to being searchable \
+             in the partition's read model, by partition. Compare partitions: one with a \
+             higher tail is lagging (#4571).",
+        )
+        .buckets(vec![
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ]),
+        &["partition"],
+    )
+    .expect("valid histogram vec");
     let history_archive_retries_total = IntCounter::new(
         "nanobpm_history_archive_retries_total",
         "History archive uploads retried after a transient failure (object-storage \
@@ -1277,6 +1291,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
         .and(registry.register(Box::new(history_archive_lag_seconds.clone())))
+        .and(registry.register(Box::new(projection_latency_seconds.clone())))
         .and(registry.register(Box::new(history_archive_retries_total.clone())))
         .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
@@ -1380,6 +1395,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_archive_stalled,
         history_archive_last_success_seconds,
         history_archive_lag_seconds,
+        projection_latency_seconds,
         history_archive_retries_total,
         history_archive_uploaded_bytes_total,
         history_storage_bytes,
@@ -2318,6 +2334,20 @@ pub fn history_archive_lag_seconds(partition: u64) -> i64 {
         .history_archive_lag_seconds
         .with_label_values(&[&partition.to_string()])
         .get()
+}
+
+/// Records how long each of `partition`'s just-projected batches took from
+/// being queued to being searchable (#4571).
+pub fn record_projection_latency(
+    partition: u64,
+    queued: impl IntoIterator<Item = std::time::Instant>,
+) {
+    let histogram = METRICS
+        .projection_latency_seconds
+        .with_label_values(&[&partition.to_string()]);
+    for at in queued {
+        histogram.observe(at.elapsed().as_secs_f64());
+    }
 }
 
 /// Records one retried history archive upload (#2270).
