@@ -524,7 +524,9 @@ placement**. Section 2 lets placement settings differ from the layout without ch
 with three partitions, then add a third address to `NANOBPMN_NODES` for discovery only. The layout still places
 partition 2 on node 0, but an older release computes node 2 (`server/crates/nano-server-runtime/src/cluster.rs`). So
 `may_downgrade` also takes the placement the downgrade settings compute and answers yes only when it equals the stored
-one, and the predecessor-release guard makes the same check at startup. Any other layout is unsafe:
+one. The predecessor-release guard makes the same check at startup, but only in a release that still computes placement
+from settings. A release that takes placement from the layout, as slice 1 does, never refuses to start because
+`NANOBPMN_NODES` differs (section 2). Any other layout is unsafe:
 
 - After a change, an older release would compute owners from its settings and might form groups that should not exist.
 - After an adoption with an exclusion, an older release does not know the exclusion, even though no change has run. It
