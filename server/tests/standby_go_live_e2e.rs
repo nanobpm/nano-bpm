@@ -40,7 +40,8 @@ use server_guard::ServerGuard;
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 const LEADER: &str = "http://new.example.com";
-/// How long a drained source waits for its fence before it serves again.
+/// How long a drained source waits for its fence before it serves again, and
+/// a standby for the drain.
 const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 /// No periodic snapshot, so no compaction moves events out of the hot journal
@@ -1518,6 +1519,20 @@ fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
     assert_eq!(code, 1, "{err}");
     until("the source serves again", || create(source.port).is_some());
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// A drain longer than the default 30 s, within the budget both sides are
+/// given: the standby waits for its answer as long as the source may take.
+#[test]
+fn a_slow_drain_within_its_budget_goes_live() {
+    let pair = Pair::under_load("slow-drain");
+    let mut source = pair.source(&[(CRASH, "source-journal-slow")]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
 }
 
 /// Where a rename cannot be made durable (Windows), a power loss could take a
