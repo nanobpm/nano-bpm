@@ -41,3 +41,12 @@ behaviour is gated instead by the capability
   pre-#3595 binary therefore never receives an id-bearing entry. Once a member
   has journaled one, do not roll that member back to a release before v0.27.0:
   it would drop the process id from its unapplied entries.
+
+The rolling-upgrade scenario
+`clustered_startup_tests::subscription_process_id_envelope_rf3` (#4079) pins
+this: in an RF=3 group where one member withholds
+`subscription-process-id-envelope-v1`, a routed opening commits and applies
+on every replica without the process id, no replica latches an id-bearing
+subscription, and nothing requires the envelope capability. Once that member
+upgrades and every member sees its capability, the next routed opening carries
+the process id on every replica.
