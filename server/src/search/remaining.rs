@@ -2713,7 +2713,7 @@ pub(crate) mod audit_logs_layer {
                 ..models::AuditLogFilter::new()
             },
             models::AuditLogFilter {
-                category: f.category.clone(),
+                category: f.category.clone().map(category_pushdown),
                 ..models::AuditLogFilter::new()
             },
         ]
@@ -2721,6 +2721,26 @@ pub(crate) mod audit_logs_layer {
         .filter_map(predicates)
         .flatten()
         .collect()
+    }
+
+    /// The SQL-expressible part of a category filter: `$neq`, `$exists` and
+    /// `$like` are dropped so its `$eq`/`$in` (a restricted caller's granted
+    /// categories, #4136) still reach SQL. The pushdown is a superset; the
+    /// matcher still applies every requested operator.
+    fn category_pushdown(c: models::CategoryFilterProperty) -> models::CategoryFilterProperty {
+        match c {
+            models::CategoryFilterProperty::AdvancedCategoryFilter(a) => {
+                models::CategoryFilterProperty::AdvancedCategoryFilter(
+                    models::AdvancedCategoryFilter {
+                        dollar_neq: None,
+                        dollar_exists: None,
+                        dollar_like: None,
+                        ..a
+                    },
+                )
+            }
+            other => other,
+        }
     }
 
     /// The global `auditLogKey` `f` pins (a bare value, or `$eq` with any siblings): the
@@ -5074,6 +5094,20 @@ mod audit_logs_layer_tests {
         )
         .unwrap();
         assert_eq!(audit_logs_layer::pushdown(&f).len(), 1);
+        // A residual category operator beside `$in` keeps the `$in` in SQL
+        // (#4136): a restricted caller's granted categories stay pushed.
+        for residual in [
+            json!({ "$neq": "ADMIN" }),
+            json!({ "$exists": true }),
+            json!({ "$like": "USER*" }),
+        ] {
+            let mut cat = json!({ "$in": ["USER_TASKS"] });
+            cat.as_object_mut()
+                .unwrap()
+                .extend(residual.as_object().unwrap().clone());
+            let f = serde_json::from_value(json!({ "category": cat })).unwrap();
+            assert_eq!(audit_logs_layer::pushdown(&f).len(), 1, "{residual}");
+        }
     }
 
     /// An exact `auditLogKey` beside an unpushed sibling is read by key, so

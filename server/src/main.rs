@@ -19833,13 +19833,24 @@ impl ServerImpl {
         // #4136: the start form (or its absence) of a definition the caller
         // cannot read is `403`.
         let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
-        if !visible.is_all()
-            && let Some(definition) = self.store.process_definition_by_key(key)
-            && !visible.admits(&definition.process_id)
-        {
-            return Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessDefinition.forbidden(),
-            ));
+        // A restricted caller whose lookup finds no definition gets the 404
+        // now: a definition deployed before the form lookup below must not
+        // bypass this check (fail closed).
+        if !visible.is_all() {
+            match self.store.process_definition_by_key(key) {
+                None => {
+                    return Ok(Resp::Status404_NotFound(rejection(
+                        ProblemKind::NotFound,
+                        format!("No process definition with key {key}."),
+                    )));
+                }
+                Some(definition) if !visible.admits(&definition.process_id) => {
+                    return Ok(Resp::Status403_Forbidden(
+                        ReadFamily::ProcessDefinition.forbidden(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
 
         // Process definitions are replicated to every node, so a local lookup is
