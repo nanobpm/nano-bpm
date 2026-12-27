@@ -4952,9 +4952,12 @@ async fn a_rollback_never_destroys_a_receiver_installed_while_it_waited() {
     let held = observer.partition_rebuild_lock(0).lock_owned().await;
     let mut newer = Box::pin(observer.handle_promotion(0, 2 * ours, 1));
     assert_queued(newer.as_mut(), "the superseding announcement").await;
-    let epochs = [ours];
-    let reserved = [(0, ours, prev)];
-    let mut rollback = Box::pin(observer.roll_back_observer_promotion(0, &epochs, &reserved, None));
+    let undo = crate::promoted_lineage::PromotionRollback {
+        epochs: vec![ours],
+        reserved: vec![(0, ours, prev)],
+        priors: Default::default(),
+    };
+    let mut rollback = Box::pin(observer.roll_back_observer_promotion(0, &undo, None));
     assert_queued(rollback.as_mut(), "the rollback").await;
     drop(held);
 
@@ -5114,13 +5117,16 @@ async fn publish_waits_for_every_partition_rebuild_lock() {
     let held = observer.partition_rebuild_lock(1).lock_owned().await;
     let mut newer = Box::pin(observer.handle_promotion(1, 2 * ours, 1));
     assert_queued(newer.as_mut(), "the superseding announcement").await;
-    let epochs = [ours; 3];
+    let undo = crate::promoted_lineage::PromotionRollback {
+        epochs: vec![ours; 3],
+        reserved,
+        priors: Default::default(),
+    };
     let mut publish = Box::pin(observer.publish_promoted_lineage(
         None,
         (u64::from(OBSERVER), 1, 3),
         &parts,
-        &epochs,
-        &reserved,
+        &undo,
         staged,
     ));
     assert_queued(publish.as_mut(), "publish").await;

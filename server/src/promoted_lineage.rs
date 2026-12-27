@@ -423,6 +423,18 @@ pub(crate) fn recover_at_boot_locked(
 /// before a manual observer promotion raised it (#4231).
 pub(crate) type FormedPriors = std::collections::BTreeMap<u64, (Option<u64>, Option<u64>)>;
 
+/// What one manual observer promotion needs to undo itself. Owned by that
+/// invocation and passed down its rollback path, never kept on the server, so
+/// no other promotion can replace it (#4231 review).
+pub(crate) struct PromotionRollback {
+    /// The epoch requested for each partition, indexed by partition.
+    pub(crate) epochs: Vec<u64>,
+    /// `(partition, epoch, previous register)` of each reservation made.
+    pub(crate) reserved: Vec<(u64, u64, (u64, u64))>,
+    /// The formed-epoch watermarks before the promotion raised them.
+    pub(crate) priors: FormedPriors,
+}
+
 /// Whether a rolled-back manual observer promotion must restore the
 /// formed-epoch watermark of a partition to `prior` (#4231). The staged
 /// lineage at `staged` was never published, so its epoch need not be kept;

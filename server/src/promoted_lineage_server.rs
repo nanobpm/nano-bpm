@@ -198,8 +198,7 @@ impl ServerImpl {
         root: Option<&Path>,
         (me, generation, n): (u64, u64, u64),
         promoted_parts: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         staged: StagedObserverLineages,
     ) -> Result<(), ObserverPromotionError> {
         let mut failed = None;
@@ -234,7 +233,7 @@ impl ServerImpl {
                  this promotion still reserves (#3703, #3772)"
             );
             let rolled_back = self
-                .roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+                .roll_back_observer_promotion_locked(&locks, undo, root)
                 .await;
             return Err(ObserverPromotionError::Failed {
                 partition: p,
@@ -524,12 +523,11 @@ impl ServerImpl {
     pub(crate) async fn roll_back_observer_promotion(
         &self,
         last: u64,
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         root: Option<&Path>,
     ) -> Vec<u64> {
         let locks = self.lock_partition_rebuilds(last.saturating_add(1)).await;
-        self.roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+        self.roll_back_observer_promotion_locked(&locks, undo, root)
             .await
     }
 
@@ -546,12 +544,11 @@ impl ServerImpl {
     async fn roll_back_observer_promotion_locked(
         &self,
         locks: &[tokio::sync::OwnedMutexGuard<()>],
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         root: Option<&Path>,
     ) -> Vec<u64> {
         let mut rolled_back = Vec::new();
-        for ((q, &epoch_q), lock) in (0u64..).zip(epochs).zip(locks) {
+        for ((q, &epoch_q), lock) in (0u64..).zip(&undo.epochs).zip(locks) {
             // A newer lineage adopted meanwhile is preserved: only a
             // partition still holding this promotion's reservation is rolled
             // back.
@@ -565,7 +562,7 @@ impl ServerImpl {
                 rolled_back.push(q);
             }
         }
-        for &(q, epoch, prev) in reserved {
+        for &(q, epoch, prev) in &undo.reserved {
             self.release_recovery_epoch(q, epoch, prev);
         }
         // The receivers replicate onto volatile logs again, so the staged
@@ -576,8 +573,10 @@ impl ServerImpl {
         {
             tracing::warn!("observer promotion: cannot discard the staged lineage: {e}");
         }
-        for (q, &epoch_q) in (0u64..).zip(epochs) {
-            self.restore_formed_watermark(q, epoch_q);
+        for (q, &epoch_q) in (0u64..).zip(&undo.epochs) {
+            if let Some(&prior) = undo.priors.get(&q) {
+                self.restore_formed_watermark(q, epoch_q, prior);
+            }
         }
         rolled_back
     }
@@ -586,43 +585,38 @@ impl ServerImpl {
     /// manual observer promotion raises it (#4231), for
     /// [`Self::restore_formed_watermark`]. An unreadable watermark fails the
     /// promotion before anything changes.
-    pub(crate) fn capture_formed_watermarks(&self, n: u64) -> Result<(), ObserverPromotionError> {
+    pub(crate) fn capture_formed_watermarks(
+        &self,
+        n: u64,
+    ) -> Result<promoted_lineage::FormedPriors, ObserverPromotionError> {
         let mut priors = promoted_lineage::FormedPriors::new();
-        {
-            let formed = self
-                .promotion_formed_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for p in 0..n {
-                let disk = match self.formed_epoch_marker(p) {
-                    Some(m) => read_formed_epoch_file(&m)
-                        .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?,
-                    None => None,
-                };
-                priors.insert(p, (formed.get(&p).copied(), disk));
-            }
-        }
-        *self
-            .observer_formed_priors
+        let formed = self
+            .promotion_formed_epoch
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = priors;
-        Ok(())
+            .unwrap_or_else(|e| e.into_inner());
+        for p in 0..n {
+            let disk = match self.formed_epoch_marker(p) {
+                Some(m) => read_formed_epoch_file(&m)
+                    .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?,
+                None => None,
+            };
+            priors.insert(p, (formed.get(&p).copied(), disk));
+        }
+        Ok(priors)
     }
 
     /// Restores the formed-epoch watermark of `p` a rolled-back manual
-    /// observer promotion raised to `staged` (#4231; see
+    /// observer promotion raised to `staged` to its `(in memory, on disk)`
+    /// value before the promotion (#4231; see
     /// [`promoted_lineage::restores_formed_watermark`]): the file first, then
     /// the in-memory value. A failure keeps the raised watermark (the
     /// conservative side) and is logged.
-    fn restore_formed_watermark(&self, p: u64, staged: u64) {
-        let Some((mem, disk)) = self
-            .observer_formed_priors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&p)
-        else {
-            return;
-        };
+    fn restore_formed_watermark(
+        &self,
+        p: u64,
+        staged: u64,
+        (mem, disk): (Option<u64>, Option<u64>),
+    ) {
         let mut formed = self
             .promotion_formed_epoch
             .lock()

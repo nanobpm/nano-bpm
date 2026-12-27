@@ -35,7 +35,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -218,6 +218,12 @@ struct RaftView {
 /// Every partition's view on `port`, indexed by partition; `None` while the
 /// node is down or does not host every partition yet.
 fn raft_views(port: u16) -> Option<Vec<RaftView>> {
+    hosted_raft_views(port)?.into_iter().collect()
+}
+
+/// The view of each partition `port` hosts so far, indexed by partition;
+/// `None` while the node does not answer.
+fn hosted_raft_views(port: u16) -> Option<Vec<Option<RaftView>>> {
     let (200, body) = request(port, "GET", "/debug/raft", None)? else {
         return None;
     };
@@ -241,7 +247,7 @@ fn raft_views(port: u16) -> Option<Vec<RaftView>> {
             });
         }
     }
-    out.into_iter().collect()
+    Some(out)
 }
 
 /// Waits until every running member names one leader for each partition, that
@@ -460,41 +466,51 @@ fn promote(c: &Cluster, id: usize, generation: u64) -> Vec<u64> {
     epochs
 }
 
-/// Records every node in `ids` seen in the `Leader` state of any partition
-/// while it runs, and the reads that failed (a leader could hide in one).
+/// Records every partition node `port` is seen leading while it runs, a
+/// booting node that hosts only some partitions included, and counts the
+/// reads that showed every partition, so "never led" cannot pass without an observation.
 struct LeaderWatch {
     stop: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<(Vec<(usize, usize)>, usize)>,
+    answered: Arc<AtomicUsize>,
+    handle: std::thread::JoinHandle<Vec<usize>>,
 }
 
 impl LeaderWatch {
-    fn start(ports: Vec<(usize, u16)>) -> Self {
+    fn start(port: u16) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (flag, count) = (stop.clone(), answered.clone());
         let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            let mut unreadable = 0;
+            let mut led = Vec::new();
             while !flag.load(Ordering::SeqCst) {
-                for &(id, port) in &ports {
-                    match raft_views(port) {
-                        Some(v) => {
-                            for (p, x) in v.iter().enumerate() {
-                                if x.leading {
-                                    seen.push((id, p));
-                                }
-                            }
+                if let Some(views) = hosted_raft_views(port) {
+                    for (p, view) in views.iter().enumerate() {
+                        if view.is_some_and(|v| v.leading) {
+                            led.push(p);
                         }
-                        None => unreadable += 1,
+                    }
+                    if views.iter().all(Option::is_some) {
+                        count.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            (seen, unreadable)
+            led
         });
-        Self { stop, handle }
+        Self {
+            stop,
+            answered,
+            handle,
+        }
     }
 
-    fn finish(self) -> (Vec<(usize, usize)>, usize) {
+    /// The reads so far that showed every partition.
+    fn answered(&self) -> usize {
+        self.answered.load(Ordering::SeqCst)
+    }
+
+    /// Stops the watch: the partitions seen led.
+    fn finish(self) -> Vec<usize> {
         self.stop.store(true, Ordering::SeqCst);
         self.handle.join().unwrap()
     }
@@ -658,8 +674,11 @@ fn a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_l
 
     // Once adopted, a crash never brings the superseded lineage back: the
     // first observer never leads again across a kill and a restart.
-    let watch = LeaderWatch::start(vec![(FIRST, c.port(FIRST))]);
+    let watch = LeaderWatch::start(c.port(FIRST));
     c.kill(FIRST);
+    // At most one read that the killed process answered is still uncounted,
+    // so of two more at least one comes from the restarted process.
+    let before_restart = watch.answered();
     c.start(FIRST);
     wait_leaders(
         &c,
@@ -667,10 +686,15 @@ fn a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_l
         "the restarted observer to follow the second lineage",
         Duration::from_secs(60),
     );
-    let (first_led, _unreadable_while_down) = watch.finish();
+    wait_for(
+        "the watch to observe the restarted observer",
+        Duration::from_secs(30),
+        || watch.answered() >= before_restart + 2,
+    );
+    let first_led = watch.finish();
     assert_eq!(
         first_led,
-        Vec::<(usize, usize)>::new(),
+        Vec::<usize>::new(),
         "the superseded observer led a partition after adopting the newer lineage"
     );
     assert!(
