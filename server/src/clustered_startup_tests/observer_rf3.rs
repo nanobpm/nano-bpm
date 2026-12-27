@@ -3254,6 +3254,71 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4312: a returning voter whose FIRST adoption of a promoted observer's
+/// lineage cannot be recorded keeps its old core running, unpinned. That
+/// core must be fenced: old-lineage Vote/AppendEntries are refused (so it
+/// cannot help an old leader commit beside the promoted lineage) and no
+/// file is deleted, until the record persists. Red before the fix: the
+/// guard was unpinned and admitted the original leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let blocked = block_record_writes(root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(
+        !node.handle_promotion(p, 99, promoted).await,
+        "an unrecorded adoption is not acknowledged"
+    );
+    assert!(node.promotion_adoption_pending(p));
+    assert_eq!(node.receiver_adopted_for(p), None, "no completed pin");
+    let part = node.raft_registry().get(p).expect("old core still hosted");
+    assert!(!part.is_shutdown(), "no destructive step was taken");
+    let term = 1_000;
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(original, term))
+            .await
+            .is_err(),
+        "an old-lineage Vote is refused"
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &append_from(original, term))
+            .await
+            .is_err(),
+        "an old-lineage AppendEntries is refused"
+    );
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(promoted, term))
+            .await
+            .is_ok(),
+        "the adopted leader is admitted"
+    );
+
+    std::fs::remove_dir(&blocked).expect("writable again");
+    assert!(
+        node.handle_promotion(p, 99, promoted).await,
+        "the retried write lets the adoption be acknowledged"
+    );
+    assert!(!node.promotion_adoption_pending(p));
+    let part = node.raft_registry().get(p).expect("receiver");
+    assert!(
+        node.refuse_unadopted_raft_sender(p, &part, &vote_from(original, term))
+            .await
+            .is_err(),
+        "the original leader stays refused once adopted"
+    );
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
 fn vote_from(sender: u64, term: u64) -> crate::raft_net::RaftRpcRequest {
     crate::raft_net::RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
         openraft::Vote::new(term, sender),

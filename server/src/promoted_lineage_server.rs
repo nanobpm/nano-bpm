@@ -773,7 +773,13 @@ impl ServerImpl {
     ) -> Result<(), String> {
         self.release_adoption_pin_once_voter(p, part).await;
         let pin = self.receiver_adopted_for(p);
-        let pinned = pin.is_some();
+        // #4312: an adoption whose record could not be written leaves the old
+        // core running unpinned; fence it to the admitted leader alone until
+        // the record persists and the adoption completes.
+        let (pinned, trust_members) = crate::adopted_lineage_guard::fence_mode(
+            pin.is_some(),
+            self.promotion_adoption_pending(p),
+        );
         if !pinned {
             return Ok(());
         }
@@ -789,16 +795,19 @@ impl ServerImpl {
         // incumbent even when the register does not).
         let admitted =
             crate::adopted_lineage_guard::admitted_leader(register, pin, crate::fence::NO_LEADER);
-        let members: Vec<u64> = part
-            .raft
-            .with_raft_state(|s| {
-                let ms = &s.membership_state;
-                let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
-                v.extend(ms.committed().membership().voter_ids());
-                v
-            })
-            .await
-            .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
+        let members: Vec<u64> = if !trust_members {
+            Vec::new()
+        } else {
+            part.raft
+                .with_raft_state(|s| {
+                    let ms = &s.membership_state;
+                    let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
+                    v.extend(ms.committed().membership().voter_ids());
+                    v
+                })
+                .await
+                .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?
+        };
         if crate::adopted_lineage_guard::refuses(pinned, admitted, &members, sender) {
             return Err(format!(
                 "raft rpc from node {sender:?} refused: partition {p} follows the adopted \

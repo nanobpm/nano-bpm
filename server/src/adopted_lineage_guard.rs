@@ -48,6 +48,29 @@ pub(crate) fn refuses(
     true
 }
 
+/// How the sender guard fences a partition (#4312). Pure. `pinned`: a
+/// completed adoption pins the partition; `adoption_pending`: an adoption of
+/// another node's lineage was decided but not completed (its record may be
+/// unwritten). Returns `(fenced, trust_members)`:
+///
+/// - pinned: fenced, and the receiver's own members are trusted (only the
+///   adopted lineage can have written them);
+/// - pending with no pin: the old core may still be running with the OLD
+///   voting membership, so its members are NOT trusted: only the admitted
+///   leader may send Vote/AppendEntries. Without this, a failed record write
+///   left the old core free to help an old leader commit beside the
+///   promoted lineage;
+/// - neither: not fenced.
+pub(crate) fn fence_mode(pinned: bool, adoption_pending: bool) -> (bool, bool) {
+    if pinned {
+        return (true, true);
+    }
+    if adoption_pending {
+        return (true, false);
+    }
+    (false, false)
+}
+
 /// Whether an install advances `p`'s pin to the promotion register
 /// (#3704 review): an install that completes the adoption (`token_completes`,
 /// a non-zero adoption token, i.e. the register is durably recorded) always
@@ -269,8 +292,22 @@ pub(crate) fn recovered_core_is_handoff_receiver(
 
 #[cfg(test)]
 mod tests {
+    /// #4312: a pending (unrecorded) adoption fences the old membership.
+    #[test]
+    fn a_pending_adoption_distrusts_the_old_membership() {
+        assert_eq!(fence_mode(false, false), (false, false));
+        assert_eq!(fence_mode(false, true), (true, false));
+        assert_eq!(fence_mode(true, false), (true, true));
+        assert_eq!(fence_mode(true, true), (true, true));
+        // The old leader, a member of the old core, is refused while pending.
+        let (fenced, trust) = fence_mode(false, true);
+        let members: &[u64] = if trust { &[0, 1, 2] } else { &[] };
+        assert!(refuses(fenced, Some(3), members, Some(0)));
+        assert!(!refuses(fenced, Some(3), members, Some(3)));
+    }
+
     use super::{
-        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish,
+        PinRelease, RecordState, admitted_leader, discard_old_log_after_publish, fence_mode,
         fresh_receiver_goes_durable, is_durable_handoff_target, pin_advances, pin_before_publish,
         pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
         refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
