@@ -6918,6 +6918,18 @@ pub(crate) mod tests {
         (dir, key)
     }
 
+    /// Restamps the snapshot in `dir` with format 3, the one a pre-#1608 build
+    /// wrote. A fixture that strips the settlement map needs it: recovery
+    /// trusts a newer format to have folded the settlements (#4537).
+    pub(crate) fn stamp_pre_settlement_format(dir: &Path) {
+        let path = snapshot_file(dir);
+        let raw = fs::read_to_string(&path).unwrap();
+        let (header, body) = raw.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["format_version"] = STREAMING_SNAPSHOT_FORMAT_VERSION.into();
+        fs::write(&path, format!("{header}\n{body}")).unwrap();
+    }
+
     /// [`legacy_resolved_orphan_dir`], optionally preceded by an OLDER
     /// archived generation (unrelated history, compacted cold before the loss
     /// episode); returns that generation's end so a test can prune it.
@@ -6926,13 +6938,7 @@ pub(crate) mod tests {
         older_generation: bool,
     ) -> (PathBuf, u64, Option<u64>) {
         let built = stripped_resolved_orphan_dir(tag, older_generation);
-        // Such a build wrote format 3.
-        let path = snapshot_file(&built.0);
-        let raw = fs::read_to_string(&path).unwrap();
-        let (header, body) = raw.split_once('\n').unwrap();
-        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
-        header["format_version"] = STREAMING_SNAPSHOT_FORMAT_VERSION.into();
-        fs::write(&path, format!("{header}\n{body}")).unwrap();
+        stamp_pre_settlement_format(&built.0);
         built
     }
 
