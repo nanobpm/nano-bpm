@@ -458,7 +458,10 @@ fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
 /// lagging; a pending fan-out key is staged work still to run; finished engine
 /// instances that the REST answer still shows running are a projection that
 /// lags; an engine instance still active with none of these never received the
-/// command. The per-instance samples are left out: ids can be very long.
+/// command. The files on disk settle that last case: whether each member's Raft
+/// log holds the signal broadcast, and whether its journal holds the broadcast,
+/// the teardown's stage fence and its continuation records. The per-instance
+/// samples are left out: ids can be very long.
 fn progress_diagnostics(c: &Cluster) -> String {
     let mut out = String::from("member progress (#4575):");
     for id in 0..NODES {
@@ -473,9 +476,29 @@ fn progress_diagnostics(c: &Cluster) -> String {
                 None => out.push_str(" no answer"),
             }
         }
+        let data = &c.members[id].data;
+        for p in 0..PARTITIONS {
+            let logged = raft_items(data, p)
+                .iter()
+                .filter(|i| i.payload.contains(SIGNAL_COMMAND))
+                .count();
+            out.push_str(&format!(
+                "\n  node {id} Raft log p{p}: {SIGNAL_COMMAND} x{logged}"
+            ));
+        }
+        let records = [SIGNAL_RECORD, SCOPE_STAGE_FENCE, STAGE_RECORD];
+        let journaled = journal_occurrences(data, &records);
+        out.push_str(&format!(
+            "\n  node {id} journal: {records:?} x{journaled:?}"
+        ));
     }
     out
 }
+
+/// The signal broadcast command as a Raft log entry names it.
+const SIGNAL_COMMAND: &str = "\"BroadcastSignal\"";
+/// The journal record of a broadcast a partition applied.
+const SIGNAL_RECORD: &str = "{\"SignalBroadcast\":";
 
 /// Polls `f` until it holds; `false` once `limit` passes.
 fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
@@ -2266,6 +2289,18 @@ fn a_timed_out_wait_reports_member_progress() {
                 .into()
         }
     });
+    let raft = c.members[2].data.join("raft").join("p1");
+    std::fs::create_dir_all(&raft).unwrap();
+    std::fs::write(
+        raft.join("seg-0.ndjson"),
+        r#"{"log_id":{"index":4},"payload":{"Normal":{"items":[{"command":{"BroadcastSignal":{}}}]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        c.members[2].data.join("journal"),
+        r#"{"SignalBroadcast":{}}{"ScopeTeardownStaged":{}}"#,
+    )
+    .unwrap();
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         wait_for("never", Duration::from_millis(1), || false, &c);
     }))
@@ -2277,6 +2312,9 @@ fn a_timed_out_wait_reports_member_progress() {
         "pending_fanout_keys=[42]",
         "read_model_position=11",
         "node 1 /debug/raft: no answer",
+        "node 2 Raft log p0: \"BroadcastSignal\" x0",
+        "node 2 Raft log p1: \"BroadcastSignal\" x1",
+        "x[1, 1, 0]",
     ] {
         assert!(failure.contains(expected), "no {expected:?} in: {failure}");
     }

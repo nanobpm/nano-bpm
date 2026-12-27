@@ -488,3 +488,36 @@ async fn rf3_signal_broadcast_finishes_from_a_peer_with_a_slow_commit() {
 
     shutdown(nodes, handles).await;
 }
+
+/// #4575: partition 0's leader is deposed with the broadcast's entry on no
+/// other member, so the new leader's log replaces it and it never commits
+/// anywhere. That is a definite "not applied": the broadcast must be sent
+/// again, to the new leader, and reach every partition exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_finishes_after_its_first_entry_was_replaced() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    cut(nodes, 0).await;
+    let resp = broadcast(&n0).await;
+    assert!(
+        matches!(
+            resp,
+            apis::signal::BroadcastSignalResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "the entry has no quorum: {resp:?}"
+    );
+    // The new leader commits its own entry at the index the broadcast took on
+    // node 0, which settles that the broadcast's entry is lost.
+    await_agreed_leaders(&[&n1, &n2]).await;
+    applied_barrier(&[&n1, &n2]).await;
+    await_deliveries(&[&n1, &n2], &probes, &[0, 0, 0]).await;
+
+    rejoin(nodes, 0).await;
+    await_agreed_leaders(&nodes).await;
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+    assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
