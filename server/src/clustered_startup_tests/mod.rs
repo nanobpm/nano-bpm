@@ -5231,13 +5231,19 @@ async fn serve_router(app: axum::Router) -> (String, u16) {
     (crate::test_peer_url::peer_url(port), port)
 }
 
+type PeerSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Reads text frames from a peer socket until a `commandResult` arrives,
 /// returning its `status`. Skips the `welcome`/`submissionCredits` greeting.
-async fn next_command_status(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> u64 {
+async fn next_command_status(ws: &mut PeerSocket) -> u64 {
+    next_command_result(ws).await["status"]
+        .as_u64()
+        .expect("status")
+}
+
+/// [`next_command_status`], returning the whole `commandResult` frame.
+async fn next_command_result(ws: &mut PeerSocket) -> serde_json::Value {
     use futures_util::StreamExt;
     for _ in 0..10 {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -5248,7 +5254,7 @@ async fn next_command_status(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
             let v: serde_json::Value = serde_json::from_str(&txt).expect("json frame");
             if v["type"] == "commandResult" {
-                return v["status"].as_u64().expect("status");
+                return v;
             }
         }
     }
