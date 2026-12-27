@@ -30,6 +30,11 @@ impl ServerImpl {
         // the request; a member that cannot confirm one answers nothing and
         // the caller tries the next survivor (or a retryable 503).
         let p = partition_of(key);
+        // #4706 review: the member is captured BEFORE the fence, so a
+        // receiver rebuild that installs a successor after the fence passed
+        // is caught by the identity check after the lookup: the successor's
+        // row is never accepted on the predecessor's confirmation.
+        let part = self.raft.get(p);
         let excused = if self.raft_replicated() {
             match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
                 Ok(()) => None,
@@ -40,7 +45,6 @@ impl ServerImpl {
         } else {
             None
         };
-        let part = self.raft.get(p);
         let chain = self
             .process_instance_lookup_from_replica(key)
             .await
@@ -49,33 +53,38 @@ impl ServerImpl {
         if !self.raft_replicated() {
             return Some(chain);
         }
-        let part = part?;
-        if chain[0].state == ProcessInstanceState::Active {
+        self.fenced_replica_chain(p, &part?, key, excused, chain)
+            .await
+    }
+
+    /// The second half of
+    /// [`process_instance_from_replica`](Self::process_instance_from_replica):
+    /// whether `chain`, looked up after `part` (captured before the fence)
+    /// passed it, may be served. `part` must still be the installed, caught-up
+    /// member. Without a read index (`excused`, a leader older than
+    /// `raft-read-index-v1`) only an ACTIVE row keeps the legacy behaviour; a
+    /// non-ACTIVE row is refused so the caller asks another member (#4706
+    /// review: the catch-up latch does not prove a committed resume applied).
+    pub(crate) async fn fenced_replica_chain(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        key: u64,
+        excused: Option<LedLineage>,
+        chain: Vec<readstore::ProcessInstanceRow>,
+    ) -> Option<Vec<readstore::ProcessInstanceRow>> {
+        let active = chain.first()?.state == ProcessInstanceState::Active;
+        if active {
             // The engine re-check also proves the member was not replaced.
-            if !self
-                .fenced_member_runs_instance(p, &part, key, excused)
+            return self
+                .fenced_member_runs_instance(p, part, key, excused)
                 .await
-            {
-                return None;
-            }
-            return Some(chain);
+                .then_some(chain);
         }
-        if !replica_answer_member_current(
-            self.promotion_adoption_pending(p)
-                || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part)),
-            part.awaiting_leader_state(),
-        ) {
-            return None;
-        }
-        if let Some(led) = excused {
-            let now = self.local_read_lineage(&part, p);
-            let same_leader =
-                live_current_leader(&part.raft.metrics().borrow()) == Some(led.leader);
-            if !follower_fence_lineage_holds(led.lineage, led.lineage, now, same_leader) {
-                return None;
-            }
-        }
-        Some(chain)
+        let replaced = self.promotion_adoption_pending(p)
+            || !self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part));
+        replica_answer_servable(replaced, part.awaiting_leader_state(), excused.is_some())
+            .then_some(chain)
     }
 
     /// [`process_instance_from_replica`](Self::process_instance_from_replica)
@@ -126,14 +135,41 @@ impl ServerImpl {
     }
 }
 
-/// Whether a non-ACTIVE replica answer may be served once the member passed
-/// the leader-confirmed fence (#4706 review): the member that took the
-/// fence must still be the installed one, and caught up. Pure and total.
-pub(crate) fn replica_answer_member_current(
+/// Whether a non-ACTIVE replica answer may be served (#4706 review): the
+/// member that took the leader-confirmed fence must still be the installed
+/// one, caught up, and the fence must have produced a read index (an
+/// `excused` legacy-leader pass proves nothing about a committed resume or
+/// deletion). Pure and total.
+pub(crate) fn replica_answer_servable(
     member_replaced: bool,
     member_awaiting_leader: bool,
+    excused: bool,
 ) -> bool {
-    !member_replaced && !member_awaiting_leader
+    !member_replaced && !member_awaiting_leader && !excused
+}
+
+/// Whether an owner-side instance read for a key this node does not own is
+/// answered from the fenced replica engine rather than the local read model
+/// (#4616, #4706 review): when the read model misses it, or when its row comes
+/// from a promoted shard of a partition this node no longer leads (the
+/// supervisor retires such a shard only later, and a resume committed by the
+/// new leader may already have made it stale). Pure and total.
+pub(crate) fn replica_serves_instance_read(
+    instance_read: bool,
+    remote_owner: bool,
+    local_miss: bool,
+    stale_promoted_shard: bool,
+) -> bool {
+    instance_read && remote_owner && (local_miss || stale_promoted_shard)
+}
+
+/// Whether a by-key forward to an instance's owner failed in transport (no
+/// link, or the request itself failed), as opposed to the owner answering a
+/// status for this one key (#4706 review). Only a transport failure marks
+/// the owner down for the rest of a multi-read request: an owner that
+/// answered 503 for one stale ACTIVE row may still answer for its parent.
+pub(crate) fn owner_down_after(reached: bool) -> bool {
+    !reached
 }
 
 /// The members a by-key instance read asks once neither the projecting
@@ -189,15 +225,16 @@ impl ServerImpl {
         let (status, body) = if owners_down.contains(&owner) {
             (503, None)
         } else {
-            self.forward_get(owner, ReadKind::ProcessInstance, key)
-                .await
+            let (status, body, reached) = self
+                .forward_get_reached(owner, ReadKind::ProcessInstance, key)
+                .await;
+            if owner_down_after(reached) {
+                owners_down.insert(owner);
+            }
+            (status, body)
         };
         if matches!(status, 200 | 404) || !self.raft_replicated() {
             return (status, body);
-        }
-        owners_down.insert(owner);
-        if let Some(found) = self.replica_instance_body(key).await {
-            return (200, Some(found));
         }
         let p = partition_of(key);
         let topology = self.engine.topology();
@@ -208,22 +245,47 @@ impl ServerImpl {
             .and_then(|l| u32::try_from(l).ok());
         let nodes =
             instance_read_fallbacks(&topology.members_of(p), topology.node_id, owner, leader);
-        // #4706 review: the survivors are asked concurrently, so a stalled
-        // one cannot spend the client's deadline before the one that holds
-        // the instance is reached; every probe is bounded by the peer read
-        // timeout, so the whole fallback costs one timeout, not one each.
-        // A release before #4616 answers 404 for a partition it does not
-        // project, so only a 200 counts.
-        let mut probes: futures_util::stream::FuturesUnordered<_> = nodes
-            .into_iter()
-            .map(|node| self.forward_get(node, ReadKind::ProcessInstance, key))
-            .collect();
+        // #4706 review: this node's own replica and every other survivor are
+        // asked concurrently, so neither a slow local fence nor a stalled
+        // peer can spend the client's deadline before the member that holds
+        // the instance answers; every probe is bounded, so the fallback
+        // costs one timeout, not one each. A release before #4616 answers
+        // 404 for a partition it does not project, so only a 200 counts.
+        use futures_util::future::Either;
+        let mut probes: futures_util::stream::FuturesUnordered<_> =
+            std::iter::once(Either::Left(self.replica_instance_body(key)))
+                .chain(nodes.into_iter().map(|node| {
+                    Either::Right(async move {
+                        match self.forward_get(node, ReadKind::ProcessInstance, key).await {
+                            (200, Some(found)) => Some(found),
+                            _ => None,
+                        }
+                    })
+                }))
+                .collect();
         while let Some(answer) = futures_util::StreamExt::next(&mut probes).await {
-            if let (200, Some(found)) = answer {
+            if let Some(found) = answer {
                 return (200, Some(found));
             }
         }
         (status, body)
+    }
+
+    /// [`forward_get`](Self::forward_get) that also tells whether `node`
+    /// was reached (it answered a status) or the transport failed.
+    async fn forward_get_reached(
+        &self,
+        node: u32,
+        kind: crate::falcon::ReadKind,
+        key: u64,
+    ) -> (u16, Option<serde_json::Value>, bool) {
+        match self.peer_link(node).await {
+            Ok(link) => match link.get_by_key(kind, key).await {
+                Ok(r) => (r.status, r.body, true),
+                Err(e) => (e.http_status(), None, false),
+            },
+            Err((s, _)) => (s, None, false),
+        }
     }
 
     /// `key`'s instance from this node's replica engine, as the wire entity a
@@ -370,8 +432,15 @@ impl ServerImpl {
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let (status, body) = self.read_by_key_local(kind, key);
-        if status == 404 && kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some()
-        {
+        // #4706 review: a former promoted shard not retired yet may hold a
+        // stale row; the fenced replica answers instead.
+        if replica_serves_instance_read(
+            kind == ReadKind::ProcessInstance,
+            self.remote_owner_of(key).is_some(),
+            status == 404,
+            self.holds_promoted_shard(partition_of(key))
+                && !self.projects_promoted_partition(partition_of(key)),
+        ) {
             return match self.replica_instance_body(key).await {
                 Some(found) => (200, Some(found)),
                 None => (503, None),
