@@ -1121,7 +1121,7 @@ pub fn shape_cost_window(
             CostShape::EqRange { eq, range, op } => {
                 let (fe, te) = target_of(eq)?;
                 let (_, tr) = target_of(range)?;
-                eq_range_fixture(resource, fe, te, tr, *range, *op, n, variant)?
+                eq_range_fixture(resource, fe, te, tr, range, *op, n, variant)?
             }
             CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
                 let (_, target) = target_of(field)?;
