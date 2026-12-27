@@ -127,9 +127,7 @@ impl ServerImpl {
         let Some(node) = self.read_route(instance_key) else {
             return Ok(None);
         };
-        let (status, body) = self
-            .forward_get(node, crate::falcon::ReadKind::ProcessInstance, instance_key)
-            .await;
+        let (status, body) = self.forward_instance_get(node, instance_key).await;
         peer_process_id(status, body)
     }
 

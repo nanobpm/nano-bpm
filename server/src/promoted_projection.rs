@@ -267,18 +267,9 @@ impl ServerImpl {
             if !visible.admits(&chain[0].process_definition_id) {
                 return Some(forbidden());
             }
-            return Some(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                process_instance_result(
-                    &chain[0],
-                    &readstore::RootResolver::new(|k| {
-                        chain
-                            .iter()
-                            .find(|r| r.key == k)
-                            .cloned()
-                            .or_else(|| self.store.process_instance(k))
-                    }),
-                ),
-            ));
+            Some(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                self.replica_instance_result(&chain),
+            ))
         }
     }
 

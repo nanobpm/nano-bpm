@@ -11844,9 +11844,8 @@ impl ServerImpl {
         if result.is_none()
             && let Some(node) = self.read_route(key)
         {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
-                .await;
+            // The owner, or a survivor while it is unreachable (#4165, #4616).
+            let (status, body) = self.forward_instance_get(node, key).await;
             return Ok(match (status, body) {
                 (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
                     Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
@@ -11861,36 +11860,15 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => match self.process_instance_from_replica(key).await {
-                    // #2704: the replica row is authorized like a local one.
-                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
-                    // The projecting owner is unreachable (a failover, #4165):
-                    // serve the instance from this node's Raft replica engine.
-                    // Ancestors come from the same replica engine (the read
-                    // model has none of the partition's rows), falling back to
-                    // the local store for a cross-partition parent.
-                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                        process_instance_result(
-                            &chain[0],
-                            &readstore::RootResolver::new(|k| {
-                                chain
-                                    .iter()
-                                    .find(|r| r.key == k)
-                                    .cloned()
-                                    .or_else(|| self.store.process_instance(k))
-                            }),
-                        ),
-                    ),
-                    // No replica copy to answer from: the instance may exist on
-                    // the unreachable owner, so the answer is a retryable 503
-                    // (lifted from the 500 variant by `engine_forbidden::guard`).
-                    None => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                            ProblemKind::Unavailable,
-                            format!("peer node {node} returned status {s}"),
-                        ))
-                    }
-                },
+                // No member could answer: the instance may exist on the
+                // unreachable owner, so the answer is a retryable 503
+                // (lifted from the 500 variant by `engine_forbidden::guard`).
+                (s, _) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!("peer node {node} returned status {s}"),
+                    ))
+                }
             });
         }
         // #3732: a local miss on a promoted partition asks its engine.
@@ -15642,6 +15620,8 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// A process-instance read then falls back to the surviving members
+    /// ([`Self::forward_instance_get`]).
     /// The one exception is a manually promoted observer (#3732), which
     /// projects every partition it leads into its own shard
     /// ([`Self::projects_promoted_partition`]).
@@ -35553,9 +35533,7 @@ impl ServerImpl {
                     process_definition_id: inst.process_definition_id,
                 }));
         };
-        let (status, body) = self
-            .forward_get(owner, crate::falcon::ReadKind::ProcessInstance, key)
-            .await;
+        let (status, body) = self.forward_instance_get(owner, key).await;
         call_hierarchy_node_from_owner(owner, status, body)
     }
 

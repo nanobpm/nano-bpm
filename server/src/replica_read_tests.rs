@@ -27,6 +27,21 @@ fn owner_active_row_servable_is_exhaustively_correct() {
     }
 }
 
+/// #4616: every other member is asked once, the leader first, and never this
+/// node or the owner that just failed to answer.
+#[test]
+fn instance_read_fallbacks_ask_the_leader_first_then_every_other_member() {
+    let f = instance_read_fallbacks;
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(2)), [2]);
+    // Leadership moved here: the previous leader may still hold the shell.
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(1)), [2]);
+    assert_eq!(f(&[0, 1, 2], 1, 0, None), [2]);
+    // A stale view that still names the lost owner does not ask it again.
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(0)), [2]);
+    assert_eq!(f(&[0, 1, 2, 3, 4], 1, 0, Some(4)), [4, 2, 3]);
+    assert!(f(&[0], 1, 0, None).is_empty());
+}
+
 fn one_partition_server() -> ServerImpl {
     let topology = cluster::Topology {
         node_id: 0,

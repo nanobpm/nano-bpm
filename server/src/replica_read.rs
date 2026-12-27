@@ -1,5 +1,6 @@
 //! By-key process-instance reads served from this node's Raft replica
-//! engine when the projecting owner is unreachable (#4165). Kept out of
+//! engine, or another member's, when the projecting owner is unreachable
+//! (#4165, #4616). Kept out of
 //! `main.rs` per the line ratchet (#3380).
 
 use crate::*;
@@ -82,6 +83,98 @@ impl ServerImpl {
         })
         .await
         .and_then(|r| r)
+    }
+}
+
+/// The members a by-key instance read asks once neither the projecting
+/// `owner` nor this node (`me`) answered (#4616): every other member of the
+/// partition, its current `leader` first. The leader keeps the terminal
+/// shells a follower evicts as it applies a completion; after a leadership
+/// change the previous leader may be the only member that still holds one, so
+/// the others are asked too.
+pub(crate) fn instance_read_fallbacks(
+    members: &[u32],
+    me: u32,
+    owner: u32,
+    leader: Option<u32>,
+) -> Vec<u32> {
+    let mut nodes: Vec<u32> = members
+        .iter()
+        .copied()
+        .filter(|&n| n != me && n != owner)
+        .collect();
+    nodes.sort_by_key(|&n| Some(n) != leader);
+    nodes
+}
+
+impl ServerImpl {
+    /// A by-key process-instance read for a key this node's read model does
+    /// not hold, answered like [`forward_get`](Self::forward_get): by the
+    /// projecting `owner`, whose `200` or `404` is final. While it cannot
+    /// answer, a surviving member of the partition does: this node's own
+    /// replica engine first (#4165), then the other members' (#4616). A
+    /// member without the instance proves nothing about the owner's history,
+    /// so if none has it the owner's failure status is returned.
+    pub(crate) async fn forward_instance_get(
+        &self,
+        owner: u32,
+        key: u64,
+    ) -> (u16, Option<serde_json::Value>) {
+        use crate::falcon::ReadKind;
+        let (status, body) = self
+            .forward_get(owner, ReadKind::ProcessInstance, key)
+            .await;
+        if matches!(status, 200 | 404) || !self.raft_replicated() {
+            return (status, body);
+        }
+        if let Some(found) = self.replica_instance_body(key).await {
+            return (200, Some(found));
+        }
+        let p = partition_of(key);
+        let topology = self.engine.topology();
+        let leader = self
+            .raft
+            .get(p)
+            .and_then(|part| live_current_leader(&part.raft.metrics().borrow()))
+            .and_then(|l| u32::try_from(l).ok());
+        let nodes =
+            instance_read_fallbacks(&topology.members_of(p), topology.node_id, owner, leader);
+        for node in nodes {
+            // A release before #4616 answers 404 for a partition it does not
+            // project, so only a 200 counts.
+            if let (200, Some(found)) = self.forward_get(node, ReadKind::ProcessInstance, key).await
+            {
+                return (200, Some(found));
+            }
+        }
+        (status, body)
+    }
+
+    /// `key`'s instance from this node's replica engine, as the wire entity a
+    /// `GetByKey { ProcessInstance }` answer carries.
+    async fn replica_instance_body(&self, key: u64) -> Option<serde_json::Value> {
+        let chain = self.process_instance_from_replica(key).await?;
+        serde_json::to_value(self.replica_instance_result(&chain)).ok()
+    }
+
+    /// The REST entity of `chain[0]`, a non-empty replica row chain. Ancestors
+    /// come from the same replica engine (the read model has none of the
+    /// partition's rows), falling back to the local store for a
+    /// cross-partition parent.
+    pub(crate) fn replica_instance_result(
+        &self,
+        chain: &[readstore::ProcessInstanceRow],
+    ) -> models::ProcessInstanceResult {
+        process_instance_result(
+            &chain[0],
+            &readstore::RootResolver::new(|k| {
+                chain
+                    .iter()
+                    .find(|r| r.key == k)
+                    .cloned()
+                    .or_else(|| self.store.process_instance(k))
+            }),
+        )
     }
 }
 
@@ -190,7 +283,10 @@ impl ServerImpl {
     /// read-model answer of [`read_by_key_local`](Self::read_by_key_local),
     /// except that an instance row reading ACTIVE the Raft member's engine
     /// does not confirm is answered `503` instead (#4502, see
-    /// [`owner_active_row_servable`]).
+    /// [`owner_active_row_servable`]). For a partition this node does not own
+    /// it answers an instance read from its replica engine: a peer asks that
+    /// while the owner is unreachable (#4616). A miss there is `503`, not
+    /// `404`: only the owner can tell that the instance does not exist.
     pub(crate) async fn read_by_key_owner(
         &self,
         kind: crate::falcon::ReadKind,
@@ -198,6 +294,13 @@ impl ServerImpl {
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
         let (status, body) = self.read_by_key_local(kind, key);
+        if status == 404 && kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some()
+        {
+            return match self.replica_instance_body(key).await {
+                Some(found) => (200, Some(found)),
+                None => (503, None),
+            };
+        }
         let instance_read = matches!(
             kind,
             ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory
