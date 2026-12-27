@@ -193,7 +193,8 @@ async fn fixture() -> Fixture {
 }
 
 async fn as_alice<F: std::future::Future>(f: F) -> F::Output {
-    caller_scope::scope(alice(), f).await
+    // Boxed, so a test holding many handler futures fits a test thread's stack.
+    caller_scope::scope(alice(), Box::pin(f)).await
 }
 
 async fn get_instance_status(server: &ServerImpl, key: u64) -> u16 {
@@ -1157,4 +1158,805 @@ async fn migrated_instance_source_only_reader_sees_source_flows() {
         as_alice(sequence_flow_ids(&f.server, instance)).await,
         Ok(before)
     );
+}
+
+// ---- Aggregate statistics and the remaining searches and gets (#4136). ----
+
+/// The JSON of a handler's `200`; panics on any other answer.
+macro_rules! ok {
+    ($call:expr, $ok:path) => {
+        match $call.await {
+            Ok($ok(r)) => serde_json::to_value(r).expect("serializes"),
+            other => panic!("expected a 200: {other:?}"),
+        }
+    };
+}
+
+/// `totalItems` of a search response, checked against its page.
+fn total(body: &serde_json::Value) -> usize {
+    let items = body["items"].as_array().expect("items").len();
+    assert_eq!(body["page"]["totalItems"], items, "{body}");
+    items
+}
+
+/// The sorted, distinct `field` values of a response's items.
+fn field_values(body: &serde_json::Value, field: &str) -> Vec<String> {
+    let mut v: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i[field].as_str().unwrap_or("?").to_string())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn export(server: &ServerImpl, events: &[nanobpmn_engine_core::Event]) {
+    let refs: Vec<&nanobpmn_engine_core::Event> = events.iter().collect();
+    server.store.shards()[0]
+        .1
+        .export(&refs)
+        .expect("events export");
+}
+
+async fn process_grant(f: &Fixture, resource: ResourceMatcher, permission: PermissionType) {
+    grant(
+        &f.server,
+        AuthorizationResourceType::ProcessDefinition,
+        resource,
+        permission,
+    )
+    .await;
+}
+
+const AGENTS: [(&str, u64); 2] = [("pa", 9_100_001), ("pb", 9_100_002)];
+
+/// One agent, one open and one correlated message subscription on each of
+/// `pa` and `pb`.
+fn seed_agents_and_messages(f: &Fixture) {
+    use nanobpmn_engine_core::Event;
+    for (n, (id, agent)) in AGENTS.into_iter().enumerate() {
+        let n = n as u64;
+        let instance = f.instances[id];
+        let row = f.server.store.process_instance(instance).expect("instance");
+        let agent_instance = serde_json::from_value(serde_json::json!({
+            "agent_instance_key": agent,
+            "element_instance_key": instance + 1,
+            "element_id": "work",
+            "process_instance_key": instance,
+            "root_process_instance_key": instance,
+            "bpmn_process_id": id,
+            "process_definition_key": row.process_definition_key.parse::<u64>().expect("key"),
+            "tenant_id": "<default>",
+            "agent_type": "AiAgentTask",
+            "status": "Idle",
+        }))
+        .expect("an agent instance");
+        let subscription = |subscription_key| Event::MessageSubscriptionCreated {
+            subscription_key,
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "work".to_string(),
+            message_name: "m".to_string(),
+            correlation_key: "k".to_string(),
+            kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+            start_message_key: None,
+            process_id: Some(id.to_string()),
+        };
+        export(
+            &f.server,
+            &[
+                Event::AgentInstanceCreated {
+                    instance_key: instance,
+                    agent_instance,
+                },
+                subscription(9_200_001 + n),
+                subscription(9_200_011 + n),
+                Event::MessageCorrelated {
+                    subscription_key: 9_200_011 + n,
+                    message_key: 9_300_001 + n,
+                    instance_key: instance,
+                    element_instance_key: instance + 1,
+                    element_id: "work".to_string(),
+                    variables: Default::default(),
+                    boundary_element_id: None,
+                },
+            ],
+        );
+    }
+}
+
+/// The process ids each process-scoped search and statistic reveals.
+async fn process_scoped_views(s: &ServerImpl) -> Vec<(&'static str, Vec<String>)> {
+    use apis::agent_instance::SearchAgentInstancesResponse as Agents;
+    use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as ByDefinition;
+    use apis::message_subscription::{
+        SearchCorrelatedMessageSubscriptionsResponse as Correlated,
+        SearchMessageSubscriptionsResponse as Subscriptions,
+    };
+    use apis::process_definition::{
+        GetProcessDefinitionInstanceStatisticsResponse as Instances,
+        GetProcessDefinitionMessageSubscriptionStatisticsResponse as Messages,
+    };
+    let agents = ok!(
+        s.search_agent_instances_impl(&None),
+        Agents::Status200_TheAgentInstanceSearchResult
+    );
+    let subscriptions = ok!(
+        s.search_message_subscriptions_impl(&None),
+        Subscriptions::Status200_TheMessageSubscriptionSearchResult
+    );
+    let correlated = ok!(
+        s.search_correlated_message_subscriptions_impl(&None),
+        Correlated::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+    );
+    let instances = ok!(
+        s.get_process_definition_instance_statistics_impl(&None),
+        Instances::Status200_TheProcessDefinitionInstanceStatisticResult
+    );
+    let messages = ok!(
+        s.get_process_definition_message_subscription_statistics_impl(&None),
+        Messages::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult
+    );
+    let hash = incident_error_hash(s).await;
+    let incidents = match hash {
+        None => Vec::new(),
+        Some(hash) => {
+            let r = ok!(
+                s.get_process_instance_statistics_by_definition_impl(
+                    &models::IncidentProcessInstanceStatisticsByDefinitionQuery::new(
+                        models::IncidentProcessInstanceStatisticsByDefinitionFilter::new(hash),
+                    ),
+                ),
+                ByDefinition::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned
+            );
+            total(&r);
+            field_values(&r, "processDefinitionId")
+        }
+    };
+    for r in [&agents, &subscriptions, &correlated, &instances] {
+        total(r);
+    }
+    vec![
+        ("agents", field_values(&agents, "processDefinitionId")),
+        (
+            "subscriptions",
+            field_values(&subscriptions, "processDefinitionId"),
+        ),
+        (
+            "correlated",
+            field_values(&correlated, "processDefinitionId"),
+        ),
+        ("messages", field_values(&messages, "processDefinitionId")),
+        ("incidents by definition", incidents),
+        ("instances", field_values(&instances, "processDefinitionId")),
+    ]
+}
+
+/// The process-instances-by-error response.
+async fn by_error(s: &ServerImpl) -> serde_json::Value {
+    use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
+    ok!(
+        s.get_process_instance_statistics_by_error_impl(&None),
+        Resp::Status200_TheStatisticsAboutProcessInstancesWithIncident
+    )
+}
+
+async fn incident_error_hash(s: &ServerImpl) -> Option<i32> {
+    by_error(s).await["items"][0]["errorHashCode"]
+        .as_i64()
+        .map(|h| i32::try_from(h).expect("a 32-bit hash"))
+}
+
+/// How many process instances the by-error statistics count.
+async fn incident_instances(s: &ServerImpl) -> i64 {
+    by_error(s).await["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| {
+            i["activeInstancesWithErrorCount"]
+                .as_i64()
+                .expect("a count")
+        })
+        .sum()
+}
+
+async fn version_rows(s: &ServerImpl, process_id: &str) -> usize {
+    use apis::process_definition::GetProcessDefinitionInstanceVersionStatisticsResponse as Resp;
+    total(&ok!(
+        s.get_process_definition_instance_version_statistics_impl(
+            &models::ProcessDefinitionInstanceVersionStatisticsQuery::new(
+                models::ProcessDefinitionInstanceVersionStatisticsFilter::new(process_id.into()),
+            ),
+        ),
+        Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult
+    ))
+}
+
+async fn wait_state_instances(s: &ServerImpl) -> Vec<String> {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let r = ok!(
+        s.search_element_instance_wait_states_impl(&None),
+        Resp::Status200_TheElementInstanceWaitStateSearchResult
+    );
+    total(&r);
+    field_values(&r, "processInstanceKey")
+}
+
+/// The statuses of an agent's get and history search.
+async fn agent_statuses(s: &ServerImpl, key: u64) -> [u16; 2] {
+    use apis::agent_instance::{
+        GetAgentInstanceResponse as Get, SearchAgentInstanceHistoryResponse as History,
+    };
+    let get = match s
+        .get_agent_instance_impl(&models::GetAgentInstancePathParams {
+            agent_instance_key: key.to_string(),
+        })
+        .await
+    {
+        Ok(Get::Status200_TheAgentInstanceIsSuccessfullyReturned(_)) => 200,
+        Ok(Get::Status403_Forbidden(_)) => 403,
+        other => panic!("get agent instance: {other:?}"),
+    };
+    let history = match s
+        .search_agent_instance_history_impl(
+            &models::SearchAgentInstanceHistoryPathParams {
+                agent_instance_key: key.to_string(),
+            },
+            &None,
+        )
+        .await
+    {
+        Ok(History::Status200_TheAgentInstanceHistorySearchResult(_)) => 200,
+        Ok(History::Status403_Forbidden(_)) => 403,
+        other => panic!("agent history: {other:?}"),
+    };
+    [get, history]
+}
+
+#[tokio::test]
+async fn process_scoped_statistics_and_searches_follow_the_instance_scope() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_fixture_incidents(&f);
+    seed_agents_and_messages(&f);
+
+    // No grant: nothing, and the gets are refused.
+    for (view, ids) in as_alice(process_scoped_views(s)).await {
+        assert_eq!(ids, Vec::<String>::new(), "{view}");
+    }
+    assert_eq!(as_alice(incident_instances(s)).await, 0);
+    assert_eq!(as_alice(version_rows(s, "pa")).await, 0);
+    assert_eq!(
+        as_alice(wait_state_instances(s)).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(as_alice(agent_statuses(s, AGENTS[0].1)).await, [403, 403]);
+
+    // One process: only its rows, counted alone.
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for (view, ids) in as_alice(process_scoped_views(s)).await {
+        assert_eq!(ids, ["pa"], "{view}");
+    }
+    assert_eq!(as_alice(incident_instances(s)).await, 1);
+    assert_eq!(as_alice(version_rows(s, "pa")).await, 1);
+    assert_eq!(as_alice(version_rows(s, "pb")).await, 0);
+    assert_eq!(
+        as_alice(wait_state_instances(s)).await,
+        [f.instances["pa"].to_string()]
+    );
+    assert_eq!(as_alice(agent_statuses(s, AGENTS[0].1)).await, [200, 200]);
+    assert_eq!(as_alice(agent_statuses(s, AGENTS[1].1)).await, [403, 403]);
+
+    // Wildcard: what an internal caller sees.
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let all = as_alice(process_scoped_views(s)).await;
+    assert_eq!(all, process_scoped_views(s).await);
+    for (view, ids) in all {
+        let want: &[&str] = if view == "instances" {
+            &["pa", "pb", "ta", "tb"]
+        } else {
+            &["pa", "pb"]
+        };
+        assert_eq!(ids, want, "{view}");
+    }
+    assert_eq!(as_alice(incident_instances(s)).await, 2);
+    assert_eq!(as_alice(version_rows(s, "pb")).await, 1);
+    let waits = as_alice(wait_state_instances(s)).await;
+    assert_eq!(waits, wait_state_instances(s).await);
+    assert!(waits.contains(&f.instances["pb"].to_string()));
+    assert_eq!(as_alice(agent_statuses(s, AGENTS[1].1)).await, [200, 200]);
+}
+
+/// The numbers every `READ_JOB_METRIC` endpoint returns: created, completed
+/// and failed globally, then the row counts by type, worker and time.
+async fn job_metrics(s: &ServerImpl) -> [i64; 6] {
+    let from = chrono::Utc::now() - chrono::Duration::hours(1);
+    let to = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut types = models::JobTypeStatisticsQuery::new();
+    types.filter = Some(models::JobTypeStatisticsFilter::new(from, to));
+    let global = ok!(
+        s.get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from,
+            to,
+            job_type: None
+        }),
+        apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics
+    );
+    let types = ok!(
+        s.get_job_type_statistics_impl(&types),
+        apis::job::GetJobTypeStatisticsResponse::Status200_TheJobTypeStatisticsResult
+    );
+    let workers = ok!(
+        s.get_job_worker_statistics_impl(&models::JobWorkerStatisticsQuery::new(
+            models::JobWorkerStatisticsFilter::new(from, to, "w".into())
+        )),
+        apis::job::GetJobWorkerStatisticsResponse::Status200_TheJobWorkerStatisticsResult
+    );
+    let series = ok!(
+        s.get_job_time_series_statistics_impl(&models::JobTimeSeriesStatisticsQuery::new(
+            models::JobTimeSeriesStatisticsFilter::new(from, to, "w".into())
+        )),
+        apis::job::GetJobTimeSeriesStatisticsResponse::Status200_TheJobTime
+    );
+    let rows = |v: &serde_json::Value| v["items"].as_array().expect("items").len() as i64;
+    let count = |k: &str| global[k]["count"].as_i64().expect("a count");
+    [
+        count("created"),
+        count("completed"),
+        count("failed"),
+        rows(&types),
+        rows(&workers),
+        i64::from(rows(&series) > 0 && series.to_string().contains("\"count\":1")),
+    ]
+}
+
+#[tokio::test]
+async fn job_metrics_need_the_job_metric_grant() {
+    let f = fixture().await;
+    let s = &f.server;
+    let now = now_millis();
+    s.job_statistics
+        .record_completed("w".into(), Some("worker".into()), now);
+    s.job_statistics
+        .record_failed("w".into(), Some("worker".into()), now);
+
+    assert_eq!(as_alice(job_metrics(s)).await, [0; 6]);
+    // A process grant does not reveal them, nor does another SYSTEM read.
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    grant(
+        s,
+        AuthorizationResourceType::System,
+        ResourceMatcher::Any,
+        PermissionType::Read,
+    )
+    .await;
+    assert_eq!(as_alice(job_metrics(s)).await, [0; 6]);
+    grant(
+        s,
+        AuthorizationResourceType::System,
+        ResourceMatcher::Any,
+        PermissionType::ReadJobMetric,
+    )
+    .await;
+    let all = as_alice(job_metrics(s)).await;
+    assert_eq!(all, job_metrics(s).await);
+    assert_eq!(all[..5], [2, 1, 1, 1, 1]);
+    assert_eq!(all[5], 1);
+}
+
+/// The error codes the job error statistics list.
+async fn job_error_codes(s: &ServerImpl) -> Vec<String> {
+    use apis::job::GetJobErrorStatisticsResponse as Resp;
+    let from = chrono::Utc::now() - chrono::Duration::hours(1);
+    let to = chrono::Utc::now() + chrono::Duration::hours(1);
+    field_values(
+        &ok!(
+            s.get_job_error_statistics_impl(&models::JobErrorStatisticsQuery::new(
+                models::JobErrorStatisticsFilter::new(from, to, "w".into()),
+            )),
+            Resp::Status200_TheJobErrorStatisticsResult
+        ),
+        "errorCode",
+    )
+}
+
+#[tokio::test]
+async fn job_errors_follow_the_process_of_the_job() {
+    let f = fixture().await;
+    let s = &f.server;
+    // Thrown through the REST handler, so the recorded process is the job's.
+    let jobs = s.activate_for_stream("w", "worker", 10, 60_000, None).await;
+    assert_eq!(jobs.len(), 2);
+    for id in ["pa", "pb"] {
+        let job = s
+            .store
+            .jobs()
+            .into_iter()
+            .find(|j| j.instance_key == f.instances[id])
+            .expect("the instance's job");
+        let thrown = s
+            .throw_job_error_impl(
+                &models::ThrowJobErrorPathParams {
+                    job_key: job.key.to_string(),
+                },
+                &models::JobErrorRequest::new(format!("E-{id}")),
+            )
+            .await;
+        assert!(
+            matches!(
+                thrown,
+                Ok(apis::job::ThrowJobErrorResponse::Status204_AnErrorIsThrownForTheJob)
+            ),
+            "{thrown:?}"
+        );
+    }
+    // An error whose process is unknown is shown only to a wildcard reader.
+    s.job_statistics.record_error(
+        JobErrorMeta {
+            job_type: "w".into(),
+            worker: None,
+            process_id: None,
+        },
+        "E-unknown".into(),
+        String::new(),
+        now_millis(),
+    );
+    assert_eq!(as_alice(job_error_codes(s)).await, Vec::<String>::new());
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(as_alice(job_error_codes(s)).await, ["E-pa"]);
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(
+        as_alice(job_error_codes(s)).await,
+        ["E-pa", "E-pb", "E-unknown"]
+    );
+}
+
+async fn audit_page(
+    s: &ServerImpl,
+    body: Option<models::AuditLogSearchQueryRequest>,
+) -> serde_json::Value {
+    use apis::audit_log::SearchAuditLogsResponse as Resp;
+    let r = ok!(
+        s.search_audit_logs_impl(&body),
+        Resp::Status200_TheAuditLogsSearchResult
+    );
+    total(&r);
+    r
+}
+
+async fn audit_log_status(s: &ServerImpl, key: &str) -> u16 {
+    use apis::audit_log::GetAuditLogResponse as Resp;
+    match s
+        .get_audit_log_impl(&models::GetAuditLogPathParams {
+            audit_log_key: key.to_string(),
+        })
+        .await
+    {
+        Ok(Resp::Status200_TheAuditLogEntryIsSuccessfullyReturned(_)) => 200,
+        Ok(Resp::Status403_Forbidden(_)) => 403,
+        other => panic!("get audit log: {other:?}"),
+    }
+}
+
+/// A user task's audit entries, or the status of the refusal.
+async fn user_task_audit(s: &ServerImpl, task: u64) -> Result<usize, u16> {
+    use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
+    match s
+        .search_user_task_audit_logs_impl(
+            &models::SearchUserTaskAuditLogsPathParams {
+                user_task_key: task.to_string(),
+            },
+            &None,
+        )
+        .await
+    {
+        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(r)) => Ok(r.items.len()),
+        Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => Err(p.status),
+        other => panic!("user-task audit logs: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn audit_logs_follow_the_category_and_user_task_scopes() {
+    use nanobpmn_engine_core::Command;
+    let f = fixture().await;
+    let s = &f.server;
+    let task_of = |id: &str| {
+        s.store
+            .user_tasks()
+            .into_iter()
+            .find(|t| t.instance_key == f.instances[id])
+            .expect("the user task")
+            .key
+    };
+    let (ta, tb) = (task_of("ta"), task_of("tb"));
+    let caller = CallerClaims::user("bob");
+    for command in [
+        Command::cancel_instance(f.instances["pa"]),
+        Command::assign_user_task(ta, "x"),
+        Command::assign_user_task(tb, "x"),
+    ] {
+        assert!(s.store.shards()[0].1.record_audit_rejection(
+            &command,
+            &caller,
+            None,
+            now_millis()
+        ));
+    }
+    let key_of = |page: &serde_json::Value, category: &str| {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|i| i["category"] == category)
+            .and_then(|i| i["auditLogKey"].as_str())
+            .expect("an entry of the category")
+            .to_string()
+    };
+    let every = audit_page(s, None).await;
+    let resource_entry = key_of(&every, "DEPLOYED_RESOURCES");
+    let task_entry = key_of(&every, "USER_TASKS");
+
+    assert_eq!(total(&as_alice(audit_page(s, None)).await), 0);
+    assert_eq!(as_alice(audit_log_status(s, &task_entry)).await, 403);
+    assert_eq!(as_alice(user_task_audit(s, ta)).await, Err(403));
+
+    grant(
+        s,
+        AuthorizationResourceType::AuditLog,
+        ResourceMatcher::Id("USER_TASKS".into()),
+        PermissionType::Read,
+    )
+    .await;
+    let page = as_alice(audit_page(s, None)).await;
+    assert_eq!(field_values(&page, "category"), ["USER_TASKS"]);
+    assert_eq!(total(&page), 2);
+    // The in-memory path (a sort the query layer does not serve) agrees.
+    let mut sorted = models::AuditLogSearchQueryRequest::new();
+    sorted.sort = Some(
+        serde_json::from_value(serde_json::json!([{"field": "category", "order": "DESC"}]))
+            .expect("a sort"),
+    );
+    assert_eq!(total(&as_alice(audit_page(s, Some(sorted))).await), 2);
+    assert_eq!(as_alice(audit_log_status(s, &task_entry)).await, 200);
+    assert_eq!(as_alice(audit_log_status(s, &resource_entry)).await, 403);
+    // The per-task search takes the user-task scope, not AUDIT_LOG.
+    assert_eq!(as_alice(user_task_audit(s, ta)).await, Err(403));
+    process_grant(
+        &f,
+        ResourceMatcher::Id("ta".into()),
+        PermissionType::ReadUserTask,
+    )
+    .await;
+    assert_eq!(as_alice(user_task_audit(s, ta)).await, Ok(1));
+    assert_eq!(as_alice(user_task_audit(s, tb)).await, Err(403));
+    process_grant(&f, ResourceMatcher::Any, PermissionType::ReadUserTask).await;
+    assert_eq!(as_alice(user_task_audit(s, tb)).await, Ok(1));
+
+    grant(
+        s,
+        AuthorizationResourceType::AuditLog,
+        ResourceMatcher::Any,
+        PermissionType::Read,
+    )
+    .await;
+    assert_eq!(
+        as_alice(audit_page(s, None)).await,
+        audit_page(s, None).await
+    );
+    assert_eq!(as_alice(audit_log_status(s, &resource_entry)).await, 200);
+}
+
+/// The batch operations and items the searches count, and the get statuses.
+async fn batch_view(s: &ServerImpl, keys: [u64; 2]) -> (usize, usize, [u16; 2]) {
+    use apis::batch_operation::{
+        GetBatchOperationResponse as Get, SearchBatchOperationItemsResponse as Items,
+        SearchBatchOperationsResponse as Search,
+    };
+    let operations = total(&ok!(
+        s.search_batch_operations_impl(&None),
+        Search::Status200_TheBatchOperationSearchResult
+    ));
+    let items = total(&ok!(
+        s.search_batch_operation_items_impl(&None),
+        Items::Status200_TheBatchOperationSearchResult
+    ));
+    let mut statuses = [0; 2];
+    for (status, key) in statuses.iter_mut().zip(keys) {
+        *status = match s
+            .get_batch_operation_impl(&models::GetBatchOperationPathParams {
+                batch_operation_key: key.to_string(),
+            })
+            .await
+        {
+            Ok(Get::Status200_TheBatchOperationWasFound(_)) => 200,
+            Ok(Get::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => p.status,
+            other => panic!("get batch operation: {other:?}"),
+        };
+    }
+    (operations, items, statuses)
+}
+
+#[tokio::test]
+async fn batch_operations_follow_the_batch_scope() {
+    let f = fixture().await;
+    let s = &f.server;
+    let create = |id: &str| {
+        s.batch_operations.create(
+            models::BatchOperationTypeEnum::CancelProcessInstance,
+            vec![BatchItem::process_instance(f.instances[id])],
+        )
+    };
+    let keys = [create("pa"), create("pb")];
+    assert_eq!(as_alice(batch_view(s, keys)).await, (0, 0, [403, 403]));
+    grant(
+        s,
+        AuthorizationResourceType::Batch,
+        ResourceMatcher::Id(keys[0].to_string()),
+        PermissionType::Read,
+    )
+    .await;
+    assert_eq!(as_alice(batch_view(s, keys)).await, (1, 1, [200, 403]));
+    grant(
+        s,
+        AuthorizationResourceType::Batch,
+        ResourceMatcher::Any,
+        PermissionType::Read,
+    )
+    .await;
+    assert_eq!(as_alice(batch_view(s, keys)).await, (2, 2, [200, 200]));
+}
+
+async fn form_status(s: &ServerImpl, key: u64) -> u16 {
+    use apis::form::GetFormByKeyResponse as Resp;
+    match s
+        .get_form_by_key_impl(&models::GetFormByKeyPathParams {
+            form_key: key.to_string(),
+        })
+        .await
+    {
+        Ok(Resp::Status200_TheFormIsSuccessfullyReturned(_)) => 200,
+        Ok(Resp::Status403_Forbidden(_)) => 403,
+        other => panic!("get form: {other:?}"),
+    }
+}
+
+async fn start_form_status(s: &ServerImpl, process_id: &str) -> u16 {
+    use apis::process_definition::GetStartProcessFormResponse as Resp;
+    let key = s
+        .store
+        .process_definitions()
+        .into_iter()
+        .find(|d| d.process_id == process_id)
+        .expect("the definition")
+        .key;
+    match s
+        .get_start_process_form_impl(&models::GetStartProcessFormPathParams {
+            process_definition_key: key.to_string(),
+        })
+        .await
+    {
+        Ok(Resp::Status204_TheProcessWasFound) => 204,
+        Ok(Resp::Status403_Forbidden(_)) => 403,
+        other => panic!("get start form: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn forms_follow_the_resource_and_definition_scopes() {
+    let f = fixture().await;
+    let s = &f.server;
+    let form = |id: &str| nanobpmn_engine_core::FormResource {
+        id: id.to_string(),
+        resource_name: format!("{id}.form"),
+        schema: "{}".to_string(),
+        version_tag: None,
+    };
+    s.deploy_resources_locally_with_forms(
+        Vec::new(),
+        &std::collections::HashMap::new(),
+        Vec::new(),
+        &std::collections::HashMap::new(),
+        vec![form("fa"), form("fb")],
+        Vec::new(),
+        "<default>",
+    )
+    .await
+    .expect("forms deploy");
+    let mut keys = None;
+    for _ in 0..300 {
+        if let (Some(a), Some(b)) = (s.store.form_by_id("fa"), s.store.form_by_id("fb")) {
+            keys = Some((a.form_key, b.form_key));
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (fa, fb) = keys.expect("the read model projects the forms");
+
+    assert_eq!(as_alice(form_status(s, fa)).await, 403);
+    assert_eq!(as_alice(start_form_status(s, "pa")).await, 403);
+    grant(
+        s,
+        AuthorizationResourceType::Resource,
+        ResourceMatcher::Id("fa".into()),
+        PermissionType::Read,
+    )
+    .await;
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessDefinition,
+    )
+    .await;
+    assert_eq!(as_alice(form_status(s, fa)).await, 200);
+    assert_eq!(as_alice(form_status(s, fb)).await, 403);
+    assert_eq!(as_alice(start_form_status(s, "pa")).await, 204);
+    assert_eq!(as_alice(start_form_status(s, "pb")).await, 403);
+    grant(
+        s,
+        AuthorizationResourceType::Resource,
+        ResourceMatcher::Any,
+        PermissionType::Read,
+    )
+    .await;
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessDefinition,
+    )
+    .await;
+    assert_eq!(as_alice(form_status(s, fb)).await, 200);
+    assert_eq!(as_alice(start_form_status(s, "pb")).await, 204);
+}
+
+/// The scope intersects the request's own filter, never widens it.
+#[test]
+fn a_scope_intersects_the_requested_ids() {
+    use nanobpmn_engine_core::identity::read_scope::ReadScope;
+    let scope = ReadScope::Only(["a".to_string(), "b".to_string()].into_iter().collect());
+    let narrowed = |filter: serde_json::Value| {
+        let mut f = serde_json::from_value(filter).expect("a filter");
+        crate::read_authz::restrict_string_filter(&mut f, &scope);
+        serde_json::to_value(f).expect("serializes")
+    };
+    use serde_json::json;
+    assert_eq!(narrowed(json!(null)), json!({"$in": ["a", "b"]}));
+    assert_eq!(narrowed(json!("a")), json!({"$in": ["a"]}));
+    assert_eq!(narrowed(json!("c")), json!({"$in": []}));
+    assert_eq!(narrowed(json!({"$in": ["b", "c"]})), json!({"$in": ["b"]}));
+    assert_eq!(
+        narrowed(json!({"$neq": "a"})),
+        json!({"$neq": "a", "$in": ["a", "b"]})
+    );
+    let mut untouched = None;
+    crate::read_authz::restrict_string_filter(&mut untouched, &ReadScope::All);
+    assert_eq!(untouched, None);
 }

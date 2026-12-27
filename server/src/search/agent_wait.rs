@@ -429,15 +429,21 @@ impl ServerImpl {
                 started.elapsed(),
             );
         };
+        // #4136: only waits of processes the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         // The search reads SQLite synchronously: never on a Tokio worker
         // (#4392). An unscoped whole-table read is admitted to the scan
         // workers first: the indexed attempt stops before it and asks for it.
         let response = {
             let server = self.clone();
             let body = body.clone();
+            let visible = visible.clone();
             let scanned = std::sync::Arc::clone(&scanned);
             tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
-                server.search_element_instance_wait_states_observed(&body, &scanned, false)
+                server
+                    .search_element_instance_wait_states_observed(&body, &visible, &scanned, false)
             }))
             .await
             .map_err(|_| ())?
@@ -450,7 +456,9 @@ impl ServerImpl {
                 let scanned = std::sync::Arc::clone(&scanned);
                 crate::search::scan_blocking(move || {
                     server
-                        .search_element_instance_wait_states_observed(&body, &scanned, true)
+                        .search_element_instance_wait_states_observed(
+                            &body, &visible, &scanned, true,
+                        )
                         .unwrap_or(Err(()))
                 })
                 .await?
@@ -470,11 +478,12 @@ impl ServerImpl {
     fn search_element_instance_wait_states_observed(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
+        visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
         scanned: &std::sync::atomic::AtomicUsize,
         scan_admitted: bool,
     ) -> Option<Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()>> {
         let needs_scan = std::cell::Cell::new(false);
-        let out = self.wait_states_body(body, scanned, scan_admitted, &needs_scan);
+        let out = self.wait_states_body(body, visible, scanned, scan_admitted, &needs_scan);
         if needs_scan.get() { None } else { Some(out) }
     }
 
@@ -485,6 +494,7 @@ impl ServerImpl {
     fn wait_states_body(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
+        visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
         scanned: &std::sync::atomic::AtomicUsize,
         scan_admitted: bool,
         needs_scan: &std::cell::Cell<bool>,
@@ -523,7 +533,19 @@ impl ServerImpl {
         // so a wait state's root chain is walked once even though the two passes
         // each ask for it.
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
+        // #4136: whether the caller may read the wait's process, resolved once
+        // per instance (an unresolvable one is hidden).
+        let readable = std::cell::RefCell::new(std::collections::HashMap::<u64, bool>::new());
+        let is_readable = |instance: u64| {
+            visible.is_all()
+                || *readable.borrow_mut().entry(instance).or_insert_with(|| {
+                    self.store
+                        .process_instance(instance)
+                        .is_some_and(|pi| visible.admits(&pi.process_id))
+                })
+        };
         let matches = |ws: &WaitState| match filter {
+            _ if !is_readable(ws.process_instance_key) => false,
             None => true,
             Some(f) => {
                 query::match_element_instance_key(
@@ -653,7 +675,9 @@ impl ServerImpl {
             // a larger total is the cap flagged by `hasMoreTotalItems`);
             // otherwise counting would need the full scan this path avoids,
             // so the total is the lower bound seen, flagged the same way.
-            let (total, has_more_total) = if wait_filter_is_exact(filter) {
+            // A restricted scope is a residual filter too (#4136): the
+            // index counts would include hidden rows.
+            let (total, has_more_total) = if visible.is_all() && wait_filter_is_exact(filter) {
                 let (total, capped) = self
                     .store
                     .count_open_waits(instances, kinds, readstore::OPEN_WAITS_COUNT_CAP)
@@ -750,6 +774,21 @@ impl ServerImpl {
         body: &Option<models::AgentInstanceSearchQuery>,
     ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
         use apis::agent_instance::SearchAgentInstancesResponse as Resp;
+
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::AgentInstanceSearchQuery::new)
+                .filter
+                .get_or_insert_with(models::AgentInstanceFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let body = &scoped;
 
         // The search reads SQLite synchronously and waits on each shard's
         // search-connection mutex, so it runs on a blocking worker, never on a

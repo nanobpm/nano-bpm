@@ -120,6 +120,20 @@ impl ServerImpl {
         body: &Option<models::AuditLogSearchQueryRequest>,
     ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
         use apis::audit_log::SearchAuditLogsResponse as Resp;
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::AuditLog)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::AuditLogSearchQueryRequest::new)
+                .filter
+                .get_or_insert_with(models::AuditLogFilter::new);
+            crate::read_authz::restrict_category_filter(&mut f.category, &visible);
+        }
+        let body = &scoped;
         let started = std::time::Instant::now();
         match audit_logs_layer::search(&self.read_source(), body.as_ref()) {
             Ok(Some((result, stats))) => {
@@ -190,6 +204,25 @@ impl ServerImpl {
                 format!("User task key '{raw}' is not a valid key."),
             )));
         };
+        // #4136: a user task's entries follow the task get. The spec declares
+        // no 403 here, so `engine_forbidden::guard` sets the status.
+        if !self.user_task_read_scope().await.is_all() {
+            use apis::user_task::GetUserTaskResponse as Task;
+            // Boxed: the get is a large future to hold inline here.
+            let task = Box::pin(self.get_user_task_impl(&models::GetUserTaskPathParams {
+                user_task_key: raw.clone(),
+            }))
+            .await?;
+            let refusal = match task {
+                Task::Status200_TheUserTaskIsSuccessfullyReturned(_) => None,
+                Task::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Some(p),
+                // Refused, or unknown (fail closed).
+                _ => Some(crate::read_authz::user_task_forbidden()),
+            };
+            if let Some(p) = refusal {
+                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+            }
+        }
         let started = std::time::Instant::now();
         match audit_logs_layer::search_user_task(&self.read_source(), key, body.as_ref()) {
             Ok(Some((result, stats))) => {
@@ -367,6 +400,20 @@ impl ServerImpl {
             }
         };
 
+        // #4136: the history of an agent of a process the caller cannot read
+        // (or of an unknown agent: fail closed) is `403`.
+        let family = crate::read_authz::ReadFamily::ProcessInstance;
+        let visible = self.read_scope(family).await;
+        if !visible.is_all()
+            && !self
+                .store
+                .try_agent_instance(key)
+                .map_err(|_| ())?
+                .is_some_and(|a| visible.admits(&a.process_definition_id))
+        {
+            return Ok(Resp::Status403_Forbidden(family.forbidden()));
+        }
+
         let result = match nanobpmn_search::agent::search_agent_instance_history(
             key,
             body.as_ref(),
@@ -543,10 +590,15 @@ impl ServerImpl {
     ) -> Result<apis::batch_operation::SearchBatchOperationsResponse, ()> {
         use apis::batch_operation::SearchBatchOperationsResponse as Resp;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        // #4136: only batch operations the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::BatchOperation)
+            .await;
         let mut matched: Vec<BatchOperationRecord> = self
             .batch_operations
             .all()
             .into_iter()
+            .filter(|rec| visible.admits(&rec.key.to_string()))
             .filter(|rec| match filter {
                 None => true,
                 Some(f) => {
@@ -609,6 +661,10 @@ impl ServerImpl {
         use apis::batch_operation::SearchBatchOperationItemsResponse as Resp;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
 
+        // #4136: only items of batch operations the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::BatchOperation)
+            .await;
         // Flatten every item across all batch operations, carrying each item's
         // owning batch key + operation type for the response projection.
         let mut matched: Vec<(
@@ -619,6 +675,7 @@ impl ServerImpl {
             .batch_operations
             .all()
             .into_iter()
+            .filter(|rec| visible.admits(&rec.key.to_string()))
             .flat_map(|rec| {
                 rec.items
                     .into_iter()

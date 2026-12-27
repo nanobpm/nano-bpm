@@ -26436,9 +26436,14 @@ async fn rest_job_statistics_is_incomplete_across_restart_boundary() {
 #[test]
 fn job_error_log_eviction_marks_incomplete() {
     let s = JobStatisticsState::with_limits(0, 1);
-    s.record_error("t".into(), None, "E".into(), "m".into(), 5);
+    let meta = || JobErrorMeta {
+        job_type: "t".into(),
+        worker: None,
+        process_id: None,
+    };
+    s.record_error(meta(), "E".into(), "m".into(), 5);
     assert!(!s.errors_incomplete(0));
-    s.record_error("t".into(), None, "E".into(), "m".into(), 9);
+    s.record_error(meta(), "E".into(), "m".into(), 9);
     assert!(s.errors_incomplete(5));
     assert!(!s.errors_incomplete(6));
     assert!(!s.metrics_incomplete(0), "metrics log is independent");

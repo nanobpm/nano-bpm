@@ -257,24 +257,31 @@ target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
 whose origin is unknown (taken before read-model schema 52, or replayed from
 a journal tail that cannot name its process) is shown only to a caller who
 may read every process.
-Not yet filtered: the aggregate job and process statistics, wait-state,
-agent-instance, message-subscription, audit-log and batch-operation searches,
-and form reads by key or start form
-(https://github.com/nanobpm/nano-bpm/issues/4136). A restricted
+Aggregate statistics (#4136) count only what the caller may read, and answer
+zeros or an empty list, not `403`, without a grant. A thrown job error whose
+process is unknown is counted only for a caller who may read every process. An
+agent instance's history takes the scope of the agent's get, and a user task's
+audit entries take the user-task scope of the task get. A restricted
 process-instance search still loads every instance before filtering
 (https://github.com/nanobpm/nano-bpm/issues/4121).
 
 | Read family | Permission needed |
 |---|---|
-| Process instances, variables, incidents, jobs, element instances | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
-| Process definitions (and their XML) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| Process instances, variables, incidents, jobs, element instances and their wait states, agent instances and their history, message subscriptions (open and correlated), process-instance, incident and message-subscription statistics, job error statistics | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML and start form) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
 | User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
 | Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
 | Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+| Job metrics (global, by type, by worker, time series) | `SYSTEM` `READ_JOB_METRIC` |
+| Audit logs | `AUDIT_LOG` `READ` on the category (`ADMIN`, `DEPLOYED_RESOURCES`, `USER_TASKS`) |
+| Batch operations and their items | `BATCH` `READ` on the batch operation key |
+| Forms by key | `RESOURCE` `READ` on the form id |
 
 - **Searches** restrict rows inside the query, before sorting and paging, so
   `totalItems` and pages count only visible rows. Jobs push the restriction
-  into SQL as an `IN` predicate on `processDefinitionId`; the other families
+  into SQL as an `IN` predicate on `processDefinitionId`; agent instances,
+  message subscriptions and audit logs add it to the request's own filter, so
+  every read path applies it; the other families
   apply it in the match over the candidate rows (a restricted caller skips
   the query-layer fast path, which has no restriction predicate). With
   enforcement off, or a wildcard grant, every read is unchanged and keeps the

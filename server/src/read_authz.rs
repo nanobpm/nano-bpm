@@ -41,6 +41,17 @@ pub(crate) enum ReadFamily {
     /// Decision instances: `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on
     /// the decision id.
     DecisionInstance,
+    /// The aggregate job metrics (counts by status, type, worker and time):
+    /// `SYSTEM` `READ_JOB_METRIC`. They name no process, so only a wildcard
+    /// grant shows them ([`ServerImpl::job_metrics_readable`]).
+    JobMetrics,
+    /// Audit-log entries: `AUDIT_LOG` `READ` on the entry's category.
+    AuditLog,
+    /// Batch operations and their items: `BATCH` `READ` on the batch
+    /// operation key.
+    BatchOperation,
+    /// Forms read by key: `RESOURCE` `READ` on the form id.
+    Form,
 }
 
 impl ReadFamily {
@@ -52,6 +63,10 @@ impl ReadFamily {
             ReadFamily::ProcessDefinition => (T::ProcessDefinition, P::ReadProcessDefinition),
             ReadFamily::DecisionDefinition => (T::DecisionDefinition, P::ReadDecisionDefinition),
             ReadFamily::DecisionInstance => (T::DecisionDefinition, P::ReadDecisionInstance),
+            ReadFamily::JobMetrics => (T::System, P::ReadJobMetric),
+            ReadFamily::AuditLog => (T::AuditLog, P::Read),
+            ReadFamily::BatchOperation => (T::Batch, P::Read),
+            ReadFamily::Form => (T::Resource, P::Read),
         }
     }
 
@@ -104,6 +119,11 @@ impl ServerImpl {
             self.identity_read(move |s| read_scope(s, &s.enforcement, caller.as_ref(), rt, perm)),
         )
         .await
+    }
+
+    /// Whether the request's caller may read the aggregate job metrics.
+    pub(crate) async fn job_metrics_readable(&self) -> bool {
+        self.read_scope(ReadFamily::JobMetrics).await.is_all()
     }
 
     /// The user tasks the request's caller may read.
@@ -206,6 +226,72 @@ impl ServerImpl {
             ))),
         }
     }
+}
+
+/// The `$in` list that keeps, of `requested` (every id when `None`), the ids
+/// `granted` holds. Empty: the filter matches nothing.
+fn granted_in<T: PartialEq>(requested: Option<Vec<T>>, granted: Vec<T>) -> Vec<T> {
+    match requested {
+        Some(ids) => ids.into_iter().filter(|id| granted.contains(id)).collect(),
+        None => granted,
+    }
+}
+
+/// Narrow a request's string filter (a process id) to the ids `scope`
+/// admits. The scope becomes part of the filter, so every path that serves
+/// the search (query layer, index walk or in memory) counts and pages only
+/// visible rows, and a row without the field is hidden.
+pub(crate) fn restrict_string_filter(
+    filter: &mut Option<models::StringFilterProperty>,
+    scope: &ReadScope,
+) {
+    let ReadScope::Only(ids) = scope else { return };
+    let granted: Vec<String> = ids.iter().cloned().collect();
+    let mut advanced = match filter.take() {
+        None => models::AdvancedStringFilter::new(),
+        Some(models::StringFilterProperty::String(s)) => {
+            let mut a = models::AdvancedStringFilter::new();
+            a.dollar_eq = Some(s);
+            a
+        }
+        Some(models::StringFilterProperty::AdvancedStringFilter(a)) => a,
+    };
+    // `$eq` folds into the list, so an equality filter stays one operator
+    // (the shape the query layer pushes down).
+    let mut allowed = granted_in(advanced.dollar_in.take(), granted);
+    if let Some(eq) = advanced.dollar_eq.take() {
+        allowed.retain(|id| *id == eq);
+    }
+    advanced.dollar_in = Some(allowed);
+    *filter = Some(models::StringFilterProperty::AdvancedStringFilter(advanced));
+}
+
+/// [`restrict_string_filter`] for the audit-log category, the resource id of
+/// an `AUDIT_LOG` grant. A granted id that names no category admits nothing.
+pub(crate) fn restrict_category_filter(
+    filter: &mut Option<models::CategoryFilterProperty>,
+    scope: &ReadScope,
+) {
+    let ReadScope::Only(ids) = scope else { return };
+    let granted: Vec<models::AuditLogCategoryEnum> =
+        ids.iter().filter_map(|id| id.parse().ok()).collect();
+    let mut advanced = match filter.take() {
+        None => models::AdvancedCategoryFilter::new(),
+        Some(models::CategoryFilterProperty::AuditLogCategoryEnum(c)) => {
+            let mut a = models::AdvancedCategoryFilter::new();
+            a.dollar_eq = Some(c);
+            a
+        }
+        Some(models::CategoryFilterProperty::AdvancedCategoryFilter(a)) => a,
+    };
+    let mut allowed = granted_in(advanced.dollar_in.take(), granted);
+    if let Some(eq) = advanced.dollar_eq.take() {
+        allowed.retain(|c| *c == eq);
+    }
+    advanced.dollar_in = Some(allowed);
+    *filter = Some(models::CategoryFilterProperty::AdvancedCategoryFilter(
+        advanced,
+    ));
 }
 
 /// Whether `visible` admits a user task a peer returned.

@@ -643,17 +643,16 @@ impl ServerImpl {
         let stat_error_code = body_error_code.clone();
         let stat_error_message = error_message.clone();
         if self.raft_replicated() {
-            let metadata = self.job_worker_metadata(job_key).await;
+            let metadata = self.job_error_metadata(job_key).await;
             // Settlement accounting + long-poll wake run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
             let on_durable: JobEffects = Box::new(move |events: &[Event]| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
-                    if let Some((job_type, worker)) = metadata {
+                    if let Some(meta) = metadata {
                         server.job_statistics.record_error(
-                            job_type,
-                            worker,
+                            meta,
                             stat_error_code,
                             stat_error_message,
                             now_millis(),
@@ -723,15 +722,8 @@ impl ServerImpl {
                     lease_token,
                 ),
                 None,
-                move |engine| {
-                    engine
-                        .state()
-                        .jobs
-                        .get(&job_key)
-                        .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
-                },
+                move |engine| JobErrorMeta::of(engine.state(), job_key),
                 move |engine_meta, result| {
-                    let error_meta = engine_meta.unwrap_or((None, None));
                     result.map(|(events, commit)| {
                         let applied = Arc::clone(&events);
                         let commit = run_after_durable(commit, move || {
@@ -740,11 +732,9 @@ impl ServerImpl {
                             // error, feeding `/v2/jobs/statistics/errors`, attributed to the
                             // worker that held the job (captured before the command dropped
                             // it). An idempotent settlement replay (#1181) settles nothing.
-                            if let Some(job_type) = error_meta.0.filter(|_| settles_a_job(&events))
-                            {
+                            if let Some(meta) = engine_meta.filter(|_| settles_a_job(&events)) {
                                 server.job_statistics.record_error(
-                                    job_type,
-                                    error_meta.1,
+                                    meta,
                                     stat_error_code,
                                     stat_error_message,
                                     now_millis(),
@@ -821,7 +811,8 @@ impl ServerImpl {
     /// The `created` aggregates of the jobs created within `[from_ms, to_ms]`
     /// whose type is `job_type` (any when `None`), grouped as `grouping` says
     /// (#3949): SQL aggregates on a blocking worker, never a row visit, so no
-    /// row budget applies. The outer `Err(())` only if the worker failed.
+    /// row budget applies. Empty for a caller who may not read job metrics
+    /// (#4136). The outer `Err(())` only if the worker failed.
     async fn created_job_stats(
         &self,
         from_ms: u64,
@@ -835,6 +826,9 @@ impl ServerImpl {
         >,
         (),
     > {
+        if !self.job_metrics_readable().await {
+            return Ok(Ok(Vec::new()));
+        }
         self.run_bulk_job_read(move |server| {
             server
                 .created_job_aggregates(from_ms, to_ms, job_type.as_deref(), grouping)
@@ -984,6 +978,22 @@ impl ServerImpl {
         ))
     }
 
+    /// The completed/failed metrics in the window, empty for a caller who
+    /// may not read job metrics (#4136). Every metrics endpoint reads the log
+    /// through here.
+    async fn visible_job_metrics(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<&str>,
+    ) -> Vec<JobMetricEntry> {
+        if !self.job_metrics_readable().await {
+            return Vec::new();
+        }
+        self.job_statistics
+            .metrics_in_window(from_ms, to_ms, job_type)
+    }
+
     pub(crate) async fn get_global_job_statistics_impl(
         &self,
         query_params: &models::GetGlobalJobStatisticsQueryParams,
@@ -1022,10 +1032,7 @@ impl ServerImpl {
                 return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
-        for e in self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, job_type)
-        {
+        for e in self.visible_job_metrics(from_ms, to_ms, job_type).await {
             match e.status {
                 JobMetricStatus::Completed => bump(&mut completed, e.at_ms),
                 JobMetricStatus::Failed => bump(&mut failed, e.at_ms),
@@ -1100,7 +1107,7 @@ impl ServerImpl {
                 return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
             }
         }
-        for e in self.job_statistics.metrics_in_window(from_ms, to_ms, None) {
+        for e in self.visible_job_metrics(from_ms, to_ms, None).await {
             if !query::match_string(&filter.job_type, &e.job_type) {
                 continue;
             }
@@ -1158,8 +1165,8 @@ impl ServerImpl {
         let mut by_worker: std::collections::BTreeMap<String, JobWorkerAgg> =
             std::collections::BTreeMap::new();
         for e in self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, Some(&filter.job_type))
+            .visible_job_metrics(from_ms, to_ms, Some(&filter.job_type))
+            .await
         {
             let worker = match e.worker {
                 Some(w) => w,
@@ -1247,8 +1254,8 @@ impl ServerImpl {
         }
 
         let metrics = self
-            .job_statistics
-            .metrics_in_window(from_ms, to_ms, Some(&filter.job_type));
+            .visible_job_metrics(from_ms, to_ms, Some(&filter.job_type))
+            .await;
 
         // Pre-aggregate in a single pass over the (already window-filtered)
         // `created`/`metrics` inputs instead of rescanning every event for every
@@ -1337,6 +1344,10 @@ impl ServerImpl {
             )));
         }
 
+        // #4136: only errors of processes the caller may read.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         // Group thrown business errors by (errorCode, errorMessage), counting the
         // distinct workers that hit each.
         let mut by_error: std::collections::BTreeMap<
@@ -1347,6 +1358,9 @@ impl ServerImpl {
             .job_statistics
             .errors_in_window(from_ms, to_ms, &filter.job_type)
         {
+            if !e.visible_in(&visible) {
+                continue;
+            }
             if !query::match_string(&filter.error_code, &e.error_code) {
                 continue;
             }
@@ -1354,7 +1368,7 @@ impl ServerImpl {
                 continue;
             }
             let workers = by_error.entry((e.error_code, e.error_message)).or_default();
-            if let Some(w) = e.worker {
+            if let Some(w) = e.meta.worker {
                 workers.insert(w);
             }
         }

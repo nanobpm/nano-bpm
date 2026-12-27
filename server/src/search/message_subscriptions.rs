@@ -835,6 +835,20 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
 
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::MessageSubscriptionSearchQuery::new)
+                .filter
+                .get_or_insert_with(models::MessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let body = &scoped;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -957,6 +971,20 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
 
+        // #4136: the scope is part of the filter, so every read path below
+        // counts and pages only visible rows.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let mut scoped = body.clone();
+        if !visible.is_all() {
+            let f = scoped
+                .get_or_insert_with(models::CorrelatedMessageSubscriptionSearchQuery::new)
+                .filter
+                .get_or_insert_with(models::CorrelatedMessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let body = &scoped;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),

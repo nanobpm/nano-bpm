@@ -1905,10 +1905,46 @@ struct JobMetricEntry {
 #[derive(Clone)]
 struct JobErrorEntry {
     at_ms: u64,
-    job_type: String,
-    worker: Option<String>,
+    meta: JobErrorMeta,
     error_code: String,
     error_message: String,
+}
+
+impl JobErrorEntry {
+    /// Whether `scope` admits the job's process (#4136). An unresolved
+    /// process is visible only to a caller who may read every one.
+    fn visible_in(&self, scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
+        scope.is_all()
+            || self
+                .meta
+                .process_id
+                .as_deref()
+                .is_some_and(|p| scope.admits(p))
+    }
+}
+
+/// What a thrown business error records about its job, read before the
+/// command drops the job.
+#[derive(Clone)]
+struct JobErrorMeta {
+    job_type: String,
+    worker: Option<String>,
+    /// The BPMN process id the job ran under.
+    process_id: Option<String>,
+}
+
+impl JobErrorMeta {
+    fn of(state: &nanobpmn_engine_core::State, job_key: Key) -> Option<Self> {
+        let job = state.jobs.get(&job_key)?;
+        Some(Self {
+            job_type: job.job_type.clone(),
+            worker: job.worker.clone(),
+            process_id: state
+                .instances
+                .get(&job.instance_key)
+                .map(|i| i.process_id.clone()),
+        })
+    }
 }
 
 /// Job-statistics read state (epic #903, sub-issue #907). An append-only log of
@@ -2032,8 +2068,7 @@ impl JobStatisticsState {
 
     fn record_error(
         &self,
-        job_type: String,
-        worker: Option<String>,
+        meta: JobErrorMeta,
         error_code: String,
         error_message: String,
         at_ms: u64,
@@ -2041,8 +2076,7 @@ impl JobStatisticsState {
         let mut g = self.lock_errors();
         g.push_back(JobErrorEntry {
             at_ms,
-            job_type,
-            worker,
+            meta,
             error_code,
             error_message,
         });
@@ -2072,7 +2106,7 @@ impl JobStatisticsState {
     fn errors_in_window(&self, from_ms: u64, to_ms: u64, job_type: &str) -> Vec<JobErrorEntry> {
         let g = self.lock_errors();
         g.iter()
-            .filter(|e| e.at_ms >= from_ms && e.at_ms <= to_ms && e.job_type == job_type)
+            .filter(|e| e.at_ms >= from_ms && e.at_ms <= to_ms && e.meta.job_type == job_type)
             .cloned()
             .collect()
     }
@@ -17509,7 +17543,12 @@ impl ServerImpl {
             .parse::<u64>()
             .ok()
             .and_then(|k| self.store.audit_log(k));
+        // #4136: an entry of a category the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::AuditLog).await;
         Ok(match row {
+            Some(row) if !visible.admits(&row.category) => {
+                Resp::Status403_Forbidden(ReadFamily::AuditLog.forbidden())
+            }
             Some(row) => Resp::Status200_TheAuditLogEntryIsSuccessfullyReturned(
                 nanobpmn_search::audit_log::audit_log_result(&row),
             ),
@@ -18132,9 +18171,14 @@ impl ServerImpl {
         use apis::form::GetFormByKeyResponse as Resp;
         use nanobpmn_search::get::Lookup;
 
+        // #4136: a form the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::Form).await;
         Ok(
             match nanobpmn_search::get::get_form_by_key(&self.read_source(), &path_params.form_key)
             {
+                Lookup::Found(r) if !visible.admits(&r.form_id) => {
+                    Resp::Status403_Forbidden(ReadFamily::Form.forbidden())
+                }
                 Lookup::Found(r) => Resp::Status200_TheFormIsSuccessfullyReturned(r),
                 Lookup::NotFound { title, detail } | Lookup::Invalid { title, detail } => {
                     Resp::Status404_TheFormWithTheGivenKeyWasNotFound(problem(title, 404, detail))
@@ -18320,7 +18364,14 @@ impl ServerImpl {
     > {
         use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        // #4136: the scope is part of the filter, before any count.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
+        let mut filter = body.as_ref().and_then(|q| q.filter.clone());
+        if !visible.is_all() {
+            let f = filter.get_or_insert_with(models::MessageSubscriptionFilter::new);
+            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
+        }
+        let filter = filter.as_ref();
         let matched = match self.matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
         {
             Ok(m) => m,
@@ -18589,7 +18640,12 @@ impl ServerImpl {
                 self.store.try_agent_instance(k)
             })
             .map_err(|_| ())?;
+        // #4136: an agent of a process the caller cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
         Ok(match lookup {
+            Lookup::Found(r) if !visible.admits(&r.process_definition_id) => {
+                Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden())
+            }
             Lookup::Found(r) => Resp::Status200_TheAgentInstanceIsSuccessfullyReturned(r),
             Lookup::NotFound { title, detail } => {
                 Resp::Status404_TheAgentInstanceWithTheGivenKeyWasNotFound(problem(
@@ -19785,6 +19841,18 @@ impl ServerImpl {
                 )));
             }
         };
+
+        // #4136: the start form (or its absence) of a definition the caller
+        // cannot read is `403`.
+        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
+        if !visible.is_all()
+            && let Some(definition) = self.store.process_definition_by_key(key)
+            && !visible.admits(&definition.process_id)
+        {
+            return Ok(Resp::Status403_Forbidden(
+                ReadFamily::ProcessDefinition.forbidden(),
+            ));
+        }
 
         // Process definitions are replicated to every node, so a local lookup is
         // authoritative. `None` => no such definition; `Some(None)` => the
@@ -33615,6 +33683,13 @@ impl ServerImpl {
             .await
     }
 
+    /// [`JobErrorMeta`] of a job, read on its partition's engine actor.
+    async fn job_error_metadata(&self, job_key: Key) -> Option<JobErrorMeta> {
+        self.engine_handle_for(partition_of(job_key))?
+            .with(move |journal| JobErrorMeta::of(journal.state(), job_key))
+            .await
+    }
+
     /// Stream `CompleteJob`: applies the command on the engine actor (establishing
     /// journal order) and returns the [`Commit`] WITHOUT awaiting durability.
     ///
@@ -35072,12 +35147,7 @@ impl ServerImpl {
         body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
     ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
-        let instances = match self
-            .statistics_instance_facts::<instance_collection::InstanceFact>(
-                instance_collection::InstanceFactQuery::ActiveInstances,
-            )
-            .await
-        {
+        let instances = match self.active_instance_facts().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
                 return Ok(
@@ -35179,12 +35249,7 @@ impl ServerImpl {
         let id = &body.filter.process_definition_id;
         let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
             std::collections::BTreeMap::new();
-        let instances = match self
-            .statistics_instance_facts::<instance_collection::InstanceFact>(
-                instance_collection::InstanceFactQuery::ActiveInstances,
-            )
-            .await
-        {
+        let instances = match self.active_instance_facts().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
                 return Ok(
@@ -35271,14 +35336,53 @@ impl ServerImpl {
         )
     }
 
+    /// The processes whose instances the caller may read (#4136), bounded by
+    /// [`Self::statistics_read_timeout`]: a stalled engine actor fails the
+    /// statistics request closed instead of hanging it.
+    async fn statistics_read_scope(
+        &self,
+    ) -> Result<nanobpmn_engine_core::identity::read_scope::ReadScope, (u16, String)> {
+        let deadline = self.statistics_read_timeout();
+        tokio::time::timeout(deadline, self.read_scope(ReadFamily::ProcessInstance))
+            .await
+            .map_err(|_| {
+                (
+                    503,
+                    format!(
+                        "the engine did not answer within {deadline:?}; cannot read the \
+                         caller's authorizations, retry later"
+                    ),
+                )
+            })
+    }
+
     /// Every active incident of an active process instance on EVERY owner
     /// (#3282): the facts both incident statistics endpoints (#3206)
-    /// aggregate. Fails closed, never a partial total.
+    /// aggregate, of the processes the caller may read (#4136). Fails
+    /// closed, never a partial total.
     async fn active_incident_errors(
         &self,
     ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
-        self.statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
-            .await
+        let visible = self.statistics_read_scope().await?;
+        let mut facts: Vec<instance_collection::IncidentErrorFact> = self
+            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
+            .await?;
+        facts.retain(|f| visible.admits(&f.instance.process_definition_id));
+        Ok(facts)
+    }
+
+    /// Every active process instance on EVERY owner, of the processes the
+    /// caller may read (#4136): the facts both process-definition instance
+    /// statistics endpoints (#3206) aggregate. Fails closed.
+    async fn active_instance_facts(
+        &self,
+    ) -> Result<Vec<instance_collection::InstanceFact>, (u16, String)> {
+        let visible = self.statistics_read_scope().await?;
+        let mut facts: Vec<instance_collection::InstanceFact> = self
+            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveInstances)
+            .await?;
+        facts.retain(|f| visible.admits(&f.process_definition_id));
+        Ok(facts)
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
@@ -36692,7 +36796,15 @@ impl ServerImpl {
                 ),
             )));
         };
+        // #4136: a batch operation the caller cannot read is `403`. The spec
+        // declares no 403 here, so `engine_forbidden::guard` sets the status.
+        let visible = self.read_scope(ReadFamily::BatchOperation).await;
         match self.batch_operations.get(key) {
+            Some(rec) if !visible.admits(&rec.key.to_string()) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    ReadFamily::BatchOperation.forbidden(),
+                ),
+            ),
             Some(rec) => Ok(Resp::Status200_TheBatchOperationWasFound(
                 batch_operation_response(&rec),
             )),
