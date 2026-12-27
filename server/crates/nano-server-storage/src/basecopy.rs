@@ -62,6 +62,7 @@ use std::time::Duration;
 
 use nanobpmn_engine_core::Engine;
 use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::history::copy::{SplitFile, split_file};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -177,11 +178,16 @@ pub fn classify(name: &str) -> Option<Disposition> {
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         if let Some(db) = name.strip_suffix(suffix) {
-            return is_sqlite_store(db).then_some(Transient);
+            return (is_sqlite_store(db)
+                || classify_split(Path::new("read-model.sqlite"), db).is_some())
+            .then_some(Transient);
         }
     }
     if is_sqlite_store(name) {
         return Some(Sqlite);
+    }
+    if let Some(d) = classify_split(Path::new("read-model.sqlite"), name) {
+        return Some(d);
     }
     // `external/` is the managed layout a restored copy carries (its stores
     // are copied from their configured locations, not from here).
@@ -207,6 +213,15 @@ fn is_sqlite_store(name: &str) -> bool {
             | "var-spill.sqlite"
             | "var-store.sqlite"
     )
+}
+
+/// The disposition of `name` when it is a file the history split keeps beside
+/// the read model at `read_model` (ADR 0075).
+fn classify_split(read_model: &Path, name: &str) -> Option<Disposition> {
+    Some(match split_file(read_model, name)? {
+        SplitFile::Segment(_) | SplitFile::Other => Disposition::Sqlite,
+        SplitFile::Transient => Disposition::Transient,
+    })
 }
 
 /// The disposition of `name` when it is one of the `configured` SQLite store
@@ -400,7 +415,7 @@ pub fn latest_snapshot_covered(dir: &Path) -> io::Result<u64> {
 /// or compaction) and `store`'s [`copy_barrier`](ReadStore::copy_barrier)
 /// held (no projection, prune or cold-jobs move), it reads the read model's
 /// cursor as the base position `B`, opens a read transaction on every SQLite
-/// store, opens every journal file the copy needs and records the length of
+/// store (the history files of a split read model included), opens every journal file the copy needs and records the length of
 /// every file of the external directories. Both are released before any byte
 /// is copied; the copy then reads only what it pinned. A store whose WAL grows
 /// past the budget while pinned aborts the copy.
@@ -457,14 +472,17 @@ pub fn create_base_copy(
     let deadline = std::time::Instant::now() + ARCHIVE_SETTLE_TIMEOUT;
     let pinned = loop {
         {
-            let _barrier = store.copy_barrier();
+            let barrier = store.copy_barrier();
             let busy = sources
                 .external
                 .iter()
                 .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0);
             match busy {
                 None => {
-                    let pinned = pin(shared, sources)?;
+                    let history = store.split_files(&barrier).map_err(|e| {
+                        io::Error::other(format!("base copy refused: the history: {e}"))
+                    })?;
+                    let pinned = pin(shared, sources, &history)?;
                     stage(CopyStage::Pinned);
                     break pinned;
                 }
@@ -703,7 +721,12 @@ struct Pinned {
 }
 
 /// Pins the copy's state. Runs under the barrier: keep it to opening handles.
-fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
+/// `history` are the files [`ReadStore::split_files`] names.
+fn pin(
+    shared: &SegShared,
+    sources: &BaseCopySources,
+    history: &[(String, PathBuf)],
+) -> io::Result<Pinned> {
     let src = shared.dir.as_path();
     // 1. Inventory: every file must be classified, none may be refused.
     let mut names: Vec<String> = Vec::new();
@@ -734,6 +757,7 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     for name in &names {
         let kind = classify(name)
             .or_else(|| classify_configured(name, &configured))
+            .or_else(|| classify_split(&sources.read_model, name))
             .or_else(|| {
                 external_here
                     .iter()
@@ -779,6 +803,9 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     let mut sqlite = Vec::new();
     for (name, path) in &sources.sqlite {
         sqlite.push((name.clone(), PinnedDb::open(path)?));
+    }
+    for (part, path) in history {
+        sqlite.push((format!("read-model{part}"), PinnedDb::open(path)?));
     }
 
     // 3. The newest snapshot, C (no checkpoint runs while the permit is held).
@@ -923,7 +950,7 @@ fn write(
         covered,
         first_retained,
         read_model,
-        sqlite,
+        mut sqlite,
         snapshot,
         cold,
         sealed,
@@ -951,16 +978,26 @@ fn write(
     let mut wals: Vec<PathBuf> = vec![wal_path(&read_model.src)];
     wals.extend(sqlite.iter().map(|(_, db)| wal_path(&db.src)));
     let scan_wals = wals.clone();
-    let read_model_digest = history_digest::digest_pinned(&mut read_model.conn, move || {
-        check_wals(&scan_wals, budget).err().map(|e| e.to_string())
-    })
-    .map_err(|e| {
-        if e.starts_with("base copy aborted") {
-            io::Error::other(e)
-        } else {
-            io::Error::other(format!("digesting the read model: {e}"))
-        }
-    })?;
+    let mut segments = sqlite
+        .iter_mut()
+        .filter_map(
+            |(name, db)| match split_file(Path::new("read-model.sqlite"), name)? {
+                SplitFile::Segment(id) => Some((id, &mut db.conn)),
+                SplitFile::Other | SplitFile::Transient => None,
+            },
+        )
+        .collect();
+    let read_model_digest =
+        history_digest::digest_pinned(&mut read_model.conn, &mut segments, move || {
+            check_wals(&scan_wals, budget).err().map(|e| e.to_string())
+        })
+        .map_err(|e| {
+            if e.starts_with("base copy aborted") {
+                io::Error::other(e)
+            } else {
+                io::Error::other(format!("digesting the read model: {e}"))
+            }
+        })?;
     let mut dbs = vec![("read-model.sqlite".to_string(), read_model)];
     dbs.extend(sqlite);
     for (i, (name, db)) in dbs.into_iter().enumerate() {

@@ -20,6 +20,7 @@
 //! See `docs/history-retention.md` for the operator's view.
 
 pub(crate) mod codec;
+pub mod copy;
 mod exchange;
 pub(super) mod hot;
 mod incomplete;
@@ -329,6 +330,12 @@ pub trait HistoryStore: Send + Sync {
     /// Opens a view of the segments `own` lists that `scope` needs. The caller
     /// must have opened its hot snapshot, which `own` was read from, before.
     fn view(&self, own: &Ownership, scope: Scope) -> Result<Box<dyn HistoryView>, HistoryError>;
+
+    /// The files on this node that a copy of it must hold beside the hot store:
+    /// what each name has after the hot store's stem, and its path. Empty when
+    /// the history is not on this node. The caller keeps the history from
+    /// changing.
+    fn local_files(&self, listed: &[Segment]) -> Vec<(String, std::path::PathBuf)>;
 
     /// Whether there is room for `bytes` more on top of the reserve.
     fn has_room(&self, bytes: u64) -> Result<bool, HistoryError>;

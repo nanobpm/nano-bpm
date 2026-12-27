@@ -1042,3 +1042,98 @@ fn a_disk_that_fills_during_the_move_loses_nothing() {
     rig.drain();
     rig.check("room again");
 }
+
+fn plain(log: &[Event]) -> ReadStore {
+    let plain = ReadStore::open(None).unwrap();
+    let all: Vec<&Event> = log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    plain
+}
+
+fn digest_of(rig: &Rig) -> crate::digest::HistoryDigest {
+    let schema = crate::digest::schema_info(&rig.store().conn.lock().unwrap()).unwrap();
+    let plan = crate::digest::DigestPlan::full(&schema);
+    super::copy::digest_files(&rig.path(), &plan).unwrap()
+}
+
+/// L3: the digest says the same wherever the instances are, and at every step
+/// of a move, a recall and a deletion, when void copies are in the files too.
+#[test]
+fn the_digest_does_not_depend_on_where_an_instance_is() {
+    let mut start = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    run(&mut start, 1..=4);
+    start.drain();
+    start.push([updated(1, 7), deleted(2), created(9, None)]);
+    run(&mut start, 5..=6);
+    let want = {
+        let plain = plain(&start.log);
+        let conn = plain.conn.lock().unwrap();
+        let schema = crate::digest::schema_info(&conn).unwrap();
+        crate::digest::digest(&conn, &crate::digest::DigestPlan::full(&schema)).unwrap()
+    };
+    start.store = None;
+    for n in 0.. {
+        let rig = start.fork();
+        let seen = rig.crash_at(n);
+        while matches!(rig.store().move_completed(), Ok(m) if m.moved > 0) {}
+        rig.no_hook();
+        assert_eq!(digest_of(&rig), want, "stopped at step {n}");
+        if seen.load(Ordering::Relaxed) <= n {
+            assert!(n > 20, "only {n} steps");
+            break;
+        }
+    }
+    // And it does notice a changed value in the history.
+    let rig = start.fork();
+    rig.drain();
+    let changed: usize = rig
+        .files("segment")
+        .iter()
+        .map(|file| {
+            rusqlite::Connection::open(file)
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET end_date_ms = end_date_ms + 1",
+                    [],
+                )
+                .unwrap()
+        })
+        .sum();
+    assert!(changed > 0);
+    assert_ne!(digest_of(&rig), want);
+}
+
+/// L3: nothing changes the history while a copy pins its files.
+#[test]
+fn the_copy_barrier_stops_the_mover() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    let store = rig.store();
+    let barrier = store.copy_barrier();
+    std::thread::scope(|s| {
+        let mover = s.spawn(|| store.move_completed().unwrap().moved);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!mover.is_finished());
+        assert_eq!(store.split_files(&barrier).unwrap().len(), 1, "the ledger");
+        drop(barrier);
+        assert_eq!(mover.join().unwrap(), 2);
+    });
+    assert_eq!(store.split_files(&store.copy_barrier()).unwrap().len(), 2);
+}
+
+#[test]
+fn a_store_that_is_being_rebuilt_is_not_copied() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.store().set_split_log_range(rig.range());
+    rig.store().reset().unwrap();
+    let store = rig.store();
+    assert!(matches!(
+        store.split_files(&store.copy_barrier()),
+        Err(HistoryError::Rebuilding)
+    ));
+}

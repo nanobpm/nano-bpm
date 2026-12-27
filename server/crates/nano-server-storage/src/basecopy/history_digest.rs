@@ -20,6 +20,7 @@ use nanobpmn_read_model::digest::{
     self as rm_digest, DigestPlan, HistoryComparison, HistoryDigest, NotCompared, SchemaInfo,
     TableDigest,
 };
+use nanobpmn_read_model::history::{HistoryError, copy as split_copy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -107,29 +108,39 @@ impl CopyDigest {
 /// [`BUDGET_CHECK_STEPS`] SQLite VM steps of each scanning statement: once it reports
 /// an error (a pinned WAL past the budget), the scan is interrupted and that
 /// error returned, so the pins are released before the WALs grow further.
+///
+/// `segments` are the pinned history files of a store with the split (ADR
+/// 0075); their rows count as if the hot store held them.
 pub(crate) fn digest_pinned(
     conn: &mut Connection,
-    over_budget: impl Fn() -> Option<String> + Send + 'static,
+    segments: &mut BTreeMap<u64, &mut Connection>,
+    over_budget: impl Fn() -> Option<String> + Clone + Send + 'static,
 ) -> Result<CopyDigest, String> {
     let tripped = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let flag = std::sync::Arc::clone(&tripped);
-    conn.progress_handler(
-        BUDGET_CHECK_STEPS,
-        Some(move || match over_budget() {
-            Some(e) => {
-                *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                true
-            }
-            None => false,
-        }),
-    )
-    .map_err(|e| e.to_string())?;
+    for c in std::iter::once(&mut *conn).chain(segments.values_mut().map(|c| &mut **c)) {
+        let flag = std::sync::Arc::clone(&tripped);
+        let over_budget = over_budget.clone();
+        c.progress_handler(
+            BUDGET_CHECK_STEPS,
+            Some(move || match over_budget() {
+                Some(e) => {
+                    *flag.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    true
+                }
+                None => false,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let result = (|| {
         let schema = rm_digest::schema_info(conn)?;
-        let d = rm_digest::digest_in_snapshot(conn, &DigestPlan::full(&schema))?;
-        Ok::<_, rusqlite::Error>(CopyDigest::from_parts(&schema, &d))
+        let segments = segments.iter().map(|(id, c)| (*id, &**c)).collect();
+        let d = split_copy::digest_in_snapshot(conn, &segments, &DigestPlan::full(&schema))?;
+        Ok::<_, HistoryError>(CopyDigest::from_parts(&schema, &d))
     })();
-    let cleared = conn.progress_handler(0, None::<fn() -> bool>);
+    let cleared = std::iter::once(conn)
+        .chain(segments.values_mut().map(|c| &mut **c))
+        .try_for_each(|c| c.progress_handler(0, None::<fn() -> bool>));
     let budget_error = tripped.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(e) = budget_error {
         return Err(e);
@@ -154,7 +165,8 @@ pub(crate) fn check_copy(db: &Path, recorded: &CopyDigest) -> Result<(), String>
             schema.version, expected.version
         ));
     }
-    let ours = rm_digest::digest(&conn, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
+    let ours =
+        split_copy::digest_files(db, &DigestPlan::full(&schema)).map_err(|e| e.to_string())?;
     if ours.exported_position != recorded.exported_position {
         return Err(format!(
             "the copied read model is at {}, the source digested it at {}",

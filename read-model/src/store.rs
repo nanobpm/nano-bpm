@@ -7829,6 +7829,8 @@ fn recapture_candidates(
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
+    /// Released last, as it is taken first.
+    _mover: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
@@ -10479,13 +10481,18 @@ impl ReadStore {
     /// state. Hold it only to pin that state (open read transactions, record
     /// file lengths), never for the copy itself.
     pub fn copy_barrier(&self) -> CopyBarrier<'_> {
-        // Lock order: the prune gate, then the write lock (a prune chunk takes
-        // them in the same order).
+        // Lock order: the split's mover, the prune gate, then the write lock (a
+        // move and a prune chunk take them in the same order).
+        let mover = self
+            .split
+            .as_ref()
+            .map(|s| s.mover.lock().unwrap_or_else(|e| e.into_inner()));
         let gate = self.prune_gate.write().unwrap_or_else(|e| e.into_inner());
         let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         CopyBarrier {
             _write: write,
             _gate: gate,
+            _mover: mover,
         }
     }
 

@@ -32,7 +32,7 @@ fn source_store(path: &Path, n: i64, version: i64) {
 fn pinned_digest(path: &Path) -> CopyDigest {
     let mut conn = open_for_digest(path).unwrap();
     conn.execute_batch("BEGIN DEFERRED").unwrap();
-    let d = digest_pinned(&mut conn, || None).unwrap();
+    let d = digest_pinned(&mut conn, &mut BTreeMap::new(), || None).unwrap();
     conn.execute_batch("COMMIT").unwrap();
     d
 }
@@ -201,7 +201,7 @@ fn a_wal_past_the_budget_interrupts_the_digest_scan() {
     let seen = std::sync::Arc::clone(&checks);
     let mut conn = open_for_digest(&source).unwrap();
     conn.execute_batch("BEGIN DEFERRED").unwrap();
-    let err = digest_pinned(&mut conn, move || {
+    let err = digest_pinned(&mut conn, &mut BTreeMap::new(), move || {
         seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some("base copy aborted: WAL past the budget".to_string())
     })
@@ -209,5 +209,5 @@ fn a_wal_past_the_budget_interrupts_the_digest_scan() {
     assert!(err.contains("budget"), "{err}");
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
     // The handler is removed: a later scan on the same connection runs clean.
-    assert!(digest_pinned(&mut conn, || None).is_ok());
+    assert!(digest_pinned(&mut conn, &mut BTreeMap::new(), || None).is_ok());
 }

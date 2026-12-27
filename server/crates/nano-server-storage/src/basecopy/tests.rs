@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 
 use nanobpmn_engine_core::{Command, Event, ProcessBuilder, ProcessDefinition};
 use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::history::Scope;
+use nanobpmn_read_model::history::split::{LogRange, SplitConfig};
 
 use super::*;
 use crate::journal::Journal;
@@ -47,10 +49,16 @@ pub(crate) struct Node {
 
 impl Node {
     pub(crate) fn loaded(tag: &str, unexported: usize) -> Self {
+        Self::loaded_with(tag, unexported, |path| {
+            ReadStore::open(Some(path)).expect("read model")
+        })
+    }
+
+    fn loaded_with(tag: &str, unexported: usize, open: impl Fn(&Path) -> ReadStore) -> Self {
         let dir = temp_dir(tag);
         let (journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
         let shared = Arc::clone(&recovery.shared);
-        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).expect("read model");
+        let store = open(&dir.join("read-model.sqlite"));
         let mut node = Node {
             dir,
             journal,
@@ -1705,4 +1713,81 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     let refused = documents(std::sync::Arc::new(|_| Err(io::Error::other("ended"))));
     let dest = temp_dir("documents-refused");
     assert!(node.copy_with(&dest, &refused, &|_| {}).is_err());
+}
+
+fn open_split(path: &Path, end: u64) -> ReadStore {
+    let config = SplitConfig {
+        segment_instances: 2,
+        batch_units: 2,
+        ..SplitConfig::default()
+    };
+    let log = LogRange { floor: 0, end };
+    ReadStore::open_split(path, config, log, 0, Box::new(|| None)).expect("split read model")
+}
+
+/// ADR 0075 (L3): a copy taken while instances move, and change after they
+/// moved, holds each of them once and as they were at the barrier; the files
+/// of the history are listed and verified like every other store.
+#[test]
+fn the_copy_of_a_split_read_model_fits_together_while_instances_move() {
+    let mut node = Node::loaded_with("split", 0, |path| open_split(path, 0));
+    let keys: Vec<u64> = node
+        .store
+        .split_view(Scope::All)
+        .unwrap()
+        .instances()
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let total = keys.len();
+    assert_eq!(total, 40);
+    for key in &keys[..9] {
+        node.apply(Command::cancel_instance(*key));
+    }
+    node.export_up_to(node.events.len());
+    // Some have moved when the copy starts; the rest move while it runs.
+    for _ in 0..2 {
+        assert_eq!(node.store.move_completed().unwrap().moved, 2);
+    }
+    assert_eq!(unclassified(&node.dir).unwrap(), Vec::<String>::new());
+    let places = |store: &ReadStore| {
+        let mut list = store.split_view(Scope::All).unwrap().instances().unwrap();
+        list.sort_by_key(|(key, _)| *key);
+        list
+    };
+    let at_barrier = places(&node.store);
+
+    let dest = temp_dir("split-dest");
+    let manifest = node
+        .copy_with(&dest, &node.sources(), &|stage| {
+            if stage == CopyStage::Copying {
+                while node.store.move_completed().unwrap().moved > 0 {}
+            }
+        })
+        .unwrap();
+    assert_ne!(places(&node.store), at_barrier, "the source moved on");
+    let names: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    for name in [
+        "read-model.history.ledger.sqlite",
+        "read-model.history.1.sqlite",
+    ] {
+        assert!(names.contains(&name), "{name} is not in {names:?}");
+    }
+    verify_base_copy(&dest).unwrap();
+
+    let copied = open_split(&dest.join("read-model.sqlite"), manifest.base_position);
+    assert_eq!(places(&copied), at_barrier);
+    while copied.move_completed().unwrap().moved > 0 {}
+    assert_eq!(places(&copied).len(), total);
+    drop(copied);
+
+    // A copy whose history file is missing or changed is refused.
+    let dest = temp_dir("split-tampered");
+    node.copy(&dest).unwrap();
+    let segment = dest.join("read-model.history.1.sqlite");
+    fs::write(&segment, b"tampered").unwrap();
+    assert!(verify_base_copy(&dest).is_err());
+    fs::remove_file(&segment).unwrap();
+    assert!(verify_base_copy(&dest).is_err());
 }

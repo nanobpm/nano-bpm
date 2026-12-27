@@ -10,7 +10,7 @@ use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 pub(super) const CORRELATIONS: &str = "correlated_message_subscriptions";
 
 /// `(table, WHERE clause, parameters)` of everything that belongs to `id`.
-fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
+pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
     match id {
         UnitId::Instance(k) => PROCESS_INSTANCE_HISTORY_TABLES
             .iter()

@@ -224,6 +224,9 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         // #4467: the terminal-archive capture queue is per-store progress,
         // not projected history.
         || name == "terminal_capture"
+        // The ownership record of the history split (ADR 0075): where a row
+        // is, never what it says.
+        || name.starts_with("split_")
         || name.starts_with("sqlite_")
         || name.starts_with("__")
         || name.starts_with(DERIVED_PREFIX)
@@ -499,32 +502,85 @@ fn hash_value(h: &mut ConsistencyHasher, v: ValueRef<'_>) {
     }
 }
 
-/// Digests one table over `columns`, streaming its rows.
-/// `sources` are the physical tables folded into the logical table `name`
-/// (see [`MERGED_TABLES`]); the sum is order-independent, so a row hashes
-/// the same whichever of them holds it.
-fn digest_table(
-    conn: &Connection,
-    name: &str,
-    sources: &[&str],
-    columns: &BTreeSet<String>,
-    as_text: &BTreeSet<(String, String)>,
-) -> rusqlite::Result<TableDigest> {
-    let width = columns.len();
-    let mut count: u64 = 0;
-    let mut sum: u128 = 0;
-    for source in sources {
+/// The order-independent sum of a set of rows, which may be spread over
+/// several tables and files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowSum {
+    rows: u64,
+    sum: u128,
+}
+
+impl RowSum {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.rows = self.rows.wrapping_add(other.rows);
+        self.sum = self.sum.wrapping_add(other.sum);
+    }
+
+    /// Takes out rows that were added before.
+    pub(crate) fn remove(&mut self, other: Self) {
+        self.rows = self.rows.wrapping_sub(other.rows);
+        self.sum = self.sum.wrapping_sub(other.sum);
+    }
+
+    fn finish(self, name: &str, columns: &BTreeSet<String>) -> TableDigest {
+        let mut table_hash = ConsistencyHasher::new();
+        table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
+        table_hash.update_field(name.as_bytes());
+        for c in columns {
+            table_hash.update_field(c.as_bytes());
+        }
+        table_hash.update(&self.rows.to_le_bytes());
+        table_hash.update(&self.sum.to_le_bytes());
+        TableDigest {
+            table: name.to_string(),
+            rows: self.rows,
+            digest: table_hash.finish(),
+        }
+    }
+}
+
+/// The logical table a digest is working on.
+#[derive(Clone, Copy)]
+pub(crate) struct Projection<'a> {
+    pub(crate) table: &'a str,
+    columns: &'a BTreeSet<String>,
+    as_text: &'a BTreeSet<(String, String)>,
+}
+
+impl Projection<'_> {
+    /// Whether rows of the physical table `source` belong to this one.
+    pub(crate) fn covers(&self, source: &str) -> bool {
+        self.table == source || MERGED_TABLES.contains(&(self.table, source))
+    }
+
+    /// Sums the rows of the physical table `source` that match `filter` (a
+    /// `WHERE` clause or nothing), streaming them.
+    pub(crate) fn sum(
+        &self,
+        conn: &Connection,
+        source: &str,
+        filter: &str,
+        params: &[i64],
+    ) -> rusqlite::Result<RowSum> {
+        let name = self.table;
         // The repair's floor is a column of the stored table, whether or
         // not this plan hashes it.
         let stored: BTreeSet<String> = {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote(source)))?;
+            let mut stmt = conn.prepare_cached(&format!("PRAGMA table_info({})", quote(source)))?;
             let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
             names.collect::<rusqlite::Result<_>>()?
         };
-        let select = columns
+        // SQLite would read a quoted unknown name as a string literal.
+        if let Some(missing) = self.columns.iter().find(|c| !stored.contains(*c)) {
+            return Err(rusqlite::Error::InvalidColumnName(format!(
+                "{source}.{missing}"
+            )));
+        }
+        let select = self
+            .columns
             .iter()
             .map(|c| {
-                if as_text.contains(&(name.to_string(), c.clone())) {
+                if self.as_text.contains(&(name.to_string(), c.clone())) {
                     format!("CAST({} AS TEXT)", quote(c))
                 } else if let Some(repair) = UngatedRepair::of(name, c) {
                     repair.repaired_sql(|f| stored.contains(f))
@@ -534,33 +590,25 @@ fn digest_table(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let mut stmt = conn.prepare(&format!("SELECT {select} FROM {}", quote(source)))?;
-        let mut rows = stmt.query([])?;
+        let mut stmt =
+            conn.prepare_cached(&format!("SELECT {select} FROM {} {filter}", quote(source)))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+        let mut out = RowSum::default();
         while let Some(row) = rows.next()? {
             let mut h = ConsistencyHasher::new();
-            for i in 0..width {
+            for i in 0..self.columns.len() {
                 hash_value(&mut h, row.get_ref(i)?);
             }
             // Re-hash the row hash so the order-independent sum mixes well.
             let mut mixed = ConsistencyHasher::new();
             mixed.update(&h.finish().to_le_bytes());
-            sum = sum.wrapping_add(mixed.finish());
-            count = count.saturating_add(1);
+            out.add(RowSum {
+                rows: 1,
+                sum: mixed.finish(),
+            });
         }
+        Ok(out)
     }
-    let mut table_hash = ConsistencyHasher::new();
-    table_hash.update(&u64::from(DIGEST_FORMAT).to_le_bytes());
-    table_hash.update_field(name.as_bytes());
-    for c in columns {
-        table_hash.update_field(c.as_bytes());
-    }
-    table_hash.update(&count.to_le_bytes());
-    table_hash.update(&sum.to_le_bytes());
-    Ok(TableDigest {
-        table: name.to_string(),
-        rows: count,
-        digest: table_hash.finish(),
-    })
 }
 
 /// Digests the history on `conn` under `plan`, inside one read transaction
@@ -572,7 +620,7 @@ fn digest_table(
 /// other users behind the scan.
 pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
     conn.execute_batch("BEGIN DEFERRED")?;
-    let result = digest_in_txn(conn, plan);
+    let result = digest_in_snapshot(conn, plan);
     let end = conn.execute_batch("COMMIT");
     let out = result?;
     end?;
@@ -583,10 +631,16 @@ pub fn digest(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryD
 /// caller already holds (a pinned snapshot, as a base copy holds at its
 /// barrier), so the digest describes exactly that snapshot.
 pub fn digest_in_snapshot(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
-    digest_in_txn(conn, plan)
+    digest_with(conn, plan, &mut |_| Ok(RowSum::default()))
 }
 
-fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<HistoryDigest> {
+/// [`digest_in_snapshot`], with the rows `elsewhere` reports for each logical
+/// table added to those on `conn`. A row counts the same wherever it is.
+pub(crate) fn digest_with(
+    conn: &Connection,
+    plan: &DigestPlan,
+    elsewhere: &mut dyn FnMut(Projection<'_>) -> rusqlite::Result<RowSum>,
+) -> rusqlite::Result<HistoryDigest> {
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
     for (name, cols) in &plan.tables {
@@ -605,7 +659,16 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
                 sources.push(part);
             }
         }
-        tables.push(digest_table(conn, name, &sources, cols, &plan.as_text)?);
+        let projection = Projection {
+            table: name,
+            columns: cols,
+            as_text: &plan.as_text,
+        };
+        let mut sum = elsewhere(projection)?;
+        for source in sources {
+            sum.add(projection.sum(conn, source, "", &[])?);
+        }
+        tables.push(sum.finish(name, cols));
     }
     Ok(HistoryDigest {
         exported_position,

@@ -164,20 +164,6 @@ impl SqliteHistory {
         self.dir.join(format!("{}.ledger.sqlite", self.stem))
     }
 
-    /// Every file, for the live copy: the ledger first, then the segments.
-    pub fn files(&self) -> Result<Vec<PathBuf>, HistoryError> {
-        let mut out = Vec::new();
-        if self.ledger_path().exists() {
-            out.push(self.ledger_path());
-        }
-        out.extend(
-            self.existing_segments()?
-                .into_iter()
-                .map(|id| self.segment_path(id)),
-        );
-        Ok(out)
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -637,6 +623,16 @@ impl HistoryStore for SqliteHistory {
         Ok(Box::new(SqliteView { segments }))
     }
 
+    fn local_files(&self, listed: &[Segment]) -> Vec<(String, PathBuf)> {
+        let mut out = vec![(".history.ledger.sqlite".to_string(), self.ledger_path())];
+        out.extend(
+            listed
+                .iter()
+                .map(|s| (format!(".history.{}.sqlite", s.id), self.segment_path(s.id))),
+        );
+        out
+    }
+
     fn has_room(&self, bytes: u64) -> Result<bool, HistoryError> {
         Ok((self.free_space)().is_none_or(|free| free >= bytes.saturating_add(self.reserve)))
     }
@@ -689,7 +685,11 @@ struct SqliteView {
 const HELD: &str = "SELECT kind, key, sub, seq, instance_key, epoch, revision, created, \
                     definition FROM split_units";
 
-fn held(conn: &Connection, filter: &str, args: &[i64]) -> rusqlite::Result<Vec<HeldUnit>> {
+pub(super) fn held(
+    conn: &Connection,
+    filter: &str,
+    args: &[i64],
+) -> rusqlite::Result<Vec<HeldUnit>> {
     let mut out: Vec<HeldUnit> = conn
         .prepare_cached(&format!("{HELD} {filter}"))?
         .query_map(rusqlite::params_from_iter(args), |r| {
