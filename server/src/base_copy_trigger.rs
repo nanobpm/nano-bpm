@@ -27,6 +27,10 @@ const WAL_BUDGET_ENV: &str = "NANOBPMN_BASE_COPY_WAL_BUDGET_BYTES";
 /// snapshot's coverage before it gives up.
 const EXPORT_WAIT: Duration = Duration::from_secs(60);
 
+/// A partition and its read-model shard.
+type Shard = (u64, Arc<nanobpmn_read_model::ReadStore>);
+type Shards = Vec<Shard>;
+
 /// The node's own journal and stores, which a copy is taken of.
 pub(crate) struct Source {
     pub(crate) shared: Arc<SegShared>,
@@ -112,9 +116,7 @@ pub(crate) fn local_document_store() -> bool {
 
 /// The copy's sources: the paths the running node uses (#4329 review), but
 /// for the documents, which [`take`] pins (#4454).
-fn sources(
-    shards: &[(u64, Arc<nanobpmn_read_model::ReadStore>)],
-) -> Result<BaseCopySources, String> {
+fn sources(shards: &[Shard]) -> Result<BaseCopySources, String> {
     let mut sources = BaseCopySources::default();
     for (partition, shard) in shards {
         let Some(read_model) = shard.path() else {
@@ -195,13 +197,7 @@ fn protected_paths(journal: &Path, sources: &BaseCopySources) -> Vec<PathBuf> {
 }
 
 /// The source and every read-model shard of it, in partition order.
-fn copy_source() -> Result<
-    (
-        &'static Source,
-        Vec<(u64, Arc<nanobpmn_read_model::ReadStore>)>,
-    ),
-    (axum::http::StatusCode, String),
-> {
+fn copy_source() -> Result<(&'static Source, Shards), (axum::http::StatusCode, String)> {
     let source = SOURCE.get().ok_or_else(|| {
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -235,7 +231,7 @@ pub(crate) fn registered()
 }
 
 /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
-fn stage(shards: &[(u64, Arc<nanobpmn_read_model::ReadStore>)], stage: CopyStage) {
+fn stage(shards: &[Shard], stage: CopyStage) {
     match stage {
         CopyStage::Pinned => {
             let Some(path) = std::env::var_os(REFERENCE_ENV) else {
