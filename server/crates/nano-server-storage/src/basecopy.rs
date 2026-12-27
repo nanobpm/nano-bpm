@@ -534,17 +534,20 @@ impl PinnedDb {
         )
         .map_err(to_io)?;
         conn.busy_timeout(Duration::from_secs(30)).map_err(to_io)?;
-        let wal = wal_path(src);
-        let wal = PinnedWal {
-            pinned_bytes: file_bytes(&wal),
-            path: wal,
-        };
         // The first read of a deferred transaction fixes its snapshot.
         conn.execute_batch("BEGIN DEFERRED").map_err(to_io)?;
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
             r.get::<_, i64>(0)
         })
         .map_err(to_io)?;
+        // Sample the WAL only once the snapshot is pinned: a checkpoint before
+        // the pin may truncate it, and a baseline taken earlier would then hide
+        // the growth the pin causes.
+        let wal = wal_path(src);
+        let wal = PinnedWal {
+            pinned_bytes: file_bytes(&wal),
+            path: wal,
+        };
         Ok(Self {
             src: src.to_path_buf(),
             wal,

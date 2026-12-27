@@ -132,11 +132,18 @@ fn write_pause_of_a_go_live() {
             let (port, stop) = (source.port, Arc::clone(&stop));
             std::thread::spawn(move || {
                 let mut keys = BTreeSet::new();
+                // When the last accepted write was sent: it committed before
+                // the drain, so the pause began after it (#4537).
+                let mut last_sent = None;
                 while !stop.load(Ordering::Relaxed) {
-                    keys.extend(create(port));
+                    let sent = Instant::now();
+                    if let Some(key) = create(port) {
+                        keys.insert(key);
+                        last_sent = Some(sent);
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                keys
+                (keys, last_sent)
             })
         })
         .collect();
@@ -178,24 +185,42 @@ fn write_pause_of_a_go_live() {
     assert!(covered.unwrap() > copied, "the standby wrote no snapshot");
     stop.store(true, Ordering::Relaxed);
     let mut acked = BTreeSet::from([first]);
+    let mut last_sent: Option<Instant> = None;
     for w in writers {
-        acked.extend(w.join().unwrap());
+        let (keys, sent) = w.join().unwrap();
+        acked.extend(keys);
+        last_sent = last_sent.max(sent);
     }
     source.restarted();
     is_fenced(source.port);
     assert_eq!(ports.recv_timeout(BUDGET).unwrap(), port);
 
     // The source reports its own pause when it writes the fence.
-    let (fenced, line) = seen(&source.log, "paused_ms=").expect("the source logs its pause");
+    // The watcher threads may not have stored a line yet: wait for each.
+    let at_line = |log: &Log, text: &str| {
+        let started = Instant::now();
+        loop {
+            if let Some(found) = seen(log, text) {
+                break found;
+            }
+            assert!(started.elapsed() < BUDGET, "no {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (fenced, line) = at_line(&source.log, "paused_ms=");
     let paused = line.split("paused_ms=").nth(1).unwrap();
     let paused = paused.split_whitespace().next().unwrap();
     // It is cut to whole milliseconds: count the started one too.
     let paused = Duration::from_millis(paused.parse::<u64>().unwrap() + 1);
-    let began = fenced.checked_sub(paused).unwrap();
-    let at = |text: &str| seen(&log, text).unwrap_or_else(|| panic!("no {text}")).0;
+    // `fenced` is when the watcher read the line, so `fenced - paused` can be
+    // late by a reader delay. Take the start from the client side instead: the
+    // last accepted write was sent before the drain, so counting from it never
+    // undercounts the pause.
+    let began = last_sent.expect("a client write was accepted before the pause");
+    let at = |text: &str| at_line(&log, text).0;
     let (drained, leading) = (at("STANDBY_DRAINED"), at("STANDBY_LEADING"));
     let listening = at("LISTENING_PORT=");
-    let restarted = seen(&source.log, "STANDBY_FENCED").unwrap().0;
+    let restarted = at_line(&source.log, "STANDBY_FENCED").0;
     let total = accepted - began;
     // Lines of one process only: two pipes are not read in a fixed order, so a
     // part that spans both can be off by a scheduling delay (it is never < 0).

@@ -879,6 +879,14 @@ fn report_leading(ticket: &Ticket) {
     let _ = io::Write::flush(&mut io::stdout());
 }
 
+/// The most events the new leader replays after this go-live's checkpoint.
+const CHECKPOINT_TAIL_EVENTS: u64 = 10_000;
+
+/// Whether to write a checkpoint at `position`, the last one being at `last`.
+fn checkpoint_due(last: Option<u64>, position: u64) -> bool {
+    last.is_none_or(|at| position.saturating_sub(at) > CHECKPOINT_TAIL_EVENTS)
+}
+
 fn post(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
@@ -906,7 +914,8 @@ fn apply_through_fence(
     let mut ready_since: Option<Instant> = None;
     let mut ticket: Option<Ticket> = None;
     let mut digest = String::new();
-    let mut checkpointed = false;
+    // The position of this go-live's latest checkpoint.
+    let mut checkpointed: Option<u64> = None;
     let followed = follow_blocking(remote, handle, dir, &go.source, &mut |round| {
         let other = |e: String| FollowError::Other(e);
         let Some(t) = &ticket else {
@@ -916,8 +925,10 @@ fn apply_through_fence(
             }
             // While the source still serves: the start as the new leader
             // replays only what comes after this, inside the pause (#4537).
-            if !checkpointed {
-                checkpointed = true;
+            // Refreshed when following (a lag reset or a refused drain) let
+            // the tail behind it grow past its budget.
+            if checkpoint_due(checkpointed, round.position) {
+                checkpointed = Some(round.position);
                 return Ok(Next::Checkpoint);
             }
             if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
@@ -1166,6 +1177,15 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn a_checkpoint_is_refreshed_once_the_tail_outgrows_its_budget() {
+        assert!(checkpoint_due(None, 0));
+        assert!(!checkpoint_due(Some(5), 5 + CHECKPOINT_TAIL_EVENTS));
+        assert!(checkpoint_due(Some(5), 6 + CHECKPOINT_TAIL_EVENTS));
+        // A position behind the checkpoint never triggers one.
+        assert!(!checkpoint_due(Some(5), 0));
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
