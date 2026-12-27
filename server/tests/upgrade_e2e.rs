@@ -4880,6 +4880,10 @@ fn engine_states_agree(members: &[Option<Vec<String>>]) -> bool {
 /// pressure. One that did still compares equal to peers that did not; one that
 /// holds fewer instances does not.
 #[test]
+#[cfg_attr(
+    target_env = "msvc",
+    ignore = "memory::resident_bytes() is None on MSVC, so memory pressure never triggers a cold spill"
+)]
 fn a_cold_spilled_member_holds_the_same_engine_states_as_its_peers() {
     let mut c = Cluster::new("cold-spilled-member");
     let spilling = NODES - 1;
