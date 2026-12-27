@@ -1851,13 +1851,10 @@ pub(crate) fn plan_compensation_migration(
 
 #[cfg(test)]
 mod partition_scan_guard {
-    /// Migration runs on the single-writer apply path of every replica, so
-    /// its work must be bounded by the migrating instance (#4159). Guards the
-    /// defect class: no partition-wide scan of a runtime record table — read
-    /// the instance's records through the live index (`live_*_of`) instead.
-    #[test]
-    fn migration_never_scans_partition_wide_record_tables() {
-        let src = include_str!("migration.rs");
+    /// The partition-wide scans of a runtime record table in `src`. Whitespace
+    /// is ignored, because rustfmt splits a long chain over several lines.
+    fn partition_wide_scans(src: &str) -> Vec<String> {
+        let src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
         let tables = [
             "jobs",
             "incidents",
@@ -1870,16 +1867,43 @@ mod partition_scan_guard {
         ];
         let mut hits = Vec::new();
         for table in tables {
-            for scan in ["values()", "iter()", "keys()", "range("] {
-                let needle = format!("{}.{table}.{scan}", "self.state");
+            for scan in [".values()", ".iter()", ".keys()", ".range(", "{"] {
+                // Built from parts so this guard's own source never matches.
+                let needle = format!("{}.{table}{scan}", "self.state");
                 if src.contains(&needle) {
                     hits.push(needle);
                 }
             }
         }
+        hits
+    }
+
+    /// Migration runs on the single-writer apply path of every replica, so
+    /// its work must be bounded by the migrating instance (#4159). Guards the
+    /// defect class: no partition-wide scan of a runtime record table — read
+    /// the instance's records through the live index (`live_*_of`) instead.
+    #[test]
+    fn migration_never_scans_partition_wide_record_tables() {
+        let hits = partition_wide_scans(include_str!("migration.rs"));
         assert!(
             hits.is_empty(),
             "partition-wide scans in migration.rs: {hits:?}"
         );
+    }
+
+    /// The guard sees every spelling of a scan: on one line, split by rustfmt
+    /// (as the original #4159 scans were), and a `for` loop over the table.
+    #[test]
+    fn guard_detects_every_spelling_of_a_scan() {
+        let root = "self.state";
+        for src in [
+            format!("{root}.jobs.values().any(f)"),
+            "self\n    .state\n    .jobs\n    .values()\n    .filter(f)".to_string(),
+            format!("{root}\n    .incidents\n    .values()"),
+            format!("for (k, t) in &{root}.timers {{"),
+        ] {
+            assert_eq!(partition_wide_scans(&src).len(), 1, "missed: {src}");
+        }
+        assert!(partition_wide_scans(&format!("{root}.jobs.get(&key)")).is_empty());
     }
 }
