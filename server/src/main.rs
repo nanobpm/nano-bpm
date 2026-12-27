@@ -85,6 +85,7 @@ mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
 mod mcp;
+mod observer_hand_back;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
@@ -26183,36 +26184,7 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return false;
         };
-        let voters: Vec<u64> = part
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .collect();
-        // Non-voting learners with their matched log index (leader-only), so a
-        // group whose every voter is an observer can hand voting to the most
-        // caught-up eligible learner instead of keeping the observer voting.
-        let (last_log, learners): (u64, Vec<(u64, u64)>) = {
-            let metrics = part.raft.metrics();
-            let m = metrics.borrow();
-            let last_log = m.last_log_index.unwrap_or(0);
-            let repl = m.replication.as_ref();
-            let learners = m
-                .membership_config
-                .membership()
-                .learner_ids()
-                .map(|n| {
-                    let matched = repl
-                        .and_then(|r| r.get(&n))
-                        .and_then(|l| l.as_ref().map(|id| id.index))
-                        .unwrap_or(0);
-                    (n, matched)
-                })
-                .collect();
-            (last_log, learners)
-        };
+        let (voters, learners, last_log) = observer_voting_view(&part);
         let observer_votes = voters
             .iter()
             .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
@@ -40974,6 +40946,36 @@ fn parse_recovery_generation(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
+/// `POST /debug/cluster/hand-back` (#4104): the operator's hand-back of
+/// every partition THIS manually promoted observer leads to a caught-up
+/// returning voter. 409 when refused (nothing changed), 500 when a membership
+/// change failed part-way (retry hands back the rest). Runs in its own
+/// caller-preserving task, like the promotion.
+async fn observer_hand_back_handler(server: ServerImpl) -> Response {
+    use observer_hand_back::ObserverHandBackError as E;
+    let outcome = nano_server_storage::caller_scope::spawn(async move {
+        server.hand_back_observer_promotion().await
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+    let (status, body) = match outcome {
+        Ok(parts) => (StatusCode::OK, serde_json::json!({ "partitions": parts })),
+        Err(e @ (E::NotPromoted | E::InProgress | E::NoCaughtUpVoter { .. })) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({ "detail": e.to_string() }),
+        ),
+        Err(e @ E::Failed { .. }) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "detail": e.to_string() }),
+        ),
+    };
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
 /// `POST /debug/cluster/promote-observer?generation=<N>` (#3590): the
 /// operator's manual disaster-recovery promotion of THIS observer node at
 /// recovery generation `N`. 400 without a valid generation, 409 when refused.
@@ -41667,6 +41669,44 @@ fn live_promoted_observer_leads(leader_is_observer: bool, leader_live: bool) -> 
 /// (which must not demote such a leader) key on. Pure and total.
 fn published_manual_promotion(is_observer: bool, my_epoch: u64, staged: bool) -> bool {
     is_observer && my_epoch != 0 && !staged
+}
+
+/// Partition `part`'s voters, its non-voting learners with their matched log
+/// index (leader-only replication metrics) and its last log index: the inputs
+/// [`voters_without_observers`] picks a voting transfer from. Shared by the
+/// automatic observer demotion and the operator hand-back (#4104).
+fn observer_voting_view(part: &crate::raft::RaftPartition) -> (Vec<u64>, Vec<(u64, u64)>, u64) {
+    let voters: Vec<u64> = part
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    // Non-voting learners with their matched log index (leader-only), so a
+    // group whose every voter is an observer can hand voting to the most
+    // caught-up eligible learner instead of keeping the observer voting.
+    let (last_log, learners): (u64, Vec<(u64, u64)>) = {
+        let metrics = part.raft.metrics();
+        let m = metrics.borrow();
+        let last_log = m.last_log_index.unwrap_or(0);
+        let repl = m.replication.as_ref();
+        let learners = m
+            .membership_config
+            .membership()
+            .learner_ids()
+            .map(|n| {
+                let matched = repl
+                    .and_then(|r| r.get(&n))
+                    .and_then(|l| l.as_ref().map(|id| id.index))
+                    .unwrap_or(0);
+                (n, matched)
+            })
+            .collect();
+        (last_log, learners)
+    };
+    (voters, learners, last_log)
 }
 
 /// ADR 0072 membership validation (#3620): the voter set partition leaders
@@ -42369,7 +42409,8 @@ fn handle_cli_flags() {
 }
 
 /// Usage of the `cluster` admin subcommand (#3590).
-const CLUSTER_ADMIN_USAGE: &str = "usage: cluster promote-observer --generation <N> [--url <observer base URL>]\n\n\
+const CLUSTER_ADMIN_USAGE: &str = "usage: cluster promote-observer --generation <N> [--url <observer base URL>]\n       \
+cluster hand-back [--url <promoted observer base URL>]\n\n\
 Promotes the observer node at <url> (default http://127.0.0.1:$PORT) to the sole voter of every\n\
 partition, for disaster recovery once every voter is lost (ADR 0072). Refused while any voter\n\
 is reachable. Entries the voters committed that the observer had not applied are lost.\n\
@@ -42380,20 +42421,34 @@ Promote only ONE observer: first confirm every other observer is reachable or re
 Observers that cannot reach each other can both be promoted and both serve writes; once they\n\
 reconnect the highest generation wins and the other one's writes since promotion are discarded.\n\
 A node that already holds a durable promoted lineage refuses a new promotion: restart it to\n\
-recover that lineage.\n\
+recover that lineage.\n\n\
+hand-back, run against the promoted observer once the voters returned, hands the vote of every\n\
+promoted partition back to a caught-up returning voter (the observer stays a learner). Refused,\n\
+with nothing changed, while any promoted partition has no caught-up returning voter.\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
-/// Parses `cluster promote-observer --generation <N> [--url <u>]` into the
+/// Parses `cluster promote-observer --generation <N> [--url <u>]` (or
+/// `cluster hand-back [--url <u>]`, #4104) into the
 /// endpoint URL to POST, `Err(usage)` on bad arguments (including a missing
 /// or invalid generation: never defaulted), `Ok(None)` for another command.
 fn parse_cluster_admin_args(args: &[String], default_port: &str) -> Result<Option<String>, String> {
     if args.first().map(String::as_str) != Some("cluster") {
         return Ok(None);
     }
+    let mut base = format!("http://127.0.0.1:{default_port}");
+    if args.get(1).map(String::as_str) == Some("hand-back") {
+        let mut rest = args[2..].iter();
+        while let Some(a) = rest.next() {
+            match (a.as_str(), rest.next()) {
+                ("--url", Some(u)) => base = u.trim_end_matches('/').to_string(),
+                _ => return Err(CLUSTER_ADMIN_USAGE.to_string()),
+            }
+        }
+        return Ok(Some(format!("{base}/debug/cluster/hand-back")));
+    }
     if args.get(1).map(String::as_str) != Some("promote-observer") {
         return Err(CLUSTER_ADMIN_USAGE.to_string());
     }
-    let mut base = format!("http://127.0.0.1:{default_port}");
     let mut generation = None;
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
@@ -42535,7 +42590,8 @@ fn gateway_usage() -> String {
          USAGE:\n  \
          {name} [OPTIONS]\n  \
          {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n  \
-         {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n\n\
+         {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n  \
+         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -43825,6 +43881,7 @@ async fn main() {
     let snapshot_blockers_srv = server.clone();
     let snapshot_blocker_cancel_srv = server.clone();
     let promote_observer_srv = server.clone();
+    let hand_back_srv = server.clone();
 
     // Background re-drive of failed cross-partition subscription opens (#1866).
     let _failed_open_redrive = server.spawn_failed_open_redrive();
@@ -44027,6 +44084,15 @@ async fn main() {
                         }
                     },
                 ),
+            )
+            // #4104: the operator hand-back of a promoted observer, the only
+            // path that bypasses the automatic-path guard.
+            .route(
+                "/debug/cluster/hand-back",
+                axum::routing::post(move || {
+                    let srv = hand_back_srv.clone();
+                    async move { observer_hand_back_handler(srv).await }
+                }),
             );
 
     // Spec-generated response-contract guard (issue #1011): validate every

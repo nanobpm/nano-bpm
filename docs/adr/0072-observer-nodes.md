@@ -159,9 +159,18 @@ never promotes itself.
   leader, else the promotion register's named leader) is a configured observer that is **live**.
   Live means its link can be dialled (`peer_reachable`); a promoted observer whose link cannot be
   dialled counts as **dead**, and the existing `leader-durable` recovery takes the partition over
-  as for any lost leader. This slice has no operator hand-back command: voting stays with the
-  promoted observer until the operator re-forms the cluster
+  as for any lost leader. Only the operator hand-back bypasses the guard
   (https://github.com/nanobpm/nano-bpm/issues/4104).
+- **Hand-back.** Once the voters return and catch up as learners, the operator runs
+  `POST /debug/cluster/hand-back` on the promoted observer, or the CLI
+  `nanobpm-gateway-rest-server cluster hand-back [--url <observer base URL>]`. For every partition
+  the observer leads through the published promotion, it changes the voters to the most
+  caught-up non-observer learner (the same choice as `voters_without_observers`; the observer
+  stays a learner) and retires that partition from the durable promotion marker, so a restart
+  never resumes the promoted lineage. All-or-nothing preflight: it is refused (409), with nothing
+  changed, on a node that leads no promoted partition or while any promoted partition has no
+  caught-up returning voter. A membership change that fails part-way returns 500 listing the
+  partitions already handed back; a retry hands back the rest.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion

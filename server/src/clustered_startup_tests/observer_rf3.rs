@@ -2168,6 +2168,54 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
             "the returning owner does not reclaim p{p}"
         );
     }
+
+    // #4104: the operator hand-back is the one path that bypasses the guard.
+    // While the guard still refuses every automatic path above, the command
+    // hands each promoted partition's vote to the caught-up returning voter.
+    assert_eq!(
+        nodes[0].hand_back_observer_promotion().await.err(),
+        Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
+        "a node that is not the promoted observer refuses the hand-back"
+    );
+    let handed = observer
+        .hand_back_observer_promotion()
+        .await
+        .expect("the operator hand-back succeeds");
+    assert_eq!(
+        handed.iter().map(|h| h.partition).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "every promoted partition is handed back: {handed:?}"
+    );
+    for h in &handed {
+        assert_eq!(
+            h.voters,
+            vec![0],
+            "p{} goes to the returning voter",
+            h.partition
+        );
+    }
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| voters_of(observer, p) == vec![0] && nodes[0].i_lead_raft(p)).await,
+            "the returning voter holds and leads p{p} after the hand-back"
+        );
+        assert!(
+            !observer.i_lead_raft(p),
+            "the observer no longer leads p{p}"
+        );
+    }
+    // The guard no longer applies once handed back, and the state survived.
+    for p in 0..3u64 {
+        assert!(
+            !observer.partition_led_by_live_promoted_observer(p).await,
+            "p{p} is no longer led by a promoted observer"
+        );
+    }
+    assert_eq!(
+        observer.hand_back_observer_promotion().await.err(),
+        Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
+        "a repeated hand-back finds nothing left to hand back"
+    );
     for h in loops {
         h.abort();
     }
@@ -2406,6 +2454,52 @@ fn cluster_admin_cli_parses_promote_observer() {
             "9"
         )
         .is_err()
+    );
+}
+
+/// #4104: `cluster hand-back [--url <u>]` POSTs the hand-back endpoint.
+#[test]
+fn cluster_admin_cli_parses_hand_back() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        crate::parse_cluster_admin_args(&args(&["cluster", "hand-back"]), "9"),
+        Ok(Some(
+            "http://127.0.0.1:9/debug/cluster/hand-back".to_string()
+        ))
+    );
+    assert_eq!(
+        crate::parse_cluster_admin_args(
+            &args(&["cluster", "hand-back", "--url", "https://dr.example.com/"]),
+            "9"
+        ),
+        Ok(Some(
+            "https://dr.example.com/debug/cluster/hand-back".to_string()
+        ))
+    );
+    for bad in [
+        &["cluster", "hand-back", "--url"][..],
+        &["cluster", "hand-back", "--generation", "1"],
+    ] {
+        assert!(
+            crate::parse_cluster_admin_args(&args(bad), "9").is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+/// #4104: the hand-back endpoint refuses (409) on a node that is no promoted
+/// observer, changing nothing.
+#[tokio::test]
+async fn hand_back_endpoint_refuses_without_a_promotion() {
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let resp = crate::observer_hand_back_handler(server).await;
+    assert_eq!(resp.status(), http::StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .expect("body");
+    assert!(
+        String::from_utf8_lossy(&body).contains("leads no partition"),
+        "the refusal says why"
     );
 }
 
