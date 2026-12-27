@@ -211,6 +211,50 @@ test("NANO_UPGRADE_ALLOW_UNRELEASED falls back to the newest base commit lacking
   } finally { f.cleanup(); }
 });
 
+test("standby-ref follows the published release, not HEAD's version (#4335)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const missing = f.run(["standby-ref"], "0.2.0");
+    assert.notEqual(missing.status, 0, "a HEAD without the marker fails closed");
+    assert.match(missing.stderr, /update the standby source marker/);
+
+    mkdirSync(dirname(src), { recursive: true });
+    writeFileSync(src, 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n' + "// pad\n".repeat(100_000));
+    git("add", "-A");
+    git("commit", "-qm", "the source side");
+    // The release PR bumps HEAD to 0.3.0 while v0.2.0 is still the newest
+    // published release: skip and say why, before building anything.
+    for (const args of [["standby-ref"], ["standby-run", resolve(f.dir, "out")]]) {
+      const r = f.run(args, "0.3.0");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /newest release v0\.2\.0 has no standby source side yet/);
+    }
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+
+    // Published: the same HEAD version now has a source, across a boundary too.
+    git("tag", "v0.3.0");
+    const r = f.run(["standby-ref"], "0.3.0");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.3.0");
+
+    // No release tags (a shallow clone) is an error, never a skip.
+    git("tag", "-d", "v0.1.0", "v0.2.0", "v0.3.0");
+    const none = f.run(["standby-ref"], "0.3.0");
+    assert.notEqual(none.status, 0);
+    assert.match(none.stderr, /no release tag in HEAD's history/);
+  } finally { f.cleanup(); }
+});
+
+test("the marker standby-ref looks for is in this tree", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  const path = /^STANDBY_SRC=(.+)$/m.exec(sh)[1];
+  const mark = /^STANDBY_MARK='(.+)'$/m.exec(sh)[1];
+  assert.ok(readFileSync(resolve(root, path), "utf8").includes(mark));
+});
+
 test("a crashing boundary helper fails closed (never reads as 'no boundary')", () => {
   const f = harnessFixture();
   try {

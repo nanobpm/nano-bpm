@@ -36,6 +36,9 @@ const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 const LEADER: &str = "http://new.example.com";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
+/// No periodic snapshot, so no compaction moves events out of the hot journal
+/// and a test can read the whole history from it, however slowly it ran.
+const WHOLE_JOURNAL: (&str, &str) = ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "0");
 
 /// A source's and a standby's directories, removed at the end.
 struct Pair {
@@ -77,6 +80,17 @@ impl Pair {
 
     /// [`Pair::source_on`] run by the server binary `bin`.
     fn source_with(&self, bin: &Path, dir: &Path, env: &[(&str, &str)]) -> Node {
+        self.source_within(bin, dir, env, BUDGET)
+    }
+
+    /// [`Pair::source_with`] that may take `budget` to start.
+    fn source_within(
+        &self,
+        bin: &Path,
+        dir: &Path,
+        env: &[(&str, &str)],
+        budget: Duration,
+    ) -> Node {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -85,7 +99,7 @@ impl Pair {
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
         all.extend_from_slice(env);
-        Node::boot_with(bin, dir, &all)
+        Node::boot_with(bin, dir, &all, budget)
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -187,6 +201,8 @@ struct Node {
     child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
+    /// How long one start may take.
+    budget: Duration,
 }
 
 impl Node {
@@ -211,11 +227,12 @@ impl Node {
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        Self::boot_with(&common::server_bin(), data, env)
+        Self::boot_with(&common::server_bin(), data, env, BUDGET)
     }
 
-    /// [`Node::boot`] with another server binary `bin`.
-    fn boot_with(bin: &Path, data: &Path, env: &[(&str, &str)]) -> Self {
+    /// [`Node::boot`] with another server binary `bin`, which may take
+    /// `budget` to start.
+    fn boot_with(bin: &Path, data: &Path, env: &[(&str, &str)], budget: Duration) -> Self {
         let mut child = Self::spawn_with(bin, data, env);
         let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
         let (tx, ports) = std::sync::mpsc::channel();
@@ -228,13 +245,14 @@ impl Node {
                 line.clear();
             }
         });
-        let port = ports.recv_timeout(BUDGET).expect("the server listens");
+        let port = ports.recv_timeout(budget).expect("the server listens");
         let node = Self {
             child: Some(child),
             ports,
             port,
+            budget,
         };
-        until("the server answers", || {
+        until_within(budget, "the server answers", || {
             request(node.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s != 404)
         });
         node
@@ -242,7 +260,10 @@ impl Node {
 
     /// Waits for the restart after the fence.
     fn restarted(&mut self) {
-        self.port = self.ports.recv_timeout(BUDGET).expect("it restarts fenced");
+        self.port = self
+            .ports
+            .recv_timeout(self.budget)
+            .expect("it restarts fenced");
     }
 
     fn kill(&mut self) {
@@ -257,14 +278,70 @@ impl Node {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_within(BUDGET, what, done);
+}
+
+fn until_within(budget: Duration, what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !done() {
-        assert!(started.elapsed() < BUDGET, "{what}");
+        assert!(started.elapsed() < budget, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
+/// A background thread that never outlives its test: it is told to stop and
+/// joined when this is dropped, so also when an assertion of the test fails.
+struct Background<T> {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    /// Runs `work`, which returns soon after the flag it is given is set.
+    fn start(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        Self {
+            stop,
+            thread: Some(std::thread::spawn(move || work(&flag))),
+        }
+    }
+
+    /// Stops the thread and returns its result; its panic fails the test.
+    fn finish(mut self) -> T {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl<T> Drop for Background<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_failed_test_leaves_no_background_thread() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&ended);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _load = Background::start(move |stop| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            seen.store(true, Ordering::Relaxed);
+        });
+        panic!("expected: an assertion of the test fails");
+    }));
+    assert!(failed.is_err());
+    assert!(ended.load(Ordering::Relaxed), "the thread was detached");
+}
+
+/// The status and the raw answer; `None` when no whole answer arrived.
 fn request(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(BUDGET)).ok()?;
@@ -276,8 +353,68 @@ fn request(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, Stri
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).ok()?;
+    if !is_whole(&raw) {
+        return None;
+    }
     let raw = String::from_utf8_lossy(&raw).into_owned();
     Some((raw.split_whitespace().nth(1)?.parse().ok()?, raw))
+}
+
+/// Whether an HTTP answer arrived to its end, by the framing it declares: a
+/// server that restarts mid-answer closes the connection early.
+fn is_whole(raw: &[u8]) -> bool {
+    let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let body = &raw[head + 4..];
+    let headers = String::from_utf8_lossy(&raw[..head]).to_ascii_lowercase();
+    let header = |name: &str| {
+        headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    if header("transfer-encoding").is_some_and(|v| v == "chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    header("content-length").is_none_or(|n| n.parse() == Ok(body.len()))
+}
+
+/// A server that restarts under a request acknowledged nothing: no answer,
+/// or part of one, is `None`, never a panic of the worker that asked.
+#[test]
+fn a_cut_off_answer_acknowledges_nothing() {
+    for (answer, acknowledged) in [
+        ("", None),
+        ("HTTP/1.1 204 No Con", None),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\"", None),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"a\"",
+            None,
+        ),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Some(200)),
+        ("HTTP/1.1 204 No Content\r\n\r\n", Some(204)),
+    ] {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            // The whole request, so the close is not a reset.
+            let mut got = Vec::new();
+            let mut buf = [0; 1024];
+            while !got.ends_with(b"\r\n\r\n{}") {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "the request was cut off");
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        assert_eq!(complete(port, "1"), acknowledged, "{answer:?}");
+        served.join().unwrap();
+        // Nothing listens any more.
+        assert_eq!(complete(port, "1"), None);
+    }
 }
 
 fn json(raw: &str) -> serde_json::Value {
@@ -322,22 +459,73 @@ fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
         .collect()
 }
 
-fn complete(port: u16, job: &str) -> u16 {
+/// The answer to a job completion; `None` when there was none, for example
+/// because the server restarted.
+fn complete(port: u16, job: &str) -> Option<u16> {
     let path = format!("/v2/jobs/{job}/completion");
-    request(port, "POST", &path, "{}").unwrap().0
+    request(port, "POST", &path, "{}").map(|(status, _)| status)
+}
+
+/// What a search lists over all its pages, and the count it reports.
+struct Found {
+    keys: Vec<String>,
+    total: u64,
+    /// The count is capped: more match than it says.
+    more: bool,
+}
+
+/// Every instance the search API lists for `filter`, `limit` per page.
+fn search_instances(port: u16, filter: &serde_json::Value, limit: usize) -> Found {
+    let mut found = Found {
+        keys: Vec::new(),
+        total: 0,
+        more: false,
+    };
+    let mut page = serde_json::json!({ "limit": limit });
+    for first in std::iter::once(true).chain(std::iter::repeat(false)) {
+        let body = serde_json::json!({ "filter": filter, "page": page }).to_string();
+        let path = "/v2/process-instances/search";
+        let (status, raw) = request(port, "POST", path, &body).unwrap();
+        assert_eq!(status, 200, "{raw}");
+        let v = json(&raw);
+        if first {
+            found.total = v["page"]["totalItems"].as_u64().unwrap();
+            found.more = v["page"]["hasMoreTotalItems"].as_bool().unwrap_or(false);
+        }
+        let items = v["items"].as_array().unwrap();
+        let keys = items.iter().map(|i| &i["processInstanceKey"]);
+        found
+            .keys
+            .extend(keys.map(|k| k.as_str().unwrap().to_string()));
+        let Some(end) = v["page"]["endCursor"].as_str() else {
+            break;
+        };
+        if items.is_empty() {
+            break;
+        }
+        page = serde_json::json!({ "limit": limit, "after": end });
+    }
+    found
 }
 
 /// The instances the search API lists, one entry per listed item.
 fn searched(port: u16) -> Vec<String> {
-    let body = r#"{"page":{"limit":5000}}"#;
-    let (status, raw) = request(port, "POST", "/v2/process-instances/search", body).unwrap();
-    assert_eq!(status, 200, "{raw}");
-    json(&raw)["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["processInstanceKey"].as_str().unwrap().to_string())
-        .collect()
+    search_instances(port, &serde_json::json!({}), 5000).keys
+}
+
+/// A search helper that stopped at its first page would miss instances.
+#[test]
+fn the_search_helper_reads_every_page() {
+    let pair = Pair::new("pages");
+    let source = pair.source(&[]);
+    let acked = create_n(source.port, 7);
+    holds_all(source.port, &acked);
+    for limit in [1, 3, 7, 8] {
+        let found = search_instances(source.port, &serde_json::json!({}), limit);
+        assert_eq!(found.keys.len(), 7, "limit {limit}: each listed once");
+        assert_eq!(found.keys.into_iter().collect::<BTreeSet<_>>(), acked);
+        assert_eq!((found.total, found.more), (7, false));
+    }
 }
 
 /// Every acknowledged instance is found, and nothing is listed twice.
@@ -374,17 +562,16 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
 #[test]
 fn a_go_live_under_load_moves_everything_once() {
     let pair = Pair::new("load");
-    let mut source = pair.source(&[]);
+    let mut source = pair.source(&[WHOLE_JOURNAL]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
     let locked = activate(source.port, 10, 600_000);
     assert_eq!(locked.len(), 10);
 
-    let stop = Arc::new(AtomicBool::new(false));
     let writers: Vec<_> = (0..3)
         .map(|_| {
-            let (port, stop) = (source.port, Arc::clone(&stop));
-            std::thread::spawn(move || {
+            let port = source.port;
+            Background::start(move |stop| {
                 let mut keys = BTreeSet::new();
                 while !stop.load(Ordering::Relaxed) {
                     // No answer or a 503 is the pause, or the fence.
@@ -408,9 +595,8 @@ fn a_go_live_under_load_moves_everything_once() {
         "100000000",
     ];
     let (code, out, err) = run(pair.command("go-live", &args, &[]));
-    stop.store(true, Ordering::Relaxed);
     for w in writers {
-        acked.extend(w.join().unwrap());
+        acked.extend(w.finish());
     }
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
@@ -425,7 +611,7 @@ fn a_go_live_under_load_moves_everything_once() {
         assert_eq!(Some(rows), new.get(table), "table {table}");
     }
 
-    let leader = Node::boot(&pair.standby_dir(), &[]);
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     holds_all(leader.port, &acked);
     let others = activate(leader.port, 5000, 600_000);
     assert!(
@@ -434,8 +620,9 @@ fn a_go_live_under_load_moves_everything_once() {
     );
     assert_eq!(others.len() + locked.len(), acked.len(), "one job each");
     for job in &locked {
-        assert_eq!(complete(leader.port, job), 204);
-        assert_ne!(complete(leader.port, job), 204, "completed twice");
+        assert_eq!(complete(leader.port, job), Some(204));
+        let again = complete(leader.port, job).expect("an answer");
+        assert_ne!(again, 204, "completed twice");
     }
     let new = create_n(leader.port, 5);
     assert!(new.is_disjoint(&acked), "a key was given out twice");
@@ -444,7 +631,7 @@ fn a_go_live_under_load_moves_everything_once() {
 
     // The fence outlives a restart of the source.
     source.kill();
-    let source = pair.source(&[]);
+    let source = pair.source(&[WHOLE_JOURNAL]);
     is_fenced(source.port);
 
     // In the journals: one creation per instance, one completion per job.
@@ -539,15 +726,14 @@ fn deploy(port: u16, name: &str, xml: &str) {
 #[test]
 fn timers_around_a_go_live_fire_once() {
     let pair = Pair::new("timers");
-    let source = pair.source(&[]);
+    let source = pair.source(&[WHOLE_JOURNAL]);
     deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
-    let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
-    let stopped = Arc::clone(&stop);
-    let writer = std::thread::spawn(move || {
+    let port = source.port;
+    let writer = Background::start(move |stop| {
         let mut n = 0;
-        while !stopped.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) {
             let body = r#"{"processDefinitionId":"waits"}"#;
             if request(port, "POST", "/v2/process-instances", body).is_some_and(|(s, _)| s == 200) {
                 n += 1;
@@ -559,16 +745,13 @@ fn timers_around_a_go_live_fire_once() {
     // Long enough for the first timers to fire on the source.
     std::thread::sleep(Duration::from_millis(3000));
     let (code, _, err) = pair.go_live(&[]);
-    stop.store(true, Ordering::Relaxed);
+    let acked: usize = writer.finish();
     assert_eq!(code, 0, "{err}");
-    let acked: usize = writer.join().unwrap();
 
-    let leader = Node::boot(&pair.standby_dir(), &[]);
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     until("every instance completes on the new leader", || {
-        let body = r#"{"filter":{"state":"COMPLETED"},"page":{"limit":5000}}"#;
-        let (status, raw) =
-            request(leader.port, "POST", "/v2/process-instances/search", body).unwrap();
-        status == 200 && json(&raw)["items"].as_array().unwrap().len() >= acked
+        let completed = serde_json::json!({ "state": "COMPLETED" });
+        search_instances(leader.port, &completed, 5000).keys.len() >= acked
     });
     drop(leader);
     let fence = match pair.record(&pair.standby_dir()) {
@@ -1397,77 +1580,28 @@ const MOVE_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
-/// The newest published release whose server has no standby source side.
-/// While this build carries that version, no published release can be the
-/// source of a cross-release move.
-const LAST_RELEASE_WITHOUT_STANDBY_SOURCE: &str = "0.30.1";
-
 /// The previous release's server binary for the cross-release move.
 const PREVIOUS_RELEASE_BIN: &str = "NANOBPMN_PREVIOUS_RELEASE_BIN";
 
-/// Whether a published release can already be the source: true once this
-/// build's version moved past [`LAST_RELEASE_WITHOUT_STANDBY_SOURCE`].
-fn a_release_has_the_source_side(this_version: &str) -> bool {
-    this_version != LAST_RELEASE_WITHOUT_STANDBY_SOURCE
-}
-
-/// What the cross-release move does with the previous release's binary.
-#[derive(Debug, PartialEq)]
-enum CrossRelease {
-    Run(PathBuf),
-    Skip(&'static str),
-    Missing,
-}
-
-fn cross_release(this_version: &str, bin: Option<PathBuf>) -> CrossRelease {
-    match (bin, a_release_has_the_source_side(this_version)) {
-        (Some(bin), _) => CrossRelease::Run(bin),
-        (None, false) => CrossRelease::Skip(
-            "no published release contains the standby source side yet \
-             (v0.30.1 predates it); the cross-release move runs once one does",
-        ),
-        (None, true) => CrossRelease::Missing,
-    }
-}
-
-#[test]
-fn the_cross_release_move_is_skipped_only_while_no_release_has_the_source() {
-    let bin = PathBuf::from("/old/server");
-    assert!(matches!(
-        cross_release("0.30.1", None),
-        CrossRelease::Skip(_)
-    ));
-    assert_eq!(cross_release("0.31.0", None), CrossRelease::Missing);
-    assert_eq!(
-        cross_release("0.31.0", Some(bin.clone())),
-        CrossRelease::Run(bin.clone())
-    );
-    assert_eq!(
-        cross_release("0.30.1", Some(bin.clone())),
-        CrossRelease::Run(bin)
-    );
-}
-
 /// The instances the search API lists for `moves` in `state` (any when
-/// `None`), and the total it reports.
-fn moves_searched(port: u16, state: Option<&str>) -> (BTreeSet<String>, u64) {
-    let filter = match state {
-        Some(s) => format!(r#"{{"processDefinitionId":"moves","state":"{s}"}}"#),
-        None => r#"{"processDefinitionId":"moves"}"#.to_string(),
-    };
-    let body = format!(r#"{{"filter":{filter},"page":{{"limit":5000}}}}"#);
-    let (status, raw) = request(port, "POST", "/v2/process-instances/search", &body).unwrap();
-    assert_eq!(status, 200, "{raw}");
-    let v = json(&raw);
-    let items: Vec<String> = v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["processInstanceKey"].as_str().unwrap().to_string())
-        .collect();
-    let distinct: BTreeSet<String> = items.iter().cloned().collect();
-    assert_eq!(items.len(), distinct.len(), "an instance is listed twice");
-    (distinct, v["page"]["totalItems"].as_u64().unwrap_or(0))
+/// `None`), each once, with the count it reports.
+fn moves_found(port: u16, state: Option<&str>) -> (BTreeSet<String>, Found) {
+    let mut filter = serde_json::json!({ "processDefinitionId": "moves" });
+    if let Some(state) = state {
+        filter["state"] = state.into();
+    }
+    let found = search_instances(port, &filter, 5000);
+    let distinct: BTreeSet<String> = found.keys.iter().cloned().collect();
+    assert_eq!(
+        found.keys.len(),
+        distinct.len(),
+        "an instance is listed twice"
+    );
+    (distinct, found)
+}
+
+fn moves_searched(port: u16, state: Option<&str>) -> BTreeSet<String> {
+    moves_found(port, state).0
 }
 
 /// The keys of the open user tasks of `moves`, when the node answers.
@@ -1498,10 +1632,10 @@ struct Acked {
 
 struct Load {
     target: Arc<std::sync::atomic::AtomicU16>,
-    stop_writes: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    writer: Option<std::thread::JoinHandle<Acked>>,
-    threads: Vec<std::thread::JoinHandle<Acked>>,
+    /// How many creates were acknowledged so far.
+    created: Arc<AtomicU64>,
+    writer: Option<Background<Acked>>,
+    workers: Vec<Background<Acked>>,
 }
 
 impl Load {
@@ -1509,12 +1643,11 @@ impl Load {
     /// worker. Each asserts it never had one key acknowledged twice.
     fn start(port: u16) -> Self {
         let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
-        let stop_writes = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
+        let created = Arc::new(AtomicU64::new(0));
         let began = Instant::now();
         let writer = {
-            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop_writes));
-            std::thread::spawn(move || {
+            let (target, created) = (Arc::clone(&target), Arc::clone(&created));
+            Background::start(move |stop| {
                 let mut acked = Acked::default();
                 while !stop.load(Ordering::Relaxed) {
                     let port = target.load(Ordering::Relaxed);
@@ -1529,6 +1662,7 @@ impl Load {
                             "a create was acknowledged twice"
                         );
                         acked.writes.push(began.elapsed());
+                        created.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1536,8 +1670,8 @@ impl Load {
             })
         };
         let users = {
-            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop));
-            std::thread::spawn(move || {
+            let target = Arc::clone(&target);
+            Background::start(move |stop| {
                 let mut acked = Acked::default();
                 while !stop.load(Ordering::Relaxed) {
                     let port = target.load(Ordering::Relaxed);
@@ -1556,8 +1690,8 @@ impl Load {
             })
         };
         let jobs = {
-            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop));
-            std::thread::spawn(move || {
+            let target = Arc::clone(&target);
+            Background::start(move |stop| {
                 let mut acked = Acked::default();
                 while !stop.load(Ordering::Relaxed) {
                     let port = target.load(Ordering::Relaxed);
@@ -1575,7 +1709,7 @@ impl Load {
                             !acked.jobs.contains(&key),
                             "a completed job was handed out again"
                         );
-                        if complete(port, &key) == 204 {
+                        if complete(port, &key) == Some(204) {
                             acked.jobs.insert(key);
                         }
                     }
@@ -1586,32 +1720,35 @@ impl Load {
         };
         Self {
             target,
-            stop_writes,
-            stop,
+            created,
             writer: Some(writer),
-            threads: vec![users, jobs],
+            workers: vec![users, jobs],
         }
     }
 
-    fn retarget(&self, port: u16) {
+    /// Points the load at the node on `port` and waits until it acknowledged
+    /// more than `creates` instances there: the old node is fenced by now.
+    fn moves_to(&self, port: u16, creates: u64, budget: Duration) {
+        let before = self.created.load(Ordering::Relaxed);
         self.target.store(port, Ordering::Relaxed);
+        until_within(budget, "the new node acknowledges creates", || {
+            self.created.load(Ordering::Relaxed) > before + creates
+        });
     }
 
     /// Stops creating instances and returns what was acknowledged; the
     /// workers go on.
     fn stop_writes(&mut self) -> Acked {
-        self.stop_writes.store(true, Ordering::Relaxed);
-        match self.writer.take() {
-            Some(w) => w.join().unwrap(),
-            None => Acked::default(),
-        }
+        self.writer
+            .take()
+            .map(Background::finish)
+            .unwrap_or_default()
     }
 
     fn finish(mut self) -> Acked {
         let mut all = self.stop_writes();
-        self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads {
-            let a = t.join().unwrap();
+        for w in self.workers {
+            let a = w.finish();
             all.instances.extend(a.instances);
             all.user_tasks.extend(a.user_tasks);
             all.jobs.extend(a.jobs);
@@ -1624,12 +1761,12 @@ impl Load {
 /// Moves a loaded node, served by `source_bin`, to a standby on this build.
 fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     let pair = Pair::new(tag);
-    let mut source = pair.source_with(source_bin, &pair.source_dir(), &[]);
+    let mut source = pair.source_with(source_bin, &pair.source_dir(), &[WHOLE_JOURNAL]);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     // History: instances that ran to the end before the standby exists.
     let mut load = Load::start(source.port);
     until("some instances complete on the source", || {
-        moves_searched(source.port, Some("COMPLETED")).0.len() >= 5
+        moves_searched(source.port, Some("COMPLETED")).len() >= 5
     });
 
     pair.attach();
@@ -1671,27 +1808,29 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     }
 
     // The load moves to the new node and keeps running there.
-    let leader = Node::boot(&pair.standby_dir(), &[]);
-    load.retarget(leader.port);
-    let at_switch = moves_searched(leader.port, None).0.len();
-    until("instances are created on the new node", || {
-        moves_searched(leader.port, None).0.len() > at_switch + 5
-    });
+    let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
+    load.moves_to(leader.port, 5, BUDGET);
     let written = load.stop_writes();
     until("every instance completes on the new node", || {
-        let (all, _) = moves_searched(leader.port, None);
+        let all = moves_searched(leader.port, None);
         written.instances.is_subset(&all)
-            && moves_searched(leader.port, Some("COMPLETED")).0.len() >= all.len()
+            && moves_searched(leader.port, Some("COMPLETED")).len() >= all.len()
     });
     let mut acked = load.finish();
     acked.instances.extend(written.instances);
 
     // Search results and counts match the journal, and each other.
-    let (listed, total) = moves_searched(leader.port, None);
-    let (completed, completed_total) = moves_searched(leader.port, Some("COMPLETED"));
+    let (listed, all) = moves_found(leader.port, None);
+    let (completed, done) = moves_found(leader.port, Some("COMPLETED"));
     assert_eq!(listed, completed);
-    assert_eq!(total, listed.len() as u64, "the count matches the results");
-    assert_eq!(completed_total, total);
+    for found in [all, done] {
+        let (total, listed) = (found.total, listed.len() as u64);
+        // A capped count says so, and is then only a lower bound.
+        assert!(
+            total == listed || (found.more && total < listed),
+            "the count {total} does not match the {listed} results"
+        );
+    }
     let after = create_n(leader.port, 1);
     assert!(
         after.is_disjoint(&acked.instances),
@@ -1758,21 +1897,35 @@ fn a_loaded_node_moves_through_a_standby() {
 }
 
 /// The source on the previous release, the standby on this one: an upgrade.
-/// Skipped, with the reason, until a published release has the source side;
-/// from then on it fails unless the previous release's binary is given in
-/// `NANOBPMN_PREVIOUS_RELEASE_BIN`.
+/// `scripts/upgrade-harness.sh standby-run` (nightly) derives the newest
+/// published release from the release tags. It skips, with the reason, while
+/// that release has no standby source side; from the first one that has it on,
+/// it builds that release's server and runs this test, with no edit here.
 #[test]
+#[ignore = "needs NANOBPMN_PREVIOUS_RELEASE_BIN; run via scripts/upgrade-harness.sh standby-run"]
 fn a_loaded_node_upgrades_through_a_standby() {
-    let bin = std::env::var_os(PREVIOUS_RELEASE_BIN).map(PathBuf::from);
-    match cross_release(env!("CARGO_PKG_VERSION"), bin) {
-        CrossRelease::Run(bin) => move_a_loaded_node("upgrade", &bin),
-        CrossRelease::Skip(why) => eprintln!("skipped: {why}"),
-        CrossRelease::Missing => panic!(
-            "a published release now has the standby source side: set \
-             {PREVIOUS_RELEASE_BIN} to its server binary, and move \
-             LAST_RELEASE_WITHOUT_STANDBY_SOURCE on"
-        ),
-    }
+    let bin = std::env::var_os(PREVIOUS_RELEASE_BIN)
+        .expect("NANOBPMN_PREVIOUS_RELEASE_BIN must name the previous release's server binary");
+    move_a_loaded_node("upgrade", Path::new(&bin));
+}
+
+/// How long one start of a node may take in the rehearsal, in seconds.
+const REHEARSAL_START_SECS: &str = "NANOBPMN_REHEARSAL_START_SECS";
+
+/// The start budget `value` names, or an hour: a large directory can recover
+/// for many minutes (ADR 0074 measured 562 s for one first start).
+fn rehearsal_budget(value: Option<&str>) -> Duration {
+    Duration::from_secs(value.map_or(3600, |v| {
+        v.trim()
+            .parse()
+            .expect("NANOBPMN_REHEARSAL_START_SECS must be a number of seconds")
+    }))
+}
+
+#[test]
+fn a_rehearsal_may_start_for_longer_than_a_test() {
+    assert!(rehearsal_budget(None) > Duration::from_secs(562));
+    assert_eq!(rehearsal_budget(Some("7200")), Duration::from_secs(7200));
 }
 
 /// Manual large-data mode: rehearses a move on a copy of a real data
@@ -1780,7 +1933,8 @@ fn a_loaded_node_upgrades_through_a_standby() {
 /// `NANOBPMN_REHEARSAL_DATA_DIR=<dir> cargo test --test standby_go_live_e2e
 /// rehearse_a_move -- --ignored --nocapture`. The directory itself is never
 /// written: the source serves a copy. Reports the copy time, the catch-up
-/// time, the source's latency during the copy, and the write pause.
+/// time, the source's latency during the copy, and the write pause. Each start
+/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`.
 #[test]
 #[ignore = "manual: needs NANOBPMN_REHEARSAL_DATA_DIR"]
 fn rehearse_a_move_on_a_copy_of_real_data() {
@@ -1788,19 +1942,20 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         std::env::var_os("NANOBPMN_REHEARSAL_DATA_DIR")
             .expect("set NANOBPMN_REHEARSAL_DATA_DIR to the data directory to rehearse on"),
     );
+    let budget = rehearsal_budget(std::env::var(REHEARSAL_START_SECS).ok().as_deref());
+    let bin = common::server_bin();
     let pair = Pair::new("rehearsal");
     copy_dir(&from, &pair.source_dir());
-    let mut source = pair.source(&[]);
+    let mut source = pair.source_within(&bin, &pair.source_dir(), &[], budget);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     let load = Load::start(source.port);
 
     // Source latency while the standby copies its base.
-    let copying = Arc::new(AtomicBool::new(true));
     let probe = {
-        let (port, copying) = (source.port, Arc::clone(&copying));
-        std::thread::spawn(move || {
+        let port = source.port;
+        Background::start(move |stop| {
             let mut took = Vec::new();
-            while copying.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) {
                 let at = Instant::now();
                 let body = r#"{"page":{"limit":10}}"#;
                 if request(port, "POST", "/v2/process-instances/search", body).is_some() {
@@ -1814,8 +1969,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     let began = Instant::now();
     pair.attach();
     let copy_time = began.elapsed();
-    copying.store(false, Ordering::Relaxed);
-    let mut latency = probe.join().unwrap();
+    let mut latency = probe.finish();
     latency.sort();
 
     // Catch-up until the drain, then the paused handover.
@@ -1846,14 +2000,15 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     source.restarted();
     let (drained, leading) = (drained.unwrap(), leading.unwrap());
     // The writer moves on to the new node, so the pause it sees ends there.
-    let leader = Node::boot(&pair.standby_dir(), &[]);
-    load.retarget(leader.port);
-    let at_switch = moves_searched(leader.port, None).0.len();
-    until("a write is acknowledged by the new node", || {
-        moves_searched(leader.port, None).0.len() > at_switch
-    });
+    let leader = Node::boot_with(&bin, &pair.standby_dir(), &[], budget);
+    load.moves_to(leader.port, 0, budget);
     let acked = load.finish();
-    holds_all(leader.port, &acked.instances);
+    // Only this load's instances: the copied history can be any size.
+    until_within(budget, "the search lists every acknowledged create", || {
+        acked
+            .instances
+            .is_subset(&moves_searched(leader.port, None))
+    });
 
     let pct = |p: usize| latency.get(latency.len().saturating_sub(1) * p / 100);
     let pause = acked

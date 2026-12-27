@@ -30,6 +30,10 @@
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
 #   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
+#   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
+#                                                     # (empty: it has no standby source side yet)
+#   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
+#                                                     # (server/tests/standby_go_live_e2e.rs, #4335)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -99,24 +103,29 @@ check_straddle() {
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
-# Whether REF's capability list names FEATURE. A ref whose (successfully
-# listed) tree has no such path lacks it; a tree-listing or read error fails
-# closed rather than counting as "absent". Never `git show | grep -q` here: under
+# Whether file PATH at REF contains TEXT. A ref whose (successfully listed)
+# tree has no such path does not; a tree-listing or read error fails closed
+# rather than counting as "absent". Never `git show | grep -q` here: under
 # pipefail grep's early exit SIGPIPEs git show, so a MATCH read as "lacking"
 # and the harness picked a build that already ships the latch as the old
 # binary (#2691).
-ref_has_feature() {
-  local ref="$1" feature="$2" src listing
-  if ! listing="$(git -C "$ROOT" ls-tree --name-only "$ref" -- "$FEATURES_SRC")"; then
-    echo "::error::could not list $FEATURES_SRC at $ref" >&2
+ref_file_contains() {
+  local ref="$1" path="$2" text="$3" src listing
+  if ! listing="$(git -C "$ROOT" ls-tree --name-only "$ref" -- "$path")"; then
+    echo "::error::could not list $path at $ref" >&2
     exit 1
   fi
   [ -n "$listing" ] || return 1
-  if ! src="$(git -C "$ROOT" show "$ref:$FEATURES_SRC")"; then
-    echo "::error::could not read $FEATURES_SRC at $ref" >&2
+  if ! src="$(git -C "$ROOT" show "$ref:$path")"; then
+    echo "::error::could not read $path at $ref" >&2
     exit 1
   fi
-  grep -qF "\"$feature\"" <<<"$src"
+  grep -qF "$text" <<<"$src"
+}
+
+# Whether REF's capability list names FEATURE.
+ref_has_feature() {
+  ref_file_contains "$1" "$FEATURES_SRC" "\"$2\""
 }
 
 cmd_old_ref() {
@@ -373,7 +382,48 @@ cmd_downgrade_run() {
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The source of an upgrade through a standby (#4335): the newest v* release tag
+# in HEAD's history, if its server has the standby source side. Derived from the
+# tag's own code, not from HEAD's version, which is bumped before that release
+# is tagged. Prints nothing (with a notice) while the newest release predates
+# the source side; no release tag at all is an error, never a skip. A standby
+# copies the journal instead of joining a cluster, so the upgrade-boundary
+# ledger does not apply.
+STANDBY_SRC=server/src/standby/handover.rs
+STANDBY_MARK='"/standby/v1/handover/drain"'
+cmd_standby_ref() {
+  local tag
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  if ! ref_file_contains HEAD "$STANDBY_SRC" "$STANDBY_MARK"; then
+    echo "::error::HEAD's $STANDBY_SRC has no $STANDBY_MARK: update the standby source marker" >&2
+    return 1
+  fi
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    if ref_file_contains "$tag" "$STANDBY_SRC" "$STANDBY_MARK"; then
+      echo "$tag"
+    else
+      echo "::notice::the newest release $tag has no standby source side yet; the upgrade through a standby is skipped until one has" >&2
+    fi
+    return 0
+  done
+  echo "::error::no release tag in HEAD's history" >&2
+  return 1
+}
+
+cmd_standby_run() {
+  local out="$1" tag old
+  tag=$(cmd_standby_ref)
+  [ -n "$tag" ] || return 0
+  echo "source release for the upgrade through a standby: $tag" >&2
+  old=$(build_ref "$out" "$tag")
+  (cd "$ROOT/server" && NANOBPMN_PREVIOUS_RELEASE_BIN="$old" \
+    cargo test --test standby_go_live_e2e a_loaded_node_upgrades_through_a_standby -- --exact --ignored --nocapture)
+}
+
 case "${1:-}" in
+  standby-ref) cmd_standby_ref ;;
+  standby-run) shift; cmd_standby_run "$@" ;;
   downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
   downgrade-run) shift; cmd_downgrade_run "$@" ;;
   tls-ref) cmd_tls_ref ;;
@@ -381,5 +431,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,48p' "$0"; exit 2 ;;
+  *) sed -n '2,52p' "$0"; exit 2 ;;
 esac
