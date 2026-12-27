@@ -456,20 +456,68 @@ pub(crate) fn inventory(dir: &Path) -> io::Result<String> {
 /// against its content hash. [`apply`] may run meanwhile: it checks what it
 /// writes, so a document that changed since its metadata was read is skipped.
 pub(crate) fn check_contents(dir: &Path) -> io::Result<()> {
+    check_contents_with(dir, &|p: &Path| fs::read(p))
+}
+
+/// [`check_contents`] reading content through `read_content`, so a test can
+/// interleave a change with the check.
+pub(crate) fn check_contents_with(
+    dir: &Path,
+    read_content: &dyn Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     for id in document_ids(dir)? {
         let (bin, json) = document_files(dir, &id);
         let Some(meta) = if_present(fs::read(&json))? else {
             continue;
         };
-        let content = if_present(fs::read(&bin))?;
-        let intact = serde_json::from_slice::<StoredMetadata>(&meta).is_ok_and(|m| {
-            content.is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
-        });
-        // `apply` removes the metadata before it touches the content.
-        if !intact && if_present(fs::read(&json))?.as_ref() == Some(&meta) {
+        let intact = |content: Option<Vec<u8>>| {
+            serde_json::from_slice::<StoredMetadata>(&meta).is_ok_and(|m| {
+                content
+                    .is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
+            })
+        };
+        if intact(if_present(read_content(&bin))?) {
+            continue;
+        }
+        // `apply` removes the metadata before it touches the content, but a
+        // replayed change writes the same metadata again: the document is
+        // damaged only if its content still fails once the metadata is back.
+        if if_present(fs::read(&json))?.as_ref() == Some(&meta)
+            && !intact(if_present(read_content(&bin))?)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("document {id} does not match its content hash"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a store in `dir` holding content without metadata: what a
+/// follower killed inside [`apply`] leaves of a document it was replacing or
+/// storing, which the store would then answer as missing. Only for a store no
+/// one applies to meanwhile (a takeover without the source).
+pub(crate) fn check_complete(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| path.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .filter(|id| validate_document_id(id).is_ok())
+        else {
+            continue;
+        };
+        if !document_files(dir, id).1.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "document {id} has content but no metadata: a change to it was cut off, so \
+                     this store may have lost it; go live with the source reachable, or remove \
+                     {} if the document is not wanted",
+                    path.display()
+                ),
             ));
         }
     }

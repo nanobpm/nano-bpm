@@ -1128,6 +1128,7 @@ fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
     if takes_documents(dir, &go.source).map_err(failed)? {
         let documents = basecopy::documents_dir(dir);
         document_tail::check_contents(&documents).map_err(failed)?;
+        document_tail::check_complete(&documents).map_err(failed)?;
         document_tail::sync_dirs(&documents, dir).map_err(failed)?;
     }
     let (_, recovery) = seglog::recover(dir).map_err(failed)?;

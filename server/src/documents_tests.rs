@@ -1834,6 +1834,43 @@ fn an_inventory_tells_documents_apart() {
     assert!(document_tail::check_contents(dir.path()).is_err());
 }
 
+/// #4548: a takeover without the source refuses content left without its
+/// metadata by a follower killed mid-change.
+#[test]
+fn a_takeover_refuses_content_without_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    document_tail::check_complete(dir.path()).unwrap();
+    std::fs::remove_file(dir.path().join("a.json")).unwrap();
+    let err = document_tail::check_complete(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("no metadata"), "{err}");
+}
+
+/// #4548: a check that reads a document's metadata, finds its content gone
+/// while a replayed change rewrites it, then reads the same metadata again
+/// does not call the document damaged.
+#[test]
+fn a_replayed_change_during_the_check_is_not_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    let first = std::cell::Cell::new(true);
+    // The first content read lands between the replay's delete and rewrite.
+    let read = |p: &std::path::Path| {
+        if first.replace(false) {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            std::fs::read(p)
+        }
+    };
+    document_tail::check_contents_with(dir.path(), &read).unwrap();
+    // Content that is still wrong once the metadata is back is damage.
+    std::fs::write(dir.path().join("a.bin"), b"owt").unwrap();
+    first.set(true);
+    assert!(document_tail::check_contents_with(dir.path(), &read).is_err());
+}
+
 /// The generated answers know no 503; the problem's status reaches the client.
 #[tokio::test]
 async fn a_paused_store_answers_503() {

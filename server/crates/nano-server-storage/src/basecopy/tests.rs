@@ -1649,6 +1649,45 @@ fn handed_over_documents_must_be_the_configured_store() {
     check(Some(&dir.join("./external/documents"))).unwrap();
 }
 
+/// #4548: a recorded document handover fails closed when its store is gone.
+#[test]
+fn a_recorded_document_handover_requires_its_store() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    let dir = temp_dir("layout-documents-missing");
+    fs::create_dir_all(&dir).unwrap();
+    let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+    let check =
+        |documents: Option<&Path>| check_layout(&dir, Some(&journal), Some(&db), layout, documents);
+    let ticket = crate::handover::Ticket {
+        attempt: "a".into(),
+        position: 1,
+        standby_id: "s".into(),
+        documents: Some(3),
+    };
+    crate::handover::store(
+        &dir,
+        &crate::handover::Record::Leading {
+            ticket,
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        },
+    )
+    .unwrap();
+    let own = documents_dir(&dir);
+    for configured in [None, Some(own.as_path())] {
+        let err = check(configured).unwrap_err().to_string();
+        assert!(err.contains("missing"), "{err}");
+    }
+    fs::create_dir_all(&own).unwrap();
+    assert!(check(None).is_err());
+    check(Some(&own)).unwrap();
+}
+
 #[test]
 fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
     assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));

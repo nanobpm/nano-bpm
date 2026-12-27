@@ -98,6 +98,24 @@ pub enum Record {
 }
 
 impl Record {
+    /// The ticket of the handover this record is about.
+    pub fn ticket(&self) -> &Ticket {
+        match self {
+            Self::Fenced { ticket, .. }
+            | Self::Applied { ticket, .. }
+            | Self::FenceProof { ticket }
+            | Self::Leading { ticket, .. }
+            | Self::RolledBack { ticket }
+            | Self::Resumed { ticket, .. } => ticket,
+        }
+    }
+
+    /// Whether this directory took a local document store over (#4548): it
+    /// must then serve exactly that store, also when its directory is gone.
+    pub fn took_documents(&self) -> bool {
+        self.took_over() && self.ticket().documents.is_some()
+    }
+
     /// Whether this directory once took over from a source. It then holds a
     /// base copy's stores for good, also after it handed over in turn or got
     /// the lead back, and opens only as those

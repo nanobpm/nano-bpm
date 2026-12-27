@@ -1668,8 +1668,20 @@ pub fn check_layout(
 ) -> Result<(), BaseCopyError> {
     check_stores(dir, journal, read_model, layout)?;
     let own = documents_dir(dir);
-    if own.try_exists().map_err(BaseCopyError::Io)? && !documents.is_some_and(|d| same_dir(d, &own))
-    {
+    // The handover record, not the directory alone, says a store was handed
+    // over: one moved away must not let the node serve without it.
+    let recorded = crate::handover::load(dir)
+        .map_err(BaseCopyError::Io)?
+        .is_some_and(|r| r.took_documents());
+    let present = own.try_exists().map_err(BaseCopyError::Io)?;
+    if recorded && !present {
+        return Err(BaseCopyError::Adoption(format!(
+            "this directory took a local document store over, but {} is missing; restore it \
+             before the node serves",
+            own.display()
+        )));
+    }
+    if present && !documents.is_some_and(|d| same_dir(d, &own)) {
         return Err(BaseCopyError::Adoption(format!(
             "the configured document store is {}; it must be the handed-over one: set \
              NANOBPM_DOCUMENT_STORE=local and NANOBPM_DOCUMENT_STORE_PATH={}",
