@@ -1771,6 +1771,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
+ "libc",
  "nano-server-net",
  "nano-tls",
  "nanobpmn-engine-core",

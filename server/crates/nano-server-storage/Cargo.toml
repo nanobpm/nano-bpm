@@ -46,6 +46,10 @@ tikv-jemallocator = "0.6"
 tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 tikv-jemalloc-sys = "0.6"
 
+# Kills this process at a named test hook (`handover::crash_point`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Test-only tokio extras: `remote_sink`'s mock HTTP server binds a TcpListener
 # and reads/writes streams; `macros` provides `#[tokio::test]`.
