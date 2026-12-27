@@ -21674,7 +21674,25 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
         process_instance_key: instance_key.to_string(),
     };
     for node in [&node0, &node1, &node2] {
-        match node.get_process_instance_impl(&path).await.unwrap() {
+        // Right after the transfer the owner's apply barrier may not yet be
+        // confirmable against the new leader (it has not committed in its
+        // term), so the owner answers the documented retryable 503. A client
+        // retries that; only a non-retryable answer, or a 503 that outlives
+        // the bound, fails the test.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let resp = loop {
+            let resp = node.get_process_instance_impl(&path).await.unwrap();
+            let retryable = matches!(
+                &resp,
+                R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(pd)
+                    if pd.status == 503
+            );
+            if !retryable || tokio::time::Instant::now() >= deadline {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        match resp {
             R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
                 assert_eq!(r.process_instance_key.0, instance_key.to_string());
             }

@@ -254,7 +254,8 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
         .expect("form the incumbent lineage");
     assert!(
         inc.wait_for_self_leadership(std::time::Duration::from_secs(10))
-            .await,
+            .await
+            .expect("raft core running"),
         "the incumbent leads"
     );
     for id in PAYLOADS {
@@ -350,7 +351,8 @@ async fn drive_to(pair: &Pair, stop: CrashPoint) -> (u64, Vec<Option<DeployedPro
     assert!(
         receiver
             .wait_for_self_leadership(std::time::Duration::from_secs(10))
-            .await,
+            .await
+            .expect("raft core running"),
         "the requester leads the transferred lineage"
     );
     // The production completion: it records the epoch and retires the
@@ -453,7 +455,8 @@ async fn crash_at(point: CrashPoint) {
     assert!(
         resumer
             .wait_for_self_leadership(std::time::Duration::from_secs(10))
-            .await,
+            .await
+            .expect("raft core running"),
         "{point:?}: the resumer leads"
     );
     assert!(
