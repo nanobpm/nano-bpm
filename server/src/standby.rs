@@ -52,6 +52,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod retention;
 pub(crate) use handover::serve_if_fenced;
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";

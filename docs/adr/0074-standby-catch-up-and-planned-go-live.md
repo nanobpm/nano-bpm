@@ -267,7 +267,7 @@ replaces itself with a fresh one, which finds the fence at boot and serves nothi
 |---|---|---|---|
 | S0 | `Tailing` | serves | applies the tail, may be `ready` |
 | S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
-| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digest)` |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digests)` |
 | S3 | `Fenced` | writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
 | S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
 
@@ -554,8 +554,24 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   Until then its history is the source's at the same position plus what the
   source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
   must compare history through the retention cutoff, not raw row counts.
+  **As built** (https://github.com/nanobpm/nano-bpm/issues/4339): the drain
+  request carries the standby's retention settings (mode, instance cap,
+  configured budget, kind of archive). The source refuses it before it pauses
+  writes when they differ from its own. The archive's location is not
+  compared, because two nodes may not share one.
 - **Continuation.** Everything the engine needs to go on after the last
   applied event (key allocators per partition, timers, subscriptions,
   in-flight jobs) is engine state, rebuilt by the snapshot at `B` plus
   `apply_replayed_events`. The `follow` tests compare the whole engine
   snapshot, key allocators included, with the source's at the same position.
+  A go-live compares it again at `F`
+  (https://github.com/nanobpm/nano-bpm/issues/4339): equal positions do not
+  prove an equal allocator. The digest covers the allocator, when each timer
+  is due, the buffered messages, and pending fan-outs and start dispatches. A
+  rejected command leaves no gap in the allocator, so the two sides must be
+  equal.
+- **Job locks at go-live.** A lock is granted in memory, so the drain journals
+  every one still held before it names `F`. The check at `F` compares the locks
+  with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
+  leaves out locks that ended before the source's drain, whose expiry is not
+  journaled.
