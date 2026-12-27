@@ -614,6 +614,39 @@ fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
         .unwrap();
 }
 
+/// #4136 review: a restricted read pushes the visible process ids into the
+/// SQL, so hidden start subscriptions are never loaded and never charged
+/// against the budget (p0 has 3 subscriptions, p1 has 2: a budget of 2 holds
+/// every visible p1 row even though the table holds 5).
+#[test]
+fn start_subscriptions_charge_only_visible_rows() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let p1 = ["p1".to_string()];
+            let got = message_start_subscriptions_visible(c, None, 2, Some(&p1))?;
+            assert_eq!(got.len(), 2);
+            assert!(got.iter().all(|r| r.process_id == "p1"));
+            assert!(message_start_subscriptions_visible(c, None, 0, Some(&[]))?.is_empty());
+            let p0 = ["p0".to_string()];
+            assert!(matches!(
+                message_start_subscriptions_visible(c, None, 2, Some(&p0)),
+                Err(ReadModelError::RowBudgetExceeded { budget: 2 })
+            ));
+            let names = vec!["start0".to_string(), "start1".into(), "start3".into()];
+            let mut named: Vec<String> =
+                message_start_subscriptions_visible(c, Some(&names), 2, Some(&p1))?
+                    .into_iter()
+                    .map(|r| r.message_name)
+                    .collect();
+            named.sort();
+            assert_eq!(named, ["start1", "start3"]);
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn process_definitions_by_keys_returns_only_the_referenced_definitions() {
     let store = ReadStore::open(None).unwrap();

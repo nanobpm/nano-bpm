@@ -534,7 +534,7 @@ impl ServerImpl {
             }
         };
         let start_subs = if wants.start {
-            self.start_subscription_rows(&pushed, budget)?
+            self.start_subscription_rows(&pushed, budget, None)?
         } else {
             Vec::new()
         };
@@ -569,16 +569,18 @@ impl ServerImpl {
         &self,
         pushed: &Pushed,
         budget: usize,
+        visible: Option<&[String]>,
     ) -> Result<Vec<readstore::MessageStartSubscriptionRow>, NarrowFilter> {
         let mut start = Vec::new();
         for (_, shard) in self.store.shards() {
             start.extend(
                 shard
                     .with_read_conn(|c| {
-                        layer::message_start_subscriptions(
+                        layer::message_start_subscriptions_visible(
                             c,
                             pushed.message_name.as_deref(),
                             budget,
+                            visible,
                         )
                     })
                     .map_err(narrow)?,
@@ -1264,13 +1266,16 @@ fn correlated_walk_order(sort: &[query::SortKey]) -> Option<(layer::CorrelationO
 /// `order` (#4126) rather than taking the bounded reference path: only when
 /// the walk never sorts the whole history (an index-served order, or a
 /// keyed filter bounding the candidates) and its cursor seek still fits the
-/// parameter bound.
-fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed) -> bool {
+/// parameter bound. A restricted caller's visibility clause (#4136) binds
+/// one more parameter (`restricted`), reserved here so a boundary filter
+/// takes the reference path instead of failing the walk with a 400.
+fn walk_admitted(order: layer::CorrelationOrder, pushed: &Pushed, restricted: bool) -> bool {
     (order.index_served() || pushed.keyed_bound())
         && pushed
             .value_count()
             .saturating_add(order.seek_params())
             .saturating_add(1)
+            .saturating_add(usize::from(restricted))
             <= layer::MAX_CANDIDATE_PARAMS
 }
 
@@ -1482,7 +1487,9 @@ impl ServerImpl {
         // (and its 400 above the candidate budget).
         // The walk's cursor seek binds extra parameters: a filter list that
         // leaves no room for them keeps the reference path, which accepts it.
-        match correlated_walk_order(sort).filter(|(order, _)| walk_admitted(*order, &pushed)) {
+        match correlated_walk_order(sort)
+            .filter(|(order, _)| walk_admitted(*order, &pushed, visible.is_some()))
+        {
             Some(walk_order) => self.correlated_page_walked(
                 filter,
                 &pushed,
@@ -1666,6 +1673,7 @@ impl ServerImpl {
             .fold(0, usize::saturating_add)
             .saturating_add(order.seek_params())
             .saturating_add(1)
+            .saturating_add(usize::from(visible.is_some()))
             > layer::MAX_CANDIDATE_PARAMS
         {
             let field = predicates
@@ -1943,8 +1951,9 @@ impl ServerImpl {
         }
     }
 
-    /// The start subscriptions matching `filter`. A restricted retry (`scope`)
-    /// reads this small table whole and charges only the admitted entries.
+    /// The start subscriptions matching `filter`. A restricted caller's
+    /// `scope` is pushed into the read (#4136), so a hidden subscription is
+    /// never loaded and never charged against `budget`.
     fn start_matches(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
@@ -1956,16 +1965,12 @@ impl ServerImpl {
         if !wants.start {
             return Ok(Vec::new());
         }
-        let cap = if scope.is_some() { usize::MAX } else { budget };
-        let mut entries = self.start_entries(self.start_subscription_rows(pushed, cap)?)?;
-        if let Some(scope) = scope {
-            let (visible, over) =
-                charge_visible(entries, scope, budget, |e| &e.process_definition_id);
-            if over {
-                return Err(NarrowFilter::Budget(budget));
-            }
-            entries = visible;
-        }
+        let visible: Option<Vec<String>> = match scope {
+            None | Some(ReadScope::All) => None,
+            Some(ReadScope::Only(ids)) => Some(ids.iter().cloned().collect()),
+        };
+        let rows = self.start_subscription_rows(pushed, budget, visible.as_deref())?;
+        let mut entries = self.start_entries(rows)?;
         entries.retain(|e| msg_sub_matches(filter, e));
         Ok(entries)
     }
@@ -2519,6 +2524,23 @@ mod tests {
         }
     }
 
+    /// #4136 review: a restricted caller's visibility clause binds one more
+    /// parameter, so at the boundary the walk is not admitted for it and the
+    /// search takes the reference path instead of a 400 (the unrestricted
+    /// walk at the same filter still fits).
+    #[test]
+    fn restricted_walk_admission_reserves_the_visibility_parameter() {
+        let order = layer::CorrelationOrder::MessageKey;
+        let n = layer::MAX_CANDIDATE_PARAMS - order.seek_params() - 1;
+        let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
+        let pushed = Pushed::correlated(Some(
+            &serde_json::from_value(serde_json::json!({"messageName": {"$in": names}})).unwrap(),
+        ));
+        assert_eq!(pushed.value_count(), n);
+        assert!(walk_admitted(order, &pushed, false));
+        assert!(!walk_admitted(order, &pushed, true));
+    }
+
     /// #4126: the paged keyed read (history walked in order from the cursor,
     /// residual filter checked per chunk) returns exactly the reference
     /// in-memory page, cursors and total for every walkable sort, filters
@@ -2550,10 +2572,10 @@ mod tests {
         ] {
             let order = layer::CorrelationOrder::from_field(field).unwrap();
             let served = matches!(field, "messageKey" | "processInstanceKey");
-            assert_eq!(walk_admitted(order, &unfiltered), served, "{field}");
-            assert_eq!(walk_admitted(order, &by_name), served, "{field}");
-            assert!(walk_admitted(order, &by_instance), "{field}");
-            assert!(walk_admitted(order, &by_message), "{field}");
+            assert_eq!(walk_admitted(order, &unfiltered, false), served, "{field}");
+            assert_eq!(walk_admitted(order, &by_name, false), served, "{field}");
+            assert!(walk_admitted(order, &by_instance, false), "{field}");
+            assert!(walk_admitted(order, &by_message, false), "{field}");
         }
         assert_eq!(
             correlated_walk_order(&[]),

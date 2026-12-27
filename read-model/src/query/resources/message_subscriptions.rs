@@ -1799,7 +1799,37 @@ pub fn message_start_subscriptions(
     message_names: Option<&[String]>,
     budget: usize,
 ) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
-    let head = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    message_start_subscriptions_visible(conn, message_names, budget, None)
+}
+
+/// [`message_start_subscriptions`] restricted to the subscriptions whose
+/// `process_id` is in `visible` (`None`: every row). The restriction is part
+/// of the SQL, so a hidden subscription is never read and never charged
+/// against `budget` (#4136).
+pub fn message_start_subscriptions_visible(
+    conn: &Connection,
+    message_names: Option<&[String]>,
+    budget: usize,
+    visible: Option<&[String]>,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let base = format!("SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions");
+    let (head, and) = match visible {
+        None => (base, " WHERE"),
+        Some(_) => (
+            format!("{base} WHERE process_id IN (SELECT value FROM json_each(?))"),
+            " AND",
+        ),
+    };
+    let vis: Option<rusqlite::types::Value> = visible
+        .map(|ids| {
+            serde_json::to_string(ids)
+                .map(rusqlite::types::Value::Text)
+                .map_err(|_| ReadModelError::InvalidValue {
+                    field: "processDefinitionId".to_owned(),
+                    reason: "visible process ids are not encodable",
+                })
+        })
+        .transpose()?;
     let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
     let mut out = Vec::new();
     let mut push = |row: MessageStartSubscriptionRow| {
@@ -1812,7 +1842,12 @@ pub fn message_start_subscriptions(
     match message_names {
         None => {
             let mut stmt = conn.prepare_cached(&format!("{head} LIMIT ?"))?;
-            for row in stmt.query_map([limit], map_message_start_subscription)? {
+            let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+            params.push(rusqlite::types::Value::Integer(limit));
+            for row in stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_message_start_subscription,
+            )? {
                 push(row?)?;
             }
         }
@@ -1820,11 +1855,13 @@ pub fn message_start_subscriptions(
             for chunk in distinct(names).chunks(FETCH_CHUNK) {
                 let marks = vec!["?"; chunk.len()].join(", ");
                 let mut stmt =
-                    conn.prepare(&format!("{head} WHERE message_name IN ({marks}) LIMIT ?"))?;
-                let mut params: Vec<rusqlite::types::Value> = chunk
-                    .iter()
-                    .map(|n| rusqlite::types::Value::Text(n.clone()))
-                    .collect();
+                    conn.prepare(&format!("{head}{and} message_name IN ({marks}) LIMIT ?"))?;
+                let mut params: Vec<rusqlite::types::Value> = vis.iter().cloned().collect();
+                params.extend(
+                    chunk
+                        .iter()
+                        .map(|n| rusqlite::types::Value::Text(n.clone())),
+                );
                 params.push(rusqlite::types::Value::Integer(limit));
                 for row in stmt.query_map(
                     rusqlite::params_from_iter(params.iter()),
