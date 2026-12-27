@@ -45,24 +45,45 @@ const RUNS = [
   run("102", "Task_1", { element_name: "Review PR" }),
 ];
 
+/** Opens the instance. Returns its detail: with `live`, a change to it reaches
+ * the page on the next live refresh, which the short `retry` keeps coming. */
 async function open(
   page: Page,
   overrides: Partial<Omit<InstanceDetail, "instance">>,
-) {
-  await stubConsoleApi(page);
-  await stubInstanceGraph(page, [
-    makeInstanceDetail(makeInstance({ key: KEY, process_id: "scoped" }), {
+  { withModel = true, live = false } = {},
+): Promise<InstanceDetail> {
+  const detail = makeInstanceDetail(
+    makeInstance({ key: KEY, process_id: "scoped" }),
+    {
       variables: VARIABLES,
       element_instances: RUNS,
       element_instances_total: RUNS.length,
       ...overrides,
-    }),
+    },
+  );
+  await stubConsoleApi(page);
+  if (live) {
+    await page.route("**/console/api/stream", (route) =>
+      route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 200\nevent: instances\ndata: {"position":1,"active":1}\n\n',
+      }),
+    );
+  }
+  await stubInstanceGraph(page, [
+    detail,
     makeInstanceDetail(makeInstance({ key: OTHER_KEY, process_id: "other" })),
   ]);
+  if (!withModel) {
+    await page.route("**/v2/process-definitions/*/xml", (route) =>
+      route.fulfill({ status: 404, body: "no xml" }),
+    );
+  }
   await resetTourState(page);
   await suppressStartupPanel(page);
   await page.goto(`explorer?instance=${KEY}`);
   await expect(page.getByRole("heading", { name: "Global" })).toBeVisible();
+  return detail;
 }
 
 const element = (page: Page, id: string) =>
@@ -173,11 +194,91 @@ test.describe("variable scopes", () => {
       element_instances_total: undefined,
     });
     await expect(cell(page, "orderId")).toBeVisible();
-    await page.getByLabel("Open a scope by key").selectOption("101");
+    await page.getByLabel("Open a local scope").selectOption("101");
     await expect(
       page.getByRole("heading", { name: "Scope 101" }),
     ).toBeVisible();
     await expect(page.getByText('"first"')).toBeVisible();
+    noCrash();
+  });
+
+  test("without a diagram or a trace, mapped scopes stay reachable", async ({
+    page,
+  }) => {
+    const noCrash = assertNoPageCrash(page);
+    // The graph stub already answers 404 for the trace.
+    await open(page, {}, { withModel: false });
+    const scopes = page.getByLabel("Open a local scope");
+    await expect(scopes.locator("option")).toHaveText([
+      "Open a scope…",
+      "Review PR · Run 1 of 2 (1)",
+      "Review PR · Run 2 of 2 (1)",
+    ]);
+    await expect(element(page, "Task_1")).toHaveCount(0);
+    await scopes.selectOption("102");
+    await expect(
+      page.getByRole("heading", { name: "Local to Review PR" }),
+    ).toBeVisible();
+    await expect(page.getByText('"second"')).toBeVisible();
+    noCrash();
+  });
+
+  test("an element selected before it runs keeps its first run", async ({
+    page,
+  }) => {
+    const noCrash = assertNoPageCrash(page);
+    const detail = await open(
+      page,
+      {
+        variables: VARIABLES.slice(0, 2),
+        element_instances: [RUNS[0]],
+        element_instances_total: 1,
+      },
+      { live: true },
+    );
+    await element(page, "Task_1").click();
+    await expect(page.getByText(/has not run in this instance/)).toBeVisible();
+
+    detail.variables = VARIABLES.slice(0, 3);
+    detail.element_instances = [RUNS[0], run("101", "Task_1")];
+    detail.element_instances_total = 2;
+    await expect(page.getByText('"first"')).toBeVisible();
+    await page.getByRole("button", { name: "Add variable" }).click();
+    await page.getByPlaceholder("myVariable").fill("draft");
+
+    detail.variables = VARIABLES;
+    detail.element_instances = [
+      RUNS[0],
+      run("101", "Task_1"),
+      run("102", "Task_1"),
+    ];
+    detail.element_instances_total = 3;
+    const picker = page.getByRole("combobox", { name: "Run", exact: true });
+    await expect(picker).toHaveValue("101");
+    await expect(page.getByText('"first"')).toBeVisible();
+    await expect(page.getByPlaceholder("myVariable")).toHaveValue("draft");
+    noCrash();
+  });
+
+  test("a run that ends during an edit turns the row read-only", async ({
+    page,
+  }) => {
+    const noCrash = assertNoPageCrash(page);
+    const detail = await open(page, {}, { live: true });
+    await element(page, "Task_1").click();
+    await page
+      .getByRole("combobox", { name: "Run", exact: true })
+      .selectOption("102");
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Save" })).toBeVisible();
+
+    detail.element_instances = [
+      ...RUNS.slice(0, 2),
+      { ...RUNS[2], state: "Completed" },
+    ];
+    await expect(page.getByText(/its variables are read-only/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0);
+    await expect(page.getByText('"second"')).toBeVisible();
     noCrash();
   });
 });

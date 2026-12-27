@@ -138,7 +138,7 @@ export function resolveScope(input: {
     else noScope = "not-run";
   }
 
-  const name = listed.find((e) => e.element_name)?.element_name ?? elementId;
+  const name = elementId && elementName(elementId, listed);
   const run = listed.find((e) => e.key === scopeKey);
   return {
     heading: isGlobal
@@ -156,6 +156,30 @@ export function resolveScope(input: {
       .sort((a, b) => compareNames(a.name, b.name)),
     writable: scopeKey !== null && (!run || run.state === "Active"),
   };
+}
+
+/** An element's name, or its id when no run carries one. */
+function elementName(
+  elementId: string,
+  runs: readonly ElementInstance[],
+): string {
+  return runs.find((e) => e.element_name)?.element_name ?? elementId;
+}
+
+/** Fix the selection on the run the panel resolved for it. An element selected
+ * before it ran has no run yet; once its first one shows, a later run must not
+ * send the panel back to "choose a run". Returns `selection` itself when there
+ * is nothing to fix. */
+export function pinScope(
+  selection: ScopeSelection,
+  view: Pick<ScopeView, "isGlobal" | "scopeKey">,
+): ScopeSelection {
+  // A void selection (another instance's) resolves to the global view.
+  if (!selection || selection.scopeKey !== null || view.isGlobal)
+    return selection;
+  return view.scopeKey === null
+    ? selection
+    : { ...selection, scopeKey: view.scopeKey };
 }
 
 /** Case-insensitive name order, with a stable tie-break. */
@@ -191,20 +215,49 @@ export function localCount(
   return variables.filter((v) => v.scope_key !== instanceKey).length;
 }
 
-/** Local scopes that no listed element instance explains. The diagram can't
- * lead to these, so the panel offers them by key. */
-export function unmappedScopes(
+/** One local scope that owns variables. */
+export interface LocalScope {
+  key: string;
+  /** "Review PR", "Review PR · Run 2 of 5", or "Scope 123" when the data
+   * source does not map the key to an element. */
+  label: string;
+  /** How many variables it owns. */
+  count: number;
+}
+
+/** Every local scope that owns variables: listed runs in start order, then the
+ * unmapped ones by key. The panel offers them all, because neither the diagram
+ * (no XML, no DI) nor the Process Trace (evicted) is sure to lead to one. */
+export function localScopes(
   instanceKey: string,
   variables: readonly Variable[],
   elementInstances: readonly ElementInstance[] | undefined,
-): { key: string; count: number }[] {
-  const mapped = new Set(elementInstances?.map((e) => e.key));
+): LocalScope[] {
   const counts = new Map<string, number>();
   for (const { scope_key: key } of variables) {
-    if (key === instanceKey || mapped.has(key)) continue;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (key !== instanceKey) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return [...counts]
-    .map(([key, count]) => ({ key, count }))
+
+  const byElement = new Map<string, ElementInstance[]>();
+  for (const e of elementInstances ?? []) {
+    const runs = byElement.get(e.element_id);
+    if (runs) runs.push(e);
+    else byElement.set(e.element_id, [e]);
+  }
+  const labels = new Map<string, string>();
+  for (const [elementId, runs] of byElement) {
+    const name = elementName(elementId, runs);
+    for (const { key, label } of runOptions(runs))
+      labels.set(key, runs.length > 1 ? `${name} · ${label}` : name);
+  }
+
+  const mapped = (elementInstances ?? []).flatMap(({ key }) => {
+    const count = counts.get(key);
+    return count ? [{ key, label: labels.get(key) ?? key, count }] : [];
+  });
+  const unmapped = [...counts]
+    .filter(([key]) => !labels.has(key))
+    .map(([key, count]) => ({ key, label: `Scope ${key}`, count }))
     .sort((a, b) => compareNames(a.key, b.key));
+  return [...mapped, ...unmapped];
 }

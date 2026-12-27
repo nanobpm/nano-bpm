@@ -54,9 +54,10 @@ when its method is absent:
 
 `InstanceDetail.element_instances` (optional) maps a variable's `scope_key` to
 its element and run. The Variables panel shows one scope at a time: global, or
-one run of the element selected on the diagram or in the Process Trace. When a
-source leaves the field out, global variables and the name filter still work and
-other scopes open by key. When it lists only some runs, it must set
+one run of the element selected on the diagram or in the Process Trace. The
+global view also lists every local scope that owns variables, so they stay
+reachable without a diagram or a trace. When a source leaves the field out, that
+list shows raw scope keys. When it lists only some runs, it must set
 `element_instances_total` so the panel can say so.
 
 The wire types are generated from `spec-console/console-api.yaml` and

@@ -4,10 +4,11 @@ import type { ElementInstance, Variable } from "./gen";
 import {
   filterByName,
   localCount,
+  localScopes,
+  pinScope,
   resolveScope,
   selectElement,
   selectionFor,
-  unmappedScopes,
   type ScopeSelection,
 } from "./variableScopes.ts";
 
@@ -125,6 +126,29 @@ test("an element selected before it runs shows its first run", () => {
   assert.equal(view(selection, [...RUNS, run("40", "Later")]).scopeKey, "40");
 });
 
+test("the first run of a preselected element stays shown when a second starts", () => {
+  const selection = selectElement(INSTANCE, "Later", RUNS);
+  // Nothing to fix while it has not run.
+  assert.equal(pinScope(selection, view(selection)), selection);
+
+  const one = [...RUNS, run("40", "Later")];
+  const pinned = pinScope(selection, view(selection, one));
+  assert.deepEqual(pinned, byKey("40", "Later"));
+  assert.equal(pinScope(pinned, view(pinned, one)), pinned);
+
+  const s = view(pinned, [...one, run("41", "Later")]);
+  assert.equal(s.scopeKey, "40");
+  assert.equal(s.noScope, null);
+});
+
+test("pinning leaves global, ambiguous and void selections alone", () => {
+  assert.equal(pinScope(null, view(null)), null);
+  const loop = selectElement(INSTANCE, "Loop", RUNS);
+  assert.equal(pinScope(loop, view(loop)), loop);
+  const other = selectElement("other", "Later", RUNS);
+  assert.equal(pinScope(other, view(other)), other);
+});
+
 test("an element with no local variables is an empty, writable scope", () => {
   const s = view(selectElement(INSTANCE, "Quiet", RUNS));
   assert.equal(s.scopeKey, "30");
@@ -140,12 +164,34 @@ test("a partial list never claims that an element has not run", () => {
 });
 
 test("an unknown scope key stays reachable by key", () => {
-  assert.deepEqual(unmappedScopes(INSTANCE, VARIABLES, RUNS), [
-    { key: "99", count: 1 },
-  ]);
+  assert.deepEqual(localScopes(INSTANCE, VARIABLES, RUNS).at(-1), {
+    key: "99",
+    label: "Scope 99",
+    count: 1,
+  });
   const s = view(byKey("99"));
   assert.equal(s.heading, "Scope 99");
   assert.deepEqual(names(s), ["orphan"]);
+});
+
+test("every local scope with variables is offered, named by element and run", () => {
+  const scopes = localScopes(INSTANCE, VARIABLES, RUNS);
+  assert.deepEqual(
+    scopes.map((s) => [s.key, s.label]),
+    [
+      ["11", "Loop · Run 1 of 2"],
+      ["12", "Loop · Run 2 of 2"],
+      ["20", "Review PR"],
+      ["99", "Scope 99"],
+    ],
+  );
+  // Nothing the global view hides is left out.
+  assert.equal(
+    scopes.reduce((sum, s) => sum + s.count, 0),
+    localCount(INSTANCE, VARIABLES),
+  );
+  // One opened by its key alone is still named.
+  assert.equal(view(byKey("20")).heading, "Local to Review PR");
 });
 
 test("missing field: global works, scopes are reachable by key, a trace row resolves", () => {
@@ -162,7 +208,7 @@ test("missing field: global works, scopes are reachable by key, a trace row reso
     "unmapped",
   );
   assert.deepEqual(
-    unmappedScopes(INSTANCE, VARIABLES, undefined).map((s) => s.key),
+    localScopes(INSTANCE, VARIABLES, undefined).map((s) => s.key),
     ["11", "12", "20", "99"],
   );
   const fromTrace = at(byKey("20", "Review"));

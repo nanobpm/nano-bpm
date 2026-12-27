@@ -71,9 +71,11 @@ import {
   filterByName,
   isPartial,
   localCount,
+  localScopes,
+  pinScope,
   resolveScope,
   selectElement,
-  unmappedScopes,
+  type LocalScope,
   type NoScopeReason,
   type ScopeSelection,
   type ScopeView,
@@ -351,6 +353,10 @@ export default function InstanceDetail({
     elementInstancesTotal: data.element_instances_total,
     selection,
   });
+  // Adjusted during render, so no refresh can land between showing an
+  // element's first run and fixing the selection on it.
+  const pinned = pinScope(selection, scope);
+  if (pinned !== selection) setSelection(pinned);
 
   // Show a scope's variables. A call activity also filters the called
   // instances to its children, or says that it has none yet.
@@ -573,7 +579,7 @@ export default function InstanceDetail({
       instanceKey={instance.key}
       variables={variables}
       scope={scope}
-      unmapped={unmappedScopes(instance.key, variables, elementInstances)}
+      locals={localScopes(instance.key, variables, elementInstances)}
       listed={
         isPartial(elementInstances, data.element_instances_total)
           ? {
@@ -969,7 +975,7 @@ function VariablesPanel({
   instanceKey,
   variables,
   scope,
-  unmapped,
+  locals,
   listed,
   onShowGlobal,
   onSelectScope,
@@ -980,8 +986,8 @@ function VariablesPanel({
   instanceKey: string;
   variables: Variable[];
   scope: ScopeView;
-  /** Local scopes the diagram can't lead to, offered by key. */
-  unmapped: { key: string; count: number }[];
+  /** Every local scope with variables, offered in the global view. */
+  locals: LocalScope[];
   /** Set when only some element instances are listed. */
   listed: { count: number; total: number } | null;
   onShowGlobal: () => void;
@@ -1007,8 +1013,6 @@ function VariablesPanel({
   const adding = scopeKey !== null && addingTo === scopeKey;
   const matches = filterByName(scope.variables, query);
   const hidden = localCount(instanceKey, variables);
-  // Counted in their own hint below: selecting an element can't show them.
-  const byKey = unmapped.reduce((sum, u) => sum + u.count, 0);
 
   return (
     <div className="space-y-3">
@@ -1063,32 +1067,28 @@ function VariablesPanel({
           )}
         </div>
       </div>
-      {scope.isGlobal && hidden > byKey && (
-        <p className="text-xs text-fg-faint">
-          {plural(hidden - byKey, "local variable")} hidden. Select an element
-          on the diagram or in the Process Trace to see its own.
-        </p>
-      )}
-      {scope.isGlobal && byKey > 0 && (
-        <label className="flex flex-wrap items-center gap-2 text-xs text-fg-faint">
-          {plural(byKey, "local variable")} hidden in scopes with no known
-          element:
+      {scope.isGlobal && hidden > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-fg-faint">
+          <span>
+            {plural(hidden, "local variable")} hidden. Select an element on the
+            diagram or in the Process Trace to see its own, or open a scope:
+          </span>
           <select
-            aria-label="Open a scope by key"
-            className={`${inputClass} font-mono text-xs`}
+            aria-label="Open a local scope"
+            className={`${inputClass} max-w-full text-xs`}
             value=""
             onChange={(e) => onSelectScope(e.target.value)}
           >
             <option value="" disabled>
               Open a scope…
             </option>
-            {unmapped.map((u) => (
-              <option key={u.key} value={u.key}>
-                {`${u.key} (${u.count})`}
+            {locals.map((l) => (
+              <option key={l.key} value={l.key}>
+                {`${l.label} (${l.count})`}
               </option>
             ))}
           </select>
-        </label>
+        </div>
       )}
       {!scope.isGlobal && listed && (
         <p className="text-xs text-fg-faint">
@@ -1331,7 +1331,7 @@ function VariableRow({
   name: string;
   value: string;
   busy: boolean;
-  /** Absent when the data source can't write variables: no Edit button. */
+  /** Absent when the variable can't be written: no Edit button. */
   onSave?: (parsed: unknown) => Promise<unknown>;
 }) {
   const [editing, setEditing] = useState(false);
@@ -1367,7 +1367,7 @@ function VariableRow({
     setParseError(null);
   };
   const save = () => {
-    if (busy) return;
+    if (busy || !onSave) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(draft);
@@ -1375,14 +1375,15 @@ function VariableRow({
       setParseError(VALUE_JSON_ERROR);
       return;
     }
-    onSave!(parsed)
+    onSave(parsed)
       .then(() => setEditing(false))
       .catch(() => {
         /* surfaced by the parent's action error banner */
       });
   };
 
-  if (!editing) {
+  // Losing `onSave` mid-edit (the run ended) makes the row read-only again.
+  if (!editing || !onSave) {
     return (
       <tr className="border-b border-edge align-top">
         <Td className="font-medium">{name}</Td>
