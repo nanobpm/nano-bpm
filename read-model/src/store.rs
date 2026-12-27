@@ -4023,6 +4023,33 @@ fn project_join_fired(
         ),
         params![instance_key as i64, join_scope_key(scope), join],
     )?;
+    // A legacy (scope-less) firing leaves any surplus in the element's single
+    // slot with no open join: its scope is unknown until the next open adopts
+    // it, as in the engine (`collapse_legacy_join` after a legacy fire).
+    if scope.is_none() {
+        conn.cexecute(
+            "UPDATE join_waiting_flows SET scope_key = -1, join_instance_key = 0 \
+             WHERE instance_key = ?1 AND join_element_id = ?2",
+            params![instance_key as i64, join],
+        )?;
+    }
+    Ok(())
+}
+
+/// Merges a join's rows across scopes as the engine's `collapse_legacy_join`
+/// does: onto the scope of its smallest open join instance, or the unresolved
+/// scope (`-1`) when no open instance determines it.
+fn collapse_legacy_join_rows(conn: &Connection, ik: i64, join: &str) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE join_waiting_flows SET \
+         scope_key = COALESCE((SELECT scope_key FROM join_waiting_flows \
+           WHERE instance_key = ?1 AND join_element_id = ?2 AND join_instance_key != 0 \
+           ORDER BY join_instance_key LIMIT 1), -1), \
+         join_instance_key = COALESCE((SELECT MIN(join_instance_key) FROM join_waiting_flows \
+           WHERE instance_key = ?1 AND join_element_id = ?2 AND join_instance_key != 0), 0) \
+         WHERE instance_key = ?1 AND join_element_id = ?2",
+        params![ik, join],
+    )?;
     Ok(())
 }
 
@@ -4067,7 +4094,12 @@ fn migrate_join_waiting_flows(
             .find(|(source, _)| *source == id)
             .map_or(id, |(_, target)| target.clone())
     };
+    let mut joins: Vec<String> = Vec::new();
     for row in rows {
+        let join = map(row.join);
+        if !joins.contains(&join) {
+            joins.push(join.clone());
+        }
         if row.taken_flow_id.is_empty() {
             conn.cexecute(
                 "UPDATE sequence_flows_taken SET process_definition_id = ?4 \
@@ -4086,12 +4118,19 @@ fn migrate_join_waiting_flows(
              source_element_id = ?4, process_definition_key = ?5 WHERE token_seq = ?1",
             params![
                 row.token_seq,
-                if join_scoped { row.scope } else { -1 },
-                map(row.join),
+                row.scope,
+                join,
                 map(row.source),
                 target_definition_key
             ],
         )?;
+    }
+    // A legacy migration merged joins element-wide, onto the scope of the
+    // smallest open join instance (the engine's `collapse_legacy_join`).
+    if !join_scoped {
+        for join in &joins {
+            collapse_legacy_join_rows(conn, ik, join)?;
+        }
     }
     Ok(())
 }
@@ -34718,6 +34757,89 @@ mod element_instance_tests {
             ])
             .unwrap();
         assert_eq!(seqs(&store), vec![2, 3]);
+    }
+
+    /// #4207 review: a legacy firing leaves its surplus unresolved (scope
+    /// `-1`, no open join) for the next open to adopt wherever it opens, and
+    /// a legacy migration merges a join's rows onto the scope of its smallest
+    /// open join instance, as the engine's `collapse_legacy_join` does.
+    #[test]
+    fn legacy_fire_and_migration_collapse_join_rows_like_the_engine() {
+        let arrive = |scope: Option<Key>| Event::ParallelJoinTokenArrived {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope,
+            flow: Some(nanobpmn_engine_core::IncomingFlow {
+                from: "a".to_string(),
+                ordinal: 0,
+            }),
+        };
+        let open = |key: Key, scope: Key| Event::ParallelJoinOpened {
+            instance_key: INST,
+            element_instance_key: key,
+            element_id: "join".to_string(),
+            scope: Some(scope),
+        };
+        let fire = |scope: Option<Key>| Event::ParallelJoinFired {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope,
+        };
+        let rows = |store: &ReadStore| -> Vec<(i64, i64)> {
+            let conn = store.conn.lock().unwrap();
+            crate::store::JoinWaitingRow::load(&conn, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.scope, r.join_instance))
+                .collect()
+        };
+        // Legacy fire: two tokens bound to scope 10, one consumed; the
+        // surplus is unresolved, so a reopen in scope 20 adopts and fires it.
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &arrive(Some(10)),
+                &open(9001, 10),
+                &join_take(INST, "a", "join", "f_2"),
+                &arrive(Some(10)),
+                &fire(None),
+            ])
+            .unwrap();
+        assert_eq!(rows(&store), vec![(-1, 0)]);
+        store.export(&[&open(9002, 20), &fire(Some(20))]).unwrap();
+        assert_eq!(rows(&store), vec![], "the reopened join consumed it");
+
+        // Legacy migration: open joins in scopes 20 (key 9004) and 10 (key
+        // 9003) merge onto scope 10, the smallest open instance's.
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &arrive(Some(20)),
+                &open(9004, 20),
+                &join_take(INST, "a", "join", "f_2"),
+                &arrive(Some(10)),
+                &open(9003, 10),
+                &{
+                    let mut m = join_migrated(INST, "B", &[]);
+                    if let Event::ProcessInstanceMigrated { join_scoped, .. } = &mut m {
+                        *join_scoped = false;
+                    }
+                    m
+                },
+            ])
+            .unwrap();
+        assert_eq!(rows(&store), vec![(10, 9003), (10, 9003)]);
+        // A firing in the other scope consumes none of the merged rows.
+        store.export(&[&fire(Some(20))]).unwrap();
+        assert_eq!(rows(&store).len(), 2);
     }
 
     /// #4207 review: a scoped open binds tokens a legacy (scope-less)
