@@ -3220,3 +3220,96 @@ fn the_cost_ratchet_turns_red_on_a_full_backlog_scan() {
          pending vs {large} at 1,000"
     );
 }
+
+/// #4517 review: a terminated call chain deeper than the minimum visit budget
+/// still drains one leaf per `max_remove == 1` call instead of restarting at
+/// the same root forever.
+#[test]
+fn retire_instances_leaf_first_drains_a_chain_deeper_than_the_scan_floor() {
+    let def = ProcessBuilder::new("deep")
+        .start_event("s")
+        .call_activity("c", "deep")
+        .end_event("e")
+        .connect("s", "c")
+        .connect("c", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("deep"))
+        .unwrap();
+    let root = parent_key_of(&created, "deep");
+    let depth = engine.state.instances.len();
+    assert!(depth > 64, "chain depth {depth}");
+    engine
+        .apply_command(Command::cancel_instance(root))
+        .unwrap();
+    let none = |_: Key| false;
+    for _ in 0..depth {
+        let (removed, _) = engine.retire_instances_leaf_first_with(&[root], 1, &none);
+        assert_eq!(removed.len(), 1, "no progress");
+    }
+    assert!(engine.state.instances.is_empty());
+}
+
+/// #4517 review: a wide ended tree drains one child per call under a budget
+/// of one and the root goes last.
+#[test]
+fn retire_instances_leaf_first_drains_a_wide_tree() {
+    let callee = ProcessBuilder::new("callee")
+        .start_event("cs")
+        .user_task("ut")
+        .end_event("ce")
+        .connect("cs", "ut")
+        .connect("ut", "ce")
+        .build()
+        .unwrap();
+    let def = ProcessBuilder::new("wide")
+        .start_event("start")
+        .call_activity("each", "callee")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("done")
+        .connect("start", "each")
+        .connect("each", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(callee))
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = (0..200).map(Value::Int).collect();
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "wide",
+            vars(&[("items", Value::List(items))]),
+        ))
+        .unwrap();
+    let root = parent_key_of(&created, "wide");
+    engine
+        .apply_command(Command::cancel_instance(root))
+        .unwrap();
+    let none = |_: Key| false;
+    for _ in 0..200 {
+        let (removed, deferred) = engine.retire_instances_leaf_first_with(&[root], 1, &none);
+        assert_eq!(removed.len(), 1);
+        assert_ne!(removed, vec![root]);
+        assert_eq!(deferred, vec![root]);
+    }
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![root], vec![])
+    );
+}

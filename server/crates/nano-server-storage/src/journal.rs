@@ -4961,6 +4961,9 @@ impl Journal {
         // Covered entries are projected whether or not they were still resident,
         // so they leave the ledger here, except the ended ones kept for their
         // descendants, which a later tick retires; a full prune stays amortized.
+        // A set, not the Vec: a large forest defers many parents at once and a
+        // linear `contains` per covered key would be quadratic in one turn.
+        let deferred: std::collections::BTreeSet<Key> = deferred.into_iter().collect();
         let ledger = self.projection_ledger_at(applied);
         let done: Vec<Key> = covered
             .into_iter()

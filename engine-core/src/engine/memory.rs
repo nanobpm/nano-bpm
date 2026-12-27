@@ -1,5 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
+use std::ops::Bound;
+
 use super::*;
 use crate::shared_map::SharedMap;
 
@@ -500,32 +502,56 @@ impl Engine {
         max_remove: usize,
         parent_is_cold: &dyn Fn(Key) -> bool,
     ) -> (Vec<Key>, Vec<Key>) {
+        // The floor admits one full root-to-leaf descent of the deepest call
+        // chain the engine creates, so even `max_remove == 1` always reaches a
+        // leaf and makes progress instead of restarting at the same root.
         let visit_budget = max_remove
             .saturating_mul(RETIRE_BELOW_SCAN_FACTOR)
-            .max(RETIRE_BELOW_MIN_SCAN);
+            .max(RETIRE_BELOW_MIN_SCAN)
+            .max(super::call_activity::MAX_CALL_ACTIVITY_DEPTH.saturating_add(2));
         let mut victims: BTreeSet<Key> = BTreeSet::new();
         let mut visited = 0usize;
-        let mut stack: Vec<Key> = Vec::new();
-        for &root in keys {
+        // Lazy depth-first frames: (instance, last child visited). Children are
+        // read one at a time through a range cursor, so a wide tree costs one
+        // visit per child actually examined, never a copy of its child set.
+        let mut stack: Vec<(Key, Option<Key>)> = Vec::new();
+        'roots: for &root in keys {
+            if victims.len() >= max_remove || visited >= visit_budget {
+                break;
+            }
             if !self.is_terminal_instance(root, parent_is_cold) {
                 continue;
             }
             stack.clear();
-            stack.push(root);
-            while let Some(k) = stack.pop() {
+            stack.push((root, None));
+            visited = visited.saturating_add(1);
+            while let Some(&(k, cursor)) = stack.last() {
                 if victims.len() >= max_remove || visited >= visit_budget {
-                    break;
+                    break 'roots;
                 }
-                visited = visited.saturating_add(1);
-                if k != root && !self.is_terminal_instance(k, parent_is_cold) {
-                    continue;
-                }
-                match self.state.children_by_parent.get(&k) {
-                    Some(children) if !children.is_empty() => {
-                        stack.extend(children.iter().copied());
+                let children = self.state.children_by_parent.get(&k);
+                let next = children.and_then(|c| match cursor {
+                    None => c.iter().next().copied(),
+                    Some(last) => c
+                        .range((Bound::Excluded(last), Bound::Unbounded))
+                        .next()
+                        .copied(),
+                });
+                match next {
+                    Some(child) => {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = Some(child);
+                        }
+                        visited = visited.saturating_add(1);
+                        if self.is_terminal_instance(child, parent_is_cold) {
+                            stack.push((child, None));
+                        }
                     }
-                    _ => {
-                        victims.insert(k);
+                    None => {
+                        stack.pop();
+                        if cursor.is_none() {
+                            victims.insert(k);
+                        }
                     }
                 }
             }
