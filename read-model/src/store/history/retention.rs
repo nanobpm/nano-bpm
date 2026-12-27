@@ -1,5 +1,6 @@
 //! Retention of the history (L2): whole segments, oldest first.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -75,11 +76,11 @@ impl Split {
         let wanted: Vec<SegmentState> = live.of.iter().skip(which).copied().collect();
         let mut distinct: HashSet<Key> = HashSet::new();
         for s in wanted {
-            if !live.keys.contains_key(&s) {
-                let keys = self.store.instance_keys(s.0, committed)?;
-                live.keys.insert(s, keys);
-            }
-            distinct.extend(live.keys.get(&s).into_iter().flatten());
+            let keys = match live.keys.entry(s) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(self.store.instance_keys(s.0, committed)?),
+            };
+            distinct.extend(keys.iter());
         }
         let total = distinct.len() as u64;
         live.totals[which] = Some(total);

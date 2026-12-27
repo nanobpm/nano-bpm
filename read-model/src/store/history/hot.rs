@@ -494,7 +494,8 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
 
 /// Removes the rows `key`'s deletion reaches here: its own, its descendants',
 /// and the remote correlations of all of them. Records the deletion of each
-/// instance it reaches, because their lineage goes with the rows. Returns the instances it reached.
+/// instance it reaches, because their lineage goes with the rows. Returns the
+/// instances it reached.
 pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
     let mut doomed: Vec<Key> = vec![key];
     doomed.extend(
