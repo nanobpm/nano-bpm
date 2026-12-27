@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+/// #4552: logs compacted between choosing a range to replicate and reading it.
+mod compacted_while_sending;
 /// #4295: a leadership change between a batch's gate gather and its proposal.
 mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.

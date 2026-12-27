@@ -1555,63 +1555,87 @@ fn io_err<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     StorageIOError::write(&e).into()
 }
 
+/// One entry of a planned range read: a resident clone, or where to read it.
+enum PlannedRead {
+    Ram(Entry<RaftConfig>),
+    Disk {
+        index: u64,
+        seg_start: u64,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl RaftLogStore {
+    /// Snapshots `range` under the lock into resident clones or (segment, offset,
+    /// len) descriptors, so [`Self::read_planned`] rehydrates demoted entries
+    /// without serialising appends behind the store mutex.
+    fn plan_read<RB: RangeBounds<u64>>(&self, range: &RB) -> Vec<PlannedRead> {
+        // Guard against a degenerate (inverted/empty) range before touching
+        // the BTreeMap, which would otherwise panic and take the node down.
+        // See `crate::raft::clamp_log_range`.
+        let Some(bounds) = crate::raft::clamp_log_range(range) else {
+            return Vec::new();
+        };
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .log
+            .range(bounds)
+            .map(|(&index, s)| match &s.entry {
+                Some(e) => PlannedRead::Ram(e.clone()),
+                None => PlannedRead::Disk {
+                    index,
+                    seg_start: s.seg_start,
+                    offset: s.offset,
+                    len: s.len,
+                },
+            })
+            .collect()
+    }
+
+    /// Reads the planned entries. The lock is not held, so a purge may unlink a
+    /// segment first (#4552). Its entries are then absent, as if the range had
+    /// been read after the purge. That is not a storage error, which would be
+    /// fatal to the Raft core.
+    fn read_planned(&self, planned: Vec<PlannedRead>) -> io::Result<Vec<Entry<RaftConfig>>> {
+        let dir = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.dir.clone()
+        };
+        let mut out = Vec::with_capacity(planned.len());
+        for r in planned {
+            match r {
+                PlannedRead::Ram(e) => out.push(e),
+                PlannedRead::Disk {
+                    index,
+                    seg_start,
+                    offset,
+                    len,
+                } => match read_entry_at(&dir, seg_start, offset, len) {
+                    Ok(e) => out.push(e),
+                    // A purge drops a prefix, so everything read so far is gone too.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && self.is_purged(index) => {
+                        out.clear();
+                    }
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_purged(&self, index: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_purged.is_some_and(|p| index <= p.index)
+    }
+}
+
 impl RaftLogReader<RaftConfig> for RaftLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
-        // Snapshot the range under the lock into either a resident clone or a
-        // (segment, offset, len) descriptor, then release the lock before doing any
-        // disk reads so demoted-entry rehydration never serialises other appends
-        // behind the store mutex.
-        enum Resolved {
-            Ram(Entry<RaftConfig>),
-            Disk {
-                seg_start: u64,
-                offset: usize,
-                len: usize,
-            },
-        }
-        let planned: Vec<Resolved> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // Guard against a degenerate (inverted/empty) range before touching
-            // the BTreeMap, which would otherwise panic and take the node down.
-            // See `crate::raft::clamp_log_range`.
-            let Some(bounds) = crate::raft::clamp_log_range(&range) else {
-                return Ok(Vec::new());
-            };
-            inner
-                .log
-                .range(bounds)
-                .map(|(_, s)| match &s.entry {
-                    Some(e) => Resolved::Ram(e.clone()),
-                    None => Resolved::Disk {
-                        seg_start: s.seg_start,
-                        offset: s.offset,
-                        len: s.len,
-                    },
-                })
-                .collect()
-        };
-        let dir = {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .dir
-                .clone()
-        };
-        let mut out = Vec::with_capacity(planned.len());
-        for r in planned {
-            match r {
-                Resolved::Ram(e) => out.push(e),
-                Resolved::Disk {
-                    seg_start,
-                    offset,
-                    len,
-                } => out.push(read_entry_at(&dir, seg_start, offset, len).map_err(io_err)?),
-            }
-        }
-        Ok(out)
+        self.read_planned(self.plan_read(&range)).map_err(io_err)
     }
 }
 
@@ -2232,6 +2256,35 @@ mod tests {
             Some(log_id(4))
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4552: a purge between planning a range read and reading its demoted
+    /// entries leaves only the surviving suffix. A segment lost without a purge
+    /// stays an error.
+    #[tokio::test]
+    async fn a_purge_during_a_demoted_read_is_not_a_storage_error() {
+        let dir = tmp_dir("demote-read-purge");
+        write_segment(&dir, 0, &[0, 1, 2]);
+        write_segment(&dir, 3, &[3, 4]);
+        write_segment(&dir, 5, &[5, 6]);
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ram_budget = 1;
+            inner.demote_scan_from = 0;
+            inner.enforce_ram_budget();
+        }
+
+        let (across, below) = (store.plan_read(&(0..5)), store.plan_read(&(0..2)));
+        store.purge(log_id(2)).await.unwrap();
+        let read = store.read_planned(across).unwrap();
+        let indices: Vec<u64> = read.iter().map(|e| e.log_id.index).collect();
+        assert_eq!(indices, vec![3, 4]);
+        assert!(store.read_planned(below).unwrap().is_empty());
+
+        std::fs::remove_file(seg_path(&dir, 3)).unwrap();
+        assert!(store.try_get_log_entries(3..5).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
