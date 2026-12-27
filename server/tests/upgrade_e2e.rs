@@ -138,8 +138,8 @@ fn envelope_field_of(feature: &str) -> Option<&'static str> {
 /// test even when its own scenario passes.
 #[test]
 fn every_workflow_lane_selects_a_known_feature() {
-    let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../.github/workflows/upgrade-harness.yml");
+    let workflow =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/upgrade-harness.yml");
     let workflow = std::fs::read_to_string(workflow).expect("read upgrade-harness.yml");
     let lanes: Vec<&str> = workflow
         .lines()
@@ -6873,13 +6873,16 @@ struct OldSource {
 }
 
 impl OldSource {
-    fn boot(data: &Path, outbox: &Path, log: &Path) -> Self {
+    fn boot(data: &Path, outbox: &Path, archive: &Path, log: &Path) -> Self {
         let mut command = common::server_command_for(&Bin::Old.path());
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
             .env("NANOBPMN_STANDBY_SOURCE", "1")
             .env("NANOBPMN_STANDBY_OUTBOX", outbox)
+            // The copy carries the archive, so the attach adopts it and
+            // reaches the adoption crash points.
+            .env("NANOBPMN_HISTORY_ARCHIVE_DIR", archive)
             .env("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:0")
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
@@ -6943,6 +6946,11 @@ fn attach_with_this_build(source: &str, dest: &Path, crash: &str) -> (i32, Strin
         .args(["standby", "attach", "--source", source, "--data-dir"])
         .arg(dest)
         .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET)
+        .env(
+            "NANOBPMN_HISTORY_ARCHIVE_DIR",
+            dest.join("external")
+                .join(nano_server_storage::basecopy::HISTORY_ARCHIVE_LABEL),
+        )
         .env("NANOBPMN_DEBUG_BASE_COPY", "1")
         .env("NANOBPMN_DEBUG_HANDOVER_CRASH", crash)
         .stdin(Stdio::null())
@@ -7050,7 +7058,12 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
     let data = c.root.join("source");
     let outbox = c.root.join("outbox");
     std::fs::create_dir_all(&data).expect("source dir");
-    let source = OldSource::boot(&data, &outbox, &c.root.join("source.log"));
+    let source = OldSource::boot(
+        &data,
+        &outbox,
+        &c.root.join("source-archive"),
+        &c.root.join("source.log"),
+    );
 
     let demo = parked_bpmn("demo");
     assert!(
@@ -7077,6 +7090,13 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
     let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &reference, "");
     assert_eq!(code, 0, "standby attach from the old release: {stderr}");
     let b = standby_base_position(&stdout);
+    assert!(
+        nano_server_storage::basecopy::verify_base_copy(&outbox)
+            .expect("verify the old release's copy")
+            .source_history_archive_id
+            .is_some(),
+        "the copy carries the history archive, so every crash point is reached"
+    );
     // This build's schema, from a fresh database it creates: never from the
     // migration result, so a no-op migration fails instead of skipping.
     let fresh = c.root.join("fresh-read-model");
