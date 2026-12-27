@@ -522,13 +522,17 @@ export function cfgSites(source) {
 }
 
 /**
- * The cfg gate each source file inherits from the `#[cfg(x)] mod name;`
- * declarations that include it (transitively), keyed by repo-relative path.
- * Files no declaration reaches (crate roots, bins, tests) get no gate.
+ * Every inclusion route of each source file, keyed by repo-relative path: a
+ * list of `{ root, gate }`, where `root` is the target root the route starts at
+ * and `gate` the combined cfg of the `#[cfg(x)] mod name;` declarations (and
+ * their enclosing files) along it. A module shared by several targets (an
+ * integration-test helper) has one route per includer, and is compiled when ANY
+ * of them is. Files no declaration reaches (crate roots, bins, tests) are their
+ * own root, with no gate.
  */
 export function fileGates(files) {
   const byPath = new Map(files.map(([p, t]) => [p, cfgSites(t)]));
-  const parent = new Map(); // child path -> { from, gate }
+  const parents = new Map(); // child path -> [{ from, gate }]
   for (const [p, { mods }] of byPath) {
     const base = p.replace(/\.rs$/, '');
     const fileDir = p.replace(/\/[^/]+$/, '');
@@ -556,29 +560,23 @@ export function fileGates(files) {
         cands = [segs.join('/')];
       } else cands = [`${sub}/${m.name}.rs`, `${sub}/${m.name}/mod.rs`];
       for (const c of cands) {
-        if (byPath.has(c)) parent.set(c, { from: p, gate: m.gate });
+        if (byPath.has(c)) parents.set(c, [...(parents.get(c) ?? []), { from: p, gate: m.gate }]);
       }
     }
   }
-  const rootOf = (p, seen = new Set()) => {
-    const up = parent.get(p);
-    if (!up || seen.has(p)) return p;
-    seen.add(p);
-    return rootOf(up.from, seen);
-  };
-  const memo = new Map();
-  const gateOf = (p, seen = new Set()) => {
-    if (memo.has(p)) return memo.get(p);
-    const up = parent.get(p);
-    let g;
-    if (up && !seen.has(p)) {
-      seen.add(p);
-      g = andPred([gateOf(up.from, seen), up.gate]);
+  const routesOf = (p, seen = []) => {
+    const ups = (parents.get(p) ?? []).filter((up) => up.from !== p && !seen.includes(up.from));
+    if (ups.length === 0) return [{ root: p, gate: undefined }];
+    const routes = new Map(); // deduplicated: diamonds repeat the same (root, gate)
+    for (const up of ups) {
+      for (const { root, gate } of routesOf(up.from, [...seen, p])) {
+        const route = { root, gate: andPred([gate, up.gate]) };
+        routes.set(`${root}\0${route.gate ?? ''}`, route);
+      }
     }
-    memo.set(p, g);
-    return g;
+    return [...routes.values()];
   };
-  return new Map([...byPath].map(([p, s]) => [p, { gate: gateOf(p), sites: s.sites, root: rootOf(p) }]));
+  return new Map([...byPath.keys()].map((p) => [p, { sites: byPath.get(p).sites, routes: routesOf(p) }]));
 }
 
 /**
@@ -790,36 +788,40 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
     for (const [path, text] of texts) {
       // Keyed by the site's own predicate (the allowlist's unit); a pred is
       // covered only if EVERY one of its sites — under its combined gate
-      // (sibling cfgs + enclosing scopes + the file's `mod` gate) — is.
+      // (sibling cfgs + enclosing scopes + the file's `mod` gate) — is, on at
+      // least one route that includes the file.
       const counts = new Map();
-      const { gate: fileGate, sites, root: owner } = gated.get(path);
-      // A `--lib` entry compiles only files owned by the crate's src/lib.rs
-      // tree; bins / tests / examples / benches need an all-targets entry.
-      const inLib = owner === join(crate.dir, 'src', 'lib.rs');
-      // A target with `required-features` is skipped by any run that does not
-      // enable every one of them.
-      const req = crate.targetReqs.get(relative(crate.dir, owner)) ?? [];
-      const owners = mine.filter((c) => (inLib || !c.libOnly) && req.every((f) => c.features.has(f)));
-      // Coverage of the TARGET itself, independent of cfg sites: a file with
-      // no #[cfg] at all is still unlinted if every entry skips its target.
-      if (owners.length === 0) {
-        const t = relative(root, owner);
-        if (!uncovered.has(t)) {
-          uncovered.add(t);
-          gaps.push(`${t}: target is compiled by no clippy-matrix entry for ${crate.dir}` + (req.length ? ` (required-features ${req.join(', ')})` : ''));
+      const { sites, routes } = gated.get(path);
+      const runs = routes.map(({ root: owner, gate }) => {
+        // A `--lib` entry compiles only files owned by the crate's src/lib.rs
+        // tree; bins / tests / examples / benches need an all-targets entry.
+        const inLib = owner === join(crate.dir, 'src', 'lib.rs');
+        // A target with `required-features` is skipped by any run that does not
+        // enable every one of them.
+        const req = crate.targetReqs.get(relative(crate.dir, owner)) ?? [];
+        const owners = mine.filter((c) => (inLib || !c.libOnly) && req.every((f) => c.features.has(f)));
+        // Coverage of the TARGET itself, independent of cfg sites: a file with
+        // no #[cfg] at all is still unlinted if every entry skips its target.
+        if (owners.length === 0) {
+          const t = relative(root, owner);
+          if (!uncovered.has(t)) {
+            uncovered.add(t);
+            gaps.push(`${t}: target is compiled by no clippy-matrix entry for ${crate.dir}` + (req.length ? ` (required-features ${req.join(', ')})` : ''));
+          }
         }
-      }
+        return { gate, owners };
+      });
       for (const s of sites) {
         const e = counts.get(s.pred) ?? { count: 0, gates: [] };
         e.count++;
-        e.gates.push(andPred([fileGate, s.gate]));
+        e.gates.push(s.gate);
         counts.set(s.pred, e);
       }
       for (const [pred, { count, gates }] of counts) {
         const key = `${path}\0${pred}`;
         const allowed = unlinted.get(key);
         unlinted.delete(key);
-        if (gates.every((g) => owners.some((c) => reachable(g, c)))) {
+        if (gates.every((g) => runs.some((r) => r.owners.some((c) => reachable(andPred([r.gate, g]), c))))) {
           if (allowed) gaps.push(`${path}: unlintedCfg entry #[cfg(${pred})] is now covered — remove it (stale)`);
           continue;
         }

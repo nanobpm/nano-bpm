@@ -10,9 +10,9 @@ fn split_read_db_directory_is_locked_too() {
     assert_eq!(dirs, vec![a.path().to_path_buf(), b.path().to_path_buf()]);
     // A follower holding B's lock refuses the serving node.
     let _follower = nano_server_storage::basecopy_transfer::lock_data_dir(b.path()).unwrap();
-    let refused = dirs
-        .iter()
-        .any(|d| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d).is_err());
+    let refused = dirs.iter().any(|d| {
+        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d, || Ok(())).is_err()
+    });
     assert!(refused);
 }
 
@@ -49,10 +49,9 @@ fn file_symlinked_read_db_locks_its_target_directory() {
         vec![canon(a.path()), canon(c.path()), canon(b.path())]
     );
     let _follower = nano_server_storage::basecopy_transfer::lock_data_dir(b.path()).unwrap();
-    assert!(
-        dirs.iter()
-            .any(|d| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d).is_err())
-    );
+    assert!(dirs.iter().any(|d| {
+        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d, || Ok(())).is_err()
+    }));
     // A dangling link (the database not created yet) resolves the same way.
     std::fs::remove_file(&target).unwrap();
     let dirs = serving_lock_dirs(Some(&a.path().join("journal.jsonl")), Some(&link), 1);
@@ -82,16 +81,19 @@ fn file_symlinked_journal_locks_configured_and_target_directories() {
     assert_eq!(got, vec![canon(a.path()), canon(b.path()), canon(c.path())]);
     let _first: Vec<std::fs::File> = dirs
         .iter()
-        .map(|x| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x).unwrap())
+        .map(|x| {
+            nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x, || Ok(())).unwrap()
+        })
         .collect();
     // Sealing turns the symlink into a regular active file in A.
     std::fs::remove_file(&journal).unwrap();
     std::fs::write(&journal, b"").unwrap();
     let second = serving_lock_dirs(Some(&journal), Some(&d.path().join("read-model.sqlite")), 1);
     assert!(
-        second
-            .iter()
-            .any(|x| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x).is_err()),
+        second.iter().any(
+            |x| nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(x, || Ok(()))
+                .is_err()
+        ),
         "a second node on the sealed journal must be refused"
     );
 }
@@ -133,7 +135,8 @@ fn symlinked_derived_store_files_lock_their_target_directory() {
                 nano_server_storage::basecopy_transfer::lock_data_dir(b.path()).unwrap();
             assert!(
                 dirs.iter().any(|d| {
-                    nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d).is_err()
+                    nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(d, || Ok(()))
+                        .is_err()
                 }),
                 "{name} (dangling: {dangling}) must exclude the follower on its target: {dirs:?}"
             );
