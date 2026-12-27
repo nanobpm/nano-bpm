@@ -331,6 +331,30 @@ fn the_end_of_a_comparison_frees_the_excluded_instances() {
     sql(&store, &instance(7, 1));
 }
 
+/// The connection has its own `recursive_triggers` again after a comparison,
+/// also when a newer one replaced the first.
+#[test]
+fn the_end_of_a_comparison_restores_the_trigger_setting() {
+    let dir = Dir::new("setting");
+    for before in [false, true] {
+        let store = dir.store(&format!("{before}.sqlite"), 5);
+        let setting = || -> bool {
+            let conn = store.conn.lock().unwrap();
+            conn.pragma_query_value(None, "recursive_triggers", |r| r.get(0))
+                .unwrap()
+        };
+        sql(&store, &format!("PRAGMA recursive_triggers = {before};"));
+        let older = track(&store, &[]);
+        assert!(setting());
+        let newer = track(&store, &[]);
+        assert!(setting());
+        drop(older);
+        assert!(setting(), "the newer comparison still needs it");
+        drop(newer);
+        assert_eq!(setting(), before);
+    }
+}
+
 /// A newer comparison ends an older one, whose end then leaves the newer
 /// one's triggers alone; the last one to end removes them.
 #[test]

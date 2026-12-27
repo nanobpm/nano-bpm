@@ -37,6 +37,8 @@ use crate::digest::{
 };
 
 const DELTA_TABLE: &str = "nano_history_delta";
+/// Holds the connection's `recursive_triggers` from before the install.
+const PRIOR_TABLE: &str = "nano_history_prior";
 const TRIGGER_PREFIX: &str = "nano_history_";
 /// `(sum, sign, instance, values...)`: the sum with one row added or taken out.
 const ADD_FN: &str = "nano_history_add";
@@ -362,6 +364,10 @@ fn install(
         },
     )?;
     // Without this a REPLACE deletes the old row and fires no trigger.
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE {PRIOR_TABLE} AS \
+         SELECT recursive_triggers AS prior FROM pragma_recursive_triggers;"
+    ))?;
     conn.pragma_update(None, "recursive_triggers", true)?;
     let mut sql = format!(
         "SAVEPOINT nano_history; \
@@ -411,7 +417,8 @@ fn install(
     })
 }
 
-/// Removes the triggers and what they use, if there are any.
+/// Removes the triggers and what they use, if there are any, and restores the
+/// connection's setting.
 fn uninstall(conn: &Connection) -> rusqlite::Result<()> {
     let triggers: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -429,7 +436,20 @@ fn uninstall(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{DELTA_TABLE}"))?;
     // It holds the excluded instances. Only after the triggers that call it.
     conn.remove_function(ADD_FN, -1)?;
-    conn.pragma_update(None, "recursive_triggers", false)
+    let installed: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM temp.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [PRIOR_TABLE],
+        |r| r.get(0),
+    )?;
+    if installed {
+        let prior: bool =
+            conn.query_row(&format!("SELECT prior FROM temp.{PRIOR_TABLE}"), [], |r| {
+                r.get(0)
+            })?;
+        conn.pragma_update(None, "recursive_triggers", prior)?;
+        conn.execute_batch(&format!("DROP TABLE temp.{PRIOR_TABLE}"))?;
+    }
+    Ok(())
 }
 
 /// The change of each table since the install; `None` for one lost track of.
