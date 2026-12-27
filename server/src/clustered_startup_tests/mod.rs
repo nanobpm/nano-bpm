@@ -30144,3 +30144,16 @@ fn a_recovery_clamped_setpoint_names_the_recovery_clamp() {
     assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
     assert_eq!(node.admission_shed_probe(ShedProbe::Observe), None);
 }
+
+/// #4353: in admission SLA mode the backlog shed rail is disarmed, so the
+/// published shed cap must be `None` rather than a threshold admission never
+/// enforces; in latency mode it is the enforced cap.
+#[test]
+fn published_shed_cap_is_none_when_the_backlog_rail_is_disarmed() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    assert!(node.published_backlog_shed_cap(10, 15_900 << 20).is_some());
+    node.sla_mode.set(crate::backpressure::SlaMode::Admission);
+    assert!(!node.backlog_rail_armed());
+    assert_eq!(node.published_backlog_shed_cap(10, 15_900 << 20), None);
+}

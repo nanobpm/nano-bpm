@@ -34115,6 +34115,28 @@ impl ServerImpl {
         backlog_cap::resolve(self.memory_backlog_cap_inputs(count, resident))
     }
 
+    /// Whether the active-backlog shed rail is armed: a ceiling is configured and
+    /// the SLA mode sheds for latency. The one predicate both the admission
+    /// decision and the published `backlog_shed` gauge read, so the gauge never
+    /// shows a threshold admission does not enforce (#4353).
+    fn backlog_rail_armed(&self) -> bool {
+        self.backlog_cap_ceiling > 0 && self.sla_mode.get().sheds_for_latency()
+    }
+
+    /// The shed cap to publish: [`Self::backlog_shed_cap`] when the rail is armed,
+    /// else `None`.
+    fn published_backlog_shed_cap(
+        &self,
+        count: usize,
+        resident: u64,
+    ) -> Option<backlog_cap::BacklogCap> {
+        if self.backlog_rail_armed() {
+            self.backlog_shed_cap(count, resident)
+        } else {
+            None
+        }
+    }
+
     /// Evaluates the active-backlog rail for one `count`: the shed message (naming
     /// the binding term) when it is at or above its cap, else `None`.
     fn backlog_shed(
@@ -34257,7 +34279,7 @@ impl ServerImpl {
         // setpoint (the servo's operating band), not the raw governor cap — so the
         // completion-paced credit servo holds the backlog and this shed only catches
         // an overshoot the credit throttle could not. See `backlog_shed_cap`.
-        let backlog_rail = self.backlog_cap_ceiling > 0 && self.sla_mode.get().sheds_for_latency();
+        let backlog_rail = self.backlog_rail_armed();
         // The standing create-queue depth (submitted-but-not-yet-applied creates)
         // is the backlog that actually grows under overload — completion-priority
         // makes creates yield, so this queue is where excess arrival piles up and
@@ -44929,7 +44951,7 @@ async fn main() {
                     crate::metrics::set_admission_limit("backlog_effective", effective_cap as i64);
                     // The shed cap for the runnable backlog, and which term binds
                     // each of the two caps (#4353).
-                    let shed_cap = monitor_server.backlog_shed_cap(
+                    let shed_cap = monitor_server.published_backlog_shed_cap(
                         monitor_server.runnable_backlog.load(Ordering::Relaxed),
                         monitor_server.mem_pressure_bytes.load(Ordering::Relaxed),
                     );
