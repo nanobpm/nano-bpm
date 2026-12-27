@@ -10,6 +10,12 @@
 //! the columns a later cross-version comparison leaves out (such as
 //! `process_instances.end_date_ms`).
 //!
+//! The full digest is comparable only under the same hashing rules
+//! ([`HISTORY_DIGEST_RULES`]), so the manifest records the source's. A copy
+//! digested under other rules is refused by name, not reported as different
+//! history (#4418): the manifest holds no narrower digest to fall back to, and
+//! a partial match would leave the repaired columns unverified.
+//!
 //! What a cross-version comparison after the copy would not compare is named
 //! by [`cross_version_not_compared`], for the standby's readiness status.
 
@@ -17,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use nanobpmn_read_model::digest::{
-    self as rm_digest, DigestPlan, HistoryComparison, HistoryDigest, NotCompared, SchemaInfo,
-    TableDigest,
+    self as rm_digest, DigestPlan, HISTORY_DIGEST_RULES, HistoryComparison, HistoryDigest,
+    NotCompared, SchemaInfo, TableDigest,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -39,9 +45,19 @@ pub struct CopyDigest {
     pub exported_position: i64,
     /// The copied read model's schema version (before any migration).
     pub schema_version: i64,
+    /// The hashing rules the source digested with ([`HISTORY_DIGEST_RULES`]).
+    #[serde(default = "unrecorded_digest_rules")]
+    pub digest_rules: u32,
     /// The copied read model's history tables and their columns.
     pub schema: BTreeMap<String, BTreeSet<String>>,
     pub tables: Vec<CopyTableDigest>,
+}
+
+/// The rules of a manifest written before they were recorded (#4418): every
+/// release that recorded a digest without them hashed by rules 1. A fixed
+/// value, not this build's constant.
+fn unrecorded_digest_rules() -> u32 {
+    1
 }
 
 impl CopyDigest {
@@ -49,6 +65,7 @@ impl CopyDigest {
         Self {
             exported_position: d.exported_position,
             schema_version: schema.version,
+            digest_rules: schema.digest_rules,
             schema: schema.tables.clone(),
             tables: d
                 .tables
@@ -68,6 +85,7 @@ impl CopyDigest {
     pub fn schema_info(&self) -> SchemaInfo {
         SchemaInfo {
             version: self.schema_version,
+            digest_rules: self.digest_rules,
             tables: self
                 .schema
                 .iter()
@@ -142,8 +160,17 @@ pub(crate) fn digest_pinned(
 pub(crate) const BUDGET_CHECK_STEPS: std::os::raw::c_int = 1_000;
 
 /// Recomputes the full digest of the copied read model at `db` and compares
-/// it with `recorded`: the schema, the position and every table must match.
+/// it with `recorded`: the hashing rules, the schema, the position and every
+/// table must match.
 pub(crate) fn check_copy(db: &Path, recorded: &CopyDigest) -> Result<(), String> {
+    if recorded.digest_rules != HISTORY_DIGEST_RULES {
+        return Err(format!(
+            "the source digested its history with hashing rules {}, this release uses rules \
+             {HISTORY_DIGEST_RULES}, so the copy cannot be verified (this does not mean it is \
+             damaged); run releases with the same rules on both sides and take a new base copy",
+            recorded.digest_rules
+        ));
+    }
     let conn = rm_digest::open_for_digest(db).map_err(|e| e.to_string())?;
     let schema = rm_digest::schema_info(&conn).map_err(|e| e.to_string())?;
     let expected = recorded.schema_info();
@@ -195,7 +222,8 @@ pub struct HistoryCoverage {
     /// any table, so no cross-version history comparison is possible.
     pub comparable: bool,
     /// The tables (`table`) and columns (`table.column`) a cross-version
-    /// comparison does not compare. Empty at one schema version. Their values
+    /// comparison does not compare. Empty at one schema version and one set of
+    /// hashing rules. Their values
     /// were verified in the base copy, but not for events applied after it.
     pub not_compared: Vec<String>,
 }
