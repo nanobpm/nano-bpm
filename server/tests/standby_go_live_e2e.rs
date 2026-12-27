@@ -217,6 +217,8 @@ struct Node {
     port: u16,
     /// What the server wrote to stderr so far.
     stderr: Arc<Mutex<String>>,
+    /// Disconnected once all of stderr is in `stderr`.
+    stderr_end: std::sync::mpsc::Receiver<()>,
 }
 
 impl Node {
@@ -243,13 +245,33 @@ impl Node {
     /// Starts a server and waits until it answers. The error says what the
     /// wait last saw, whether the server still runs, and what it wrote.
     fn try_boot(data: &Path, env: &[(&str, &str)]) -> Result<Self, String> {
-        let mut command = Self::command(data, env);
-        let child = command.stderr(Stdio::piped()).spawn();
-        let mut child = ServerGuard::new(child.expect("spawn the server"));
+        let mut node = Self::start(Self::command(data, env));
+        node.port = node.next_port("the server listens")?;
+        let started = Instant::now();
+        loop {
+            let last = match ask(node.port, "GET", "/v2/topology", "", BUDGET) {
+                Ok((status, _)) if status != 404 => return Ok(node),
+                Ok((status, _)) => format!("status {status}"),
+                Err(e) => e.to_string(),
+            };
+            // A server that is gone never answers: do not wait for it.
+            if node.has_exited() || started.elapsed() >= BUDGET {
+                return Err(node.report("the server answers", &last));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Spawns `command` and collects what it writes.
+    fn start(mut command: Command) -> Self {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = ServerGuard::new(command.spawn().expect("spawn the server"));
         let stderr = Arc::new(Mutex::new(String::new()));
         let mut err = BufReader::new(child.child_mut().stderr.take().unwrap());
         let seen = Arc::clone(&stderr);
+        let (reading, stderr_end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _reading = reading;
             let mut line = Vec::new();
             while err.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                 seen.lock()
@@ -269,25 +291,12 @@ impl Node {
                 line.clear();
             }
         });
-        let mut node = Self {
+        Self {
             child: Some(child),
             ports,
             port: 0,
             stderr,
-        };
-        node.port = node.next_port("the server listens")?;
-        let started = Instant::now();
-        loop {
-            let last = match ask(node.port, "GET", "/v2/topology", "", BUDGET) {
-                Ok((status, _)) if status != 404 => return Ok(node),
-                Ok((status, _)) => format!("status {status}"),
-                Err(e) => e.to_string(),
-            };
-            // A server that is gone never answers: do not wait for it.
-            if node.has_exited() || started.elapsed() >= BUDGET {
-                return Err(node.report("the server answers", &last));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            stderr_end,
         }
     }
 
@@ -303,8 +312,22 @@ impl Node {
 
     /// Why the wait for `what` failed.
     fn report(&mut self, what: &str, last: &str) -> String {
-        // The pipe's reader may be a moment behind a server that just ended.
-        std::thread::sleep(Duration::from_millis(200));
+        // A server that ended, or closed its stdout to end, closes stderr too:
+        // wait for all of it, and for the exit. One that runs on never does.
+        let closed = std::sync::mpsc::TryRecvError::Disconnected;
+        let ends = self.child.is_none()
+            || self.has_exited()
+            || self.ports.try_recv().is_err_and(|e| e == closed);
+        let wait = if ends {
+            BUDGET
+        } else {
+            Duration::from_millis(200)
+        };
+        let started = Instant::now();
+        let _ = self.stderr_end.recv_timeout(wait);
+        while ends && self.child.is_some() && !self.has_exited() && started.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let state = match self.child.as_mut().map(ServerGuard::exited) {
             None => "killed by the test".to_string(),
             Some(None) => "still running".to_string(),
@@ -346,6 +369,8 @@ enum NoAnswer {
     Refused(std::io::Error),
     /// The connection was accepted, then nothing came for the whole wait.
     Silent(Duration),
+    /// Part of an answer came, then nothing more for the whole wait.
+    Stalled(Duration, String),
     /// The connection ended before a whole answer.
     Broken(String),
 }
@@ -355,6 +380,9 @@ impl std::fmt::Display for NoAnswer {
         match self {
             Self::Refused(e) => write!(f, "no connection ({e})"),
             Self::Silent(wait) => write!(f, "a connection, but no reply for {wait:?}"),
+            Self::Stalled(wait, raw) => {
+                write!(f, "a reply that stopped for {wait:?} after {raw:?}")
+            }
             Self::Broken(why) => write!(f, "a connection that broke off ({why})"),
         }
     }
@@ -373,10 +401,7 @@ fn ask(
     wait: Duration,
 ) -> Result<(u16, String), NoAnswer> {
     use std::io::ErrorKind::{TimedOut, WouldBlock};
-    let broken = |e: std::io::Error| match e.kind() {
-        WouldBlock | TimedOut => NoAnswer::Silent(wait),
-        _ => NoAnswer::Broken(e.to_string()),
-    };
+    let broken = |e: std::io::Error| NoAnswer::Broken(e.to_string());
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(NoAnswer::Refused)?;
     stream.set_read_timeout(Some(wait)).map_err(broken)?;
     let req = format!(
@@ -386,8 +411,14 @@ fn ask(
     );
     stream.write_all(req.as_bytes()).map_err(broken)?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(broken)?;
+    let read = stream.read_to_end(&mut raw);
+    // On an error, `raw` still holds what came before it.
     let raw = String::from_utf8_lossy(&raw).into_owned();
+    read.map_err(|e| match e.kind() {
+        WouldBlock | TimedOut if raw.is_empty() => NoAnswer::Silent(wait),
+        WouldBlock | TimedOut => NoAnswer::Stalled(wait, raw.clone()),
+        _ => NoAnswer::Broken(format!("{e} after {raw:?}")),
+    })?;
     let status = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok());
     match status {
         Some(status) => Ok((status, raw)),
@@ -517,6 +548,35 @@ fn a_reserved_port_is_not_given_out_again() {
     assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
 }
 
+/// Node ports are leased like the others, with their internal ports, so neither
+/// allocator gives out a port of the other's while its server is down.
+#[test]
+fn node_ports_are_leased_too() {
+    let nodes = ports::reserve_node_ports::<2>();
+    for port in nodes.into_iter().chain(ports::reserve_ports::<1>()) {
+        assert!(ports::lease(port).is_none(), "{port} is free to take");
+    }
+    for port in nodes.map(ports::internal_port) {
+        assert!(ports::lease(port).is_none(), "{port} is free to take");
+    }
+}
+
+/// The report has all of a dead server's stderr, however late it is read. Here
+/// a process the server left behind writes the end of it.
+#[test]
+fn a_report_waits_for_the_stderr_of_a_dead_server() {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "(sleep 1; echo the reason >&2) & exit 2"])
+        .process_group(0);
+    let mut node = Node::start(command);
+    until("it ends", || node.has_exited());
+    let why = node.report("it answers", "nothing");
+    assert!(why.contains("ended with exit status: 2"), "{why}");
+    assert!(why.contains("the reason"), "{why}");
+}
+
 /// A source whose internal port is taken reports its public port, then ends.
 /// The wait for its first answer says so at once, with the server's reason.
 #[test]
@@ -535,8 +595,8 @@ fn a_server_that_ends_before_it_answers_is_reported() {
     );
 }
 
-/// A refused connection, one without a reply and one that ends early are told
-/// apart.
+/// A refused connection, one without a reply, one whose reply stops and one that
+/// ends early are told apart.
 #[test]
 fn a_request_without_an_answer_says_why() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -555,6 +615,23 @@ fn a_request_without_an_answer_says_why() {
     let broken = get(BUDGET);
     assert!(matches!(broken, Err(NoAnswer::Broken(_))), "{broken:?}");
     closer.join().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let staller = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let part = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
+        stream.write_all(part).unwrap();
+        let _ = wait.recv();
+    });
+    // Long enough for the part to arrive on a busy machine.
+    let stalled = ask(port, "GET", "/", "", Duration::from_secs(5));
+    assert!(
+        matches!(&stalled, Err(NoAnswer::Stalled(_, raw)) if raw.ends_with("part")),
+        "{stalled:?}"
+    );
+    drop(done);
+    staller.join().unwrap();
     let [free] = ports::reserve_ports::<1>();
     let refused = ask(free, "GET", "/", "", BUDGET);
     assert!(matches!(refused, Err(NoAnswer::Refused(_))), "{refused:?}");
