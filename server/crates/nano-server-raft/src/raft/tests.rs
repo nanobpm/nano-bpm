@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+/// #4295: a leadership change between a batch's gate gather and its proposal.
+mod gate_term_race;
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
 /// #4497: a gap in the durable log is never applied across.
