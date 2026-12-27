@@ -246,6 +246,91 @@ fn the_totals_cost_the_same_whatever_the_history() {
     assert_eq!(small, steps(3000));
 }
 
+/// A page of evictable instances costs the same wherever it starts and however
+/// much history lies before and after it, so naming them all is not quadratic.
+#[test]
+fn a_page_of_evictable_instances_costs_the_same_whatever_the_history() {
+    let steps = |kind: Evictable, n: i64| {
+        let dir = Dir::new(&format!("page-{kind:?}-{n}"));
+        let store = dir.store("a.sqlite", n);
+        let mut conn = store.conn.lock().unwrap();
+        let rows = match kind {
+            Evictable::Instances => String::new(),
+            Evictable::Tombstones => {
+                "INSERT INTO deleted_process_instances (key) SELECT key FROM process_instances;"
+                    .into()
+            }
+            // Two each, of instances that are gone.
+            Evictable::Correlations => "INSERT INTO correlated_message_subscriptions \
+                   (message_key, subscription_key, instance_key, element_instance_key, \
+                    element_id, message_name, correlation_key, correlation_time_ms, partition_id) \
+                 SELECT p.key * 2 + s.value, 1, p.key, 1, 'e', 'm', 'c', 1, 1 \
+                 FROM process_instances p, json_each('[0,1]') s; \
+                 DELETE FROM process_instances;"
+                .into(),
+        };
+        conn.execute_batch(&rows).unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&count);
+        let tick = move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        conn.progress_handler(1, Some(tick)).unwrap();
+        let mut costs = Vec::new();
+        for after in [None, Some(n / 2)] {
+            count.store(0, Ordering::Relaxed);
+            let page = evictable_page(&conn, kind, after, 5).unwrap();
+            let first = after.unwrap_or(0) + 1;
+            assert_eq!(page, (first..first + 5).collect::<Vec<_>>(), "{kind:?}");
+            costs.push(count.load(Ordering::Relaxed));
+        }
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert!(costs.iter().all(|c| *c > 0), "nothing was measured");
+        costs
+    };
+    let grown: Vec<_> = Evictable::ALL
+        .into_iter()
+        .map(|kind| (kind, steps(kind, 40), steps(kind, 3000)))
+        .filter(|(_, small, large)| small != large)
+        .collect();
+    assert!(grown.is_empty(), "a page grew with the history: {grown:?}");
+}
+
+/// The keys of the first page start at the lowest one, and nothing follows
+/// the highest one.
+#[test]
+fn a_page_of_evictable_instances_covers_every_key() {
+    let dir = Dir::new("page-ends");
+    let store = dir.store("a.sqlite", 0);
+    let ends = [i64::MIN, -1, i64::MAX];
+    for key in ends {
+        let row = format!("INSERT INTO deleted_process_instances (key) VALUES ({key});");
+        sql(&store, &row);
+    }
+    let page = |after| evictable(&store, Evictable::Tombstones, after, 9).unwrap();
+    assert_eq!(page(None), ends);
+    assert_eq!(page(Some(i64::MIN)), ends[1..]);
+    assert_eq!(page(Some(i64::MAX)), [0i64; 0]);
+}
+
+/// The end of a comparison frees the instances it left out: nothing on the
+/// store's connection keeps them.
+#[test]
+fn the_end_of_a_comparison_frees_the_excluded_instances() {
+    let dir = Dir::new("free");
+    let store = dir.store("a.sqlite", 5);
+    let hold = HistoryHold::take(Arc::clone(&store));
+    let excluded = Arc::new(HashSet::from([1, 2, 3]));
+    let plan = plan(&store);
+    install(&store.conn.lock().unwrap(), &plan, &excluded).unwrap();
+    sql(&store, &instance(6, 1));
+    assert_eq!(Arc::strong_count(&excluded), 2);
+    drop(hold);
+    assert_eq!(Arc::strong_count(&excluded), 1);
+    sql(&store, &instance(7, 1));
+}
+
 /// A newer comparison ends an older one, whose end then leaves the newer
 /// one's triggers alone; the last one to end removes them.
 #[test]

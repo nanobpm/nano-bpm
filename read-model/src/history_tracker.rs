@@ -119,26 +119,39 @@ pub fn evictable(
     after: Option<i64>,
     limit: usize,
 ) -> rusqlite::Result<Vec<i64>> {
+    evictable_page(&store.read_conn(), kind, after, limit)
+}
+
+fn evictable_page(
+    conn: &Connection,
+    kind: Evictable,
+    after: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    // One plain bound for every page, so that each seeks to its first key.
+    let Some(from) = after.map_or(Some(i64::MIN), |key| key.checked_add(1)) else {
+        return Ok(Vec::new());
+    };
     let sql = match kind {
+        // `+state`: the index on the state would sort all later keys first.
         Evictable::Instances => format!(
-            "SELECT key FROM process_instances WHERE (?1 IS NULL OR key > ?1) AND {} \
+            "SELECT key FROM process_instances WHERE key >= ?1 AND {} \
              ORDER BY key LIMIT ?2",
-            crate::store::terminal_state_predicate("state")
+            crate::store::terminal_state_predicate("+state")
         ),
         Evictable::Tombstones => "SELECT key FROM deleted_process_instances \
-             WHERE (?1 IS NULL OR key > ?1) ORDER BY key LIMIT ?2"
+             WHERE key >= ?1 ORDER BY key LIMIT ?2"
             .into(),
         Evictable::Correlations => "SELECT DISTINCT instance_key \
              FROM correlated_message_subscriptions c \
-             WHERE (?1 IS NULL OR instance_key > ?1) AND NOT EXISTS \
+             WHERE instance_key >= ?1 AND NOT EXISTS \
                (SELECT 1 FROM process_instances p WHERE p.key = c.instance_key) \
              ORDER BY instance_key LIMIT ?2"
             .into(),
     };
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let conn = store.read_conn();
     let mut stmt = conn.prepare(&sql)?;
-    let keys = stmt.query_map(params![after, limit], |r| r.get(0))?;
+    let keys = stmt.query_map(params![from, limit], |r| r.get(0))?;
     keys.collect()
 }
 
@@ -398,7 +411,7 @@ fn install(
     })
 }
 
-/// Removes the triggers, if there are any.
+/// Removes the triggers and what they use, if there are any.
 fn uninstall(conn: &Connection) -> rusqlite::Result<()> {
     let triggers: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -414,6 +427,8 @@ fn uninstall(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(&format!("DROP TRIGGER temp.{}", quote(&name)))?;
     }
     conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{DELTA_TABLE}"))?;
+    // It holds the excluded instances. Only after the triggers that call it.
+    conn.remove_function(ADD_FN, -1)?;
     conn.pragma_update(None, "recursive_triggers", false)
 }
 

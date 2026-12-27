@@ -233,27 +233,46 @@ async fn history_route(headers: HeaderMap, body: axum::body::Bytes) -> Response 
 /// Ends the comparison `id` once its lease ran out.
 async fn expire(id: String) {
     loop {
-        let until = match comparison().as_ref() {
-            Some(c) if c.id == id => c.until,
-            _ => return,
-        };
-        if until <= Instant::now() {
-            break;
+        let lease = end_lapsed(&mut comparison(), &id, Instant::now());
+        match lease {
+            Lease::Until(until) => tokio::time::sleep_until(until.into()).await,
+            Lease::Lapsed => {
+                tracing::warn!("the standby stopped asking for the history comparison; it ended");
+                return;
+            }
+            Lease::Gone => return,
         }
-        tokio::time::sleep_until(until.into()).await;
-    }
-    if end(&id) {
-        tracing::warn!("the standby stopped asking for the history comparison; it ended");
     }
 }
 
-fn end(id: &str) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Lease {
+    Until(Instant),
+    /// It had run out, and the comparison is now ended.
+    Lapsed,
+    /// The comparison ended before, or a newer one replaced it.
+    Gone,
+}
+
+/// Ends the comparison `id` if its lease ran out by `now`. The caller holds
+/// the lock for both, so a renewal comes either before the look at the lease,
+/// and counts, or after the end, and is refused.
+fn end_lapsed(current: &mut Option<Comparison>, id: &str, now: Instant) -> Lease {
+    match current {
+        Some(c) if c.id == id && c.until > now => Lease::Until(c.until),
+        Some(c) if c.id == id => {
+            *current = None;
+            Lease::Lapsed
+        }
+        _ => Lease::Gone,
+    }
+}
+
+fn end(id: &str) {
     let mut current = comparison();
-    let ours = current.as_ref().is_some_and(|c| c.id == id);
-    if ours {
+    if current.as_ref().is_some_and(|c| c.id == id) {
         *current = None;
     }
-    ours
 }
 
 fn step(request: Request) -> Result<Reply, Refusal> {
@@ -491,5 +510,36 @@ impl<'a> Follower<'a> {
         if let Some(Begun { id, .. }) = self.begun.take() {
             let _ = self.ask(&Request::End { id });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The look at the lease and the end are one step under one lock: a
+    /// renewed comparison stays, and only a lapsed one ends.
+    #[test]
+    fn a_renewed_comparison_does_not_expire() {
+        let now = Instant::now();
+        let mut current = Some(Comparison {
+            id: "a".into(),
+            stage: None,
+            until: now,
+        });
+        assert_eq!(end_lapsed(&mut current, "b", now), Lease::Gone);
+        assert!(current.is_some(), "another comparison was ended");
+
+        // Renewed after the expiry task last slept until `now`.
+        let renewed = now + LEASE;
+        if let Some(c) = &mut current {
+            c.until = renewed;
+        }
+        assert_eq!(end_lapsed(&mut current, "a", now), Lease::Until(renewed));
+        assert!(current.is_some(), "a renewed comparison was ended");
+
+        assert_eq!(end_lapsed(&mut current, "a", renewed), Lease::Lapsed);
+        assert!(current.is_none());
+        assert_eq!(end_lapsed(&mut current, "a", renewed), Lease::Gone);
     }
 }
