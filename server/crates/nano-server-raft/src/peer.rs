@@ -273,6 +273,31 @@ fn next_install_transfer_id() -> u64 {
 /// Outstanding forwarded requests awaiting a `CommandResult`, keyed by `corr`.
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<PeerResult>>>>;
 
+/// Encodes a request frame exactly as it goes on the wire: with the markers
+/// of the task sending it. The ONE encoder every request uses
+/// ([`PeerLink::request_on`]) and every outbound size check measures
+/// (`install_deployment_sized`), so a size preflight can never compare a
+/// frame other than the one that is sent against the receiver's cap (#4575).
+fn encode_outbound(frame: &ClientFrame) -> String {
+    // #2700: a forwarded command carries its ORIGINAL caller, never this
+    // node's identity. Every forward funnels through here, so the caller
+    // of the task forwarding it rides on every request frame.
+    let caller = crate::caller::current();
+    // #4092: a trusted operator action keeps its strict-mode exemption
+    // on the owner it is forwarded to.
+    let operator = crate::caller::is_operator_origin();
+    // #4575: work that is not a client's inbound command (the
+    // continuation of an already-accepted request) stays internal on the
+    // owner, outside its client admission.
+    let internal = !nano_server_storage::caller_scope::is_client_command();
+    #[allow(
+        clippy::expect_used,
+        reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
+    )]
+    nano_falcon_protocol::encode_forwarded_work(frame, caller.as_ref(), operator, internal)
+        .expect("ClientFrame serializes")
+}
+
 /// Removes one outstanding correlation from its [`Pending`] table on drop, making
 /// [`PeerLink::request_on`] cancellation-safe (#1582). Removing an entry the
 /// reader already resolved is a harmless no-op (correlation ids are unique).
@@ -840,35 +865,31 @@ impl PeerLink {
     where
         F: FnOnce(u64) -> ClientFrame,
     {
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let txt = encode_outbound(&build(corr));
+        self.send_encoded_on(out, pending, lane_up, timeout, corr, txt)
+            .await
+    }
+
+    /// Sends an already [`encode_outbound`]-encoded request frame `txt`
+    /// (whose correlation is `corr`) on the given lane and awaits its reply.
+    /// The second half of [`request_on`](Self::request_on), shared with
+    /// callers that must measure the exact outbound frame before sending it
+    /// (`install_deployment_sized`), so the measured and the sent bytes are
+    /// the same string.
+    async fn send_encoded_on(
+        &self,
+        out: &mpsc::Sender<Message>,
+        pending: &Pending,
+        lane_up: &AtomicBool,
+        timeout: Duration,
+        corr: u64,
+        txt: String,
+    ) -> Result<PeerResult, PeerError> {
         // Admission is gated on THIS lane's health only (#1582).
         if !lane_up.load(Ordering::Relaxed) {
             return Err(PeerError::NotSent);
         }
-        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
-        let frame = build(corr);
-        // #2700: a forwarded command carries its ORIGINAL caller, never this
-        // node's identity. Every forward funnels through here, so the caller
-        // of the task forwarding it rides on every request frame.
-        let caller = crate::caller::current();
-        // #4092: a trusted operator action keeps its strict-mode exemption
-        // on the owner it is forwarded to.
-        let operator = crate::caller::is_operator_origin();
-        // #4575: work that is not a client's inbound command (the
-        // continuation of an already-accepted request) stays internal on the
-        // owner, outside its client admission.
-        let internal = !nano_server_storage::caller_scope::is_client_command();
-        #[allow(
-            clippy::expect_used,
-            reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
-        )]
-        let txt = nano_falcon_protocol::encode_forwarded_work(
-            &frame,
-            caller.as_ref(),
-            operator,
-            internal,
-        )
-        .expect("ClientFrame serializes");
-
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(corr, tx);
         // Cancellation safety (#1582): from here on, however this future ends —
@@ -1460,28 +1481,34 @@ impl PeerLink {
         cap: usize,
         step_limit: Option<Duration>,
     ) -> Result<PeerResult, PeerError> {
-        use nano_falcon_protocol::install_transfer::{SLICE_ENVELOPE_BYTES, slice_json};
+        use nano_falcon_protocol::install_transfer::slice_json;
+        let step = step_limit.unwrap_or_else(request_timeout);
+        // #4575: the decision measures the frame AS SENT (caller, operator and
+        // internal-work markers included), and that same string is sent.
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let whole = ClientFrame::InstallDeployment {
-            corr: u64::MAX,
+            corr,
             events,
             operation_reference,
         };
-        let frame_len = serde_json::to_vec(&whole)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
+        let txt = encode_outbound(&whole);
+        let frame_len = txt.len();
+        if frame_len <= cap {
+            return self
+                .send_encoded_on(
+                    &self.out_app,
+                    &self.pending_app,
+                    &self.app_connected,
+                    step,
+                    corr,
+                    txt,
+                )
+                .await;
+        }
+        drop(txt);
         let ClientFrame::InstallDeployment { events, .. } = whole else {
             return Err(PeerError::NotSent);
         };
-        let step = step_limit.unwrap_or_else(request_timeout);
-        if frame_len <= cap {
-            return self
-                .request_within(step, |corr| ClientFrame::InstallDeployment {
-                    corr,
-                    events,
-                    operation_reference,
-                })
-                .await;
-        }
         let too_large = |why: &str| PeerResult {
             status: 413,
             body: Some(Value::from(format!(
@@ -1497,7 +1524,18 @@ impl PeerLink {
         let Ok(json) = serde_json::to_string(&events) else {
             return Ok(too_large("does not serialize"));
         };
-        let Some(slices) = slice_json(&json, cap.saturating_sub(SLICE_ENVELOPE_BYTES)) else {
+        // A slice's envelope is measured the same way: the widest slice frame
+        // with no payload, markers included, so `envelope + payload <= cap`.
+        let envelope = encode_outbound(&ClientFrame::InstallDeploymentSlice {
+            corr: u64::MAX,
+            transfer: u64::MAX,
+            seq: u64::MAX,
+            bytes: String::new(),
+            last: false,
+            operation_reference,
+        })
+        .len();
+        let Some(slices) = slice_json(&json, cap.saturating_sub(envelope)) else {
             return Ok(too_large("the cap leaves no room for a slice"));
         };
         let transfer = next_install_transfer_id();
@@ -1507,15 +1545,27 @@ impl PeerLink {
             body: None,
         };
         for (seq, bytes) in slices.into_iter().enumerate() {
+            let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+            let txt = encode_outbound(&ClientFrame::InstallDeploymentSlice {
+                corr,
+                transfer,
+                seq: seq as u64,
+                bytes: bytes.to_string(),
+                last: seq == last_seq,
+                operation_reference,
+            });
+            if txt.len() > cap {
+                return Ok(too_large("a slice frame exceeds the cap"));
+            }
             reply = self
-                .request_within(step, |corr| ClientFrame::InstallDeploymentSlice {
+                .send_encoded_on(
+                    &self.out_app,
+                    &self.pending_app,
+                    &self.app_connected,
+                    step,
                     corr,
-                    transfer,
-                    seq: seq as u64,
-                    bytes: bytes.to_string(),
-                    last: seq == last_seq,
-                    operation_reference,
-                })
+                    txt,
+                )
                 .await?;
             if !(200..300).contains(&reply.status) {
                 return Ok(reply);
@@ -3252,6 +3302,124 @@ mod tests {
             assert_eq!(err.is_retryable(), retryable, "{err}");
             assert_eq!(err.http_status(), status, "{err}");
         }
+    }
+
+    /// A link whose app lane is answered by a fake peer that records every
+    /// frame it receives and replies 200 to each.
+    fn recording_link() -> (PeerLink, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (out_app, mut out_app_rx) = mpsc::channel::<Message>(64);
+        let (out_raft, _out_raft_rx) = mpsc::channel::<Message>(16);
+        let pending_app: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let link = PeerLink {
+            out_app,
+            pending_app: pending_app.clone(),
+            out_raft,
+            pending_raft: Arc::new(Mutex::new(HashMap::new())),
+            // Wide correlations, so every frame in a test has the same width.
+            next_corr: Arc::new(AtomicU64::new(1_000_000)),
+            app_connected: Arc::new(AtomicBool::new(true)),
+            raft_connected: Arc::new(AtomicBool::new(true)),
+            app_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            remote_features: Arc::new(vec![
+                nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER.to_string(),
+            ]),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Some(Message::Text(txt)) = out_app_rx.recv().await {
+                let corr = serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .and_then(|v| v.get("corr").and_then(Value::as_u64))
+                    .unwrap();
+                record.lock().unwrap().push(txt.to_string());
+                if let Some(tx) = pending_app.lock().await.remove(&corr) {
+                    let _ = tx.send(PeerResult {
+                        status: 200,
+                        body: None,
+                    });
+                }
+            }
+        });
+        (link, seen)
+    }
+
+    fn install_events() -> Vec<nanobpmn_engine_core::Event> {
+        (0..40)
+            .map(|k| nanobpmn_engine_core::Event::ProcessInstanceCompleted { instance_key: k })
+            .collect()
+    }
+
+    /// The whole install frame exactly as the next request would send it.
+    fn next_whole_frame(link: &PeerLink) -> String {
+        encode_outbound(&ClientFrame::InstallDeployment {
+            corr: link.next_corr.load(Ordering::Relaxed),
+            events: install_events(),
+            operation_reference: Some(7),
+        })
+    }
+
+    /// #4575 (R9319): the install size preflight measures the frame as sent,
+    /// internal-work marker included. At exactly that length it goes whole;
+    /// one byte under it, although the BARE frame still fits, it is sliced,
+    /// every slice frame (markers included) fits the cap, and the sliced
+    /// install completes.
+    #[tokio::test]
+    async fn install_size_preflight_measures_the_frame_as_sent() {
+        let (link, seen) = recording_link();
+        // Engine work outside a client command: the marker is added.
+        assert!(!nano_server_storage::caller_scope::is_client_command());
+
+        let exact = next_whole_frame(&link);
+        assert!(nano_falcon_protocol::decode_frame_internal_work(&exact));
+        let reply = link
+            .install_deployment_sized(install_events(), Some(7), exact.len(), None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        {
+            let frames = seen.lock().unwrap();
+            assert_eq!(frames.len(), 1, "sent whole at exactly the cap");
+            assert_eq!(frames[0], exact, "the measured frame is the sent frame");
+        }
+        seen.lock().unwrap().clear();
+
+        let sent = next_whole_frame(&link);
+        let cap = sent.len() - 1;
+        let bare = serde_json::to_string(&ClientFrame::InstallDeployment {
+            corr: link.next_corr.load(Ordering::Relaxed),
+            events: install_events(),
+            operation_reference: Some(7),
+        })
+        .unwrap();
+        assert!(
+            bare.len() <= cap,
+            "precondition: only the marker breaks the cap"
+        );
+        let reply = link
+            .install_deployment_sized(install_events(), Some(7), cap, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "the sliced install completes");
+        let frames = seen.lock().unwrap().clone();
+        assert!(
+            frames.len() > 1,
+            "one byte over once the marker is added: sliced"
+        );
+        let mut joined = String::new();
+        for (i, f) in frames.iter().enumerate() {
+            assert!(
+                f.len() <= cap,
+                "slice {i} of {} bytes exceeds cap {cap}",
+                f.len()
+            );
+            assert!(nano_falcon_protocol::decode_frame_internal_work(f));
+            let v: Value = serde_json::from_str(f).unwrap();
+            assert_eq!(v["seq"].as_u64(), Some(i as u64));
+            assert_eq!(v["last"].as_bool(), Some(i + 1 == frames.len()));
+            joined.push_str(v["bytes"].as_str().unwrap());
+        }
+        assert_eq!(joined, serde_json::to_string(&install_events()).unwrap());
     }
 
     /// #1582: dropping an in-flight `request_on` future (a caller-side timeout,
