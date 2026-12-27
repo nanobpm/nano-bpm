@@ -473,12 +473,52 @@ fn promote_snapshot_with(
 ) -> std::io::Result<File> {
     f.sync_all()?;
     ensure_path_names_handle(tmp, &f)?;
+    let prev = preserve_previous_checkpoint(path)?;
     std::fs::rename(tmp, path)?;
     // Re-check after the rename: a swap between the check and the rename must
     // not be published as the writer's output either.
     ensure_path_names_handle(path, &f)?;
     dir_barrier(path)?;
+    // The replacement's directory entry is durable: the preserved copy is no
+    // longer the only usable checkpoint. A failed reap is harmless (the next
+    // promotion replaces it), so it never fails the promotion.
+    if let Some(prev) = prev {
+        let _ = std::fs::remove_file(prev);
+    }
     Ok(f)
+}
+
+/// The side name a checkpoint at `path` is preserved under while a
+/// replacement is promoted over it (#4065).
+pub(crate) fn previous_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".prev");
+    std::path::PathBuf::from(name)
+}
+
+/// Before a rename replaces the checkpoint at `path` (the shared-journal
+/// `msnapshot.bin` is overwritten in place), keep the existing body reachable
+/// under [`previous_checkpoint_path`] (#4065): if the post-rename directory
+/// barrier fails, the last checkpoint known to be durable is not lost.
+///
+/// The copy is a hard link, never a truncating copy: the rename swaps the
+/// directory entry and leaves the old inode's bytes untouched, so the link
+/// keeps them intact. A stale `.prev` from an earlier failed barrier is
+/// replaced. Returns the preserved path, or `None` when `path` did not exist.
+fn preserve_previous_checkpoint(path: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let prev = previous_checkpoint_path(path);
+    match std::fs::remove_file(&prev) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::hard_link(path, &prev)?;
+    Ok(Some(prev))
 }
 
 /// Fail unless `path` (not following a symlink) names the same on-disk file
@@ -1502,10 +1542,15 @@ mod tests {
         // only snapshot matching a recovery floor the caller already published.
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
+        // #4065: the replaced checkpoint stays reachable, intact, beside it.
+        let prev = super::previous_checkpoint_path(&fin);
+        assert_eq!(std::fs::read(&prev).unwrap(), b"first");
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
         super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // ...and a durable promotion reaps the preserved copy.
+        assert!(!prev.exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
