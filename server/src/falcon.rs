@@ -4330,7 +4330,9 @@ pub(crate) fn strict_admits_on(
     }
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
-    operator || strict_admits(server, frame)
+    // #4575: the continuation of a request this cluster already accepted
+    // (marked internal by a peer on `/cluster`) is not a new client write.
+    operator || frame_is_internal_work(channel, text) || strict_admits(server, frame)
 }
 
 /// Whether a frame received on `channel` runs as internal work (#4575): only

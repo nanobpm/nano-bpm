@@ -2765,7 +2765,10 @@ pub fn encode_forwarded_work(
     operator: bool,
     internal: bool,
 ) -> serde_json::Result<String> {
-    if caller.is_none() && !operator && !internal {
+    // A Raft RPC is replication traffic, never forwarded client work: it
+    // carries no markers, so it keeps the direct serializer (no payload-sized
+    // `Value` copy per AppendEntries).
+    if matches!(frame, ClientFrame::Raft { .. }) || (caller.is_none() && !operator && !internal) {
         return serde_json::to_string(frame);
     }
     let mut value = serde_json::to_value(frame)?;
@@ -2861,6 +2864,17 @@ mod caller_member_tests {
         assert!(!decode_frame_internal_work(&plain));
         assert_eq!(plain, serde_json::to_string(&frame).unwrap());
         let marked = encode_forwarded_work(&frame, None, false, true).unwrap();
+        let raft = ClientFrame::Raft {
+            corr: 1,
+            partition: 0,
+            rpc: "{}".into(),
+            zip: false,
+        };
+        assert_eq!(
+            encode_forwarded_work(&raft, None, true, true).unwrap(),
+            serde_json::to_string(&raft).unwrap(),
+            "a Raft RPC never carries forwarded-work markers"
+        );
         assert!(decode_frame_internal_work(&marked));
         assert!(!decode_frame_operator(&marked));
         assert!(matches!(

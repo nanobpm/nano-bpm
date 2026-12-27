@@ -223,6 +223,8 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
     let alice = CallerClaims::user("alice");
     let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
     let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let internal = nano_falcon_protocol::encode_forwarded_work(&cancel, Some(&alice), false, true)
+        .expect("encodes");
     let admits =
         |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
     assert_eq!(
@@ -238,6 +240,15 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
         admits(Channel::Client, &operator),
         !holding,
         "client cannot claim operator"
+    );
+    assert!(
+        admits(Channel::Cluster, &internal),
+        "accepted continuation (#4575)"
+    );
+    assert_eq!(
+        admits(Channel::Client, &internal),
+        !holding,
+        "client cannot claim internal work"
     );
 }
 
