@@ -39,7 +39,8 @@ test('a leg whose proof never ran is recorded as setup-failed (#2437)', () => {
 
 // Behavioural guards: run the real classifier and report renderer.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 
 function record(env) {
@@ -146,4 +147,99 @@ test('check.sh retries the kani install and bundle download, not the proof (#291
   // A failed version probe may leave a partial ~/.kani from an implicit setup: clear it.
   assert.match(sh, /cargo kani --version[^\n]*\n(?:\s*#[^\n]*\n)*\s*rm -rf "\$HOME\/\.kani"/);
   assert.equal((sh.match(/net_retry \d/g) || []).length, 2, 'only the two network setup steps may retry');
+});
+
+// Guard (#4228): a PR added a harness with no measured cost. The cost guard
+// went red only in the non-required nightly preview, so the PR merged, and
+// every nightly run then failed in the list job BEFORE deriving the harness
+// list: no proof ran, and the report blamed a harness that does not exist
+// (`harness-list-unavailable ... timeout-or-lost`). So:
+//   1. the cost guard runs in a job that gates merges,
+//   2. a guard violation never stops the nightly proofs, and
+//   3. the report names what failed: the guard, the list, or a proof.
+const { parse: parseYaml } = createRequire(import.meta.url)('yaml');
+const nightly = parseYaml(wf);
+
+test('the cost guard gates merges in a required CI job (#4228)', () => {
+  const ci = parseYaml(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'), { merge: true });
+  const protocol = readFileSync(join(root, 'AGENTS.md'), 'utf8').match(/```merge-protocol\n([\s\S]*?)\n```/);
+  assert.ok(protocol, 'merge-protocol block not found in AGENTS.md');
+  const required = new Set(JSON.parse(protocol[1]).requiredChecks.map((c) => c.name));
+  const jobs = Object.values(ci.jobs).filter((j) => j.steps?.some((s) => /formal\/kani\/cost-guard\.sh/.test(s.run ?? '')));
+  assert.equal(jobs.length, 1, 'exactly one ci.yml job runs formal/kani/cost-guard.sh');
+  const [job] = jobs;
+  assert.ok(required.has(job.name), `${job.name} must be a required check`);
+  const step = job.steps.find((s) => /formal\/kani\/cost-guard\.sh/.test(s.run ?? ''));
+  assert.match(step.run, /formal\/kani\/cost-guard-selftest\.sh/);
+  assert.ok(!step.if && !step['continue-on-error'], 'the guard step must be unconditional and blocking');
+  // The shrink-only name check compares with the first parent (the base).
+  assert.equal(step.env?.KANI_COST_BASE, 'HEAD^1');
+  const checkout = job.steps.find((s) => s.uses?.startsWith('actions/checkout@'));
+  const depth = checkout.with?.['fetch-depth'] ?? 1;
+  assert.ok(depth === 0 || depth >= 2, 'HEAD^1 needs fetch-depth >= 2');
+});
+
+test('a cost-guard violation never withholds the nightly proofs (#4228)', () => {
+  const { steps } = nightly.jobs.harnesses;
+  const list = steps.findIndex((s) => s.id === 'list');
+  const guard = steps.findIndex((s) => s.id === 'guard');
+  assert.ok(list >= 0 && guard > list, 'the list must be derived before the guard can fail the job');
+  assert.match(steps[guard].run, /formal\/kani\/cost-guard\.sh/);
+  assert.equal(nightly.jobs.harnesses.outputs.guard, '${{ steps.guard.outcome }}');
+  // Without an explicit status function, a failed `needs` job skips the matrix.
+  assert.equal(nightly.jobs.kani.if, "${{ !cancelled() && needs.harnesses.outputs.list != '' }}");
+});
+
+function reportEntries(env, records = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'kani-report-'));
+  try {
+    for (const [h, rec] of Object.entries(records)) {
+      mkdirSync(join(dir, `kani-outcome-${h}`));
+      writeFileSync(join(dir, `kani-outcome-${h}`, 'record'), `${rec}\n`);
+    }
+    return execFileSync('bash', [join(root, 'formal/kani/report-entries.sh'), dir], {
+      env: { PATH: process.env.PATH, ...env },
+      encoding: 'utf8',
+    }).split('\n').filter(Boolean);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('report-entries names the guard, the list or the harness that failed (#4228)', () => {
+  const HARNESSES_JSON = '["a","b"]';
+  const pass = { a: 'pass', b: 'pass' };
+  assert.deepEqual(reportEntries({ HARNESSES_JSON, GUARD_OUTCOME: 'success' }, pass), []);
+  assert.deepEqual(reportEntries({ HARNESSES_JSON, GUARD_OUTCOME: 'failure' }, pass), ['error cost-guard guard-failed']);
+  assert.deepEqual(
+    reportEntries({ HARNESSES_JSON, GUARD_OUTCOME: 'failure' }, { a: 'memory a over-60pct' }),
+    ['error cost-guard guard-failed', 'memory a over-60pct', 'error b timeout-or-lost'],
+  );
+  // No list: fail closed, whatever stopped it (a skipped guard is no violation).
+  for (const json of ['', '[]', 'not json']) {
+    assert.deepEqual(reportEntries({ HARNESSES_JSON: json, GUARD_OUTCOME: 'skipped' }), [
+      'error harness-list list-unavailable',
+    ]);
+  }
+  // Partial records are completed, never dropped.
+  assert.deepEqual(reportEntries({ HARNESSES_JSON: '["a"]', GUARD_OUTCOME: 'success' }, { a: 'error' }), ['error a unknown']);
+});
+
+test('the workflow report uses report-entries, and its body blames no harness for a list-job failure (#4228)', () => {
+  const step = nightly.jobs.report.steps.find((s) => /report-entries\.sh/.test(s.run ?? ''));
+  assert.ok(step, 'the report job must call formal/kani/report-entries.sh');
+  assert.equal(step.env.GUARD_OUTCOME, '${{ needs.harnesses.outputs.guard }}');
+  const body = (harness, detail) =>
+    execFileSync('bash', [join(root, 'formal/kani/report-body.sh'), '<!-- m -->', harness, 'error', detail, 'URL'], {
+      encoding: 'utf8',
+    });
+  const guard = body('cost-guard', 'guard-failed');
+  assert.match(guard, /Repro: `formal\/kani\/cost-guard\.sh`/);
+  const list = body('harness-list', 'list-unavailable');
+  assert.match(list, /Repro: `formal\/kani\/check\.sh --list`/);
+  assert.match(list, /No proof ran/);
+  for (const b of [guard, list]) {
+    assert.ok(b.startsWith('<!-- m -->\n'));
+    assert.doesNotMatch(b, /defect in its bound|check\.sh (cost-guard|harness-list)/);
+  }
 });
