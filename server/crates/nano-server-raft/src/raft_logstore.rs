@@ -766,12 +766,16 @@ pub struct RaftLogStore {
     bytes: Arc<AtomicI64>,
     /// Stop-and-join handshake for the background flusher thread (#4497).
     flusher: Arc<FlusherStop>,
-    /// Fixes the order of log mutations (append, truncate, purge, vote and
-    /// committed writes). An offloaded append moves its owned guard into the
-    /// blocking task, so a cancelled `append` future still holds the order until
-    /// the write it started finishes: no later log I/O can overtake it.
+    /// Fixes the order of log I/O (append, truncate, purge, vote and committed
+    /// writes, and range reads). Offloaded I/O moves its owned guard into the
+    /// blocking task (see [`RaftLogStore::offload`]), so a cancelled future still
+    /// holds the order until the I/O it started finishes: no later log I/O can
+    /// overtake it, or block an async worker on `inner` behind it.
+    ///
+    /// Lock order: `io_order`, then `inner`. Never wait for `io_order` while
+    /// holding `inner`.
     io_order: Arc<tokio::sync::Mutex<()>>,
-    /// Test-only: offloaded appends whose blocking write has started.
+    /// Test-only: offloaded appends and reads whose blocking task has started.
     #[cfg(test)]
     offloaded_started: Arc<AtomicU64>,
 }
@@ -1086,19 +1090,31 @@ impl RaftLogStore {
     /// leader's 1 s AppendEntries deadline on unrelated partitions, and a leader
     /// stalled the same way misses its heartbeats and loses leadership. openraft
     /// awaits each append before the next log I/O. Dropping this future (core
-    /// shutdown or restart) does not stop a started blocking write, so the task
-    /// owns the `io_order` guard: every later mutation waits for it to finish.
+    /// shutdown or restart) does not stop a started blocking write: see
+    /// [`Self::offload`].
     async fn append_offloaded(&self, entries: Vec<Entry<RaftConfig>>) -> io::Result<()> {
+        self.offload(move |store| store.append_entries(entries))
+            .await
+    }
+
+    /// Runs blocking log I/O on the blocking pool, in `io_order`. The task owns the
+    /// order guard, so even if this future is dropped, all other log I/O waits
+    /// (asynchronously) until `io` has finished, instead of blocking an async
+    /// worker on the store mutex `io` holds.
+    async fn offload<T: Send + 'static>(
+        &self,
+        io: impl FnOnce(&mut Self) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
         let order = Arc::clone(&self.io_order).lock_owned().await;
         let mut store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _order = order;
             #[cfg(test)]
             store.offloaded_started.fetch_add(1, Ordering::SeqCst);
-            store.append_entries(entries)
+            io(&mut store)
         })
         .await
-        .map_err(|e| io::Error::other(format!("raft log append task: {e}")))?
+        .map_err(|e| io::Error::other(format!("raft log I/O task: {e}")))?
     }
 
     /// Test-only: populate a store through the exact production durable mutation
@@ -1686,12 +1702,11 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // The store mutex is held through an offloaded append's fsync (#4590),
         // and disk rehydration is blocking I/O: run the whole read (lock
         // acquisition included) on the blocking pool, never on the async worker.
+        // It holds `io_order`, so a concurrent vote or committed write awaits it
+        // instead of blocking its worker on the store mutex.
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.read_planned(store.plan_read(&bounds)))
+        self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
             .await
-            .map_err(|e| io::Error::other(format!("raft log read task: {e}")))
-            .and_then(|r| r)
             .map_err(io_err)
     }
 }
@@ -1923,6 +1938,85 @@ mod tests {
         store.truncate(log_id(1)).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parks an offloaded read on the store mutex, then runs `save_vote` and
+    /// `save_committed` on the only async worker. The mutex is released once that
+    /// worker has polled both and is still running; if either blocked the worker,
+    /// the holder times out instead and the assertion fails.
+    async fn assert_slow_read_leaves_the_async_worker_free(tag: &str, cancel_read: bool) {
+        let dir = tmp_dir(tag);
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.append_for_test(&[entry(0), entry(1)]).unwrap();
+
+        // Stands in for a read that keeps the mutex while it clones large entries.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(&store.inner);
+        let holder = std::thread::spawn(move || {
+            let _held = inner.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        held_rx.recv().unwrap();
+
+        let mut reader = store.clone();
+        let read = tokio::spawn(async move { reader.try_get_log_entries(0..2).await });
+        while store.offloaded_started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let read = if cancel_read {
+            read.abort();
+            assert!(read.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            Some(read)
+        };
+
+        let vote = Vote::new(7, 0);
+        let (mut voter, mut committer) = (store.clone(), store.clone());
+        let writes = tokio::spawn(async move {
+            let (voted, committed) = tokio::join!(
+                voter.save_vote(&vote),
+                committer.save_committed(Some(log_id(1)))
+            );
+            voted.unwrap();
+            committed.unwrap();
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let writes_waited = !writes.is_finished();
+        let _ = release_tx.send(());
+        assert!(
+            holder.join().unwrap(),
+            "a vote or committed write blocked the async worker behind a slow read"
+        );
+        assert!(writes_waited, "a write overtook the in-flight read");
+
+        writes.await.unwrap();
+        if let Some(read) = read {
+            assert_eq!(read.await.unwrap().unwrap().len(), 2);
+        }
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(store.read_committed().await.unwrap(), Some(log_id(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4590 review: a vote or committed write issued during a slow log read must
+    /// await it, not block the async worker on the store mutex.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_read_does_not_block_the_async_worker_on_a_vote() {
+        assert_slow_read_leaves_the_async_worker_free("slow-read-vote", false).await;
+    }
+
+    /// As above, when the awaiting read future is cancelled: its blocking task
+    /// still runs, so it must still own the log I/O order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_slow_read_does_not_block_the_async_worker_on_a_vote() {
+        assert_slow_read_leaves_the_async_worker_free("cancelled-read-vote", true).await;
     }
 
     /// #2302 review: a restart with a reduced RPC cap must see the exact
