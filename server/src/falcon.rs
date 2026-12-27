@@ -45,6 +45,7 @@ use axum::response::Response;
 use axum::routing::get;
 use futures_util::SinkExt;
 use futures_util::stream::StreamExt;
+use nano_server_runtime::activation::RotationCursor;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
@@ -1348,6 +1349,24 @@ async fn reader_loop(
                         continue;
                     }
                 };
+                #[cfg(test)]
+                if matches!(frame, ClientFrame::PromotionLineages { .. })
+                    && server
+                        .rebuild_depth_probe
+                        .pre_promotion_lineages_peer
+                        .load(Ordering::Acquire)
+                {
+                    // #4443: what a pre-#3782 binary answers to a frame type it
+                    // does not know (the decode-failure arm above).
+                    conn.send(ServerFrame::CommandResult {
+                        corr: 0,
+                        status: 400,
+                        body: Some(Value::String(
+                            "malformed frame: unknown variant `promotionLineages`".into(),
+                        )),
+                    });
+                    continue;
+                }
                 // Trust boundary (ADR 0039): the public client channel may only
                 // carry the documented client protocol. Intra-cluster control/
                 // data-plane frames are refused here so a public socket cannot
@@ -4719,7 +4738,7 @@ async fn dispatch_job_type(
         // Leases remain exclusive on each owner's single-writer actor, so this
         // only redistributes *where* a worker draws from, never correctness.
         let num_sources = peers.len() + 1;
-        let start = (DISPATCH_ROTATION.fetch_add(1, Ordering::Relaxed) as usize) % num_sources;
+        let start = DISPATCH_ROTATION.next(num_sources);
         let plan = if mode == FairnessMode::Stage2 {
             // Source backlogs: local is read live (cheap atomic); peers come
             // from the value each piggybacked on its last activation response,
@@ -4810,9 +4829,9 @@ async fn dispatch_job_type(
 }
 
 /// Rotates the source order (local + each peer) across activation passes so a
-/// worker is not always fed local-partition-first. Process-global; a relaxed
-/// counter is all the fairness rotation needs.
-static DISPATCH_ROTATION: AtomicU64 = AtomicU64::new(0);
+/// worker is not always fed local-partition-first. Process-global, so shared by
+/// every job type: see [`RotationCursor`] for why it is not a plain counter.
+static DISPATCH_ROTATION: RotationCursor = RotationCursor::new();
 
 /// Plans how a worker's lease budget (`want` jobs) is spread across `num_sources`
 /// activation sources (local + each peer), starting from rotated source `start`.

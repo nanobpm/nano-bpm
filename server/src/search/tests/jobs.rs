@@ -331,7 +331,9 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
             a.dollar_exists = exists;
             advs.push(a);
         }
-        for v in [0, t - 1, t, t + 1] {
+        // `-5`: below every stored instant, and below `endTime`'s absent
+        // sentinel (#4577), which must still never match a value operator.
+        for v in [-5, 0, t - 1, t, t + 1] {
             let mut a = models::AdvancedDateTimeFilter::new();
             a.dollar_gte = Some(dt(v));
             advs.push(a);
@@ -397,6 +399,9 @@ async fn matches_the_reference(server: &ServerImpl) {
         Some(sort("type", false)),
         Some(sort("elementId", true)),
         Some(sort("processDefinitionId", false)),
+        // Indexed since #4577 (absent ends first ascending, last descending).
+        Some(sort("endTime", false)),
+        Some(sort("endTime", true)),
         Some(sort("state", false)),
         Some(sort("worker", true)),
     ];

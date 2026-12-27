@@ -29,6 +29,7 @@
 // uses for the storage crate.
 pub(crate) use nano_server_storage::{journal, metrics};
 
+pub mod activation;
 pub mod backpressure;
 pub mod cluster;
 pub mod cmd_profile;

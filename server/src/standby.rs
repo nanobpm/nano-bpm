@@ -52,6 +52,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod retention;
 pub(crate) use handover::serve_if_fenced;
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
@@ -1306,11 +1307,15 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             basecopy_transfer::recover_pulled_copy(&dest, archive.as_ref()).map_err(|e| {
                 PullError::Io(io::Error::other(format!("recovering the copy: {e}")))
             })?;
+        // The crash points of the recovery (#4424): the real-process tests
+        // kill the attach at each one and run it again.
+        nano_server_storage::handover::crash_point("copy recovered");
         let store = open_read_model(&dest, &recovery).map_err(|e| {
             PullError::Io(io::Error::other(format!(
                 "opening the copied read model: {e}"
             )))
         })?;
+        nano_server_storage::handover::crash_point("read model opened");
         // The engine-dependent backfills a read-model upgrade leaves pending
         // (the same ones normal recovery runs; both are idempotent).
         let backfill = |e: nanobpmn_read_model::query::rusqlite::Error| {
@@ -1321,6 +1326,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         store
             .backfill_retained_definition_versions(engine.state())
             .map_err(backfill)?;
+        nano_server_storage::handover::crash_point("definition versions backfilled");
         // Stamped with the source's projection time at the copy's cursor,
         // never this node's clock (#4331); only a source that has projected
         // nothing yet leaves no such time.
@@ -1332,15 +1338,20 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             None => store.backfill_pending_event_waits(engine.state()),
         }
         .map_err(backfill)?;
+        nano_server_storage::handover::crash_point("event waits backfilled");
         // The base copy passed its full digest before the store migrated it
         // (`verify_base_copy`, #4397); name what a cross-version history
         // comparison from here on leaves out.
         let coverage = history_coverage_of(&manifest, &dest.join("read-model.sqlite"))
             .map_err(PullError::Io)?;
-        basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
-        // Last durable step: `standby follow` requires it (#4455 review).
+        // `standby follow` requires the attach record (#4455 review), and
+        // refuses it while the recovery record is there. The attach record
+        // comes first: removing the recovery record is the last durable step,
+        // so a kill between the two leaves an attach that runs again, never
+        // a directory that is neither attached nor resumable (#4424).
         basecopy_transfer::record_attached(&dest, &source_url, &journal_id, manifest.documents_seq)
             .map_err(PullError::Io)?;
+        basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
         Ok::<_, PullError>((recovery.total_events.min(manifest.base_position), coverage))
     })
     .await

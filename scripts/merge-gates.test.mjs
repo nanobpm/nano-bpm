@@ -208,12 +208,9 @@ test("guard classifies jobs of every pull-request workflow, not only ci.yml (#33
 
 test("the classification guard runs on every PR, behind no path filter (#3307)", () => {
   // A guard behind a path filter skips on exactly the PRs that need it (#3281).
-  const name = "merge-gates (CI job classification)";
-  const entry = Object.entries(config.workflow.jobs).filter(
-    ([, job]) => job.name === name,
-  );
-  assert.equal(entry.length, 1, `ci.yml must have one ${name} job`);
-  const [, job] = entry[0];
+  const name = "workflow-guards";
+  const job = config.workflow.jobs[name];
+  assert.ok(job, `ci.yml must have a ${name} job`);
   assert.equal(job.needs, undefined, `${name} must not wait on a path filter`);
   assert.equal(job.if, undefined, `${name} must run on every event`);
   assert.ok(
@@ -222,10 +219,8 @@ test("the classification guard runs on every PR, behind no path filter (#3307)",
     ),
     `${name} must run scripts/merge-gates.test.mjs`,
   );
-  assert.ok(
-    protocol.requiredChecks.some((check) => check.name === name),
-    `${name} must be a required check`,
-  );
+  // It blocks through the required `merge-gates` job (ci-tiers.test.mjs).
+  assert.ok(config.workflow.jobs["merge-gates"].needs.includes(name));
 });
 
 /** The `scripts/*.test.mjs` files that ci.yml-shaped `workflow` runs on pull requests. */
@@ -236,8 +231,7 @@ function testsRunOnPullRequests(workflow, makefile) {
       const [, args] =
         line.match(/^node --test((?: [\w./-]+\.test\.mjs)+)$/) ?? [];
       for (const arg of args?.trim().split(" ") ?? []) {
-        const [, file] =
-          posix.join(dir, arg).match(/^scripts\/([^/]+)$/) ?? [];
+        const [, file] = posix.join(dir, arg).match(/^scripts\/([^/]+)$/) ?? [];
         if (file) files.add(file);
       }
       // A step may run a test through a make target: read that target's recipe.
@@ -253,6 +247,10 @@ function testsRunOnPullRequests(workflow, makefile) {
     if (!jobRunsOnPullRequests(workflow, id)) continue;
     for (const step of job.steps ?? []) {
       if (step.if != null) continue;
+      // A custom shell (e.g. `bash -n {0}`) may not execute the script.
+      const shell =
+        step.shell ?? job.defaults?.run?.shell ?? workflow.defaults?.run?.shell;
+      if (shell != null && !["bash", "sh"].includes(shell)) continue;
       const dir =
         step["working-directory"] ??
         job.defaults?.run?.["working-directory"] ??
@@ -268,8 +266,9 @@ function testsRunOnPullRequests(workflow, makefile) {
  * The leading lines of a script that are certain to execute as written. Fails
  * closed: comments are dropped, and reading stops at the first line with shell
  * syntax (quotes, pipes, `&&`, heredocs, continuations) or a control-flow or
- * directory-changing word, since later lines may then be text, skipped, or run
- * elsewhere.
+ * directory-changing word, or at a `set`/`shopt` other than the allowed
+ * `-e`/`-u`/`-x`/`-o pipefail` (any other form may turn on noexec), since later
+ * lines may then be text, skipped, only parsed, or run elsewhere.
  */
 function plainCommands(text) {
   const lines = text
@@ -281,7 +280,9 @@ function plainCommands(text) {
       !/^[\w ./=:@-]+$/.test(line) ||
       /^(if|for|while|until|case|select|function|exit|exec|return|cd|pushd)\b/.test(
         line,
-      ),
+      ) ||
+      (/(^|\s)(set|shopt)(\s|$)/.test(line) &&
+        !/^set( -[eux]+| -[eux]*o pipefail)+$/.test(line)),
   );
   return end === -1 ? lines : lines.slice(0, end);
 }
@@ -312,7 +313,10 @@ function jobRunsOnPullRequests(workflow, id) {
 
 test("every scripts/*.test.mjs is run by a pull-request CI job (#4526)", () => {
   assert.ok(runsOnPullRequests(config.workflow), "ci.yml must run on PRs");
-  const makefile = readFileSync(new URL("../Makefile", import.meta.url), "utf8");
+  const makefile = readFileSync(
+    new URL("../Makefile", import.meta.url),
+    "utf8",
+  );
   const executed = testsRunOnPullRequests(config.workflow, makefile);
   const tests = readdirSync(new URL(".", import.meta.url)).filter((file) =>
     file.endsWith(".test.mjs"),
@@ -409,11 +413,34 @@ test("a test that a script names but does not run is not counted (#4526)", () =>
     "# make guard",
     "echo make guard",
     "make -n guard",
+    `set -n\n${command}`,
+    `set -en\n${command}`,
+    `set -o noexec\n${command}`,
+    `set -e -o noexec\n${command}`,
+    `set -eo noexec\n${command}`,
+    `set -En\n${command}`,
+    `set -nE\n${command}`,
+    `set -euo pipefail -n\n${command}`,
+    `set -euo pipefail -o noexec\n${command}`,
+    `builtin set -n\n${command}`,
+    `shopt -so noexec\n${command}`,
   ])
     assert.ok(!counted(run), run);
   for (const recipe of [`# ${command}`, `echo '${command}'`])
     assert.ok(!counted("make guard", { recipe }), `recipe: ${recipe}`);
   assert.ok(!counted(command, { "working-directory": "console" }));
+  for (const set of [
+    "set -e",
+    "set -eux",
+    "set -o pipefail",
+    "set -uo pipefail",
+    "set -euo pipefail",
+    "set -e -o pipefail",
+  ])
+    assert.ok(counted(`${set}\n${command}`), set);
+  assert.ok(counted(command, { shell: "bash" }));
+  assert.ok(!counted(command, { shell: "bash -n {0}" }));
+  assert.ok(!counted("make guard", { recipe: `set -n; ${command}` }));
 });
 
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
