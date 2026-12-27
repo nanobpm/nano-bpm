@@ -528,11 +528,11 @@ cannot be updated or deleted nor their authorizations deleted
   at a parallel or inclusive gateway with the target process, so after a
   migration from `A` to `B` a reader of `B` sees them and a reader of `A`
   only does not (https://github.com/nanobpm/nano-bpm/issues/4207). Nano
-  keeps the source flow id on a re-stamped flow, and a waiting flow taken
-  before read-model schema 57, replayed from a journal tail, or whose arrival
-  or migration the read model recovered from an engine snapshot is not
-  re-stamped. Nor is one whose join fired or opened in events the read model
-  skipped that way: which of its tokens still wait is then unknown. A flow whose origin is
+  keeps the source flow id on a re-stamped flow. Unlike Camunda, Nano
+  re-stamps a waiting flow only when the read model knows exactly which
+  tokens of its join still wait: see the limit in *Read filtering of searches
+  and gets* in `docs/security/authorizations.md`. Any other waiting flow stays
+  readable under its previous process. A flow whose origin is
   unknown (taken before read-model schema 52, or replayed from a journal tail
   that cannot name its process) is shown only to a caller who may read every
   process.
