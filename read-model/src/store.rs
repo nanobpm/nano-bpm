@@ -7878,6 +7878,9 @@ pub struct ReadStore {
     /// [`TERMINAL_CAPTURE_PACE_BATCHES`] batches, so a deep backlog is not
     /// walked after every batch (#4534).
     captures_pending_estimate: std::sync::atomic::AtomicUsize,
+    /// Where the last projected batch spent its time (#4571), read by the
+    /// exporter after each batch ([`Self::last_export_stages`]).
+    last_export_stages: Mutex<ExportStages>,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -7989,6 +7992,35 @@ fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite
     Ok(())
 }
 
+/// Where one projected batch spent its time (#4571), so a partition whose
+/// projection lags names the stage that grew. Read with
+/// [`ReadStore::last_export_stages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStages {
+    /// Waiting for the write lock and the shared connection (a prune or
+    /// capture hold, or a reader of the shared connection, holds them).
+    pub lock_wait: std::time::Duration,
+    /// Projecting the events inside the transaction.
+    pub apply: std::time::Duration,
+    /// Committing, including any WAL auto-checkpoint the commit runs.
+    pub commit: std::time::Duration,
+    /// The work after the commit: archive retractions, correlation
+    /// write-through and the published counters.
+    pub after: std::time::Duration,
+    /// Events in the batch.
+    pub events: usize,
+}
+
+/// The sizes of a store's write-ahead logs in bytes (#4571): a WAL that keeps
+/// growing makes every page lookup and checkpoint dearer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalBytes {
+    /// The read model's WAL.
+    pub read_model: u64,
+    /// The terminal archive's WAL.
+    pub archive: u64,
+}
+
 /// Result of projecting a batch of events into the read model.
 pub struct ExportOutcome {
     /// Keys of instances that made a *genuine* Active->terminal transition in
@@ -8074,6 +8106,7 @@ impl ReadStore {
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -9206,6 +9239,30 @@ impl ReadStore {
     /// transaction, and eviction deletes only instances whose capture is
     /// complete, capturing the queue itself first. Returns whether a hold ran
     /// and left work.
+    /// Where the last projected batch spent its time (#4571).
+    pub fn last_export_stages(&self) -> ExportStages {
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current sizes of the store's write-ahead logs (#4571): one `stat`
+    /// per file, `0` for a file that is absent or for an in-memory store.
+    pub fn wal_bytes(&self) -> WalBytes {
+        let wal = |db: Option<&Path>| {
+            db.map_or(0, |db| {
+                let mut wal = db.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::metadata(wal).map_or(0, |m| m.len())
+            })
+        };
+        WalBytes {
+            read_model: wal(self.path.as_deref()),
+            archive: wal(self.archive_path.as_deref()),
+        }
+    }
+
     pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.archive_path.is_none() {
@@ -9340,8 +9397,11 @@ impl ReadStore {
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
         // common path (pruner idle) and a short wait when the pruner is active.
+        let started = std::time::Instant::now();
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = std::time::Instant::now();
+        let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a
         // descendant projected earlier in this batch is reached through its
         // still-present parent) and queues the resolved tree in the
@@ -9369,8 +9429,17 @@ impl ReadStore {
         // would leave a `DONE` capture stale, and eviction would accept it.
         let result = match enqueue.then(|| ensure_terminal_capture(&conn)) {
             Some(Err(e)) => Err(e),
-            _ => Self::export_in(&mut conn, base, events, archived, enqueue, now_ms),
+            _ => Self::export_in(
+                &mut conn,
+                base,
+                events,
+                archived,
+                enqueue,
+                now_ms,
+                &mut commit,
+            ),
         };
+        let projected = std::time::Instant::now();
         if archived {
             detach_archive(&conn);
         }
@@ -9418,6 +9487,19 @@ impl ReadStore {
                  (#2147); retried on the next export"
             );
         }
+        let stages = ExportStages {
+            lock_wait: locked.saturating_duration_since(started),
+            apply: projected
+                .saturating_duration_since(locked)
+                .saturating_sub(commit),
+            commit,
+            after: projected.elapsed(),
+            events: events.len(),
+        };
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
         // queued durably by the projection. The caller copies it in bounded
@@ -9440,6 +9522,7 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
         let mut terminal_keys = Vec::new();
@@ -9560,7 +9643,9 @@ impl ReadStore {
                 prune_export_clock(&tx, inserted as i64)?;
             }
         }
+        let committing = std::time::Instant::now();
         tx.commit()?;
+        *commit_time = committing.elapsed();
         Ok((terminal_keys, inflight_delta))
     }
 
@@ -28907,6 +28992,60 @@ mod definition_xml_tests {
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// #4571: each batch reports where its projection spent its time, so a
+    /// lagging partition names the stage: here a held write lock shows up as
+    /// lock wait, and the batch's events and WAL are reported.
+    #[test]
+    fn an_export_reports_its_stages_and_wal_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4571-stages-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        let held = std::time::Duration::from_millis(60);
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 1,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let events = [created(1), created(2)];
+        let refs: Vec<&Event> = events.iter().collect();
+        std::thread::scope(|s| {
+            let write = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let export = s.spawn(|| store.export_at_deferring_capture(None, &refs).unwrap());
+            while store.write_lock.blocked() == before {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(held);
+            drop(write);
+            export.join().unwrap();
+        });
+        let stages = store.last_export_stages();
+        assert_eq!(stages.events, 2);
+        assert!(
+            stages.lock_wait >= held,
+            "the held write lock is lock wait: {stages:?}"
+        );
+        assert!(stages.apply < stages.lock_wait, "{stages:?}");
+        assert!(
+            store.wal_bytes().read_model > 0,
+            "the projection wrote the WAL"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -414,3 +414,107 @@ async fn the_exporter_reports_projection_latency_per_partition() {
     assert!(series("sum{partition=\"4571\"}") >= 3.0);
     drop(tx);
 }
+
+/// A [`StepSink`] that reports fixed export stages and WAL sizes (#4571).
+struct StagedSink {
+    steps: StepSink,
+}
+
+impl ProjectionSink for StagedSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.steps.export_at(base, events)
+    }
+    fn capture_when_idle(&self) -> bool {
+        self.steps.capture_when_idle()
+    }
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        Some(nanobpmn_read_model::ExportStages {
+            lock_wait: std::time::Duration::from_secs(2),
+            apply: std::time::Duration::from_millis(3),
+            commit: std::time::Duration::from_millis(5),
+            after: std::time::Duration::from_millis(1),
+            events: 1,
+        })
+    }
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        Some(nanobpmn_read_model::WalBytes {
+            read_model: 4096,
+            archive: 8192,
+        })
+    }
+}
+
+/// #4571: the exporter splits each batch's projection time by stage, so one
+/// failing run names the stage a lagging partition waits in: here the
+/// sink's lock wait and the time the batch waited in the queue. It also
+/// reports the batch size and the WAL sizes.
+#[tokio::test]
+async fn the_exporter_reports_projection_stages_per_partition() {
+    const PARTITION: u64 = 4572;
+    let server = ServerImpl::default();
+    let (steps, seen) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let mut batch = ExportBatch::events(Arc::new(tail()), 0);
+    batch.queued_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    tx.send(batch).unwrap();
+    spawn_exporter(
+        PARTITION,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        Arc::new(StagedSink {
+            steps: StepSink { steps },
+        }),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    while seen
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the exporter takes a step")
+        != "idle"
+    {}
+    let metrics = crate::metrics::gather();
+    let value = |name: &str| {
+        let name = format!("{name} ");
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(&name)?.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    let stage = |stage: &str, suffix: &str| {
+        value(&format!(
+            "nanobpm_projection_stage_seconds_{suffix}{{partition=\"4572\",stage=\"{stage}\"}}"
+        ))
+    };
+    for s in crate::metrics::ProjectionStage::ALL {
+        if s == crate::metrics::ProjectionStage::Prune {
+            // Retention is off: nothing was pruned.
+            continue;
+        }
+        assert_eq!(stage(s.label(), "count"), 1.0, "stage {}", s.label());
+    }
+    assert!(stage("queue", "sum") >= 3.0);
+    assert!(stage("lock_wait", "sum") >= 2.0);
+    assert_eq!(
+        value("nanobpm_projection_batch_events_count{partition=\"4572\"}"),
+        1.0
+    );
+    assert_eq!(
+        value("nanobpm_read_model_wal_bytes{file=\"archive\",partition=\"4572\"}"),
+        8192.0
+    );
+    drop(tx);
+}

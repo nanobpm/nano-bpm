@@ -6391,6 +6391,12 @@ fn spawn_exporter(
             // carried into the NEXT batch, so the events queued ahead of it are
             // projected before the reseed and the ones after it on top of it.
             let mut carried: Option<ExportBatch> = None;
+            // #4571: per-stage projection timings, so one failing run names
+            // the stage a lagging partition waits in.
+            use crate::metrics::ProjectionStage;
+            let record_stage = |stage, took| {
+                crate::metrics::record_projection_stage(partition, stage, took);
+            };
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
@@ -6419,6 +6425,11 @@ fn spawn_exporter(
                         break;
                     }
                     batch.push(next);
+                }
+                // #4571: how long each command's events waited to be taken.
+                let taken = std::time::Instant::now();
+                for at in batch.iter().filter_map(|b| b.queued_at) {
+                    record_stage(ProjectionStage::Queue, taken.saturating_duration_since(at));
                 }
                 // #2589: only `batch[0]` can be a reseed marker (see above), so
                 // the reseed runs after every earlier batch was projected and
@@ -6514,6 +6525,7 @@ fn spawn_exporter(
                 // position when the journal stamps one, so a replayed
                 // staged signal output is fenced by position exactly as in
                 // the read model; an unstamped batch continues the cursor.
+                let before_trace = std::time::Instant::now();
                 #[cfg(feature = "console")]
                 {
                     let now = now_millis();
@@ -6530,6 +6542,7 @@ fn spawn_exporter(
                         }
                     }
                 }
+                record_stage(ProjectionStage::TraceIngest, before_trace.elapsed());
                 let before_export = std::time::Instant::now();
                 // The exporter is the single writer of this shard's read model,
                 // so it derives the exact in-flight delta from genuine state
@@ -6578,6 +6591,16 @@ fn spawn_exporter(
                     partition,
                     batch.iter().filter_map(|b| b.queued_at),
                 );
+                crate::metrics::record_projection_batch_events(partition, refs.len());
+                if let Some(stages) = store.last_export_stages() {
+                    record_stage(ProjectionStage::LockWait, stages.lock_wait);
+                    record_stage(ProjectionStage::Apply, stages.apply);
+                    record_stage(ProjectionStage::Commit, stages.commit);
+                    record_stage(ProjectionStage::After, stages.after);
+                }
+                if let Some(wal) = store.wal_bytes() {
+                    crate::metrics::set_read_model_wal_bytes(partition, wal.read_model, wal.archive);
+                }
                 // Projected: this batch no longer occupies the exporter queue, so
                 // release its bytes from the create-admission backpressure gauge.
                 if batch_bytes > 0 {
@@ -6619,7 +6642,9 @@ fn spawn_exporter(
                 );
                 // #4534: archive what the export queued, but only when that is
                 // worth its fixed cost and never ahead of waiting batches.
+                let before_capture = std::time::Instant::now();
                 gate.pace_capture(&rx, store.as_ref(), carried.is_some());
+                record_stage(ProjectionStage::Capture, before_capture.elapsed());
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -6632,10 +6657,12 @@ fn spawn_exporter(
                         ShardRetention::Fixed(cap) => cap,
                     };
                     if target_keep != 0 {
+                        let before_prune = std::time::Instant::now();
                         match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
                             Ok(summary) => record_history_eviction(partition, &summary, false),
                             Err(e) => tracing::warn!("history retention prune failed: {e}"),
                         }
+                        record_stage(ProjectionStage::Prune, before_prune.elapsed());
                     }
                 }
                 if profile {
