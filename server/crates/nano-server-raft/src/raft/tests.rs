@@ -14107,7 +14107,8 @@ async fn no_release_reopens_a_suspended_member() {
         .expect("bootstrap single-voter raft");
     await_leader_blank_applied(&part).await;
     assert!(!part.is_suspended());
-    part.suspend();
+    part.suspend().await.expect("the core stops");
+    assert!(part.is_shutdown());
     part.release_proposals();
     part.release_outbound().await.expect("no-op");
     assert!(part.is_suspended());
@@ -14122,45 +14123,119 @@ async fn no_release_reopens_a_suspended_member() {
     drop(part.retire().await.expect("a suspended member retires"));
 }
 
-/// #4312: a member booted suspended never wins an election its reachable
-/// peer would grant, while the same peer elects an unsuspended candidate.
+/// Parks `raft`'s core inside its own task until the returned sender fires, so
+/// everything sent to it meanwhile stays queued.
+async fn park_core(raft: &openraft::Raft<RaftConfig>) -> std::sync::mpsc::Sender<()> {
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    raft.external_request(move |_| {
+        // `block_in_place` hands this worker's queued tasks to another one.
+        tokio::task::block_in_place(|| {
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
+        });
+    });
+    entered.await.expect("the core is parked");
+    unpark
+}
+
+/// Suspends `part` while its core is parked, unparks it, and asserts that
+/// nothing about the member changes once the suspension has returned.
+async fn assert_suspension_freezes(part: &Arc<RaftPartition>, unpark: std::sync::mpsc::Sender<()>) {
+    let suspending = part.clone();
+    let suspension = tokio::spawn(async move { suspending.suspend().await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !suspension.is_finished(),
+        "a suspension waits for work already inside the core"
+    );
+    let _ = unpark.send(());
+    suspension.await.expect("join").expect("the core stops");
+    let frozen = part.raft.metrics().borrow().clone();
+    assert_eq!(frozen.state, openraft::ServerState::Shutdown);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(*part.raft.metrics().borrow(), frozen);
+}
+
+/// #4312 review: a client write already queued INSIDE the Raft core when the
+/// member is suspended cannot commit once the suspension returned. Red before
+/// the fix: the suspension only closed the gates, and the sole voter then
+/// committed the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_booted_suspended_never_wins_an_election() {
-    for suspended in [true, false] {
-        let cluster = crate::raft_net::LocalCluster::default();
-        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
-        let engine = || DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let candidate = if suspended {
-            RaftPartition::bootstrap_member_suspended(
-                0,
-                0,
-                engine(),
-                transport.clone(),
-                None,
-                false,
-            )
+async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
             .await
-        } else {
-            RaftPartition::bootstrap_member(0, 0, engine(), transport.clone(), None, false).await
-        }
-        .expect("boot candidate");
-        assert_eq!(candidate.is_suspended(), suspended);
-        assert_eq!(candidate.proposals_held(), suspended);
-        let peer = RaftPartition::bootstrap_member(1, 0, engine(), transport, None, false)
-            .await
-            .expect("boot peer");
-        // Only the peer is reachable, so it can grant but never campaign.
-        cluster.register(0, 1, peer.raft.clone());
-        let members = [0, 1]
-            .into_iter()
-            .map(|n| (n, BasicNode::new(format!("local-{n}"))))
-            .collect();
-        candidate.initialize(members).await.expect("form group");
-        let bound = std::time::Duration::from_secs(if suspended { 3 } else { 10 });
-        assert_eq!(candidate.wait_for_self_leadership(bound).await, !suspended);
-        drop(candidate.retire().await.expect("retire candidate"));
-        drop(peer.retire().await.expect("retire peer"));
+            .expect("bootstrap single-voter raft"),
+    );
+    await_leader_blank_applied(&part).await;
+    let unpark = park_core(&part.raft).await;
+    let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
+    let _queued = part.raft.client_write_ff(batch).await.expect("queued");
+    assert_suspension_freezes(&part, unpark).await;
+}
+
+/// #4312 review: a granted vote that passed the outbound gate before the
+/// suspension and is queued inside the core elects nobody once the suspension
+/// returned. Red before the fix: the parked candidate won with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspension() {
+    /// Grants every vote, but only once the candidate's core is parked.
+    struct GrantsWhenParked {
+        candidate: std::sync::OnceLock<openraft::Raft<RaftConfig>>,
+        parked: tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
     }
+    impl RaftTransport for GrantsWhenParked {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            Box::pin(async move {
+                let crate::raft_net::RaftRpcRequest::Vote(req) = req else {
+                    return Err(crate::raft_net::TransportError("votes only".into()));
+                };
+                let raft = self.candidate.get().expect("candidate booted");
+                let _ = self.parked.send(park_core(raft).await);
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: req.vote,
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let (parked_tx, mut parked) = tokio::sync::mpsc::unbounded_channel();
+    let transport = Arc::new(GrantsWhenParked {
+        candidate: std::sync::OnceLock::new(),
+        parked: parked_tx,
+    });
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let candidate = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, transport.clone(), None, false)
+            .await
+            .expect("boot candidate"),
+    );
+    transport.candidate.set(candidate.raft.clone()).ok();
+    let members = [0, 1]
+        .into_iter()
+        .map(|n| (n, BasicNode::new(format!("local-{n}"))))
+        .collect();
+    candidate.initialize(members).await.expect("form group");
+    let unpark = tokio::time::timeout(std::time::Duration::from_secs(30), parked.recv())
+        .await
+        .expect("the candidate campaigns")
+        .expect("parked");
+    // Let the granted vote reach the parked core's queue.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_suspension_freezes(&candidate, unpark).await;
 }
 
 /// #4312: a submission already queued when the hold lands never reaches the
@@ -14193,7 +14268,7 @@ async fn a_submission_queued_before_the_hold_is_refused() {
     // The batcher reads the stalled engine before it writes the entry.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(part.raft.metrics().borrow().last_log_index, before);
-    part.suspend();
+    part.suspend().await.expect("the core stops");
     let _ = unstall_tx.send(());
     stall.await.ok();
     assert!(matches!(

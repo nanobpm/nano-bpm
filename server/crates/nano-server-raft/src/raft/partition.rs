@@ -15,9 +15,6 @@ pub(super) enum BootGate {
     /// As [`RefuseDiverged`](Self::RefuseDiverged), with outbound replication
     /// held until released (#2241, [`RaftPartition::bootstrap_member_held`]).
     RefuseDivergedHeld,
-    /// As [`RefuseDiverged`](Self::RefuseDiverged), suspended from its first
-    /// instant (#4312, [`RaftPartition::bootstrap_member_suspended`]).
-    RefuseDivergedSuspended,
     /// As [`RefuseDiverged`](Self::RefuseDiverged), for a FRESH lineage formed
     /// on an empty durable log (#3703,
     /// [`RaftPartition::bootstrap_fresh_durable_member`]): the engine's state
@@ -122,17 +119,31 @@ impl RaftPartition {
         }
     }
 
-    /// Suspends this member for the rest of its life (#4312): it sends no RPC
-    /// and counts no reply (so it can neither win an election nor commit with
-    /// its peers), and it refuses every proposal, client or internal. For a
-    /// member whose lineage this node has already abandoned but may not
-    /// replace yet. No release lifts it: only a replacement member resumes
-    /// the partition. Nothing on disk is touched.
-    pub fn suspend(&self) {
-        let mut suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
-        *suspended = true;
-        self.outbound_open.store(false, Ordering::SeqCst);
-        self.batcher.set_held(true);
+    /// Suspends this member for the rest of its life (#4312): closes its
+    /// outbound gate and proposal intake, then STOPS its Raft core and waits
+    /// for it to exit. Once this returns `Ok`, nothing the core still had
+    /// queued (a client write, a peer's reply, an inbound RPC) can append,
+    /// vote or commit. For a member whose lineage this node has already
+    /// abandoned but may not replace yet. No release lifts it: only a
+    /// replacement member resumes the partition. Nothing on disk is deleted.
+    ///
+    /// `Err` when the core did not exit within the retirement bound (wedged
+    /// storage): the latch and the stop request stand, but the caller must not
+    /// yet rely on the core being stopped.
+    pub async fn suspend(&self) -> Result<(), String> {
+        {
+            let mut suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            *suspended = true;
+            self.outbound_open.store(false, Ordering::SeqCst);
+            self.batcher.set_held(true);
+        }
+        match tokio::time::timeout(RETIRE_DRAIN_BOUND, self.raft.shutdown()).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!(
+                "partition {}: the suspended raft core did not stop within {RETIRE_DRAIN_BOUND:?}",
+                self.partition_id
+            )),
+        }
     }
 
     /// Whether this member is [suspended](Self::suspend).
@@ -488,29 +499,6 @@ impl RaftPartition {
         .await
     }
 
-    /// As [`bootstrap_member`](Self::bootstrap_member), but already
-    /// [suspended](Self::suspend) when its Raft core starts (#4312): a resumed
-    /// voter of an abandoned lineage never gets to campaign or propose.
-    pub async fn bootstrap_member_suspended(
-        node_id: NodeId,
-        partition_id: u64,
-        engine: DeepthiHandle,
-        transport: Arc<dyn RaftTransport>,
-        log_dir: Option<std::path::PathBuf>,
-        evict_eligible: bool,
-    ) -> anyhow::Result<Self> {
-        Self::bootstrap_member_inner(
-            node_id,
-            partition_id,
-            engine,
-            transport,
-            log_dir,
-            evict_eligible,
-            BootGate::RefuseDivergedSuspended,
-        )
-        .await
-    }
-
     /// Opens a member booted by
     /// [`bootstrap_member_held`](Self::bootstrap_member_held) for replication.
     ///
@@ -556,8 +544,7 @@ impl RaftPartition {
         evict_eligible: bool,
         gate: BootGate,
     ) -> anyhow::Result<Self> {
-        let suspended = gate == BootGate::RefuseDivergedSuspended;
-        let outbound_held = suspended || gate == BootGate::RefuseDivergedHeld;
+        let outbound_held = gate == BootGate::RefuseDivergedHeld;
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // Anchor snapshots next to the durable log when there is one, else a temp
         // dir for the volatile (in-memory-log) deployments.
@@ -579,7 +566,6 @@ impl RaftPartition {
         let recovering = match gate {
             BootGate::RefuseDiverged
             | BootGate::RefuseDivergedHeld
-            | BootGate::RefuseDivergedSuspended
             | BootGate::RefuseDivergedFreshLog
             | BootGate::RefuseDivergedSnapshotLineage => {
                 refuse_diverged_boot_before_setup(
@@ -672,7 +658,6 @@ impl RaftPartition {
             }
         };
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
-        batcher.set_held(suspended);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         // Keep the state machine's leader signal fresh so its terminal-eviction
@@ -709,7 +694,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
-            suspended: std::sync::Mutex::new(suspended),
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
         })

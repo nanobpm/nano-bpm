@@ -3255,8 +3255,8 @@ async fn recovery_keeps_the_completed_pin_over_an_unrecorded_newer_adoption() {
 }
 
 /// #4312: a returning voter whose FIRST adoption of a promoted observer's
-/// lineage cannot be recorded keeps its old core running, unpinned. That
-/// core must be fenced: old-lineage Vote/AppendEntries are refused (so it
+/// lineage cannot be recorded keeps its old core hosted, unpinned. That
+/// core must be stopped and fenced: old-lineage Vote/AppendEntries are refused (so it
 /// cannot help an old leader commit beside the promoted lineage) and no
 /// file is deleted, until the record persists. Red before the fix: the
 /// guard was unpinned and admitted the original leader.
@@ -3277,7 +3277,6 @@ async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
     assert!(node.promotion_adoption_pending(p));
     assert_eq!(node.receiver_adopted_for(p), None, "no completed pin");
     let part = node.raft_registry().get(p).expect("old core still hosted");
-    assert!(!part.is_shutdown(), "no destructive step was taken");
     let term = 1_000;
     assert!(
         node.refuse_unadopted_raft_sender(p, &part, &vote_from(original, term))
@@ -3298,7 +3297,7 @@ async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
         "the adopted leader is admitted"
     );
 
-    assert_old_core_is_inert(&nodes, node, p, original).await;
+    assert_old_core_is_inert(node, p).await;
 
     std::fs::remove_dir(&blocked).expect("writable again");
     assert!(
@@ -3321,31 +3320,13 @@ async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// Asserts that `node`'s installed core of `p` can neither win an election nor
-/// propose (#4312). The original leader is shut down first, so the third voter
-/// is free to grant its vote: an unsuspended core would win with it.
-async fn assert_old_core_is_inert(nodes: &[ServerImpl], node: &ServerImpl, p: u64, original: u64) {
-    nodes[original as usize]
-        .raft_registry()
-        .get(p)
-        .expect("original leader core")
-        .raft
-        .shutdown()
-        .await
-        .ok();
-    let me = u64::from(node.engine.topology().node_id);
+/// Asserts that `node`'s installed core of `p` is stopped for good (#4312): it
+/// can neither campaign, answer an RPC, nor propose.
+async fn assert_old_core_is_inert(node: &ServerImpl, p: u64) {
     let part = node.raft_registry().get(p).expect("hosted");
-    let committed = part.raft.metrics().borrow().last_applied;
-    // Longer than the voters' leader lease, with an election every 200 ms.
-    for _ in 0..30 {
-        part.raft.trigger().elect().await.expect("core is running");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_ne!(
-            part.raft.metrics().borrow().current_leader,
-            Some(me),
-            "the abandoned core must not win an election while the adoption is pending"
-        );
-    }
+    assert!(part.is_suspended());
+    assert!(part.is_shutdown());
+    assert!(part.raft.trigger().elect().await.is_err(), "no election");
     assert!(
         matches!(
             part.propose_result(nanobpmn_engine_core::Command::cancel_instance(1), 1)
@@ -3354,22 +3335,62 @@ async fn assert_old_core_is_inert(nodes: &[ServerImpl], node: &ServerImpl, p: u6
         ),
         "an internal proposal is refused"
     );
-    assert_eq!(
-        part.raft.metrics().borrow().last_applied,
-        committed,
-        "nothing old-lineage was committed"
-    );
 }
 
-/// #4312 review: a voter whose core shuts down while its adoption is
-/// unrecorded resumes its durable OLD-lineage log; the resumed core must be
-/// suspended too, keep its files, and be replaced once the record persists.
+/// #4312 review: an old-lineage AppendEntries admitted BEFORE the promotion
+/// arrived, and still waiting in the core when the adoption stops it, is never
+/// acknowledged: the old leader would count this voter towards its quorum. Red
+/// before the fix: the RPC ran after the failed record write and succeeded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_recovery_keeps_an_unrecorded_adoptions_old_core_suspended() {
+async fn an_append_admitted_before_the_adoption_is_not_acknowledged_after_it() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
     let node = &nodes[1];
     let p = followed_partition(node);
     let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    let _blocked = block_record_writes(root.path());
+
+    // Park the core, so the admitted RPC waits in its membership read.
+    let part = node.raft_registry().get(p).expect("hosted");
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    part.raft.external_request(move |_| {
+        // `block_in_place` hands this worker's queued tasks to another one.
+        tokio::task::block_in_place(|| {
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
+        });
+    });
+    entered.await.expect("the core is parked");
+    let receiving = node.clone();
+    let rpc =
+        tokio::spawn(async move { dispatch_to(&receiving, p, append_from(original, 1_000)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!rpc.is_finished(), "the RPC was admitted and is waiting");
+
+    let adopting = node.clone();
+    let adoption =
+        tokio::spawn(async move { adopting.handle_promotion(p, 99, u64::from(OBSERVER)).await });
+    assert!(
+        eventually(|| part.is_suspended()).await,
+        "the adoption suspends the old core"
+    );
+    let _ = unpark.send(());
+    assert!(!adoption.await.expect("join"), "the record is unwritable");
+    let reply = rpc.await.expect("join");
+    assert!(reply.is_err(), "acknowledged the old leader: {reply:?}");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4312 review: a voter whose core shuts down while its adoption is
+/// unrecorded must not resume its durable OLD-lineage log: the recovery leaves
+/// it down with its files, until the record persists and a receiver replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovery_never_resumes_an_unrecorded_adoptions_old_log() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(node, root.path());
 
@@ -3413,15 +3434,16 @@ async fn shutdown_recovery_keeps_an_unrecorded_adoptions_old_core_suspended() {
     let blocked = block_record_writes(root.path());
     let promoted = u64::from(OBSERVER);
     assert!(!node.handle_promotion(p, 99, promoted).await);
-    durable.raft.shutdown().await.ok();
-    assert!(node.recover_shutdown_partition(p).await, "resumed");
+    assert!(durable.is_shutdown());
+    assert!(
+        !node.recover_shutdown_partition(p).await,
+        "the abandoned lineage is not resumed"
+    );
     assert!(node.promotion_adoption_pending(p));
-    let resumed = node.raft_registry().get(p).expect("resumed core");
-    assert!(!Arc::ptr_eq(&resumed, &durable), "a new core");
-    assert!(resumed.has_durable_log(), "on the old durable log");
+    let kept = node.raft_registry().get(p).expect("still registered");
+    assert!(Arc::ptr_eq(&kept, &durable), "no new core");
     assert!(dir.exists(), "no file was deleted");
-    assert!(resumed.is_suspended());
-    assert_old_core_is_inert(&nodes, node, p, original).await;
+    assert_old_core_is_inert(node, p).await;
 
     std::fs::remove_dir(&blocked).expect("writable again");
     assert!(node.handle_promotion(p, 99, promoted).await, "retried");
@@ -3435,16 +3457,23 @@ async fn shutdown_recovery_keeps_an_unrecorded_adoptions_old_core_suspended() {
     shutdown_cluster(&nodes, handles).await;
 }
 
-/// #4312 review: a promotion announced before boot hosted the partition
-/// finds no core to suspend, so publishing the booted core suspends it.
+/// #4312 review: a promotion announced while boot constructs the core finds
+/// none to suspend, so publishing the booted core suspends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_core_booted_into_a_pending_adoption_is_suspended() {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
     let node = &nodes[1];
     let p = followed_partition(node);
     let part = node.raft_registry().get(p).expect("hosted");
-    node.publish_booted_core(p, part.clone());
+    node.publish_booted_core(p, part.clone()).await;
     assert!(!part.is_suspended(), "no adoption is pending");
+    mark_adoption_pending(node, p);
+    node.publish_booted_core(p, part.clone()).await;
+    assert!(part.is_suspended());
+    shutdown_cluster(&nodes, handles).await;
+}
+
+fn mark_adoption_pending(node: &ServerImpl, p: u64) {
     node.promotion_epoch
         .lock()
         .expect("epoch lock")
@@ -3453,9 +3482,171 @@ async fn a_core_booted_into_a_pending_adoption_is_suspended() {
         .lock()
         .expect("pending lock")
         .insert(p, 1);
-    node.publish_booted_core(p, part.clone());
-    assert!(part.is_suspended());
+}
+
+/// Writes a durable log of `p` in `dir` whose persisted vote makes node `me`
+/// the group's leader, then stops the core.
+async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path) {
+    let part = crate::raft::RaftPartition::bootstrap_member(
+        me,
+        p,
+        DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
+        Arc::new(crate::raft_net::LocalCluster::default()),
+        Some(dir.to_path_buf()),
+        false,
+    )
+    .await
+    .expect("durable member");
+    let members = [(me, openraft::BasicNode::new("local"))].into();
+    part.initialize(members).await.expect("form group");
+    assert!(
+        part.wait_for_self_leadership(std::time::Duration::from_secs(30))
+            .await
+    );
+    part.crash().await.expect("stopped");
+}
+
+/// Every file under `dir` with its content.
+fn dir_contents(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            files.extend(dir_contents(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).expect("read file"));
+        }
+    }
+    files
+}
+
+/// #4312 review: the legacy-owner cutover returns its core still held, so its
+/// persisted leader sends nothing before publication decides whether an
+/// adoption suspends it. Red before the fix: the cutover released it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_owner_core_replicates_only_once_published() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    for pending in [false, true] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join(format!("p{p}"));
+        write_leader_log(1, p, &dir).await;
+        let part = Arc::new(
+            crate::host_legacy_partition_owner(
+                1,
+                p,
+                DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
+                Arc::new(crate::raft_net::LocalCluster::default()),
+                dir,
+                false,
+                None,
+            )
+            .await
+            .expect("hosted"),
+        );
+        assert!(!part.outbound_released(), "held until published");
+        if let Some(old) = node.raft_registry().get(p) {
+            old.raft.shutdown().await.ok();
+        }
+        if pending {
+            mark_adoption_pending(node, p);
+        }
+        node.publish_booted_core(p, part.clone()).await;
+        assert_eq!(part.is_suspended(), pending);
+        assert_eq!(part.outbound_released(), !pending);
+        part.raft.shutdown().await.ok();
+    }
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// Set in the child process that runs the durable boot below: the data
+/// directory is a process-wide environment variable.
+const PENDING_BOOT_CHILD: &str = "NANO_TEST_PENDING_ADOPTION_BOOT";
+
+/// #4312 review: a durable boot with an adoption already pending starts no
+/// core on the abandoned lineage, whether the log is a followed partition's or
+/// the owner's legacy one, and touches no file; the re-announcement hosts the
+/// receiver. Red before the fix: both logs' persisted leaders were started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
+    if std::env::var_os(PENDING_BOOT_CHILD).is_none() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "clustered_startup_tests::observer_rf3::\
+                 a_durable_boot_starts_no_core_while_an_adoption_is_pending",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PENDING_BOOT_CHILD, "1")
+            .env("NANOBPMN_DATA_DIR", data.path())
+            .status()
+            .expect("spawn the durable-boot child process");
+        assert!(status.success(), "the durable boot (child process) failed");
+        return;
+    }
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec!["http://127.0.0.1:9".to_string(); 4],
+        num_partitions: 3,
+        replication_factor: 3,
+        observers: vec![OBSERVER],
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let owned = topology.local_partitions()[0];
+    let node = build_server_in_memory(journals, topology);
+    let followed = followed_partition(&node);
+    let root = PathBuf::from(std::env::var_os("NANOBPMN_DATA_DIR").expect("data dir"));
+    set_promotion_root(&node, &root);
+
+    // The owned log stays unmarked, so boot takes the legacy-owner cutover.
+    let mut before = Vec::new();
+    for p in [owned, followed] {
+        let dir = crate::raft_log_dir_for(p).expect("durable");
+        write_leader_log(1, p, &dir).await;
+        if p == followed {
+            crate::write_deploy_raft_log_marker(&dir).expect("marker");
+        }
+        before.push((p, dir_contents(&dir), dir));
+    }
+    let blocked = block_record_writes(&root);
+    let promoted = u64::from(OBSERVER);
+    for p in [owned, followed] {
+        assert!(!node.handle_promotion(p, 99, promoted).await, "unrecorded");
+        assert!(node.peer_adoption_pending(p));
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
+        .await
+        .expect("boots");
+    for (p, contents, dir) in &before {
+        assert!(
+            node.raft_registry().get(*p).is_none(),
+            "p{p} is not hosted from the abandoned lineage"
+        );
+        assert_eq!(&dir_contents(dir), contents, "p{p}'s log is untouched");
+    }
+    let third = (0..3u64)
+        .find(|p| *p != owned && *p != followed)
+        .expect("third partition");
+    assert!(
+        node.raft_registry().get(third).is_some(),
+        "a partition without a pending adoption boots"
+    );
+
+    std::fs::remove_dir(&blocked).expect("writable again");
+    for p in [owned, followed] {
+        assert!(node.handle_promotion(p, 99, promoted).await, "retried");
+        let receiver = node.raft_registry().get(p).expect("receiver");
+        assert!(!receiver.is_suspended() && !receiver.is_shutdown());
+    }
+    shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
 }
 
 /// #4312: an accepted hand-off replaces a suspended core. Kept as the

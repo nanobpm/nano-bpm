@@ -5044,6 +5044,14 @@ impl ServerImpl {
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        // #4312: admitted before the member was suspended, answered after: the
+        // abandoned lineage's leader must not count this acknowledgement.
+        if part.is_suspended() {
+            return Err((
+                500u16,
+                format!("partition {partition}: this member's lineage is abandoned (#4312)"),
+            ));
+        }
         part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
@@ -25383,6 +25391,9 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
+                if server.boot_leaves_unhosted(p) {
+                    continue;
+                }
                 let hosted = if owner_legacy {
                     // #2241: replication held until the legacy log is compacted.
                     let Some(dir) = log_dir else {
@@ -25423,7 +25434,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.publish_booted_core(p, Arc::new(part));
+                        server.publish_booted_core(p, Arc::new(part)).await;
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25501,6 +25512,9 @@ impl ServerImpl {
                     if server.raft_registry().get(p).is_some() {
                         continue;
                     }
+                    if server.boot_leaves_unhosted(p) {
+                        continue;
+                    }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
                         continue;
                     };
@@ -25555,7 +25569,7 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.publish_booted_core(p, Arc::new(part));
+                            server.publish_booted_core(p, Arc::new(part)).await;
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -25593,7 +25607,7 @@ impl ServerImpl {
             // forms the group as the SOLE voter and adds the other replicas as
             // learners (below), so a write acks on the leader alone and ships to the
             // learners asynchronously — `acks=1` for the workflow log.
-            for p in topology.replica_partitions() {
+            'form: for p in topology.replica_partitions() {
                 if topology.leader_of(p) != topology.node_id {
                     continue;
                 }
@@ -25604,7 +25618,10 @@ impl ServerImpl {
                 // leadership hand-off (recovery tick) instead of forming a competing
                 // group. Leave the member an uninitialized receiver.
                 // #3704: likewise an adopted lineage never forms the old group.
-                if adopted.contains_key(&p) {
+                // #4312: nor does one adopted, or pending, since boot began.
+                let superseded =
+                    || server.peer_adoption_pending(p) || server.receiver_adopted_for(p).is_some();
+                if adopted.contains_key(&p) || superseded() {
                     continue;
                 }
                 if handoff_incumbents.contains(&p) {
@@ -25642,6 +25659,11 @@ impl ServerImpl {
                             break;
                         }
                         Err(e) => {
+                            // #4312: an adoption stopped this core; its
+                            // group is never formed.
+                            if superseded() {
+                                continue 'form;
+                            }
                             tracing::warn!("raft: initialize partition {p} failed: {e}; retrying");
                         }
                     }
@@ -29080,6 +29102,18 @@ impl ServerImpl {
         } else {
             raft_log_dir_for(p)
         };
+        // #4312: a resumed log is the OLD lineage, so no core starts on it
+        // while a peer's adoption is pending. The partition stays down, its
+        // files untouched, until a re-announcement records the adoption and
+        // installs the receiver.
+        if log_dir.is_some() && self.peer_adoption_pending(p) {
+            tracing::warn!(
+                partition = p,
+                "raft partition core is stopped and a peer's promotion is pending; not \
+                 resuming the abandoned lineage (#4312)"
+            );
+            return false;
+        }
         // A quorum VOTER with no durable log (an in-memory deployment) has nothing
         // to resume: rebuilding it would hand the group an EMPTY voter — no log,
         // no persisted vote — that can vote twice in a term or help elect a stale
@@ -29161,19 +29195,6 @@ impl ServerImpl {
             (None, None) => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
                     .await
-            }
-            // #4312: the resumed log is the OLD lineage; while a peer's
-            // adoption is pending it boots suspended.
-            (dir @ Some(_), _) if self.peer_adoption_pending(p) => {
-                RaftPartition::bootstrap_member_suspended(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    dir,
-                    evict_terminal,
-                )
-                .await
             }
             (dir @ Some(_), _) => {
                 RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
@@ -45802,7 +45823,9 @@ enum P0Hosting {
 /// Hosts this node's member of `partition` — which it statically owns — from
 /// its unmarked legacy directory (#2241; every partition since #2284, whose
 /// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
-/// freshly built snapshot, and only then releases replication. The legacy log
+/// freshly built snapshot, and returns it still held: publishing it
+/// ([`ServerImpl::publish_booted_core`]) releases replication, unless a peer's
+/// adoption is pending (#4312). The legacy log
 /// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
 /// state through that snapshot, never by replaying the log — and a restored
 /// leader would start replaying it to peers the moment its core runs. Fails
@@ -45872,9 +45895,6 @@ async fn host_legacy_partition_owner(
                 "raft: compacted partition {partition}'s legacy log through index {index} so \
                  replicas resync from the owner's snapshot (#2241, #2284)"
             );
-            if let Err(e) = part.release_outbound().await {
-                tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
-            }
             Ok(part)
         }
         Err(e) => {

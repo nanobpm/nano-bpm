@@ -717,14 +717,39 @@ impl ServerImpl {
         )
     }
 
-    /// Publishes a core boot hosted for `p`, suspending it when an
-    /// announcement that arrived first left a peer's adoption pending
-    /// (#4312). Checked after the insert: an adoption marked later finds the
-    /// core in the registry and suspends it itself.
-    pub(crate) fn publish_booted_core(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
+    /// Whether boot must leave `p` unhosted (#4312): an announcement that
+    /// arrived first left a peer's adoption pending (e.g. its record could not
+    /// be written), so the local log is of an abandoned lineage and no core
+    /// may start on it. The re-announcement hosts the receiver. Call it with
+    /// `p`'s rebuild lock held, before constructing a core.
+    pub(crate) fn boot_leaves_unhosted(&self, p: u64) -> bool {
+        if !self.peer_adoption_pending(p) {
+            return false;
+        }
+        tracing::warn!(
+            partition = p,
+            "raft: not hosting the partition from its old lineage: a peer's promotion is \
+             pending; its re-announcement hosts this node as a receiver (#4312)"
+        );
+        // Unhosted, so its live set is not authoritative for the GC sweep.
+        self.gc_recovery_incomplete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Publishes a core boot hosted for `p` and opens its replication, or
+    /// suspends it when an announcement that arrived during its construction
+    /// left a peer's adoption pending (#4312). Checked after the insert: an
+    /// adoption marked later finds the core in the registry and suspends it
+    /// itself.
+    pub(crate) async fn publish_booted_core(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
         self.raft.insert(part.clone());
         if self.peer_adoption_pending(p) {
-            part.suspend();
+            if let Err(e) = part.suspend().await {
+                tracing::error!(partition = p, "raft: {e} (#4312)");
+            }
+        } else if let Err(e) = part.release_outbound().await {
+            tracing::warn!("raft: releasing partition {p} replication: {e} (#2241)");
         }
     }
 
