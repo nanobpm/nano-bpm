@@ -7015,7 +7015,6 @@ impl From<rusqlite::Error> for PruneError {
 
 /// Converts one SQLite cell into JSON for an archived record: integers and
 /// reals as numbers, text as a string, a blob as a lowercase hex string.
-#[cfg(feature = "native")]
 fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     use rusqlite::types::ValueRef;
     match v {
