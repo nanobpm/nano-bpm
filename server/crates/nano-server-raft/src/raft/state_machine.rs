@@ -791,9 +791,7 @@ impl PartitionStateMachine {
         // on-disk identity now and refuse the rename below if `path` no longer
         // names that same file (a swap between open and promotion would
         // otherwise publish a body that was never deserialized).
-        let mut handle_identity = std_file
-            .metadata()
-            .map(|m| FileIdentity::of(&m))
+        let mut handle_identity = FileIdentity::of(&std_file)
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         // The handle is returned (not dropped) and held through the rename, so
         // its inode cannot be freed and reused by a replacement file while the
@@ -943,8 +941,8 @@ impl PartitionStateMachine {
             // swap could win), and retain it through publication, so the
             // final check names exactly the latch-carrying bytes the engine
             // adopts (#3925 x #3927).
-            handle_identity = match rewritten_handle.metadata() {
-                Ok(m) => FileIdentity::of(&m),
+            handle_identity = match FileIdentity::of(&rewritten_handle) {
+                Ok(id) => id,
                 Err(e) => {
                     let _ = std::fs::remove_file(&current_path);
                     return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
