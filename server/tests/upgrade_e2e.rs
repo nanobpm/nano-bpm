@@ -435,15 +435,22 @@ fn request_as(
     Some((status, body))
 }
 
-fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool, c: &Cluster) {
+fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
+    if !holds_within(limit, f) {
+        panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    }
+}
+
+/// Polls `f` until it holds; `false` once `limit` passes.
+fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if f() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    false
 }
 
 /// Creates `n` `demo` instances through `via`, retrying transient errors
@@ -502,13 +509,32 @@ fn wait_all_partitions_led(c: &Cluster) {
     wait_for(
         "every member to see a leader on every partition",
         Duration::from_secs(90),
-        || {
-            (0..NODES).all(|j| {
-                raft_status(c, j).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
-            })
-        },
+        || (0..NODES).all(|j| knows_every_leader(c, j)),
         c,
     );
+}
+
+/// Whether member `id` answers and reports a known leader on every partition
+/// (a partition it has not hosted yet has none, see [`raft_status`]).
+fn knows_every_leader(c: &Cluster, id: usize) -> bool {
+    raft_status(c, id).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
+}
+
+/// Waits until the ingress `via` can place creates on every partition: it
+/// reports a known leader for each (#4559). [`wait_ready`] returns before a
+/// restarted member has hosted its Raft members; until then `via` forwards a
+/// partition's creates to its static owner, which may lead other partitions
+/// only, so a fixed number of creates can all miss a partition. Only `via` is
+/// asked: a caller may run with another member down. Panics with the placement
+/// diagnostics once `limit` passes.
+fn wait_ingress_knows_every_leader(limit: Duration, c: &Cluster, via: usize) {
+    if !holds_within(limit, || knows_every_leader(c, via)) {
+        panic!(
+            "timed out waiting for node {via} to report a leader for every partition\n{}\n{}",
+            placement_diagnostics(c),
+            tail(&c.all_logs())
+        );
+    }
 }
 
 fn wait_ready(c: &Cluster, id: usize) {
@@ -2071,8 +2097,10 @@ fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Opt
 /// Creates instances of `process` through `via` until the created keys cover
 /// every partition (each create may land on any partition), so a definition
 /// missing from ANY partition's engine fails the call instead of hiding behind
-/// another partition. Returns the keys.
+/// another partition. Attempts count only once `via` knows every partition's
+/// leader ([`wait_ingress_knows_every_leader`]). Returns the keys.
 fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![0usize; PARTITIONS as usize];
     let mut refused: Vec<String> = Vec::new();
@@ -2116,6 +2144,104 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
         keys.push(key);
     }
     keys
+}
+
+/// Serves member `via`'s port in this process: `answer` maps each request line
+/// to a 200 body. The other members stay down. Serves until the test ends.
+fn stub_ingress(c: &Cluster, via: usize, mut answer: impl FnMut(&str) -> String + Send + 'static) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", c.port(via))).unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            // Read the whole request: closing with unread bytes resets the
+            // connection and could lose the answer.
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let want = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.parse::<usize>().unwrap());
+                    if body.len() >= want {
+                        break;
+                    }
+                }
+                match s.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let body = answer(text.lines().next().unwrap_or_default());
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+/// #4559: a restarted ingress answers creates before it has hosted every Raft
+/// member, and until then its creates for the partitions it does not know a
+/// leader of all land on the partition it does. Attempts must be counted only
+/// once it reports a leader for every partition; the other members (down
+/// here) are not asked.
+#[test]
+fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
+    let c = Cluster::new("late-hosting");
+    let mut polls = 0u64;
+    let mut creates = 0u64;
+    stub_ingress(&c, 0, move |line| {
+        if line.starts_with("GET /debug/raft") {
+            polls += 1;
+            // Partition 0 alone, then all hosted but partition 2 still
+            // without a leader, then every leader known.
+            let (hosted, last_leader) = match polls {
+                1 => (1, -1),
+                2 => (PARTITIONS, -1),
+                _ => (PARTITIONS, 1),
+            };
+            return (0..hosted)
+                .map(|p| {
+                    let leader = if p == 2 { last_leader } else { 1 };
+                    format!("partition={p} node=0 leader={leader} applied=1\n")
+                })
+                .collect();
+        }
+        creates += 1;
+        let p = if polls >= 3 { creates % PARTITIONS } else { 0 };
+        let key = nanobpmn_engine_core::compose_key(p, creates);
+        format!(r#"{{"processInstanceKey":"{key}"}}"#)
+    });
+    let keys = create_on_every_partition(&c, 0, "demo");
+    assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// #4559: a partition that never gets a leader fails the wait, naming the
+/// ingress and showing the placement diagnostics.
+#[test]
+fn ingress_leader_wait_fails_with_placement_diagnostics() {
+    let c = Cluster::new("never-led");
+    stub_ingress(&c, 0, |_| {
+        "partition=0 node=0 leader=1 applied=1\npartition=1 node=0 leader=-1 applied=1\n".into()
+    });
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_ingress_knows_every_leader(Duration::from_millis(500), &c, 0);
+    }))
+    .expect_err("partitions 1 and 2 have no leader");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    for expected in [
+        "node 0 to report a leader for every partition",
+        "placement diagnostics",
+        "node 0 /debug/raft: 200 partition=0 node=0 leader=1",
+        "partition=1 node=0 leader=-1",
+        "node 1 /debug/raft: no answer",
+    ] {
+        assert!(failure.contains(expected), "no {expected:?} in: {failure}");
+    }
 }
 
 /// Every member's view of create placement, for a coverage failure: who leads
@@ -4549,8 +4675,10 @@ fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
 }
 
 /// Small probe waiters (`chunk` = 1 character) until one waits on every
-/// partition, so every partition's fan-out delivers recipient output.
+/// partition, so every partition's fan-out delivers recipient output. Like
+/// [`create_on_every_partition`], counts only once `via` knows every leader.
 fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![false; PARTITIONS as usize];
     for _ in 0..20 * PARTITIONS {
