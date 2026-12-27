@@ -25,6 +25,11 @@ from backup, which loses the writes since the switch.
   otherwise. Every later start on `<dir>`, also after a further go-live and its rollback, checks the
   same and refuses without changing `<dir>`:
   correct the setting and start it again.
+- Run `go-live`, and later the server on `<dir>`, with the source's history retention settings
+  (`NANOBPMN_HISTORY_RETENTION`, `NANOBPMN_HISTORY_MAX_INSTANCES`, `NANOBPMN_HISTORY_RETENTION_MB` and
+  the same kind of archive). They are not part of the copy, and other settings could delete history the
+  source kept. `go-live` refuses a difference before the source pauses writes. Change them after the
+  switch. The archive directory itself must differ.
 - Two nodes never share one history archive directory. The second one to start refuses.
 
 ## Go live
@@ -37,8 +42,12 @@ nanobpm-gateway-rest-server standby go-live --source <source URL> --data-dir <di
 
 `<source URL>` is the source's internal listener. `go-live` follows the source until its lag has been
 under 1,000 events for 2 seconds (`--max-lag-events`, `--ready-ms`). Then the source stops writes, the
-standby applies the rest and compares the engine state, the source fences itself durably, and the
-standby leads. On 15.9 GB of data the pause was 2.6 s, without the change of the client address
+standby applies the rest, and the source compares three things with its own: the engine state, what the
+engine goes on from (key allocator, timers, buffered messages) and the job locks. If they agree, the
+source fences itself durably and the standby leads. If not, the source serves on and the message names
+what differs: remove `<dir>`, attach and go live again.
+
+On 15.9 GB of data the pause was 2.6 s, without the change of the client address
 ([measurement](../adr/0074-standby-catch-up-and-planned-go-live.md#implementation-notes-measured-write-pause-4537)).
 The attach before it took 45 minutes, while the source kept serving. Go live at a quiet time: the source
 refuses to stop writes while its own read model is more than `--max-lag-events` behind.
@@ -69,7 +78,8 @@ Start the source again if it stopped, then run the same `go-live` command again.
 
 If the source is gone for good, power it off or detach its volume, then add
 `--source-unreachable --confirm-source-stopped`. **Nothing can check that statement: a source that
-comes back would lead too.** Events the standby had not received are lost.
+comes back would lead too.** Events the standby had not received are lost, and so are job locks the
+source never journaled: those jobs are handed out again. None of the checks above can run.
 
 ## Go back before the first write
 

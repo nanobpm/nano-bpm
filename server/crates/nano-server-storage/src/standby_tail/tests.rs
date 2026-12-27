@@ -230,7 +230,7 @@ fn selected_events_never_pass_an_undelivered_document() {
 /// records after it, and recovers the same state.
 #[test]
 fn a_checkpoint_leaves_only_the_later_records_to_replay() {
-    use nanobpmn_engine_core::digest::handover_digest;
+    use nanobpmn_engine_core::digest::handover_digests;
     use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
 
     let dir = std::env::temp_dir().join(format!("nano-tail-checkpoint-{}", std::process::id()));
@@ -280,8 +280,8 @@ fn a_checkpoint_leaves_only_the_later_records_to_replay() {
     assert_eq!(recovery.events.len(), after.len());
     assert_eq!(recovery.total_events, position + after.len() as u64);
     assert_eq!(
-        handover_digest(recovered.state()).unwrap(),
-        handover_digest(engine.state()).unwrap()
+        handover_digests(&recovered, 0).unwrap(),
+        handover_digests(&engine, 0).unwrap()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
