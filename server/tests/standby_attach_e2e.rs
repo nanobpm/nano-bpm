@@ -523,6 +523,94 @@ fn pending_backfills(db: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Deploys one resource (multipart) to the source.
+fn deploy(port: u16, filename: &str, content: &str) {
+    let boundary = "----nanoStandbyBoundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
+         --{boundary}--\r\n"
+    );
+    let raw = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(BUDGET)).unwrap();
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "deploy {filename}: {resp}"
+    );
+}
+
+/// A process parked on a one-hour timer: an open event wait.
+const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="d-waits" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="waits" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="t"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f2" sourceRef="wait" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg-waits"><bpmndi:BPMNPlane id="pl-waits" bpmnElement="waits">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="wait"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="end"><dc:Bounds x="280" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="226" y="118" /><di:waypoint x="280" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// A process started by a message: a message start subscription.
+const MESSAGE_START_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="d-msg" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:message id="m" name="standby-probe" />
+  <bpmn:process id="by-message" isExecutable="true">
+    <bpmn:startEvent id="ms"><bpmn:outgoing>f1</bpmn:outgoing><bpmn:messageEventDefinition id="ms_def" messageRef="m" /></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="ms" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg-msg"><bpmndi:BPMNPlane id="pl-msg" bpmnElement="by-message">
+    <bpmndi:BPMNShape id="ms_di" bpmnElement="ms"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// The projected tables each backfill rebuilds from the engine state; a
+/// store upgraded across their schema versions lacks their rows.
+const BACKFILLED_TABLES: [&str; 4] = [
+    "decision_requirements_versions",
+    "decision_definition_versions",
+    "event_waits",
+    "message_start_subscriptions",
+];
+
+/// The row count of each of [`BACKFILLED_TABLES`].
+fn backfilled_rows(db: &Path) -> Vec<(&'static str, i64)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    BACKFILLED_TABLES
+        .iter()
+        .map(|t| {
+            let n = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            (*t, n)
+        })
+        .collect()
+}
+
 /// #4424: `standby attach` killed at every crash point after its pull, then
 /// run again, ends as an uninterrupted attach does: no byte moves again, the
 /// engine state and the history equal the source's at `B`, the backfills ran
@@ -542,11 +630,42 @@ fn an_attach_killed_during_its_recovery_resumes() {
         &[("NANOBPMN_HISTORY_ARCHIVE_DIR", archive.to_str().unwrap())],
     );
     load(source.port, 20, 10);
+    // Something for each backfill to restore: decision versions, an open
+    // event wait and a message start subscription.
+    deploy(
+        source.port,
+        "decision.dmn",
+        include_str!("../conformance/conformance-decision.dmn"),
+    );
+    deploy(source.port, "waits.bpmn", TIMER_BPMN);
+    deploy(source.port, "by-message.bpmn", MESSAGE_START_BPMN);
+    let (status, body) = request(
+        source.port,
+        "POST",
+        "/v2/process-instances",
+        Some(r#"{"processDefinitionId":"waits"}"#),
+    )
+    .expect("create");
+    assert_eq!(status, 200, "create: {body}");
+    let db = data.join("read-model.sqlite");
+    let started = Instant::now();
+    while backfilled_rows(&db).iter().any(|(_, n)| *n == 0) {
+        assert!(
+            started.elapsed() < BUDGET,
+            "the source projects every backfilled table: {:?}",
+            backfilled_rows(&db)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     {
-        // As a read-model upgrade leaves them: every backfill pending. The
-        // running source does not look again, so its copy carries them.
-        let conn = rusqlite::Connection::open(data.join("read-model.sqlite")).unwrap();
+        // As a read-model upgrade leaves them: every backfill pending and
+        // the rows they restore missing. The running source does not look
+        // again, so its copy carries them.
+        let conn = rusqlite::Connection::open(&db).unwrap();
         conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        for t in BACKFILLED_TABLES {
+            conn.execute(&format!("DELETE FROM {t}"), []).unwrap();
+        }
         for k in BACKFILL_KEYS {
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES (?1, 1) ON CONFLICT(k) DO UPDATE SET v = 1",
@@ -584,7 +703,18 @@ fn an_attach_killed_during_its_recovery_resumes() {
         BACKFILL_KEYS.len(),
         "the copy has its backfills pending"
     );
+    assert!(
+        backfilled_rows(&outbox.join("read-model.sqlite"))
+            .iter()
+            .all(|(_, n)| *n == 0),
+        "the copy lacks the backfilled rows"
+    );
     assert!(pending_backfills(&reference.join("read-model.sqlite")).is_empty());
+    let restored = backfilled_rows(&reference.join("read-model.sqlite"));
+    assert!(
+        restored.iter().all(|(_, n)| *n > 0),
+        "the attach restores every backfilled table: {restored:?}"
+    );
     // Each standby names its own archive: the copied archive's id is
     // translated from the source's to the standby's, so it is compared apart.
     let source_archive_id = archive_id(&outbox.join("read-model.sqlite"));
