@@ -3888,13 +3888,13 @@ pub fn write_multi_snapshot_streaming(
     )
 }
 
-/// [`write_multi_snapshot`] with an injected post-rename directory barrier, so
-/// tests can fail the dir sync after the rename (#4066).
+/// [`write_multi_snapshot`] with an injected directory barrier, so tests can
+/// fail the dir sync after the rename (#4066).
 #[cfg(test)]
 fn write_multi_snapshot_with_barrier(
     dir: &Path,
     entries: Vec<(u64, u64, EngineSnapshot)>,
-    dir_barrier: impl FnOnce(&Path) -> io::Result<()>,
+    dir_barrier: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let entries = decompose_multi_entries(entries, false);
     let mut base_ids = crate::snapstream::MultiBaseIds::new();
@@ -3920,7 +3920,7 @@ fn write_multi_snapshot_streaming_based(
         bool,
     )>,
     base_ids: &crate::snapstream::MultiBaseIds,
-    dir_barrier: impl FnOnce(&Path) -> io::Result<()>,
+    dir_barrier: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
     let format_version =
@@ -7255,14 +7255,26 @@ pub(crate) mod tests {
             // The NEW checkpoint: the rename lands, the dir sync fails.
             let (s0, c0) = j0.snapshot_and_rotate().unwrap();
             let (s1, c1) = j1.snapshot_and_rotate().unwrap();
+            // The barrier also runs before the rename, to make the preserved
+            // old checkpoint durable (#4065): only the call that finds the new
+            // body in place fails.
+            let (mut before_rename, mut after_rename) = (0, 0);
             let err =
-                write_multi_snapshot_with_barrier(&dir, vec![(0, c0, s0), (1, c1, s1)], |_| {
+                write_multi_snapshot_with_barrier(&dir, vec![(0, c0, s0), (1, c1, s1)], |path| {
+                    if fs::read(path)? == old_bytes {
+                        before_rename += 1;
+                        return Ok(());
+                    }
+                    after_rename += 1;
                     Err(io::Error::other("injected dir sync failure"))
                 })
                 .expect_err("a failed dir barrier is surfaced");
+            assert_eq!((before_rename, after_rename), (1, 1));
             assert!(err.to_string().contains("injected dir sync failure"));
             let new_bytes = fs::read(dir.join(MULTI_SNAP_NAME)).unwrap();
             assert_ne!(new_bytes, old_bytes, "the new checkpoint stays in place");
+            let prev = crate::snapstream::previous_checkpoint_path(&dir.join(MULTI_SNAP_NAME));
+            assert_eq!(fs::read(prev).unwrap(), old_bytes, "the old one is kept");
             // The caller contract: no compact_multi after an Err.
             (keys, old_bytes)
         };

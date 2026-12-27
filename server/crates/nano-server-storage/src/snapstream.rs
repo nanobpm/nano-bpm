@@ -1177,12 +1177,14 @@ pub fn write_multi_streaming_snapshot(
     write_multi_streaming_snapshot_with(path, header_line, entries, base_ids, sync_rename_dir)
 }
 
-/// [`write_multi_streaming_snapshot`] with an injectable post-rename directory
-/// barrier (production passes [`sync_rename_dir`]; tests inject a failure to
-/// pin the crash-recovery guarantee of #4066).
+/// [`write_multi_streaming_snapshot`] with an injectable directory barrier
+/// (production passes [`sync_rename_dir`]; tests inject a failure to pin the
+/// crash-recovery guarantee of #4066). The barrier also runs BEFORE the rename
+/// when a checkpoint is being replaced (#4065, see [`promote_snapshot_with`]);
+/// a failure there leaves the old checkpoint at `path`.
 ///
-/// **Guarantee when the barrier fails (#4066).** The rename has already
-/// happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// **Guarantee when the post-rename barrier fails (#4066).** The rename has
+/// already happened, so `path` holds the NEW, fully fsynced checkpoint and the error
 /// propagates. After a crash the directory entry may hold either the OLD or
 /// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
 /// write returned an error, the maintenance tick skips `compact_multi` and
@@ -1195,7 +1197,7 @@ pub(crate) fn write_multi_streaming_snapshot_with(
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     base_ids: &std::collections::BTreeMap<u64, u64>,
-    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+    dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
