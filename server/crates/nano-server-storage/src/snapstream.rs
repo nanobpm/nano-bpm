@@ -438,7 +438,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
 /// Off Unix std cannot open a directory handle, so there is nothing to sync.
-fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(sync_dir_of(path))?.sync_all()?;
     #[cfg(not(unix))]
@@ -1066,6 +1066,9 @@ struct MultiControlFrame {
     /// Additive: absent decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_id: Option<u64>,
+    /// See [`MultiMarks::control_only`]. Additive: absent decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_only: Option<bool>,
 }
 
 /// One instance chunk in a combined multi-partition snapshot, tagged with the
@@ -1090,18 +1093,40 @@ struct MultiInstanceChunk {
 /// resolving it. Fail-closed and atomic (tmp + fsync + rename, partial file
 /// removed on error), exactly like [`write_streaming_snapshot_from_stores`].
 ///
-/// `base_ids` maps a partition to the rebase-floor identity stamped into its
-/// control frame (#1405); a partition absent from the map is written without one.
+/// `marks` is what is stamped into each partition's control frame.
 pub fn write_multi_streaming_snapshot(
     path: &Path,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
+) -> std::io::Result<()> {
+    write_multi_streaming_snapshot_with(path, header_line, entries, marks, sync_rename_dir)
+}
+
+/// [`write_multi_streaming_snapshot`] with an injectable post-rename directory
+/// barrier (production passes [`sync_rename_dir`]; tests inject a failure to
+/// pin the crash-recovery guarantee of #4066).
+///
+/// **Guarantee when the barrier fails (#4066).** The rename has already
+/// happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// propagates. After a crash the directory entry may hold either the OLD or
+/// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
+/// write returned an error, the maintenance tick skips `compact_multi` and
+/// prune for that round, so the journal prefix the new checkpoint covers is
+/// still retained (hot, or in the cold archive the old checkpoint's
+/// compaction produced). Replay from EITHER checkpoint therefore rebuilds the
+/// full history.
+pub(crate) fn write_multi_streaming_snapshot_with(
+    path: &Path,
+    header_line: &str,
+    entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
+    marks: &MultiMarks,
+    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
+    let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, marks);
     match outcome {
-        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
+        Ok(f) => promote_snapshot_with(f, &tmp, path, dir_barrier).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -1113,7 +1138,7 @@ fn write_multi_streaming_snapshot_inner(
     tmp: &Path,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
 ) -> std::io::Result<File> {
     // Off the engine actor: decompose any deferred capture here (#3218).
     let entries: Vec<_> = entries
@@ -1147,7 +1172,8 @@ fn write_multi_streaming_snapshot_inner(
                 partition: *partition,
                 covered_events: *covered_events,
                 control: control.clone(),
-                base_id: base_ids.get(partition).copied(),
+                base_id: marks.base_ids.get(partition).copied(),
+                control_only: marks.control_only.get(partition).copied(),
             },
         )
         .map_err(into_invalid_data)?;
@@ -1378,16 +1404,25 @@ pub fn read_multi_streaming_snapshot(
 /// control frames (#1405); a partition without one is absent.
 pub type MultiBaseIds = std::collections::BTreeMap<u64, u64>;
 
-/// [`read_multi_streaming_snapshot`] plus each partition's control-frame
-/// rebase-floor identity.
+/// What each partition's control frame in a combined snapshot records about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiMarks {
+    pub base_ids: MultiBaseIds,
+    /// Whether the entry leaves its instances' variables to the var store
+    /// (`true`) or holds them itself (`false`) (#4561). A partition is absent
+    /// when the entry was written before this was recorded.
+    pub control_only: std::collections::BTreeMap<u64, bool>,
+}
+
+/// [`read_multi_streaming_snapshot`] plus each partition's [`MultiMarks`].
 #[allow(clippy::type_complexity)]
 pub fn read_multi_streaming_snapshot_based(
     path: &Path,
 ) -> std::io::Result<(
     std::collections::BTreeMap<u64, (u64, EngineSnapshot)>,
-    MultiBaseIds,
+    MultiMarks,
 )> {
-    let mut bases = MultiBaseIds::new();
+    let mut marks = MultiMarks::default();
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
 
@@ -1420,7 +1455,10 @@ pub fn read_multi_streaming_snapshot_based(
             let frame: MultiControlFrame =
                 serde_json::from_value(value).map_err(into_invalid_data)?;
             if let Some(id) = frame.base_id {
-                bases.insert(frame.partition, id);
+                marks.base_ids.insert(frame.partition, id);
+            }
+            if let Some(control_only) = frame.control_only {
+                marks.control_only.insert(frame.partition, control_only);
             }
             map.insert(frame.partition, (frame.covered_events, frame.control));
         } else {
@@ -1450,7 +1488,7 @@ pub fn read_multi_streaming_snapshot_based(
              restore an incomplete instance set",
         ));
     }
-    Ok((map, bases))
+    Ok((map, marks))
 }
 
 #[cfg(test)]
@@ -1644,7 +1682,10 @@ mod tests {
 
             let (control, resident) = Engine::decompose_state_for_streaming(engine.state().clone());
             let path = tmp_path("multi-base-id");
-            let ids: MultiBaseIds = base_id.map(|id| (0, id)).into_iter().collect();
+            let written = MultiMarks {
+                base_ids: base_id.map(|id| (0, id)).into_iter().collect(),
+                control_only: base_id.map(|_| (0, true)).into_iter().collect(),
+            };
             write_multi_streaming_snapshot(
                 &path,
                 &header_line(),
@@ -1656,12 +1697,12 @@ mod tests {
                     SpillStores::default(),
                     false,
                 )],
-                &ids,
+                &written,
             )
             .expect("multi streaming write");
-            let (map, bases) = read_multi_streaming_snapshot_based(&path).unwrap();
+            let (map, marks) = read_multi_streaming_snapshot_based(&path).unwrap();
             assert_eq!(map.get(&0).map(|(c, _)| *c), Some(5));
-            assert_eq!(bases.get(&0).copied(), base_id);
+            assert_eq!(marks, written);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
     }

@@ -4854,6 +4854,95 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
     );
 }
 
+/// #4059: the snapshot an INSTALL published (not a local build) is a real
+/// restart recovery point: a brand-new engine over the same snapshot dir
+/// adopts its applied index and reads the engine state back from its body.
+#[tokio::test]
+async fn an_installed_snapshot_is_read_back_after_a_restart() {
+    use openraft::CommittedLeaderId;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = DirGuard(unique_log_dir("4059-install-restart"));
+    let snap_dir = dir.0.join("snapshots");
+    let open = |engine: &DeepthiHandle| {
+        Arc::new(
+            PartitionStateMachine::new(
+                engine.clone(),
+                0,
+                snap_dir.clone(),
+                None,
+                0,
+                false,
+                Arc::new(AtomicU64::new(u64::MAX)),
+            )
+            .expect("state machine"),
+        )
+    };
+    let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
+
+    // The leader's snapshot at index 42, as the bytes a transfer delivers.
+    let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    src.with(|j| {
+        j.apply_command_at(deploy_command(), 1)
+            .expect("deploy")
+            .1
+            .blocking_wait();
+    })
+    .await;
+    let mut src_sm: Arc<PartitionStateMachine> =
+        Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
+    src_sm
+        .meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_last_applied(Some(applied));
+    let mut builder = src_sm.get_snapshot_builder().await;
+    let mut snap = builder.build_snapshot().await.expect("build snapshot");
+    let mut bytes = Vec::new();
+    snap.snapshot
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read snapshot body");
+
+    // Boot 1: an empty replica receives and installs it, then stops.
+    {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let mut sm = open(&engine);
+        let mut received = sm
+            .begin_receiving_snapshot()
+            .await
+            .expect("begin receiving snapshot");
+        received.write_all(&bytes).await.expect("write body");
+        received.flush().await.expect("flush body");
+        sm.install_snapshot(&snap.meta, received)
+            .await
+            .expect("install snapshot");
+    }
+
+    // Boot 2: nothing survives but the snapshot dir.
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let sm = open(&engine);
+    let (last_applied, _) = sm.clone().applied_state().await.expect("applied state");
+    assert_eq!(
+        last_applied,
+        Some(applied),
+        "the installed index is adopted"
+    );
+    assert!(
+        engine.with(|j| j.state().processes.is_empty()).await,
+        "the fresh engine starts empty"
+    );
+    sm.restore_from_current_snapshot()
+        .await
+        .expect("restore from the installed snapshot");
+    let expected = src.with(|j| j.state().processes.clone()).await;
+    assert!(!expected.is_empty(), "the source has a deployed process");
+    assert_eq!(
+        engine.with(|j| j.state().processes.clone()).await,
+        expected,
+        "the engine state is read back from the installed snapshot"
+    );
+}
+
 /// The purge-hole → snapshot-fallback boot detector (issue #111): a node that
 /// rejoins after being down longer than the leader's log-retention window has
 /// a committed index beyond what its local snapshot covers, and the log entries
@@ -13700,6 +13789,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(10))
             .await
+            .expect("raft core running")
     );
     let term_of = |p: &RaftPartition| {
         let raft = p.raft.clone();
@@ -13720,6 +13810,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(1))
             .await
+            .expect("raft core running")
     );
     // Retire (not just shut down) so each member's volatile snapshot
     // directory is removed.
@@ -13783,8 +13874,8 @@ async fn state_machine_handles_share_recovery_and_digest_state() {
     assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }
 
-// Unix only: off Unix the identity is (len, mtime), which a same-size
-// replacement written within one timestamp tick cannot be told apart by.
+// Unix only: the swap unlinks the received path while its handle is open,
+// which Windows refuses for a handle opened without FILE_SHARE_DELETE.
 #[cfg(unix)]
 #[tokio::test]
 async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
@@ -13836,8 +13927,83 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     assert!(!installed, "no installed snapshot file was promoted");
 }
 
-// Unix only: off Unix the identity falls back to (len, mtime), and this
-// same-size replacement can share a timestamp tick (#4059).
+// Windows (#4059): identity is the volume serial plus the 128-bit
+// FILE_ID_INFO id read from a handle. Run natively by
+// .github/workflows/raft-windows.yml.
+#[cfg(windows)]
+#[test]
+fn ensure_path_names_handle_on_windows_accepts_the_original_and_refuses_impostors() {
+    let dir = std::env::temp_dir().join(format!(
+        "nano-raft-identity-win-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("body.tmp");
+    std::fs::write(&path, b"a").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let id = FileIdentity::of(&f).expect("identity");
+    ensure_path_names_handle(&path, id).expect("original handle/path pair accepted");
+
+    // A distinct file with the same size and the same mtime is refused.
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
+    let other = dir.join("other.tmp");
+    std::fs::write(&other, b"b").expect("write other");
+    std::fs::File::options()
+        .write(true)
+        .open(&other)
+        .expect("open other")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let other_meta = std::fs::metadata(&other).expect("other meta");
+    assert_eq!(other_meta.len(), 1);
+    assert_eq!(other_meta.modified().expect("mtime"), mtime);
+    assert!(
+        ensure_path_names_handle(&other, id).is_err(),
+        "distinct same-size, same-mtime file refused"
+    );
+
+    // A reparse point is never followed. A file symlink needs a privilege
+    // a runner may lack; a directory junction (`mklink /J`) does not.
+    let link = dir.join("link.tmp");
+    if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+        assert!(
+            ensure_path_names_handle(&link, id).is_err(),
+            "file symlink to the original refused"
+        );
+    }
+    let target = dir.join("target-dir");
+    std::fs::create_dir_all(&target).expect("mkdir target");
+    let junction = dir.join("junction");
+    let status = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction)
+        .arg(&target)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "create junction");
+    let target_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&target)
+            .expect("open target dir")
+    };
+    let target_id = FileIdentity::of(&target_handle).expect("target identity");
+    assert!(
+        ensure_path_names_handle(&junction, target_id).is_err(),
+        "reparse point refused"
+    );
+    let _ = std::fs::remove_dir(&junction);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Unix only: the test unlinks a path while a handle to it is open, which
+// Windows refuses for a handle opened without FILE_SHARE_DELETE. The identity
+// itself is handle-based on every platform (#4059).
 #[cfg(unix)]
 #[test]
 fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
@@ -13850,20 +14016,77 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     let path = dir.join("body.tmp");
     std::fs::write(&path, b"a").expect("write");
     let f = std::fs::File::open(&path).expect("open");
-    let id = FileIdentity::of(&f.metadata().expect("meta"));
+    let id = FileIdentity::of(&f).expect("identity");
     ensure_path_names_handle(&path, id).expect("same file accepted");
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
     std::fs::remove_file(&path).expect("unlink");
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
         "missing path refused"
     );
+    // #4059: a replacement with the SAME size and the SAME mtime is still a
+    // different file: identity never falls back to (len, mtime).
     std::fs::write(&path, b"b").expect("replace");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open replacement")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let replaced = std::fs::metadata(&path).expect("replacement meta");
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced.modified().expect("mtime"), mtime);
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
-        "replacement refused"
+        "same-size, same-mtime replacement refused"
+    );
+    // A symlink to the original is not the original's path.
+    let link = dir.join("link.tmp");
+    std::os::unix::fs::symlink(&path, &link).expect("symlink");
+    assert!(
+        ensure_path_names_handle(
+            &link,
+            FileIdentity::of(&std::fs::File::open(&path).expect("open")).expect("id")
+        )
+        .is_err(),
+        "a symlink is refused"
     );
     drop(f);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4059: a failed directory sync (the barrier that makes the promotion
+/// rename and the pointer durable) must not report a successful install:
+/// openraft purges the log below an installed snapshot, so a reported
+/// success without a crash-durable recovery point could lose history.
+#[tokio::test]
+async fn install_fails_when_the_snapshot_dir_sync_fails() {
+    let (sm, dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let published_before = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
+    let result = {
+        let _fault = super::snapshot_files::sync_fault::arm(&dir);
+        sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+            .await
+    };
+    assert!(result.is_err(), "a failed sync must fail the install");
+    let published_after = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    assert_eq!(published_before, published_after, "nothing was published");
+    assert_eq!(
+        ptr_before,
+        std::fs::read(dir.join("current-snapshot.json")).ok(),
+        "the on-disk pointer is unchanged"
+    );
 }
 
 /// #4303 review: the member-directory barrier syncs the directory and its
@@ -13879,8 +14102,8 @@ fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
 }
 
 /// The pointer's directory barrier propagates its failure instead of
-/// reporting a non-durable publication as durable.
-#[cfg(unix)]
+/// reporting a non-durable publication as durable (on every platform: the
+/// Windows barrier is a real flush, not a no-op, #4059).
 #[test]
 fn sync_dir_propagates_failure() {
     let dir = DirGuard(unique_log_dir("syncbarrier"));

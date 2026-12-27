@@ -130,45 +130,111 @@ impl GatedFile {
     }
 }
 
-/// The on-disk identity of an open file: `(dev, ino)` on Unix. Used to prove a
-/// path still names the file a handle was opened on (#3925 review).
+/// The on-disk identity of an open file, read from the HANDLE (never from a
+/// pathname lookup): `(dev, ino)` on Unix, `(volume serial, file index)` on
+/// Windows (volume serial + 128-bit `FILE_ID_INFO`). Used to prove a path still names
+/// the file a handle was opened on (#3925 review, #4059). There is no
+/// size/mtime fallback: a same-size replacement written within one timestamp
+/// tick would be indistinguishable, so an unreadable ID fails closed. A target
+/// that is neither Unix nor Windows has no implementation and does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(not(unix))]
-    len: u64,
-    #[cfg(not(unix))]
-    modified: Option<std::time::SystemTime>,
+    device: u64,
+    file: u128,
 }
 
 impl FileIdentity {
-    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
+    /// The identity of the file `handle` is open on.
+    #[cfg(unix)]
+    pub(super) fn of(handle: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = handle.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            file: u128::from(meta.ino()),
+        })
+    }
+
+    /// The identity of the file `handle` is open on: the volume serial plus
+    /// the full 128-bit `FILE_ID_INFO` id (`GetFileInformationByHandleEx`).
+    /// The legacy 64-bit index of `GetFileInformationByHandle` is not unique
+    /// on ReFS, so it is never used; a failed query fails the check closed.
+    #[cfg(windows)]
+    pub(super) fn of(handle: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_ID_INFO::default();
+        let size =
+            u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).map_err(std::io::Error::other)?;
+        // SAFETY: the handle is open for the duration of the call (borrowed
+        // from `handle`) and `info` is a valid out-buffer of `size` bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::other(format!(
+                "file identity unproven: FILE_ID_INFO unavailable ({})",
+                std::io::Error::last_os_error()
+            )));
         }
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            }
-        }
+        Ok(Self {
+            device: info.VolumeSerialNumber,
+            file: u128::from_le_bytes(info.FileId.Identifier),
+        })
     }
 }
 
+/// Opens `path` itself — never following a final reparse point — so its
+/// identity can be read from a handle (Windows has no `lstat` identity).
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// The identity of the regular file `path` names (not following a symlink),
+/// or an error when it is missing, not a regular file or unreadable.
+#[cfg(unix)]
+fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta.file_type().is_file().then(|| FileIdentity {
+        device: meta.dev(),
+        file: u128::from(meta.ino()),
+    }))
+}
+
+#[cfg(windows)]
+fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+    let at_path = open_no_follow(path)?;
+    if !at_path.metadata()?.file_type().is_file() {
+        return Ok(None);
+    }
+    FileIdentity::of(&at_path).map(Some)
+}
+
 /// Refuses (fails closed) unless `path` — not following a symlink — names
-/// the same file as `handle`. A missing path is a mismatch too.
+/// the same regular file as `handle`. A missing path, or one whose identity
+/// cannot be read, is a mismatch too.
 pub(super) fn ensure_path_names_handle(path: &Path, handle: FileIdentity) -> std::io::Result<()> {
-    let at_path = std::fs::symlink_metadata(path)?;
-    if !at_path.file_type().is_file() || FileIdentity::of(&at_path) != handle {
+    if identity_at_path(path)? != Some(handle) {
         return Err(std::io::Error::other(format!(
             "refusing to promote {path:?}: the path no longer names the snapshot file that was read"
         )));
@@ -449,14 +515,134 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 
 /// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
 /// swallowed directory fsync would report a non-durable fence as durable).
+/// The crate's one directory barrier: the Raft log store uses it too (a plain
+/// `File::open` of a directory fails on Windows).
 ///
-/// Unix only: a directory handle can be fsynced there. Windows cannot open a
-/// directory through `std::fs::File` (it needs `FILE_FLAG_BACKUP_SEMANTICS`),
-/// so the non-Unix variant is a documented no-op (see its limitation note)
-/// rather than a barrier that fails every publication.
+/// Unix: `fsync` on a directory handle. Windows (#4059): `FlushFileBuffers`
+/// on a writable directory handle opened with `FILE_FLAG_BACKUP_SEMANTICS`,
+/// which flushes the directory's metadata. A successful flush only proves
+/// directory persistence on NTFS (MS-FSA Appendix A), so the filesystem is
+/// checked through the opened handle and any other filesystem (ReFS, FAT,
+/// exFAT, network shares, ...) is refused with an error: the log is never
+/// purged on an unproven publication. Supported: Unix filesystems honouring
+/// directory `fsync`, and NTFS on Windows. Never a silent no-op.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if sync_fault::armed(dir) {
+        return Err(std::io::Error::other(format!(
+            "injected directory sync failure for {dir:?}"
+        )));
+    }
+    let handle = open_dir_for_sync(dir)?;
+    #[cfg(windows)]
+    ensure_directory_persisting_fs(&handle, dir)?;
+    handle.sync_all()
+}
+
+/// The filesystem name (e.g. `NTFS`) of the volume `handle` is open on.
+#[cfg(windows)]
+fn filesystem_name(handle: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut fs_name = [0u16; 64];
+    let len = u32::try_from(fs_name.len()).map_err(std::io::Error::other)?;
+    // SAFETY: the handle is open for the call; `fs_name` is a valid buffer of
+    // `len` UTF-16 units and every other out-pointer is null (not requested).
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            len,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    Ok(String::from_utf16_lossy(fs_name.get(..end).unwrap_or(&[])))
+}
+
+/// Refuses a directory on a filesystem not known to persist directory
+/// entries on `FlushFileBuffers` (only NTFS is).
+#[cfg(windows)]
+fn ensure_directory_persisting_fs(handle: &std::fs::File, dir: &Path) -> std::io::Result<()> {
+    let fs = filesystem_name(handle).map_err(|e| {
+        std::io::Error::other(format!(
+            "directory sync of {dir:?} unproven: cannot read its filesystem ({e})"
+        ))
+    })?;
+    if !fs.eq_ignore_ascii_case("NTFS") {
+        return Err(std::io::Error::other(format!(
+            "directory sync of {dir:?} unproven: filesystem {fs:?} is not known to persist \
+             directory entries (only NTFS is supported on Windows)"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(dir)
+}
+
+#[cfg(windows)]
+fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+}
+
+/// Test-only fault injection for [`sync_dir`] (#4059): a sync of an armed
+/// directory fails, so tests can prove a failed barrier never reports a
+/// successful publication.
+#[cfg(test)]
+pub(super) mod sync_fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Fails every [`super::sync_dir`] of `dir` until the guard drops.
+    pub(in crate::raft) fn arm(dir: &Path) -> Guard {
+        ARMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+        Guard(dir.to_path_buf())
+    }
+
+    pub(super) fn armed(dir: &Path) -> bool {
+        ARMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|d| d == dir)
+    }
+
+    pub(in crate::raft) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ARMED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|d| d != &self.0);
+        }
+    }
 }
 
 /// Makes a (re)created member directory durable: fsyncs `dir` itself and
@@ -471,15 +657,6 @@ pub(super) fn sync_member_dir_barrier(dir: &Path) -> std::io::Result<()> {
         )
     })?;
     sync_dir(parent)
-}
-
-/// Known limitation: on non-Unix targets this is NOT a durability barrier.
-/// It returns `Ok(())` without syncing, so callers must not read success as a
-/// guarantee that a snapshot rename or unlink survives power loss there.
-/// Tracked in https://github.com/nanobpm/nano-bpm/issues/4059.
-#[cfg(not(unix))]
-pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Establishes the boot-time divergence fence (#1691), failing closed: when

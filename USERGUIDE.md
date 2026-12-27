@@ -709,6 +709,9 @@ handles the wiring — `c8ctl nano start 3 --rf 3` brings up a 3-node,
 Raft-replicated cluster and configures every node for you. Use
 `c8ctl nano status`, `logs`, `pause`, and `resume` to operate it.
 
+To put each node on its own machine, and for upgrades, repairs, backups and
+timing, follow the [three-machine cluster runbook](docs/runbook-cluster.md).
+
 A few rules of thumb if you configure topology yourself:
 
 - **Partitions ≥ nodes, always.** Each partition has exactly one writer node; the
@@ -786,8 +789,8 @@ Latches are **one-way**:
   latch** (stop the cluster, restore every member's `NANOBPMN_DATA_DIR`, start
   the older binary). Take a backup before you begin a rolling upgrade.
 
-The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, nightly
-workflow `upgrade-harness-nightly.yml`) checks this contract with a real 3-node
+The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, workflow
+`upgrade-harness.yml`, run nightly and on merge batches) checks this contract with a real 3-node
 cluster that mixes the previous release and the current build.
 
 #### Stranded-completion repair during an upgrade
@@ -845,7 +848,7 @@ workload.
 | If you want… | Set | Effect |
 |---|---|---|
 | **Zero-data-loss durability** (the default) | leave `NANOBPMN_DURABILITY=sync`, `NANOBPMN_REPLICATION=quorum` | A `2xx` means fsync'd locally **and** majority-committed. Strongest guarantee, highest write latency. |
-| **Lowest write latency** | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append — no fsync-before-ack wait, no follower round-trip. A just-acked tail can be lost on ungraceful leader loss (bounded, never divergent). |
+| **Lowest write latency** | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append — no fsync-before-ack wait, no follower round-trip. A just-acked tail can be lost on ungraceful leader loss, and more after some restarts or a network split ([what it costs](#what-an-acknowledgement-means--and-what-a-node-crash-costs)). |
 | **High throughput with many workers** | Automatic (default `NANOBPMN_REPLICATE_ACTIVATION=auto`); force with `=0` or `=digest` | `auto` (zero-config) keeps the activation lease off the replication log and broadcasts a soft digest — identical to `=digest`, validated healthy at both extremes (2,400/s @ 50 KB, ~36k/s @ negligible payload). Force `=0` for plain leader-local (no digest). Avoid `=1`/`quorum` at scale: the strict replicated lease adds a per-activation quorum commit that collapses throughput. Still at-least-once. |
 | **Even job drain across nodes** | `NANOBPMN_ACTIVATION_FAIRNESS=1` or `=2` | Spread the activation budget across nodes; `2` also drains the deepest backlog fastest. |
 | **A producer that outpaces workers** | leave backpressure on (default), or pin `NANOBPMN_BACKPRESSURE_MAX_INFLIGHT=<n>` | The engine sizes the in-flight watermark from measured latency and sheds excess creates with `503`, so the producer converges to the drain rate. |
@@ -867,8 +870,10 @@ workload.
 ### What an acknowledgement means — and what a node crash costs
 
 In a cluster (`RF=3` recommended), the durability tier changes what a `2xx`
-promises when hardware fails. Both tiers preserve ordering and lose nothing they
-have already replicated; they differ only in *when* the ack is returned.
+promises when hardware fails. The tiers differ in *when* the ack is returned, and
+so in what a failure can cost: strict keeps everything it acknowledged
+as long as a majority of nodes survives; relaxed can lose acknowledged work, in some
+cases even work it had already replicated.
 
 - **Strict (default: `quorum` + `sync`).** A create/complete is acked only after
   a **majority** of nodes have replicated and applied it *and* the leader has
@@ -885,18 +890,22 @@ have already replicated; they differ only in *when* the ack is returned.
   its own disk — no loss. Only if the leader is lost **permanently and
   simultaneously** (disk failure, or the VM destroyed) *before* followers catch up
   is the un-replicated tail — acks the client already saw — lost, and a follower
-  is promoted from the most complete log it holds.
+  is promoted from the most complete log it holds. Known exceptions lose more:
+  some restarts during an outage
+  ([#4684](https://github.com/nanobpm/nano-bpm/issues/4684)) and a network
+  split. The [cluster runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)
+  says how to avoid them.
 
-**Why relaxed is a latency trade, not a correctness hole.** Nano is at-least-once
+**What relaxed trades for latency.** Nano is at-least-once
 end to end. A dropped completion just means the job's lease expires and it is
 redelivered — and completion is keyed, so an idempotent worker already tolerates
-it. A dropped create means the instance was never durably admitted, and the (also
-at-least-once) producer retries. Relaxed never reorders and never loses anything
-already replicated: the leader's local log stays the single ordered source of
-truth per partition. So the trade is exact — a rare
-simultaneous-permanent-leader-loss turns from *no loss* into *a bounded tail of
-millisecond-scale redeliveries*, in exchange for taking the quorum round-trip off
-every ack.
+it. A dropped **create** is different: the client already has its ack, so nothing
+retries it, and the instance is gone unless the producer can detect that and send it
+again. When only the leader is lost, this affects a short tail of the most recent
+writes. In the known exceptions above it can affect everything a partition accepted
+during an outage or a network split, including replicated work. Choose relaxed only
+if you can accept or repair that loss, in exchange for taking the quorum round-trip
+off every ack.
 
 > ⚠️ **Two-node clusters are a trap.** An `RF=2` group has quorum 2, so losing
 > *either* node halts writes — durability without availability. Use **3+** nodes
@@ -911,7 +920,8 @@ means "persisted and will survive a crash". On restart the journal replays to
 reconstruct state exactly.
 
 - **What persists:** deployments, instances, element progress, jobs, incidents,
-  variables, completed history, and armed timers.
+  variables, completed history, and armed timers. In a cluster, completed history
+  is stored only on the node that owns the partition, so back up every node.
 - **What doesn't:** job **activation locks** are deliberately volatile. A restart
   forfeits every lock, returning in-progress jobs to the activatable pool, so a
   worker simply re-activates after recovery. (Worker handlers should be idempotent

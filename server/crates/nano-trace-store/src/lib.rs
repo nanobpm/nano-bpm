@@ -3257,6 +3257,102 @@ mod staged_signal_output_tests {
         }
     }
 
+    /// #4072: an incident raised after the commit snapshots the variables the
+    /// failing element saw. With a staged output those are the committed
+    /// values, exactly as in the unbounded delivery's trace.
+    #[test]
+    fn an_incident_after_the_commit_snapshots_the_committed_values() {
+        let trace = |budget: u64| -> (InstanceTraceDto, usize) {
+            let outputs = (0..12)
+                .map(|i| Mapping {
+                    source: "=blob".into(),
+                    target: format!("copy{i}"),
+                })
+                .collect();
+            // No condition holds at the gateway, so it raises an incident.
+            let def = ProcessBuilder::new("p")
+                .start_event("s")
+                .signal_intermediate_catch_event("await", "go")
+                .exclusive_gateway("gw")
+                .end_event("e")
+                .connect("s", "await")
+                .connect("await", "gw")
+                .connect_when("gw", "e", "=copy0 = \"other\"")
+                .with_io(
+                    "await",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs,
+                    },
+                )
+                .build()
+                .unwrap();
+            let mut engine = Engine::new();
+            engine.set_fanout_byte_budget(budget);
+            let store = TraceStore::with_capture(8, 4 << 20, 1024);
+            let mut journal = engine.apply_command(Command::DeployProcess(def)).unwrap();
+            let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+            journal.extend(
+                engine
+                    .apply_command(Command::create_instance_with("p", blob))
+                    .unwrap(),
+            );
+            journal.extend(
+                engine
+                    .apply_command(Command::BroadcastSignal {
+                        signal_name: "go".into(),
+                        variables: BTreeMap::new(),
+                        signal_key: None,
+                    })
+                    .unwrap(),
+            );
+            while let Some(key) = engine.pending_fanout_keys().first().copied() {
+                journal.extend(
+                    engine
+                        .apply_command(Command::ContinueFanout { key })
+                        .unwrap(),
+                );
+            }
+            let ik = journal
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                })
+                .unwrap();
+            let chunks = journal
+                .iter()
+                .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
+                .count();
+            store.ingest(&journal.iter().collect::<Vec<_>>(), 1);
+            (store.get(ik).unwrap(), chunks)
+        };
+        let incidents = |t: &InstanceTraceDto| -> Vec<(String, String, serde_json::Value)> {
+            t.incidents
+                .iter()
+                .map(|i| {
+                    let values = i.variables.as_ref().and_then(|v| v.values.clone());
+                    (
+                        i.element_id.clone(),
+                        i.kind.clone(),
+                        values.expect("the incident snapshots its variables"),
+                    )
+                })
+                .collect()
+        };
+        let (baseline, none) = trace(u64::MAX);
+        assert_eq!(none, 0, "the baseline is unstaged");
+        let want = incidents(&baseline);
+        assert_eq!(want.len(), 1);
+        assert!(
+            want[0].2.get("copy11").is_some(),
+            "the outputs are captured"
+        );
+        let (staged, chunks) = trace(100_000);
+        assert!(chunks >= 2, "the output is staged in several chunks");
+        assert!(incidents(&staged) == want, "the committed values are shown");
+    }
+
     /// A full-prefix replay re-delivers `ProcessInstanceCreated` (variables
     /// before the output) with the staged chunks and commit at their original
     /// positions. Every already-folded position is fenced, not only the staged

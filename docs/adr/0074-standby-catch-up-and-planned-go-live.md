@@ -225,10 +225,18 @@ The standby reports lag in events and bytes, and `ready` only when:
   would reject a valid upgrade. The read-model digest is therefore computed over a schema-normalized
   history projection: the `meta` table and other storage bookkeeping are excluded, and each table
   contributes only the columns both release schemas define, with columns a migration backfills
-  compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  compared after the same backfill runs on both sides. Checks at one schema version and one set of
+  hashing rules use the full digest.
   At one schema version, the full digest hashes the columns the store repairs on every open
   (`UNGATED_REPAIRS`) as their repaired values, so a copy not yet opened by the current release
-  still matches.
+  still matches. Two releases at one schema version may still hash differently, so the full digest is
+  also keyed on a hashing-rules version (`HISTORY_DIGEST_RULES`,
+  https://github.com/nanobpm/nano-bpm/issues/4418). When the rules differ, the comparison uses the
+  normalized projection, which leaves the repaired columns out, and is a partial match at most. A
+  test pins the digests of a fixed history, so a change to the rules fails until the version is
+  bumped. The base copy's manifest records the source's rules. It holds only the full digest, so the
+  standby refuses a copy digested under other rules and names both versions; a release that bumps
+  the rules must keep computing the older ones if it is to accept copies from older sources.
   **(open)** I3 (https://github.com/nanobpm/nano-bpm/issues/4332) defines both projections. The
   engine's are in `engine-core/src/digest.rs` (`full_engine_digest`, `neutral_engine_digest`). The
   read model's is in `read-model/src/digest.rs`: each version-gated migration declares the columns
@@ -255,6 +263,11 @@ a record it finds writes it again first: its writer may have died before the dir
 fence, or a release, that a power loss can take back proves nothing. Windows has no directory fsync,
 so go-live and rollback refuse to run there.
 
+Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
+and of the standby's journal append and seal, in the real server and commands. It simulates the loss
+above the file system: it keeps only the file contents and names that were synced, the least that
+POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
+
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
 runtime and add the durable file for boot. Settled by I4
@@ -267,7 +280,7 @@ replaces itself with a fresh one, which finds the fence at boot and serves nothi
 |---|---|---|---|
 | S0 | `Tailing` | serves | applies the tail, may be `ready` |
 | S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
-| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digest)` |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digests)` |
 | S3 | `Fenced` | writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
 | S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
 
@@ -276,8 +289,19 @@ What each side does after a crash, by the state it finds in its own file:
 - **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
   leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
   sees the connection drop and goes back to `Tailing` when the source returns.
-  **As built:** a source keeps segments for a standby only while its process lives, so a restarted
-  source tells the standby to take a new base copy (exit code 3) instead of letting it tail again.
+  **As built:** the source keeps its journal identity and the hold's acknowledged position in
+  `standby-source.json` in its data directory (issue https://github.com/nanobpm/nano-bpm/issues/4543)
+  and installs the hold again at boot, before its first compaction, so the standby tails again
+  without a new base copy. A source started on another data directory has another identity and
+  refuses the standby; a hold released past its budget, compacted records, or document changes
+  (still held only in memory) tell the standby to take a new base copy (exit code 3). The outbox
+  copy itself is never handed out again after a restart: a new attach takes a new one.
+  The file also holds the highest position served to any standby, durable before the records leave
+  the source. A power loss can take back records served before their fsync (`async` durability) or
+  the read model's last commits, and what replaces them differs. So every boot compares that
+  position with the recovered journal and read model before it writes anything, and gives the
+  journal a new identity when either ends below it: the standby is then told to take a new base
+  copy, however far the source has moved on since.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.
@@ -395,7 +419,8 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   `rolled_back` (final: that directory never leads again) and writes the release file. `standby rollback-resume` runs on the stopped old
   source and lifts the fence only when the release names the same handover. A crash before the
   release is durable leaves the new node leading. A crash after it leaves no node leading, and
-  running the two commands again ends with the old source leading. Both steps are in the takeover
+  running the two commands again ends with the old source leading. A crash after the fence is lifted
+  leaves the old source leading, and running them again changes nothing. Both steps are in the takeover
   kernel's model.
 - **After the standby has accepted writes:** going back means a new handover in the other direction.
   The old source becomes a standby of the new leader and must apply the new events. If the new leader
@@ -554,8 +579,27 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   Until then its history is the source's at the same position plus what the
   source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
   must compare history through the retention cutoff, not raw row counts.
+  **As built** (https://github.com/nanobpm/nano-bpm/issues/4339): the drain
+  request carries the standby's retention settings (mode, instance cap,
+  configured budget, kind of archive). The source refuses it before it pauses
+  writes when they differ from its own. The archive's location is not
+  compared, because two nodes may not share one.
 - **Continuation.** Everything the engine needs to go on after the last
   applied event (key allocators per partition, timers, subscriptions,
   in-flight jobs) is engine state, rebuilt by the snapshot at `B` plus
   `apply_replayed_events`. The `follow` tests compare the whole engine
   snapshot, key allocators included, with the source's at the same position.
+  A go-live compares it again at `F`
+  (https://github.com/nanobpm/nano-bpm/issues/4339): equal positions do not
+  prove an equal allocator. The digest covers the allocator, every
+  field of each armed timer (when it fires, what that does, whether it
+  re-arms), the buffered messages and their sequence counter, message starts
+  waiting for a correlation lock and those locks, and pending fan-outs and
+  start dispatches. A
+  rejected command leaves no gap in the allocator, so the two sides must be
+  equal.
+- **Job locks at go-live.** A lock is granted in memory, so the drain journals
+  every one still held before it names `F`. The check at `F` compares the locks
+  with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
+  leaves out locks that ended before the source's drain, whose expiry is not
+  journaled.
