@@ -19,6 +19,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
@@ -28,8 +30,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
@@ -60,8 +62,7 @@ impl Pair {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("source")).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let internal = free.local_addr().unwrap().port();
+        let [internal] = ports::reserve_ports::<1>();
         Self {
             root,
             internal,
@@ -83,7 +84,12 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
-        self.with_source_env(env, |all| Node::boot(dir, all))
+        self.try_source_on(dir, env)
+            .unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    fn try_source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Result<Node, String> {
+        self.with_source_env(env, |all| Node::try_boot(dir, all))
     }
 
     /// Calls `run` with the settings of a source, and `env`.
@@ -209,10 +215,12 @@ struct Node {
     child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
+    /// What the server wrote to stderr so far.
+    stderr: Arc<Mutex<String>>,
 }
 
 impl Node {
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+    fn command(data: &Path, env: &[(&str, &str)]) -> Command {
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
@@ -221,11 +229,35 @@ impl Node {
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .envs(env.iter().copied());
-        ServerGuard::new(command.spawn().expect("spawn the server"))
+        command
+    }
+
+    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        ServerGuard::new(Self::command(data, env).spawn().expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::spawn(data, env);
+        Self::try_boot(data, env).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// Starts a server and waits until it answers. The error says what the
+    /// wait last saw, whether the server still runs, and what it wrote.
+    fn try_boot(data: &Path, env: &[(&str, &str)]) -> Result<Self, String> {
+        let mut command = Self::command(data, env);
+        let child = command.stderr(Stdio::piped()).spawn();
+        let mut child = ServerGuard::new(child.expect("spawn the server"));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut err = BufReader::new(child.child_mut().stderr.take().unwrap());
+        let seen = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            while err.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                seen.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&line));
+                line.clear();
+            }
+        });
         let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
         let (tx, ports) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -237,21 +269,56 @@ impl Node {
                 line.clear();
             }
         });
-        let port = ports.recv_timeout(BUDGET).expect("the server listens");
-        let node = Self {
+        let mut node = Self {
             child: Some(child),
             ports,
-            port,
+            port: 0,
+            stderr,
         };
-        until("the server answers", || {
-            request(node.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s != 404)
-        });
-        node
+        node.port = node.next_port("the server listens")?;
+        let started = Instant::now();
+        loop {
+            let last = match ask(node.port, "GET", "/v2/topology", "", BUDGET) {
+                Ok((status, _)) if status != 404 => return Ok(node),
+                Ok((status, _)) => format!("status {status}"),
+                Err(e) => e.to_string(),
+            };
+            // A server that is gone never answers: do not wait for it.
+            if node.has_exited() || started.elapsed() >= BUDGET {
+                return Err(node.report("the server answers", &last));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn next_port(&mut self, what: &str) -> Result<u16, String> {
+        self.ports
+            .recv_timeout(BUDGET)
+            .map_err(|e| self.report(what, &format!("no port reported ({e})")))
+    }
+
+    fn has_exited(&mut self) -> bool {
+        self.child.as_mut().is_some_and(|c| c.exited().is_some())
+    }
+
+    /// Why the wait for `what` failed.
+    fn report(&mut self, what: &str, last: &str) -> String {
+        // The pipe's reader may be a moment behind a server that just ended.
+        std::thread::sleep(Duration::from_millis(200));
+        let state = match self.child.as_mut().map(ServerGuard::exited) {
+            None => "killed by the test".to_string(),
+            Some(None) => "still running".to_string(),
+            Some(Some(status)) => format!("ended with {status}"),
+        };
+        let stderr = self.stderr.lock().unwrap();
+        format!("{what}: last saw: {last}; the server: {state}; its stderr:\n{stderr}")
     }
 
     /// Waits for the restart after the fence.
     fn restarted(&mut self) {
-        self.port = self.ports.recv_timeout(BUDGET).expect("it restarts fenced");
+        self.port = self
+            .next_port("it restarts fenced")
+            .unwrap_or_else(|why| panic!("{why}"));
     }
 
     fn kill(&mut self) {
@@ -260,9 +327,7 @@ impl Node {
 
     /// Waits for a node that kills itself at a crash point.
     fn died(&mut self) {
-        until("the crash point is reached", || {
-            self.child.as_mut().unwrap().exited().is_some()
-        });
+        until("the crash point is reached", || self.has_exited());
     }
 }
 
@@ -274,19 +339,60 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Why a request got no usable answer.
+#[derive(Debug)]
+enum NoAnswer {
+    /// Nothing listens there.
+    Refused(std::io::Error),
+    /// The connection was accepted, then nothing came for the whole wait.
+    Silent(Duration),
+    /// The connection ended before a whole answer.
+    Broken(String),
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "no connection ({e})"),
+            Self::Silent(wait) => write!(f, "a connection, but no reply for {wait:?}"),
+            Self::Broken(why) => write!(f, "a connection that broke off ({why})"),
+        }
+    }
+}
+
 fn request(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(BUDGET)).ok()?;
+    ask(port, method, path, body, BUDGET).ok()
+}
+
+/// Sends one request. Each read waits up to `wait`.
+fn ask(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    wait: Duration,
+) -> Result<(u16, String), NoAnswer> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    let broken = |e: std::io::Error| match e.kind() {
+        WouldBlock | TimedOut => NoAnswer::Silent(wait),
+        _ => NoAnswer::Broken(e.to_string()),
+    };
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(NoAnswer::Refused)?;
+    stream.set_read_timeout(Some(wait)).map_err(broken)?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(req.as_bytes()).map_err(broken)?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
+    stream.read_to_end(&mut raw).map_err(broken)?;
     let raw = String::from_utf8_lossy(&raw).into_owned();
-    Some((raw.split_whitespace().nth(1)?.parse().ok()?, raw))
+    let status = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    match status {
+        Some(status) => Ok((status, raw)),
+        None => Err(NoAnswer::Broken(format!("not an HTTP answer: {raw:?}"))),
+    }
 }
 
 fn json(raw: &str) -> serde_json::Value {
@@ -397,6 +503,61 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
     let mut child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
+}
+
+/// A source's port stays its own while the source is down: no other caller, and
+/// no socket on an ephemeral port, can take it before the restart binds it.
+#[test]
+fn a_reserved_port_is_not_given_out_again() {
+    let [a, b] = ports::reserve_ports::<2>();
+    let [c] = ports::reserve_ports::<1>();
+    assert!(a != b && b != c && a != c, "{a} {b} {c}");
+    assert!([a, b, c].iter().all(|p| ports::LEASED.contains(p)));
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
+}
+
+/// A source whose internal port is taken reports its public port, then ends.
+/// The wait for its first answer says so at once, with the server's reason.
+#[test]
+fn a_server_that_ends_before_it_answers_is_reported() {
+    let pair = Pair::new("port-taken");
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", pair.internal)).unwrap();
+    let started = Instant::now();
+    let Err(why) = pair.try_source_on(&pair.source_dir(), &[]) else {
+        panic!("it serves without its internal listener");
+    };
+    assert!(started.elapsed() < BUDGET, "it waited for a dead server");
+    assert!(why.contains("ended with exit status: 2"), "{why}");
+    assert!(
+        why.contains("cannot bind the standby source listener"),
+        "{why}"
+    );
+}
+
+/// A refused connection, one without a reply and one that ends early are told
+/// apart.
+#[test]
+fn a_request_without_an_answer_says_why() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let get = |wait| ask(port, "GET", "/", "", wait);
+    // Accepted by the kernel, never answered.
+    let silent = get(Duration::from_millis(100));
+    assert!(matches!(silent, Err(NoAnswer::Silent(_))), "{silent:?}");
+    let closer = std::thread::spawn(move || {
+        // The first connection is the silent one's.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+        }
+    });
+    let broken = get(BUDGET);
+    assert!(matches!(broken, Err(NoAnswer::Broken(_))), "{broken:?}");
+    closer.join().unwrap();
+    let [free] = ports::reserve_ports::<1>();
+    let refused = ask(free, "GET", "/", "", BUDGET);
+    assert!(matches!(refused, Err(NoAnswer::Refused(_))), "{refused:?}");
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -731,12 +892,21 @@ fn finish_go_live(
     let err = all;
     assert_eq!(code, 0, "{point}: {err}");
     assert_eq!(pair.leaders(), (false, true), "{point}");
-    until("the source is fenced", || {
+    let started = Instant::now();
+    loop {
         while let Ok(port) = source.ports.try_recv() {
             source.port = port;
         }
-        request(source.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s == 503)
-    });
+        let last = match ask(source.port, "GET", "/v2/topology", "", BUDGET) {
+            Ok((503, _)) => break,
+            Ok((status, _)) => format!("status {status}"),
+            Err(e) => e.to_string(),
+        };
+        if source.has_exited() || started.elapsed() >= BUDGET {
+            panic!("{point}: {}", source.report("the source is fenced", &last));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     is_fenced(source.port);
     let env: Vec<_> = pair.shared_env().collect();
     let leader = Node::boot(&pair.standby_dir(), &env);
