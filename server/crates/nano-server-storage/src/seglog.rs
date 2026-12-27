@@ -247,6 +247,15 @@ struct SegRecord {
     intact: bool,
 }
 
+impl SegRecord {
+    /// Whether the record counts as content. A damaged (non-intact) frame does
+    /// even when its bytes are blank: it must be classified, never skipped
+    /// past as padding.
+    fn carries(&self) -> bool {
+        !self.intact || has_content(&self.bytes)
+    }
+}
+
 /// Walks `raw` record-by-record: a [`FRAME_MAGIC`] byte begins a frame,
 /// anything else begins a legacy plaintext line, so a segment may freely
 /// interleave the two. A torn trailing frame header/body or an unterminated
@@ -261,114 +270,156 @@ struct SegRecord {
 /// history, never a crash mid-append (#1405).
 fn decode_segment_records(raw: &[u8]) -> io::Result<(Vec<SegRecord>, bool)> {
     let mut out = Vec::new();
-    let mut incomplete = false;
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == FRAME_MAGIC {
-            if i + FRAME_HEADER_LEN > raw.len() {
-                incomplete = true;
-                break; // torn header tail — nothing durable past here
+    let mut at = 0;
+    while at < raw.len() {
+        let Some(mut record) = decode_first_record(&raw[at..])? else {
+            return Ok((out, true));
+        };
+        record.end += at;
+        at = record.end;
+        out.push(record);
+    }
+    Ok((out, false))
+}
+
+/// Decodes the physical record at the start of `raw` (its `end` is relative
+/// to `raw`), or `None` when that record is incomplete.
+fn decode_first_record(raw: &[u8]) -> io::Result<Option<SegRecord>> {
+    #[cfg(test)]
+    chunk_decode_count::bump_physical();
+    if raw.first() != Some(&FRAME_MAGIC) {
+        // Legacy plaintext record: through the next newline (inclusive). An
+        // unterminated trailing line was never newline-terminated — hence
+        // never fsynced/acked — so it is dropped; copying it through would
+        // hand a truncated JSON record to the segment reader.
+        return Ok(raw.iter().position(|&b| b == b'\n').map(|nl| SegRecord {
+            bytes: raw[..=nl].to_vec(),
+            end: nl + 1,
+            intact: true,
+        }));
+    }
+    let Some((header_len, comp_len)) = frame_lengths(raw) else {
+        return Ok(None); // torn header tail — nothing durable past here
+    };
+    // Total: `frame_lengths` read the whole fixed header.
+    let codec = raw[1];
+    let raw_len = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+    let Some(payload) = header_len
+        .checked_add(comp_len)
+        .and_then(|end| raw.get(header_len..end))
+    else {
+        return Ok(None); // torn checksum or frame body
+    };
+    let crc = raw[FRAME_HEADER_LEN..header_len]
+        .try_into()
+        .ok()
+        .map(u32::from_le_bytes);
+    let bytes = match codec {
+        CODEC_RAW | CODEC_RAW_CRC => {
+            // A RAW frame's two lengths are written identically; any
+            // disagreement is a damaged header that could shorten the
+            // frame and split off its marker (#1405) — fail closed.
+            if raw_len != comp_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal RAW frame header lengths disagree",
+                ));
             }
-            let codec = raw[i + 1];
-            // Total: the `i + FRAME_HEADER_LEN <= raw.len()` guard above
-            // guarantees both 4-byte windows are in bounds.
-            let raw_len =
-                u32::from_le_bytes([raw[i + 2], raw[i + 3], raw[i + 4], raw[i + 5]]) as usize;
-            let comp_len =
-                u32::from_le_bytes([raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]]) as usize;
-            let mut start = i + FRAME_HEADER_LEN;
-            let crc = if codec_has_crc(codec) {
-                if start + FRAME_CRC_LEN > raw.len() {
-                    incomplete = true;
-                    break; // torn checksum tail
-                }
-                let c = u32::from_le_bytes([
-                    raw[start],
-                    raw[start + 1],
-                    raw[start + 2],
-                    raw[start + 3],
-                ]);
-                start += FRAME_CRC_LEN;
-                Some(c)
-            } else {
-                None
-            };
-            let Some(end) = start.checked_add(comp_len).filter(|e| *e <= raw.len()) else {
-                incomplete = true;
-                break; // torn frame body
-            };
-            let payload = &raw[start..end];
-            let bytes = match codec {
-                CODEC_RAW | CODEC_RAW_CRC => {
-                    // A RAW frame's two lengths are written identically; any
-                    // disagreement is a damaged header that could shorten the
-                    // frame and split off its marker (#1405) — fail closed.
-                    if raw_len != comp_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "journal RAW frame header lengths disagree",
-                        ));
-                    }
-                    payload.to_vec()
-                }
-                CODEC_DEFLATE_CRC => {
-                    use std::io::Read;
+            payload.to_vec()
+        }
+        CODEC_DEFLATE_CRC => {
+            use std::io::Read;
 
-                    use flate2::read::DeflateDecoder;
-                    // A torn checksummed deflate body is a damaged record, not
-                    // an I/O failure: hand it to the reader as non-intact.
-                    let mut buf = Vec::with_capacity(raw_len);
-                    match DeflateDecoder::new(payload).read_to_end(&mut buf) {
-                        Ok(_) if buf.len() == raw_len => buf,
-                        _ => Vec::new(),
-                    }
-                }
-                CODEC_DEFLATE => {
-                    use std::io::Read;
-
-                    use flate2::read::DeflateDecoder;
-                    let mut buf = Vec::with_capacity(raw_len);
-                    DeflateDecoder::new(payload).read_to_end(&mut buf)?;
-                    if buf.len() != raw_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "journal frame inflated to unexpected length",
-                        ));
-                    }
-                    buf
-                }
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unknown journal frame codec {other}"),
-                    ));
-                }
-            };
-            let intact = crc.is_none_or(|c| bytes.len() == raw_len && crc32fast::hash(&bytes) == c);
-            out.push(SegRecord { bytes, end, intact });
-            i = end;
-        } else {
-            // Legacy plaintext record: through the next newline (inclusive). An
-            // unterminated trailing line was never newline-terminated — hence
-            // never fsynced/acked — so it is dropped; copying it through would
-            // hand a truncated JSON record to the segment reader.
-            match raw[i..].iter().position(|&b| b == b'\n') {
-                Some(nl) => {
-                    out.push(SegRecord {
-                        bytes: raw[i..=i + nl].to_vec(),
-                        end: i + nl + 1,
-                        intact: true,
-                    });
-                    i += nl + 1;
-                }
-                None => {
-                    incomplete = true;
-                    break;
-                }
+            use flate2::read::DeflateDecoder;
+            // A torn checksummed deflate body is a damaged record, not
+            // an I/O failure: hand it to the reader as non-intact.
+            let mut buf = Vec::with_capacity(raw_len);
+            match DeflateDecoder::new(payload).read_to_end(&mut buf) {
+                Ok(_) if buf.len() == raw_len => buf,
+                _ => Vec::new(),
             }
         }
-    }
-    Ok((out, incomplete))
+        CODEC_DEFLATE => {
+            use std::io::Read;
+
+            use flate2::read::DeflateDecoder;
+            let mut buf = Vec::with_capacity(raw_len);
+            DeflateDecoder::new(payload).read_to_end(&mut buf)?;
+            if buf.len() != raw_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal frame inflated to unexpected length",
+                ));
+            }
+            buf
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown journal frame codec {other}"),
+            ));
+        }
+    };
+    let intact = crc.is_none_or(|c| bytes.len() == raw_len && crc32fast::hash(&bytes) == c);
+    Ok(Some(SegRecord {
+        bytes,
+        end: header_len + comp_len,
+        intact,
+    }))
+}
+
+/// The header length (checksum included) and body length of the frame at the
+/// start of `raw`, or `None` when `raw` is shorter than the fixed header.
+fn frame_lengths(raw: &[u8]) -> Option<(usize, usize)> {
+    let header = raw.get(..FRAME_HEADER_LEN)?;
+    let header_len = if codec_has_crc(header[1]) {
+        FRAME_HEADER_LEN + FRAME_CRC_LEN
+    } else {
+        FRAME_HEADER_LEN
+    };
+    let comp_len = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    Some((header_len, comp_len))
+}
+
+/// What [`next_raw_record`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RawRecord {
+    /// A whole physical record.
+    Whole,
+    /// `src` ended inside a record.
+    Incomplete,
+    /// `src` ended at a record boundary.
+    End,
+}
+
+/// Reads the next physical record of `src` (a frame or a plaintext line) into
+/// `raw`, undecoded, and nothing past it: THE streaming counterpart of
+/// [`decode_segment_records`]' walk.
+fn next_raw_record(src: &mut impl io::BufRead, raw: &mut Vec<u8>) -> io::Result<RawRecord> {
+    raw.clear();
+    let Some(&first) = src.fill_buf()?.first() else {
+        return Ok(RawRecord::End);
+    };
+    let whole = if first == FRAME_MAGIC {
+        src.by_ref()
+            .take(FRAME_HEADER_LEN as u64)
+            .read_to_end(raw)?;
+        match frame_lengths(raw) {
+            Some((header_len, comp_len)) => {
+                let rest = (header_len - FRAME_HEADER_LEN) as u64 + comp_len as u64;
+                src.by_ref().take(rest).read_to_end(raw)? as u64 == rest
+            }
+            None => false,
+        }
+    } else {
+        src.read_until(b'\n', raw)?;
+        raw.last() == Some(&b'\n')
+    };
+    Ok(if whole {
+        RawRecord::Whole
+    } else {
+        RawRecord::Incomplete
+    })
 }
 
 /// Decodes a segment file into its logical plaintext bytes — the concatenated
@@ -407,55 +458,17 @@ pub(crate) fn copy_segment_prefix(
     want: u64,
 ) -> io::Result<u64> {
     let mut copied = 0u64;
+    let mut raw = Vec::new();
     while copied < want {
-        let Some(&first) = src.fill_buf()?.first() else {
+        if next_raw_record(src, &mut raw)? != RawRecord::Whole {
             break;
-        };
-        let mut raw = Vec::new();
-        if first == FRAME_MAGIC {
-            let mut header = [0u8; FRAME_HEADER_LEN + FRAME_CRC_LEN];
-            let header_len = {
-                if src
-                    .by_ref()
-                    .take(FRAME_HEADER_LEN as u64)
-                    .read_to_end(&mut raw)?
-                    < FRAME_HEADER_LEN
-                {
-                    break;
-                }
-                header[..FRAME_HEADER_LEN].copy_from_slice(&raw[..FRAME_HEADER_LEN]);
-                if codec_has_crc(header[1]) {
-                    FRAME_HEADER_LEN + FRAME_CRC_LEN
-                } else {
-                    FRAME_HEADER_LEN
-                }
-            };
-            let rest = (header_len - FRAME_HEADER_LEN) as u64
-                + u64::from(u32::from_le_bytes([
-                    header[6], header[7], header[8], header[9],
-                ]));
-            if src.by_ref().take(rest).read_to_end(&mut raw)? as u64 != rest {
-                break;
-            }
-        } else {
-            src.read_until(b'\n', &mut raw)?;
-            if raw.last() != Some(&b'\n') {
-                break;
-            }
         }
-        let (records, incomplete) = decode_segment_records(&raw)?;
-        let [record] = records.as_slice() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal record could not be decoded during the base copy",
-            ));
-        };
-        if incomplete || !record.intact {
+        let Some(record) = decode_first_record(&raw)?.filter(|r| r.intact) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "damaged journal record during the base copy",
             ));
-        }
+        };
         if !has_content(&record.bytes) {
             dst.write_all(&raw)?;
             continue;
@@ -516,7 +529,7 @@ fn read_segment_with<T>(
     tail: TailPolicy,
     parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
 ) -> io::Result<(Vec<T>, u64)> {
-    read_segment_span(path, SegmentSpan::WHOLE, tail, parse)
+    read_segment_span(path, SegmentSpan::WHOLE, tail, parse).map(|(v, end)| (v, end.byte))
 }
 
 /// The part of a segment file a [`read_segment_span`] reads.
@@ -524,51 +537,60 @@ fn read_segment_with<T>(
 struct SegmentSpan {
     /// The byte offset to start at: 0, or an end a previous read returned.
     from: u64,
-    /// Stop before the physical record that would exceed this many events.
+    /// Read this many events, and no physical record past them.
     limit: u64,
+    /// Whether the physical record that straddles `limit` is read (whole) or
+    /// left out.
+    straddling: bool,
+}
+
+/// The last record boundary of a [`SegmentSpan`] read at or before its limit,
+/// from which a later read can go on: how many of the returned events precede
+/// it, and its byte offset in the file. Only a straddling record lies past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanEnd {
+    events: u64,
+    byte: u64,
 }
 
 impl SegmentSpan {
     const WHOLE: Self = Self {
         from: 0,
         limit: u64::MAX,
+        straddling: false,
     };
 }
 
-/// [`read_segment_with`] over one `span` of the file. The returned end is an
-/// offset into the whole file.
+/// [`read_segment_with`] over one `span` of the file, streaming: it reads no
+/// physical record past the span (#4481), except to tell a torn tail from
+/// mid-file corruption once a record fails.
 fn read_segment_span<T>(
     path: &Path,
     span: SegmentSpan,
     tail: TailPolicy,
     mut parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
-) -> io::Result<(Vec<T>, u64)> {
+) -> io::Result<(Vec<T>, SpanEnd)> {
     let mut out = Vec::new();
-    let mut valid_end = span.from;
+    let mut end = SpanEnd {
+        events: 0,
+        byte: span.from,
+    };
     if !path.exists() {
-        return Ok((out, valid_end));
+        return Ok((out, end));
     }
-    let mut raw = Vec::new();
     let mut file = File::open(path)?;
     file.seek(io::SeekFrom::Start(span.from))?;
-    file.read_to_end(&mut raw)?;
-    let (records, incomplete) = decode_segment_records(&raw)?;
-    drop(raw);
-    if incomplete && tail == TailPolicy::Strict {
-        return Err(incomplete_sealed_record(path));
-    }
-    // A damaged (non-intact) frame is content even when its bytes are blank:
-    // it must be classified, never skipped past as padding.
-    let carries = |r: &SegRecord| !r.intact || has_content(&r.bytes);
-    let last = records.iter().rposition(carries);
-    for (idx, record) in records.iter().enumerate() {
-        if !carries(record) {
+    let mut src = BufReader::new(file);
+    let mut raw = Vec::new();
+    let mut at = span.from;
+    while (out.len() as u64) < span.limit {
+        let Some(record) = next_record(&mut src, &mut raw, path, tail)? else {
+            break;
+        };
+        at += record.end as u64;
+        if !record.carries() {
             continue;
         }
-        if out.len() as u64 >= span.limit {
-            break;
-        }
-        let torn_tail = tail == TailPolicy::DropTorn && Some(idx) == last;
         let mut parsed = Vec::new();
         let mut failure: Option<(bool, io::Error)> = if record.intact {
             None
@@ -604,13 +626,23 @@ fn read_segment_span<T>(
         }
         match failure {
             None => {
-                if (out.len() + parsed.len()) as u64 > span.limit {
+                let events = (out.len() + parsed.len()) as u64;
+                let straddles = events > span.limit;
+                if !straddles || span.straddling {
+                    out.extend(parsed);
+                }
+                if straddles {
                     break;
                 }
-                out.extend(parsed);
-                valid_end = span.from + record.end as u64;
+                end = SpanEnd { events, byte: at };
             }
-            Some((true, e)) if torn_tail => {
+            Some((true, e)) if tail == TailPolicy::DropTorn => {
+                // Torn only when no content-carrying record follows.
+                while let Some(later) = next_record(&mut src, &mut raw, path, tail)? {
+                    if later.carries() {
+                        return Err(e);
+                    }
+                }
                 tracing::warn!(
                     "dropping torn journal tail record in {}: {e}",
                     path.display()
@@ -620,7 +652,27 @@ fn read_segment_span<T>(
             Some((_, e)) => return Err(e),
         }
     }
-    Ok((out, valid_end))
+    Ok((out, end))
+}
+
+/// Reads and decodes the next physical record of the segment `path`, open as
+/// `src`; `None` at its end. An incomplete final record is that end under
+/// [`TailPolicy::DropTorn`] and an error under [`TailPolicy::Strict`].
+fn next_record(
+    src: &mut impl io::BufRead,
+    raw: &mut Vec<u8>,
+    path: &Path,
+    tail: TailPolicy,
+) -> io::Result<Option<SegRecord>> {
+    let record = match next_raw_record(src, raw)? {
+        RawRecord::End => return Ok(None),
+        RawRecord::Whole => decode_first_record(raw)?,
+        RawRecord::Incomplete => None,
+    };
+    if record.is_none() && tail == TailPolicy::Strict {
+        return Err(incomplete_sealed_record(path));
+    }
+    Ok(record)
 }
 
 /// How [`read_segment_with`] treats a damaged/incomplete FINAL record (#1405).
@@ -755,6 +807,25 @@ pub struct SegShared {
     /// never be published OVER a newer adopted base. Acquire it BEFORE entering
     /// the engine actor (never on it) so the two paths cannot deadlock.
     pub checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Where the last single-partition chunk read stopped (#4481), so the
+    /// next read of the same segment resumes at that byte offset instead of
+    /// decoding the segment from its start: a standby tail poll then costs
+    /// O(records returned), not O(segment).
+    pub chunk_cursor: Mutex<Option<ChunkCursor>>,
+}
+
+/// A resume point inside one segment file for [`read_chunk_with`] (#4481):
+/// the byte offset just past a record boundary and the absolute position of
+/// the first event at that offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkCursor {
+    path: PathBuf,
+    /// Absolute position of the segment's first event; tells a reopened
+    /// active segment (after a seal) apart from the one the cursor was in.
+    seg_start: u64,
+    /// Absolute position of the first event at `byte`.
+    position: u64,
+    byte: u64,
 }
 
 /// Proof of holding a journal directory's
@@ -817,6 +888,7 @@ impl SegShared {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         })
     }
 
@@ -1467,7 +1539,7 @@ pub(crate) fn publish_base(
         // Synced, because the staged file is the only other durable copy of these
         // variables and goes at the end: a power loss must not roll them back
         // from under the published snapshot.
-        vs.checkpoint_durable(
+        vs.checkpoint(
             partition.unwrap_or(0),
             base.covered,
             &upserts,
@@ -1478,7 +1550,7 @@ pub(crate) fn publish_base(
     injected_base_crash(BaseStep::Varstore)?;
     match partition {
         None => write_snapshot(dir, base.snapshot, base.covered)?,
-        Some(p) => upsert_multi_snapshot_entry(dir, p, base.covered, base.snapshot)?,
+        Some(p) => upsert_multi_snapshot_entry(dir, p, base.covered, base.snapshot, base.lean)?,
     }
     injected_base_crash(BaseStep::Snapshot)?;
     confirm_staged_marker(dir, partition, base.marker.as_deref())
@@ -2198,7 +2270,7 @@ fn read_segment_tagged_by<T: From<Event>>(
     num_partitions: usize,
     tail: TailPolicy,
     decode: impl Fn(&str) -> Result<T, EventDecodeError>,
-) -> io::Result<(Vec<(u64, T)>, u64)> {
+) -> io::Result<(Vec<(u64, T)>, SpanEnd)> {
     // The attribution check runs after the read so a fail-closed rejection is
     // never mistaken for (and dropped as) a torn tail by `read_segment_with`.
     let mut unattributed: Option<io::Error> = None;
@@ -2683,6 +2755,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
         per_partition_active_start: Vec::new(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok((
@@ -3230,12 +3303,12 @@ pub fn read_partition_chunk(
     to: u64,
 ) -> io::Result<Vec<Event>> {
     let tagged = shared.partitions();
-    read_chunk_with(shared, partition, from, to, |path, tail| {
+    read_chunk_with(shared, partition, from, to, |path, span, tail| {
         if tagged == 0 {
-            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+            read_segment_span(path, span, tail, decode_journal_event)
         } else {
-            read_segment_events_tagged_with(path, tagged, tail)
-                .map(|t| only_partition(t, partition))
+            read_segment_tagged_by(path, span, tagged, tail, decode_journal_event)
+                .map(|(t, end)| (only_partition(t, partition), end))
         }
     })
 }
@@ -3254,19 +3327,63 @@ pub fn read_records_chunk(
             "the record tail reads the single-partition log only",
         ));
     }
-    read_chunk_with(shared, 0, from, to, |path, tail| {
-        read_segment_with(path, tail, decode_record_json).map(|(records, _)| records)
+    read_chunk_with(shared, 0, from, to, |path, span, tail| {
+        read_segment_span(path, span, tail, |line| {
+            #[cfg(test)]
+            chunk_decode_count::bump();
+            decode_record_json(line)
+        })
     })
 }
 
+/// Counts the lines the record chunk reader parses, and the physical records
+/// any segment reader decodes (and inflates), on this thread, so a test can
+/// bound the read work of a chunk (#4481).
+#[cfg(test)]
+pub(crate) mod chunk_decode_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DECODED: Cell<u64> = const { Cell::new(0) };
+        static PHYSICAL: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump_physical() {
+        PHYSICAL.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn bump() {
+        DECODED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Returns the (lines, physical records) counted since the last call and
+    /// resets both.
+    pub(crate) fn take() -> (u64, u64) {
+        (
+            DECODED.with(|c| c.replace(0)),
+            PHYSICAL.with(|c| c.replace(0)),
+        )
+    }
+}
+
 /// The one chunk reader behind [`read_partition_chunk`] and
-/// [`read_records_chunk`]: `read` decodes one segment file.
+/// [`read_records_chunk`]: `read` decodes one span of a segment file and
+/// returns the values and the boundary a later read can resume from.
+///
+/// On the single-partition log, positions are line indices, so the read
+/// resumes from [`SegShared::chunk_cursor`] when it points into the same
+/// segment at or before `from`, and stops with the physical record that holds
+/// `to - 1` (#4481): a tail read of a few records reads and decodes a few
+/// records, not the whole active segment. When that record is a frame that
+/// goes on past `to`, the cursor stays in front of it, so the next read
+/// decodes that one frame again. The tagged multi-partition log counts per
+/// partition, so it reads whole segments.
 fn read_chunk_with<T>(
     shared: &SegShared,
     partition: u64,
     from: u64,
     to: u64,
-    read: impl Fn(&Path, TailPolicy) -> io::Result<Vec<T>>,
+    read: impl Fn(&Path, SegmentSpan, TailPolicy) -> io::Result<(Vec<T>, SpanEnd)>,
 ) -> io::Result<Vec<T>> {
     if from >= to {
         return Ok(Vec::new());
@@ -3296,47 +3413,82 @@ fn read_chunk_with<T>(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let active_start = active_start_now();
-    let (seg_start, events) = if from >= active_start {
-        let events = read(&shared.active_path, TailPolicy::DropTorn)?;
-        // A seal between the load and the read swapped the active file.
-        if active_start_now() != active_start {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the active segment was sealed during the read",
-            ));
-        }
-        (active_start, events)
-    } else {
-        let seg_end = |s: &SealedSeg| {
-            if single {
-                Some(s.end)
-            } else {
-                s.per_partition_end.get(slot).copied()
+    if !single {
+        let (seg_start, events) = if from >= active_start {
+            let (events, _) = read(
+                &shared.active_path,
+                SegmentSpan::WHOLE,
+                TailPolicy::DropTorn,
+            )?;
+            if active_start_now() != active_start {
+                return Err(sealed_during_read());
             }
+            (active_start, events)
+        } else {
+            let Some((seg, end)) = sealed
+                .iter()
+                .filter_map(|s| s.per_partition_end.get(slot).map(|end| (s, *end)))
+                .find(|(_, end)| *end > from)
+            else {
+                return Err(not_yet_held(from, partition));
+            };
+            let (events, _) = read(&seg.path, SegmentSpan::WHOLE, TailPolicy::Strict)?;
+            (end.saturating_sub(events.len() as u64), events)
         };
-        let Some((seg, end)) = sealed
-            .iter()
-            .filter_map(|s| seg_end(s).map(|end| (s, end)))
-            .find(|(_, end)| *end > from)
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("no segment holds position {from} of partition {partition} yet"),
-            ));
+        return slice_chunk(events, seg_start, from, to, partition);
+    }
+    let (path, seg_start, tail) = if from >= active_start {
+        (&shared.active_path, active_start, TailPolicy::DropTorn)
+    } else {
+        let Some(seg) = sealed.iter().find(|s| s.end > from) else {
+            return Err(not_yet_held(from, partition));
         };
-        let events = read(&seg.path, TailPolicy::Strict)?;
-        (end.saturating_sub(events.len() as u64), events)
+        (&seg.path, seg.start, TailPolicy::Strict)
     };
     if from < seg_start {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "position {from} of partition {partition} is below the retained log \
-                 (segment starts at {seg_start})"
-            ),
-        ));
+        return Err(below_retained(from, partition, seg_start));
     }
-    let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
+    let resume = shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|c| c.path == *path && c.seg_start == seg_start && c.position <= from)
+        .map_or((seg_start, 0), |c| (c.position, c.byte));
+    let (first, byte) = resume;
+    let span = SegmentSpan {
+        from: byte,
+        limit: to - first,
+        straddling: true,
+    };
+    let (events, end) = read(path, span, tail)?;
+    if tail == TailPolicy::DropTorn && active_start_now() != active_start {
+        return Err(sealed_during_read());
+    }
+    *shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(ChunkCursor {
+        path: path.clone(),
+        seg_start,
+        position: first.saturating_add(end.events),
+        byte: end.byte,
+    });
+    slice_chunk(events, first, from, to, partition)
+}
+
+/// `[from, to)` of `events`, whose first value sits at position `first`.
+fn slice_chunk<T>(
+    events: Vec<T>,
+    first: u64,
+    from: u64,
+    to: u64,
+    partition: u64,
+) -> io::Result<Vec<T>> {
+    if from < first {
+        return Err(below_retained(from, partition, first));
+    }
+    let skip = usize::try_from(from - first).unwrap_or(usize::MAX);
     let take = usize::try_from(to - from).unwrap_or(usize::MAX);
     let chunk: Vec<T> = events.into_iter().skip(skip).take(take).collect();
     if chunk.is_empty() {
@@ -3346,6 +3498,30 @@ fn read_chunk_with<T>(
         ));
     }
     Ok(chunk)
+}
+
+fn sealed_during_read() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the active segment was sealed during the read",
+    )
+}
+
+fn not_yet_held(from: u64, partition: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        format!("no segment holds position {from} of partition {partition} yet"),
+    )
+}
+
+fn below_retained(from: u64, partition: u64, seg_start: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "position {from} of partition {partition} is below the retained log \
+             (segment starts at {seg_start})"
+        ),
+    )
 }
 
 /// Keeps only `partition`'s events of a tagged (shared-writer) read.
@@ -3454,10 +3630,11 @@ impl LossHistory {
         let span = SegmentSpan {
             from: bytes,
             limit: end.saturating_sub(first),
+            straddling: false,
         };
         let tail = TailPolicy::DropTorn;
         // Every record keeps its slot, so the floor counts records.
-        let (slots, read_to): (Vec<LossSlot>, u64) = match self.tag {
+        let (slots, read_to): (Vec<LossSlot>, SpanEnd) = match self.tag {
             None => read_segment_span(path, span, tail, decode_loss_lifecycle)?,
             Some((partition, num_partitions)) => {
                 let (tagged, read_to) = read_segment_tagged_by(
@@ -3477,7 +3654,7 @@ impl LossHistory {
                 (tagged.into_iter().map(own).collect(), read_to)
             }
         };
-        self.read = (records + slots.len() as u64, read_to);
+        self.read = (records + read_to.events, read_to.byte);
         self.events.extend(
             slots
                 .into_iter()
@@ -3794,10 +3971,26 @@ pub fn write_multi_snapshot(
 /// holds the payload in lockstep). They are serialized as-is — never resolved
 /// against a spill store — so a lean checkpoint with a spilled instance writes
 /// successfully instead of failing closed on the placeholder.
+///
+/// Refuses to publish a snapshot past the position `varstore` has durably
+/// committed for its partition ([`VarStore::checkpoint`]): a power loss could
+/// then leave the snapshot without the variables it omits (#4561).
+///
+/// [`VarStore::checkpoint`]: crate::varstore::VarStore::checkpoint
 pub fn write_multi_snapshot_lean(
     dir: &Path,
     entries: Vec<(u64, u64, EngineSnapshot)>,
+    varstore: &crate::varstore::VarStore,
 ) -> io::Result<()> {
+    for (partition, covered, _) in &entries {
+        let position = varstore.position(*partition).map_err(io::Error::other)?;
+        if position < *covered {
+            return Err(io::Error::other(format!(
+                "refusing to publish a control-only snapshot of partition {partition} at \
+                 {covered}: the variable store is only at {position}"
+            )));
+        }
+    }
     write_multi_snapshot_with_mode(dir, entries, true)
 }
 
@@ -3873,19 +4066,32 @@ pub fn write_multi_snapshot_streaming(
         bool,
     )>,
 ) -> io::Result<()> {
-    // Every written entry is stamped from the current floor (#1405).
-    let mut base_ids = crate::snapstream::MultiBaseIds::new();
-    for (partition, covered, ..) in &entries {
+    let marks = fresh_marks(dir, &entries)?;
+    write_multi_snapshot_streaming_based(dir, entries, &marks, crate::snapstream::sync_rename_dir)
+}
+
+/// The marks of entries captured now: each is stamped from the current floor
+/// (#1405) and with its own mode (#4561).
+#[allow(clippy::type_complexity)]
+fn fresh_marks(
+    dir: &Path,
+    entries: &[(
+        u64,
+        u64,
+        crate::snapstream::StreamingCapture,
+        Vec<nanobpmn_engine_core::Key>,
+        crate::snapstream::SpillStores,
+        bool,
+    )],
+) -> io::Result<crate::snapstream::MultiMarks> {
+    let mut marks = crate::snapstream::MultiMarks::default();
+    for (partition, covered, _, _, _, control_only) in entries {
         if let Some(id) = floor_stamp(dir, Some(*partition), *covered)? {
-            base_ids.insert(*partition, id);
+            marks.base_ids.insert(*partition, id);
         }
+        marks.control_only.insert(*partition, *control_only);
     }
-    write_multi_snapshot_streaming_based(
-        dir,
-        entries,
-        &base_ids,
-        crate::snapstream::sync_rename_dir,
-    )
+    Ok(marks)
 }
 
 /// [`write_multi_snapshot`] with an injected directory barrier, so tests can
@@ -3897,17 +4103,11 @@ fn write_multi_snapshot_with_barrier(
     dir_barrier: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let entries = decompose_multi_entries(entries, false);
-    let mut base_ids = crate::snapstream::MultiBaseIds::new();
-    for (partition, covered, ..) in &entries {
-        if let Some(id) = floor_stamp(dir, Some(*partition), *covered)? {
-            base_ids.insert(*partition, id);
-        }
-    }
-    write_multi_snapshot_streaming_based(dir, entries, &base_ids, dir_barrier)
+    let marks = fresh_marks(dir, &entries)?;
+    write_multi_snapshot_streaming_based(dir, entries, &marks, dir_barrier)
 }
 
-/// [`write_multi_snapshot_streaming`] with explicit per-partition rebase-floor
-/// identities (a partition absent from `base_ids` is written without one).
+/// [`write_multi_snapshot_streaming`] with explicit per-partition marks.
 #[allow(clippy::type_complexity)]
 fn write_multi_snapshot_streaming_based(
     dir: &Path,
@@ -3919,7 +4119,7 @@ fn write_multi_snapshot_streaming_based(
         crate::snapstream::SpillStores,
         bool,
     )>,
-    base_ids: &crate::snapstream::MultiBaseIds,
+    marks: &crate::snapstream::MultiMarks,
     dir_barrier: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
@@ -3930,7 +4130,7 @@ fn write_multi_snapshot_streaming_based(
         &final_path,
         &header_line,
         entries,
-        base_ids,
+        marks,
         dir_barrier,
     )
 }
@@ -3940,34 +4140,30 @@ fn write_multi_snapshot_streaming_based(
 /// must make its current state its journal recovery base out of band of the
 /// periodic all-partitions tick — e.g. right after adopting a newer Raft
 /// snapshot that the journal does not hold. A present-but-unreadable combined
-/// snapshot fails closed (never overwritten with a partial set).
+/// snapshot fails closed (never overwritten with a partial set). `lean` says
+/// that `snap` is control-only, its variables already committed to the var store.
 pub fn upsert_multi_snapshot_entry(
     dir: &Path,
     partition: u64,
     covered: u64,
     snap: EngineSnapshot,
+    lean: bool,
 ) -> io::Result<()> {
-    // Untouched partitions keep their STORED base identity verbatim: only the
+    // Untouched partitions keep their STORED marks verbatim: only the
     // replaced entry is stamped from the current floor. Re-stamping every entry
     // would let a partition whose adoption published a new floor but failed to
     // write its base certify its unchanged, same-boundary snapshot as that base.
-    let mut base_ids = crate::snapstream::MultiBaseIds::new();
-    let mut entries: Vec<(u64, u64, EngineSnapshot)> = match load_multi_snapshot_based(dir)? {
-        Some((engines, bases)) => engines
-            .into_iter()
-            .filter(|(p, _)| *p != partition)
-            .map(|(p, (c, engine))| {
-                if let Some(id) = bases.get(&p).and_then(|(_, id)| *id) {
-                    base_ids.insert(p, id);
-                }
-                (p, c, engine)
-            })
-            .collect(),
-        None => Vec::new(),
+    let (engines, mut marks) = load_multi_snapshot_marked(dir)?.unwrap_or_default();
+    let mut entries: Vec<(u64, u64, EngineSnapshot)> = engines
+        .into_iter()
+        .filter(|(p, _)| *p != partition)
+        .map(|(p, (c, engine))| (p, c, engine))
+        .collect();
+    match floor_stamp(dir, Some(partition), covered)? {
+        Some(id) => marks.base_ids.insert(partition, id),
+        None => marks.base_ids.remove(&partition),
     };
-    if let Some(id) = floor_stamp(dir, Some(partition), covered)? {
-        base_ids.insert(partition, id);
-    }
+    marks.control_only.insert(partition, lean);
     entries.push((partition, covered, snap));
     entries.sort_by_key(|e| e.0);
     // Serialized as-is (`control_only`): a stored lean entry keeps its spilled
@@ -3976,9 +4172,59 @@ pub fn upsert_multi_snapshot_entry(
     write_multi_snapshot_streaming_based(
         dir,
         decompose_multi_entries(entries, true),
-        &base_ids,
+        &marks,
         crate::snapstream::sync_rename_dir,
     )
+}
+
+/// Whether recovery must install the var store's variables onto `partition`'s
+/// snapshot at `covered` (#4561). `control_only` is what the snapshot records
+/// about itself (`None`: written before that was recorded) and `position` how far
+/// the var store is committed (`None`: lean snapshots are off).
+///
+/// Refuses a snapshot whose variables are missing: replay starts at `covered`,
+/// so nothing would restore a change the store lost before it. A self-contained
+/// snapshot never takes the store's variables, which may be older than its own.
+fn snapshot_needs_stored_vars(
+    partition: u64,
+    covered: u64,
+    snap: &EngineSnapshot,
+    control_only: Option<bool>,
+    position: Option<u64>,
+) -> io::Result<bool> {
+    let refuse = |what: String| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "partition {partition}'s snapshot at {covered} omits its instances' variables, \
+                 but {what}; refusing to start with missing or old variables (#4561). "
+            ) + match position {
+                None => "Start with NANOBPMN_LEAN_SNAPSHOT on and the variable store in place.",
+                Some(_) => {
+                    "Restore the variable store that belongs to this journal, or on a \
+                     replicated deployment re-seed this replica from its Raft peers."
+                }
+            },
+        ))
+    };
+    let mut instances = snap.state.instances.values();
+    let control_only = match control_only {
+        Some(known) => known,
+        // Only a self-contained snapshot holds a variable.
+        None => position.is_some() && instances.clone().all(|i| i.variables.is_empty()),
+    };
+    if !control_only {
+        return Ok(false);
+    }
+    // With no instance in it, the snapshot omits nothing.
+    if instances.next().is_none() {
+        return Ok(position.is_some());
+    }
+    match position {
+        Some(position) if position >= covered => Ok(true),
+        Some(position) => refuse(format!("the variable store is only at {position}")),
+        None => refuse("lean snapshots are off or the variable store did not open".into()),
+    }
 }
 
 /// Loads the combined per-partition snapshot, as a map from global partition id
@@ -3994,13 +4240,28 @@ fn load_multi_snapshot(dir: &Path) -> io::Result<Option<MultiEngines>> {
 
 /// Per-partition `(covered, base_id)` of a combined snapshot (see
 /// [`PersistedSnapshot::base_id`]).
+#[cfg(test)]
 type MultiBases = std::collections::BTreeMap<u64, (u64, Option<u64>)>;
 
 /// A decoded combined snapshot: global partition id -> `(covered, snapshot)`.
 type MultiEngines = std::collections::BTreeMap<u64, (u64, EngineSnapshot)>;
 
 /// [`load_multi_snapshot`] plus each entry's `(covered, base_id)`.
+#[cfg(test)]
 fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, MultiBases)>> {
+    Ok(load_multi_snapshot_marked(dir)?.map(|(map, marks)| {
+        let bases = map
+            .iter()
+            .map(|(p, (covered, _))| (*p, (*covered, marks.base_ids.get(p).copied())))
+            .collect();
+        (map, bases)
+    }))
+}
+
+/// [`load_multi_snapshot`] plus what each entry records about itself.
+fn load_multi_snapshot_marked(
+    dir: &Path,
+) -> io::Result<Option<(MultiEngines, crate::snapstream::MultiMarks)>> {
     let path = dir.join(MULTI_SNAP_NAME);
     // Version dispatch (#1463), mirroring `load_latest_snapshot`: v3 is the
     // chunked per-partition stream; v0/v1/v2 are the monolithic
@@ -4019,7 +4280,7 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
         .into());
     }
     if version >= STREAMING_SNAPSHOT_FORMAT_VERSION {
-        let (map, ids) =
+        let (map, marks) =
             crate::snapstream::read_multi_streaming_snapshot_based(&path).map_err(|e| {
                 match e
                     .get_ref()
@@ -4034,11 +4295,7 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
             })?;
         refuse_legacy_event_gateway_races(map.values().map(|(_, s)| s))?;
         refuse_missing_root_completion_evidence(version, map.values().map(|(_, s)| s))?;
-        let bases = map
-            .iter()
-            .map(|(p, (covered, _))| (*p, (*covered, ids.get(p).copied())))
-            .collect();
-        return Ok(Some((map, bases)));
+        return Ok(Some((map, marks)));
     }
     // Legacy monolithic framing (v0 headerless, v1, v2).
     let bytes = fs::read(&path)?;
@@ -4053,17 +4310,21 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
         header.format_version,
         snap.entries.iter().map(|e| &e.engine),
     )?;
-    let bases = snap
-        .entries
-        .iter()
-        .map(|e| (e.partition, (e.covered, e.base_id)))
-        .collect();
+    // This framing predates `control_only`, so it stays unknown.
+    let marks = crate::snapstream::MultiMarks {
+        base_ids: snap
+            .entries
+            .iter()
+            .filter_map(|e| Some((e.partition, e.base_id?)))
+            .collect(),
+        ..Default::default()
+    };
     Ok(Some((
         snap.entries
             .into_iter()
             .map(|e| (e.partition, (e.covered, e.engine)))
             .collect(),
-        bases,
+        marks,
     )))
 }
 
@@ -4297,15 +4558,16 @@ fn recover_multi_scoped_unchecked(
     // floor). Populated only on the snapshot branch.
     let mut cold_backfill: Vec<(u64, (u64, Event))> = Vec::new();
     sweep_unique_tmp(dir);
-    let mut loaded = load_multi_snapshot_based(dir);
+    let base_of = |loaded: &io::Result<Option<(MultiEngines, crate::snapstream::MultiMarks)>>,
+                   p: u64| {
+        let (map, marks) = loaded.as_ref().ok()?.as_ref()?;
+        Some((map.get(&p)?.0, marks.base_ids.get(&p).copied()))
+    };
+    let mut loaded = load_multi_snapshot_marked(dir);
     for &p in owned {
-        let found = loaded
-            .as_ref()
-            .ok()
-            .and_then(|m| m.as_ref())
-            .and_then(|(_, bases)| bases.get(&p).copied());
+        let found = base_of(&loaded, p);
         if resume_staged_base(dir, Some(p), found, varstore)? {
-            loaded = load_multi_snapshot_based(dir);
+            loaded = load_multi_snapshot_marked(dir);
         }
     }
     // #2003: an unmigratable typed load error (a legacy event-gateway race)
@@ -4316,15 +4578,24 @@ fn recover_multi_scoped_unchecked(
         other => other,
     };
     for &p in owned {
-        enforce_rebase_floor(
-            dir,
-            Some(p),
-            loaded
-                .as_ref()
-                .ok()
-                .and_then(|m| m.as_ref())
-                .and_then(|(_, bases)| bases.get(&p).copied()),
-        )?;
+        enforce_rebase_floor(dir, Some(p), base_of(&loaded, p))?;
+    }
+    // The partitions whose snapshot takes its variables from the var store.
+    let mut vars_from_store = std::collections::BTreeSet::new();
+    if let Ok(Some((map, marks))) = &loaded {
+        for &p in owned {
+            let Some((covered, snap)) = map.get(&p) else {
+                continue;
+            };
+            let position = varstore
+                .map(|vs| vs.position(p))
+                .transpose()
+                .map_err(io::Error::other)?;
+            let mark = marks.control_only.get(&p).copied();
+            if snapshot_needs_stored_vars(p, *covered, snap, mark, position)? {
+                vars_from_store.insert(p);
+            }
+        }
     }
     let loaded = loaded.map(|o| o.map(|(m, _)| m));
     let migrate = match loaded {
@@ -4569,7 +4840,9 @@ fn recover_multi_scoped_unchecked(
                                 .map(|(_, (_, e))| e)
                                 .chain(hot_prefix),
                         );
-                        if let Some(all) = stored_vars.as_ref() {
+                        if let Some(all) = stored_vars.as_ref()
+                            && vars_from_store.contains(&p)
+                        {
                             for (key, vars) in all {
                                 if partition_of(*key) == p {
                                     engine.install_variables(*key, vars.clone());
@@ -4634,13 +4907,8 @@ fn recover_multi_scoped_unchecked(
     // archive up to it. Best-effort: a write failure just means the next boot
     // migrates again.
     //
-    // Only in the NON-lean path. A lean (var-store-backed) deployment keeps a
-    // control-only snapshot in lockstep with the authoritative var store's
-    // position: recovery does `from_snapshot` + `install_variables(store)` +
-    // replay-tail. Writing a full/self-contained migration snapshot at
-    // `total_events` here would leave the store lagging behind it, so the next
-    // boot's `install_variables` would overwrite the freshly-migrated variables
-    // with the store's older map (a rewind of exactly the kind #1065 is about).
+    // Only in the NON-lean path. A lean (var-store-backed) deployment publishes
+    // a control-only snapshot after committing its variables to the store.
     // Rather than reach into the engine to also rewrite the store, we leave the
     // incompatible snapshot in place (this boot already returns the correctly
     // migrated engines) and let the normal maintenance loop write the next
@@ -4685,6 +4953,7 @@ fn recover_multi_scoped_unchecked(
             .collect(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok(MultiSegRecovery {
@@ -8118,7 +8387,7 @@ pub(crate) mod tests {
                 varstore.checkpoint(pid, covered, &ups, &forgets).unwrap();
                 entries.push((pid, covered, snap));
             }
-            write_multi_snapshot(&dir, entries).expect("write lean snapshot");
+            write_multi_snapshot_lean(&dir, entries, &varstore).expect("write lean snapshot");
 
             // Post-checkpoint variable merge: lands in the fresh active tail (NOT
             // covered by the snapshot, NOT yet in the store's checkpoint) — the
@@ -8234,7 +8503,7 @@ pub(crate) mod tests {
                 varstore.checkpoint(pid, covered, &ups, &forgets).unwrap();
                 entries.push((pid, covered, snap));
             }
-            write_multi_snapshot(&dir, entries).expect("write lean snapshot");
+            write_multi_snapshot_lean(&dir, entries, &varstore).expect("write lean snapshot");
 
             // Post-checkpoint spills on BOTH partitions: each lands as a pending
             // row — partition 1's models the healthy sibling's LIVE spill. (The
@@ -8390,7 +8659,7 @@ pub(crate) mod tests {
             }
             // The lean snapshot retains the spilled placeholder; the write must
             // succeed (control-only serialization), not fail resolving it.
-            write_multi_snapshot_lean(&dir, entries)
+            write_multi_snapshot_lean(&dir, entries, &varstore)
                 .expect("write lean snapshot with a spilled instance");
 
             key
@@ -8926,6 +9195,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -15079,6 +15349,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let entry = |i: u64| {
             let (ev, marker) = entry_lines(i);
@@ -15146,6 +15417,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -15584,7 +15856,7 @@ pub(crate) mod tests {
             .err()
             .expect("pre-adoption checkpoint must fail closed");
         assert!(err.to_string().contains("partition 0 was rebased"), "{err}");
-        upsert_multi_snapshot_entry(&dir, 0, 0, old).unwrap();
+        upsert_multi_snapshot_entry(&dir, 0, 0, old, false).unwrap();
         recover_multi(&dir, &[0, 1], 2, None).expect("stamped base recovers");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -16063,6 +16335,249 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn state_vars(v: &str) -> std::collections::BTreeMap<String, nanobpmn_engine_core::Value> {
+        std::collections::BTreeMap::from([(
+            "state".to_string(),
+            nanobpmn_engine_core::Value::Str(v.into()),
+        )])
+    }
+
+    /// Boots partition 0 of a two-partition lean journal at `dir`, runs `f` on
+    /// it, then ends the process: the journal and the var store are closed.
+    fn with_lean_journal<T>(
+        dir: &Path,
+        f: impl FnOnce(&mut crate::journal::Journal, &crate::varstore::VarStore) -> T,
+    ) -> T {
+        let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        let varstore = open_var_store(dir);
+        let (writer, recovery) =
+            crate::journal::SharedWriter::open_segmented(dir, &[0, 1], 2, Some(&varstore))
+                .expect("open multi");
+        let engine = recovery.engines.into_iter().find(|(p, _)| *p == 0);
+        let mut j0 =
+            crate::journal::Journal::from_engine_shared(0, engine.unwrap().1, true, &writer);
+        j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        j0.set_varstore(Arc::clone(&varstore));
+        let out = f(&mut j0, &varstore);
+        drop((j0, writer));
+        close_var_store(Some(varstore));
+        out
+    }
+
+    /// The periodic lean checkpoint of partition 0, as the maintenance tick runs
+    /// it. Returns whether it was published.
+    fn lean_tick(
+        dir: &Path,
+        journal: &mut crate::journal::Journal,
+        varstore: &crate::varstore::VarStore,
+    ) -> bool {
+        let (snap, covered, upserts, forgets) = journal.snapshot_and_rotate_lean().unwrap();
+        let ups: Vec<_> = upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        if varstore.checkpoint(0, covered, &ups, &forgets).is_err() {
+            journal.requeue_lean_delta(&upserts, &forgets);
+            return false;
+        }
+        write_multi_snapshot_lean(dir, vec![(0, covered, snap)], varstore).unwrap();
+        true
+    }
+
+    fn create_with(journal: &mut crate::journal::Journal, v: &str) -> u64 {
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let events = journal
+            .apply_synced(Command::create_instance_with("demo", state_vars(v)))
+            .unwrap();
+        events.iter().find_map(|e| e.instance_key()).unwrap()
+    }
+
+    fn recovered_vars(
+        dir: &Path,
+        varstore: Option<&crate::varstore::VarStore>,
+        key: u64,
+    ) -> io::Result<std::collections::BTreeMap<String, nanobpmn_engine_core::Value>> {
+        let recovery = recover_multi(dir, &[0, 1], 2, varstore)?;
+        let engine = &recovery.engines.iter().find(|(p, _)| *p == 0).unwrap().1;
+        Ok((*engine.instance(key).expect("instance").variables).clone())
+    }
+
+    /// Rewrites the combined snapshot as a build that did not record
+    /// `control_only` wrote it.
+    fn strip_control_only(dir: &Path) {
+        let path = dir.join(MULTI_SNAP_NAME);
+        let text = fs::read_to_string(&path).unwrap();
+        let old = text
+            .replace(",\"control_only\":true", "")
+            .replace(",\"control_only\":false", "");
+        assert_ne!(text, old, "the snapshot records its mode");
+        fs::write(&path, old).unwrap();
+    }
+
+    /// #4561: a power loss can leave the var store older than the control-only
+    /// snapshot that relies on it. Recovery must refuse, never return missing or
+    /// old variables, whatever build wrote the snapshot.
+    #[test]
+    fn a_var_store_behind_its_lean_snapshot_is_refused() {
+        let dir = temp_dir("lean-store-behind");
+        let store = dir.join("var-store.sqlite");
+        let (old, new) = (dir.join("old.sqlite"), dir.join("new.sqlite"));
+        let key = with_lean_journal(&dir, |j, vs| {
+            let key = create_with(j, "old");
+            assert!(lean_tick(&dir, j, vs));
+            key
+        });
+        // Closed, so the file alone holds the store.
+        fs::copy(&store, &old).unwrap();
+        with_lean_journal(&dir, |j, vs| {
+            let _ = j
+                .apply_synced(Command::set_variables(key, state_vars("new")))
+                .unwrap();
+            assert!(lean_tick(&dir, j, vs));
+        });
+        fs::copy(&store, &new).unwrap();
+
+        for legacy in [false, true] {
+            if legacy {
+                strip_control_only(&dir);
+            }
+            for lost in ["rolled back", "gone"] {
+                fs::remove_file(&store).unwrap();
+                if lost == "rolled back" {
+                    fs::copy(&old, &store).unwrap();
+                }
+                let varstore = open_var_store(&dir);
+                let err = recovered_vars(&dir, Some(&varstore), key)
+                    .expect_err("missing or old variables were returned");
+                assert!(
+                    err.to_string().contains("the variable store is only at"),
+                    "legacy={legacy} {lost}: {err}"
+                );
+                close_var_store(Some(varstore));
+            }
+            // The store that belongs to the snapshot recovers.
+            fs::copy(&new, &store).unwrap();
+            let varstore = open_var_store(&dir);
+            assert_eq!(
+                recovered_vars(&dir, Some(&varstore), key).unwrap(),
+                state_vars("new"),
+                "legacy={legacy}"
+            );
+            close_var_store(Some(varstore));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4561: without its var store a control-only snapshot has no variables.
+    #[test]
+    fn a_lean_snapshot_is_refused_without_its_var_store() {
+        let dir = temp_dir("lean-store-off");
+        let key = with_lean_journal(&dir, |j, vs| {
+            let key = create_with(j, "kept");
+            assert!(lean_tick(&dir, j, vs));
+            key
+        });
+        let err = recovered_vars(&dir, None, key).expect_err("variables are missing");
+        assert!(err.to_string().contains("NANOBPMN_LEAN_SNAPSHOT"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4561: a self-contained snapshot newer than the var store (lean snapshots
+    /// were off for a while) keeps its own variables and still boots.
+    #[test]
+    fn a_full_snapshot_never_takes_older_variables_from_the_store() {
+        let dir = temp_dir("lean-store-stale-full");
+        let key = with_lean_journal(&dir, |j, vs| {
+            let key = create_with(j, "old");
+            assert!(lean_tick(&dir, j, vs));
+            let _ = j
+                .apply_synced(Command::set_variables(key, state_vars("new")))
+                .unwrap();
+            let (snap, covered) = j.snapshot_and_rotate().unwrap();
+            write_multi_snapshot(&dir, vec![(0, covered, snap)]).unwrap();
+            key
+        });
+        for legacy in [false, true] {
+            if legacy {
+                strip_control_only(&dir);
+            }
+            let varstore = open_var_store(&dir);
+            assert_eq!(
+                recovered_vars(&dir, Some(&varstore), key).unwrap(),
+                state_vars("new"),
+                "legacy={legacy}"
+            );
+            close_var_store(Some(varstore));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4561: the periodic path cannot publish a control-only snapshot before
+    /// its variables are committed, and that commit is at synchronous=FULL.
+    #[test]
+    fn a_lean_snapshot_is_published_only_after_its_synced_commit() {
+        let dir = temp_dir("lean-order");
+        with_lean_journal(&dir, |j, vs| {
+            create_with(j, "v");
+            let (snap, covered, upserts, forgets) = j.snapshot_and_rotate_lean().unwrap();
+            let entry = || vec![(0, covered, snap.clone())];
+            write_multi_snapshot_lean(&dir, entry(), vs).expect_err("not committed yet");
+            assert!(!dir.join(MULTI_SNAP_NAME).exists());
+
+            let ups: Vec<_> = upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+            vs.checkpoint(0, covered, &ups, &forgets).unwrap();
+            assert_eq!(vs.commit_synchronous(), [2], "synchronous=FULL");
+            write_multi_snapshot_lean(&dir, entry(), vs).unwrap();
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4561: a checkpoint whose commit fails keeps its delta. Otherwise the next
+    /// one records a later position without it, and recovery cannot tell.
+    #[test]
+    fn a_failed_var_store_commit_keeps_the_delta_for_the_next_checkpoint() {
+        let dir = temp_dir("lean-commit-fails");
+        let key = with_lean_journal(&dir, |j, vs| {
+            let key = create_with(j, "old");
+            assert!(lean_tick(&dir, j, vs));
+            let _ = j
+                .apply_synced(Command::set_variables(key, state_vars("new")))
+                .unwrap();
+            vs.fail_commits(true);
+            assert!(!lean_tick(&dir, j, vs));
+            vs.fail_commits(false);
+            assert!(lean_tick(&dir, j, vs));
+            key
+        });
+        let varstore = open_var_store(&dir);
+        assert_eq!(
+            recovered_vars(&dir, Some(&varstore), key).unwrap(),
+            state_vars("new")
+        );
+        close_var_store(Some(varstore));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4561: replacing one partition's entry keeps what the others record about
+    /// their variables, including that they record nothing.
+    #[test]
+    fn upsert_preserves_untouched_partitions_control_only_mark() {
+        let dir = temp_dir("upsert-preserve-mode");
+        fs::create_dir_all(&dir).unwrap();
+        let empty = || Engine::new().snapshot();
+        let vs = crate::varstore::VarStore::open(None).unwrap();
+        let mode = || {
+            let (_, marks) = load_multi_snapshot_marked(&dir).unwrap().unwrap();
+            marks.control_only.get(&0).copied()
+        };
+        write_multi_snapshot_lean(&dir, vec![(0, 0, empty())], &vs).unwrap();
+        upsert_multi_snapshot_entry(&dir, 1, 0, empty(), false).unwrap();
+        assert_eq!(mode(), Some(true));
+        strip_control_only(&dir);
+        upsert_multi_snapshot_entry(&dir, 1, 0, empty(), true).unwrap();
+        assert_eq!(mode(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #1691 review: an authoritative adoption lifts the #1405 fence only once
     /// its base checkpoint SUCCEEDS. A checkpoint failure re-arms the fence in
     /// the same call, so a refused (fenced) journal never accepts commands
@@ -16157,7 +16672,7 @@ pub(crate) mod tests {
         let before = load_multi_snapshot_based(&dir).unwrap().unwrap().1;
         assert_eq!(before[&0].1, None);
         // B's upsert succeeds.
-        upsert_multi_snapshot_entry(&dir, 1, 0, empty()).unwrap();
+        upsert_multi_snapshot_entry(&dir, 1, 0, empty(), false).unwrap();
         let after = load_multi_snapshot_based(&dir).unwrap().unwrap().1;
         assert_eq!(after[&0].1, None, "A's stored identity is preserved");
         let floor = read_rebase_floor(&dir, Some(0)).unwrap().unwrap();
@@ -16197,6 +16712,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
         seg.write_all(b"{}\n", 1).unwrap();

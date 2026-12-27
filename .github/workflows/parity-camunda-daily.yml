@@ -5,7 +5,7 @@
 # same scenario driver against nano and Camunda, failing on any difference in
 # the fields both expose. The container is per-job, so runs cannot interfere.
 #
-# Not a PR gate: a scheduled run (and every main push touching its inputs) reports on main's current state; a red run is
+# Not a merge gate: a scheduled run (and every main push touching its inputs) reports on main's current state; a red run is
 # a parity defect (or a runner defect) to root-cause. No retries.
 
 name: Parity (live Camunda 8, daily)
@@ -14,8 +14,9 @@ on:
   schedule:
     - cron: '41 3 * * *'
   workflow_dispatch:
-  # Validate changes to this harness before they reach the nightly run.
-  # Non-required (not in branch protection / .mergify.yml).
+  # Merge batches, and PRs labelled `ci:parity-camunda`; both jobs are skipped on
+  # every other PR (#4660). Never blocks: it depends on an external runtime, so
+  # it is not in branch protection, .mergify.yml or ci.yml's `merge-gates`.
   pull_request:
     # Not `synchronize` (#3068): each push would rerun this suite and spend the
     # shared GITHUB_TOKEN API quota. Open, reopen and mark-ready cover it.
@@ -51,12 +52,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: parity-camunda-daily-${{ github.event.pull_request.number || 'main' }}
+  # One group per PR run (#2768): GitHub keeps only one pending run per group and
+  # cancels the one it replaces, which would leave a CANCELLED check on the PR.
+  group: ${{ github.event_name == 'pull_request' && format('parity-camunda-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || 'parity-camunda-daily-main' }}
   cancel-in-progress: false
 
 jobs:
   differential:
     name: parity-runtime (nano vs live Camunda 8)
+    if: &batch_gate ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || contains(github.event.pull_request.labels.*.name, 'ci:parity-camunda') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -98,6 +102,7 @@ jobs:
   # ratchet (formal/parity/coverage/baseline.json) failing on a drop.
   zeebe-coverage:
     name: parity-coverage (zeebe JaCoCo)
+    if: *batch_gate
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

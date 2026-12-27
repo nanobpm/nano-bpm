@@ -19,6 +19,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
@@ -60,8 +62,7 @@ impl Pair {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("source")).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let internal = free.local_addr().unwrap().port();
+        let [internal] = ports::reserve_ports::<1>();
         Self {
             root,
             internal,
@@ -397,6 +398,18 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
     let mut child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
+}
+
+/// A source's port stays its own while the source is down: no other caller, and
+/// no socket on an ephemeral port, can take it before the restart binds it.
+#[test]
+fn a_reserved_port_is_not_given_out_again() {
+    let [a, b] = ports::reserve_ports::<2>();
+    let [c] = ports::reserve_ports::<1>();
+    assert!(a != b && b != c && a != c, "{a} {b} {c}");
+    assert!([a, b, c].iter().all(|p| ports::LEASED.contains(p)));
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -1192,8 +1205,9 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
 }
 
 /// The no-write rollback: the new node gives the lead up for good, then the
-/// old source serves again. Killed between its steps, it still ends that way.
-/// With a write on the new leader it is refused.
+/// old source serves again. Each command is killed before and after its durable
+/// step: at most one node can lead then, and running the commands again ends
+/// with exactly the old source leading.
 #[test]
 fn a_rollback_without_writes_returns_the_lead() {
     let pair = Pair::new("rollback");
@@ -1219,7 +1233,16 @@ fn a_rollback_without_writes_returns_the_lead() {
         1,
         "no release yet"
     );
-    rollback("rollback-release", &new, &[(CRASH, "rollback-released")]);
+    let killed = |sub: &str, dir: &Path, point: &str| {
+        let (code, out, err) = rollback(sub, dir, &[(CRASH, point)]);
+        assert_eq!(code, -1, "{sub} is killed at {point}: {out} {err}");
+        assert!(!out.contains("STANDBY_RE"), "{sub} at {point}: {out}");
+    };
+    // `handover-renamed` hits the first write of a command, which only settles
+    // the record it found: the step itself has not happened yet.
+    killed("rollback-release", &new, "handover-renamed");
+    assert_eq!(pair.leaders(), (false, true));
+    killed("rollback-release", &new, "rollback-released");
     assert_eq!(pair.leaders(), (false, false));
     // A release that may not be on disk is not proven to the source.
     let (code, ..) = rollback("rollback-release", &new, &[(CRASH, "handover-unsynced")]);
@@ -1227,9 +1250,25 @@ fn a_rollback_without_writes_returns_the_lead() {
     let (code, _, err) = rollback("rollback-release", &new, &[]);
     assert_eq!(code, 0, "{err}");
     refuses_to_serve(&new, &[]);
-    let (code, _, err) = rollback("rollback-resume", &old, &[]);
-    assert_eq!(code, 0, "{err}");
+    killed("rollback-resume", &old, "handover-renamed");
+    assert_eq!(pair.leaders(), (false, false));
+    // Killed once the fence is lifted: only the old source can lead, and the
+    // documented recovery, both commands again, succeeds and keeps it so.
+    killed("rollback-resume", &old, "rollback-resumed");
+    let resumed = pair.record(&old);
+    assert!(
+        matches!(resumed, Some(Record::Resumed { .. })),
+        "{resumed:?}"
+    );
     assert_eq!(pair.leaders(), (true, false));
+    refuses_to_serve(&new, &[]);
+    for (sub, dir) in [("rollback-release", &new), ("rollback-resume", &old)] {
+        let (code, _, err) = rollback(sub, dir, &[]);
+        assert_eq!(code, 0, "{sub} again: {err}");
+        assert_eq!(pair.leaders(), (true, false), "after {sub}");
+    }
+    assert_eq!(pair.record(&old), resumed);
+    refuses_to_serve(&new, &[]);
     let source = pair.source(&split);
     acked.extend(create_n(source.port, 1));
     holds_all(source.port, &acked);
@@ -1370,6 +1409,7 @@ fn a_source_with_a_local_document_store_is_refused() {
     let drain = serde_json::json!({
         "journal": "any", "standby_id": "s", "new_leader": LEADER,
         "position": 0, "max_lag_events": 1_000_000,
+        "retention": {"mode": "off"},
     })
     .to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", pair.internal)).unwrap();
@@ -1396,4 +1436,87 @@ fn a_source_with_a_local_document_store_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("DOCUMENT_STORE"), "{err}");
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Runs a go-live that must be refused with `why`, then shows that the source
+/// serves on, and that a go-live without the fault moves everything.
+fn refused_then_moves(pair: &Pair, source: &mut Node, env: &[(&str, &str)], why: &str) {
+    let (code, _, err) = pair.go_live(env);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains(why), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
+    let acked = create_n(source.port, 1);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+/// #4339, continuation metadata: a standby at the fence position with every
+/// entity, whose key allocator is behind, would issue a key twice. It does not
+/// lead. Commands the source rejected leave its allocator where replay puts it.
+#[test]
+fn a_standby_whose_key_allocator_is_behind_is_refused() {
+    let pair = Pair::new("allocator");
+    let mut source = pair.source(&[]);
+    create_n(source.port, 2);
+    let job = activate(source.port, 1, 600_000).pop_first().unwrap();
+    assert_eq!(complete(source.port, &job), 204);
+    pair.attach();
+    assert_ne!(complete(source.port, &job), 204, "completed already");
+    let unknown = r#"{"processDefinitionId":"unknown"}"#;
+    let (status, body) = request(source.port, "POST", "/v2/process-instances", unknown).unwrap();
+    assert!((400..500).contains(&status), "{status} {body}");
+    assert!(
+        body.contains("unknown"),
+        "not a refusal by the engine: {body}"
+    );
+    let hook = [(CRASH, "standby-allocator-behind")];
+    refused_then_moves(&pair, &mut source, &hook, "continuation metadata");
+}
+
+/// #4339, soft activation grants: a standby at the fence position without a
+/// lock a worker holds on the source would hand the job out again. It does not
+/// lead. A lock that ended before the drain, which no record says, is no
+/// difference.
+#[test]
+fn a_standby_without_the_sources_job_locks_is_refused() {
+    let pair = Pair::new("locks");
+    let mut source = pair.source(&[]);
+    create_n(source.port, 2);
+    pair.attach();
+    assert_eq!(activate(source.port, 1, 600_000).len(), 1);
+    assert_eq!(activate(source.port, 1, 1).len(), 1);
+    let hook = [(CRASH, "standby-lock-lost")];
+    refused_then_moves(&pair, &mut source, &hook, "set of job locks");
+}
+
+/// #4339, retention: settings changed on one node only are refused before the
+/// source pauses anything, whichever side changed.
+#[test]
+fn a_go_live_with_other_retention_settings_is_refused() {
+    let pair = Pair::new("retention");
+    let keep = [("NANOBPMN_HISTORY_MAX_INSTANCES", "1000")];
+    let mut source = pair.source(&keep);
+    create_n(source.port, 1);
+    pair.attach();
+    let drop = [
+        ("NANOBPMN_HISTORY_RETENTION", "drop"),
+        ("NANOBPMN_HISTORY_RETENTION_MB", "1"),
+    ];
+    for (env, standby) in [(&drop[..], "drop, 1 MiB"), (&[], "off")] {
+        let (code, out, err) = pair.go_live(env);
+        assert_eq!(code, 1, "{err}");
+        let why = format!("source: fixed, 1000 instances; standby: {standby}");
+        assert!(err.contains(&why), "{err}");
+        assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
+        assert_eq!(pair.leaders(), (true, false));
+        create_n(source.port, 1);
+    }
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
 }
