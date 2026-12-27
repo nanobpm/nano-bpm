@@ -148,9 +148,20 @@ impl From<Option<u32>> for Tree {
 }
 
 impl Tree {
-    /// Whether liveness comes from a Job Object. A job's `ActiveProcesses`
-    /// counts only running members (Windows has no zombies), so a nonempty
-    /// job is never released on the zombie grace (#1879).
+    /// Call before releasing the worker's stdin: members may react to the EOF
+    /// by exiting, or by starting a helper. Stops the tree from growing, then
+    /// pins its members, so a later liveness probe waits for the real exit of
+    /// every one of them (#2611). No-op without a Job Object.
+    fn seal_members(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.seal_members();
+        }
+    }
+
+    /// Whether liveness comes from a Job Object. A job's members are only
+    /// running or exiting processes (Windows has no zombies), so a job that is
+    /// not gone is never released on the zombie grace (#1879).
     fn job_backed(&self) -> bool {
         #[cfg(windows)]
         return self.job.is_some();
@@ -162,24 +173,34 @@ impl Tree {
 /// Windows Job Object containment for a data worker's tree (#1879): the
 /// counterpart of the Unix process group. The job is created with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the last handle kills any
-/// survivor; teardown calls `TerminateJobObject`, and an empty job
-/// (`ActiveProcesses == 0`) is the liveness test that holds the `Reaping`
-/// ticket and the `ReapHold`.
+/// survivor; teardown calls `TerminateJobObject`. The liveness test that holds
+/// the `Reaping` ticket and the `ReapHold` is an empty job
+/// (`ActiveProcesses == 0`) **and** every pinned member's process object
+/// signalled: the job stops counting a member when its exit begins, while it
+/// can still have the project's files open (#2611).
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;
+    use std::sync::{Mutex, MutexGuard};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    };
 
     use super::Liveness;
 
@@ -191,14 +212,7 @@ mod win_job {
         if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
-        struct Snapshot(HANDLE);
-        impl Drop for Snapshot {
-            fn drop(&mut self) {
-                // SAFETY: the snapshot handle is owned and closed exactly once.
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-        let snap = Snapshot(snap);
+        let snap = Owned(snap);
         // SAFETY: an all-zero struct with `dwSize` set is a valid in/out buffer.
         let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
         te.dwSize = size_of_u32::<THREADENTRY32>();
@@ -233,13 +247,45 @@ mod win_job {
         }
     }
 
-    pub(super) struct Job(HANDLE);
+    /// An owned kernel handle, closed once on drop.
+    struct Owned(HANDLE);
 
-    // SAFETY: a job handle is a kernel object handle, usable from any thread;
-    // every operation on it here is a thread-safe Win32 call.
-    unsafe impl Send for Job {}
+    // SAFETY: a kernel object handle is usable from any thread; every use of
+    // one here is a thread-safe Win32 call.
+    unsafe impl Send for Owned {}
     // SAFETY: as above; no interior state beyond the handle.
-    unsafe impl Sync for Job {}
+    unsafe impl Sync for Owned {}
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned and closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A member held open: its pid cannot be reused while this lives.
+    struct Pinned {
+        pid: u32,
+        process: Owned,
+    }
+
+    /// Dropping the job closes its last handle, which (kill-on-close) kills
+    /// any survivor.
+    pub(super) struct Job {
+        handle: Owned,
+        /// Members seen so far whose process object is not yet signalled.
+        members: Mutex<Vec<Pinned>>,
+        /// Sticky: a seal or pin attempt failed, so a member may have left the
+        /// job unseen and its real exit cannot be established. Liveness then
+        /// fails closed (`Eperm`) for the job's lifetime (#2611).
+        untracked: std::sync::atomic::AtomicBool,
+        /// Test seam: make every seal attempt fail.
+        #[cfg(test)]
+        pub(super) fail_seals: std::sync::atomic::AtomicBool,
+        /// Test seam: make every pin attempt fail.
+        #[cfg(test)]
+        pub(super) fail_pins: std::sync::atomic::AtomicBool,
+    }
 
     impl Job {
         /// Create a kill-on-close job and assign `process` to it. Processes
@@ -250,15 +296,42 @@ mod win_job {
             if h.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-            let job = Job(h);
+            let job = Self {
+                handle: Owned(h),
+                members: Mutex::default(),
+                untracked: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_seals: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_pins: std::sync::atomic::AtomicBool::new(false),
+            };
+            job.set_limits(false)?;
+            // SAFETY: both handles are valid for the duration of the call.
+            if unsafe { AssignProcessToJobObject(job.handle.0, process) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        /// Kill-on-close, always; `sealed` also stops members from starting
+        /// new processes (the starter alone already fills the limit of one).
+        fn set_limits(&self, sealed: bool) -> std::io::Result<()> {
+            #[cfg(test)]
+            if sealed && self.fail_seals.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("injected seal failure"));
+            }
             // SAFETY: an all-zero struct is a valid "no limits" value.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if sealed {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = 1;
+            }
             // SAFETY: `info` is the struct this information class expects, and
             // the size passed is its size.
             let ok = unsafe {
                 SetInformationJobObject(
-                    job.0,
+                    self.handle.0,
                     JobObjectExtendedLimitInformation,
                     std::ptr::from_ref(&info).cast::<c_void>(),
                     size_of_u32::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
@@ -267,17 +340,16 @@ mod win_job {
             if ok == 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // SAFETY: both handles are valid for the duration of the call.
-            if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(job)
+            Ok(())
         }
 
-        /// Kill every process in the job.
+        /// Kill every process in the job. Seals the job and pins its members
+        /// first, so no member can die unseen: [`Self::liveness`] then waits
+        /// for each one's real exit (#2611).
         pub(super) fn terminate(&self) {
+            self.seal_members();
             // SAFETY: the handle is valid until `drop`.
-            if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+            if unsafe { TerminateJobObject(self.handle.0, 1) } == 0 {
                 tracing::warn!(
                     error = %std::io::Error::last_os_error(),
                     "data worker: TerminateJobObject failed"
@@ -285,16 +357,142 @@ mod win_job {
             }
         }
 
-        /// `Gone` once the job holds no active process. A failed query fails
-        /// closed (`Eperm`: never released as gone or as zombies).
+        /// Stop members from starting processes, then open a handle to every
+        /// member not pinned yet. In that order: the member set can only
+        /// shrink once sealed, so the listing misses no later arrival.
+        pub(super) fn seal_members(&self) {
+            if let Err(error) = self.set_limits(true) {
+                self.mark_untracked();
+                tracing::warn!(%error, "data worker: sealing the Job Object failed");
+            }
+            if let Err(error) = self.pin_into(&mut self.members()) {
+                tracing::warn!(%error, "data worker: listing the Job Object's members failed");
+            }
+        }
+
+        fn members(&self) -> MutexGuard<'_, Vec<Pinned>> {
+            self.members.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Pin, recording any failure as sticky incomplete tracking.
+        fn pin_into(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
+            #[cfg(test)]
+            if self.fail_pins.load(std::sync::atomic::Ordering::Acquire) {
+                self.mark_untracked();
+                return Err(std::io::Error::other("injected pin failure"));
+            }
+            let r = self.try_pin(members);
+            if r.is_err() {
+                self.mark_untracked();
+            }
+            r
+        }
+
+        fn mark_untracked(&self) {
+            self.untracked
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn is_untracked(&self) -> bool {
+            self.untracked.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn try_pin(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
+            for pid in self.member_pids()? {
+                if members.iter().any(|m| m.pid == pid) {
+                    continue;
+                }
+                // SAFETY: plain open of a pid; checked below.
+                let h = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if h.is_null() {
+                    let e = std::io::Error::last_os_error();
+                    // No such process: it has fully exited since the listing.
+                    if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_INVALID_PARAMETER) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                let process = Owned(h);
+                let mut in_job = 0;
+                // SAFETY: both handles are valid; `in_job` is a valid out-buffer.
+                if unsafe { IsProcessInJob(process.0, self.handle.0, &mut in_job) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Not a member: the pid was reused since the listing.
+                if in_job != 0 {
+                    members.push(Pinned { pid, process });
+                }
+            }
+            Ok(())
+        }
+
+        /// Pids of the job's members.
+        fn member_pids(&self) -> std::io::Result<Vec<u32>> {
+            const HEADER: usize =
+                std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                    / std::mem::size_of::<usize>();
+            let mut capacity = 64;
+            loop {
+                // `usize` words: aligned for the header and for the pid array.
+                let mut buf = vec![0usize; HEADER + capacity];
+                let bytes = u32::try_from(std::mem::size_of_val(buf.as_slice()))
+                    .map_err(std::io::Error::other)?;
+                // SAFETY: `buf` is a writable, aligned buffer of `bytes` bytes.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle.0,
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_MORE_DATA) {
+                        capacity *= 2;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                // SAFETY: the buffer is aligned and larger than the struct,
+                // whose header the successful call filled in.
+                let listed = unsafe {
+                    (*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>())
+                        .NumberOfProcessIdsInList
+                } as usize;
+                return Ok(buf
+                    .into_iter()
+                    .skip(HEADER)
+                    .take(listed)
+                    .filter_map(|pid| u32::try_from(pid).ok())
+                    .collect());
+            }
+        }
+
+        /// `Gone` once the job holds no active process and every pinned
+        /// member has fully exited. A failed query fails closed (`Eperm`:
+        /// never released as gone or as zombies).
         pub(super) fn liveness(&self) -> Liveness {
+            let mut members = self.members();
+            // Pin before counting: a member listed here is waited for even if
+            // the job has stopped counting it by the query below.
+            if self.pin_into(&mut members).is_err() || self.is_untracked() {
+                return Liveness::Eperm;
+            }
             // SAFETY: an all-zero struct is a valid out-buffer.
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: `info` is the struct this information class fills, and
             // the size passed is its size.
             let ok = unsafe {
                 QueryInformationJobObject(
-                    self.0,
+                    self.handle.0,
                     JobObjectBasicAccountingInformation,
                     std::ptr::from_mut(&mut info).cast::<c_void>(),
                     size_of_u32::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
@@ -304,19 +502,15 @@ mod win_job {
             if ok == 0 {
                 return Liveness::Eperm;
             }
-            if info.ActiveProcesses == 0 {
+            // Forget members that have fully exited. A failed wait keeps the
+            // member, so it fails closed.
+            // SAFETY: zero-timeout wait on a handle the member owns.
+            members.retain(|m| unsafe { WaitForSingleObject(m.process.0, 0) } != WAIT_OBJECT_0);
+            if info.ActiveProcesses == 0 && members.is_empty() {
                 Liveness::Gone
             } else {
                 Liveness::Signalable
             }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // Kill-on-close: closing the last handle kills any survivor.
-            // SAFETY: the handle is owned and closed exactly once.
-            unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -410,7 +604,7 @@ impl WorkerRegistry {
         true
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     fn slot_for(&self, dir: &Path) -> Slot {
         self.map().entry(dir.to_path_buf()).or_default().clone()
     }
@@ -681,7 +875,7 @@ fn group_alive(pid: &Tree) -> bool {
 }
 
 /// Probe the worker's tree: on Unix the process group led by its pid, on
-/// Windows its Job Object (empty job = gone, #1879). A Windows worker whose job
+/// Windows its Job Object (empty job, every member exited = gone, #1879). A Windows worker whose job
 /// could not be created has no probe, so it reports none.
 fn group_liveness(pid: &Tree) -> Liveness {
     #[cfg(windows)]
@@ -967,8 +1161,38 @@ impl Reaping {
 
 impl Drop for Reaping {
     fn drop(&mut self) {
+        #[cfg(test)]
+        release_hook::fire();
         self.0.count.fetch_sub(1, Ordering::AcqRel);
         self.0.notify.notify_waiters();
+    }
+}
+
+/// Test-only observer of the exact moment a teardown releases a hold (the
+/// budget ticket or the project hold), so a test checks process state *at*
+/// the release rather than sampling it afterwards (#2611). Thread-local: on a
+/// current-thread runtime the detached teardown drops its holds on the test's
+/// own thread, and parallel tests cannot see each other's hook.
+#[cfg(test)]
+pub(super) mod release_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Install `f`, run before each hold is released on this thread.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn set(f: Option<Box<dyn Fn()>>) {
+        HOOK.with(|h| *h.borrow_mut() = f);
+    }
+
+    pub(super) fn fire() {
+        HOOK.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f();
+            }
+        });
     }
 }
 
@@ -981,6 +1205,10 @@ impl Drop for Reaping {
 /// (waiters==0) cannot finish while the worker may still hold the dir (#1836).
 fn kill_detached(limiter: &DataGatewayLimiter, slot: &Slot, mut w: Worker) {
     let pid = w.pid;
+    // Before anything can release the worker's stdin (dropping `w` below or in
+    // the task): an EOF-responsive descendant, or a helper it starts, must not
+    // leave the job unseen while still exiting (#2611).
+    pid.seal_members();
     let ticket = Reaping::new(limiter);
     let hold = ReapHold::new(slot);
     // The Unix group signal is a cheap syscall: send it now so the worker
@@ -1184,6 +1412,8 @@ async fn teardown_owned(
         let exited = if graceful {
             retire_child(&budget, &mut child, stdin, &pid).await
         } else {
+            // Before the EOF, as in `retire_child` (#2611).
+            pid.seal_members();
             drop(stdin);
             kill_tree(&budget, &mut child, &pid).await
         };
@@ -1196,14 +1426,17 @@ async fn teardown_owned(
 }
 
 /// Retire a healthy worker gracefully: close stdin (serve mode exits 0 on EOF)
-/// and kill it only if it doesn't go within [`RETIRE_GRACE`]. Returns whether
-/// it exited.
+/// and kill it only if it doesn't go within [`RETIRE_GRACE`]. On Windows the
+/// worker cannot start new processes during the grace: one started and gone
+/// between two probes could never be waited for. Returns whether it exited.
 async fn retire_child(
     budget: &Arc<ReapBudget>,
     child: &mut Child,
     stdin: ChildStdin,
     pid: &Tree,
 ) -> bool {
+    // Before the EOF: descendants may exit by themselves during the grace.
+    pid.seal_members();
     drop(stdin);
     if tokio::time::timeout(RETIRE_GRACE, child.wait())
         .await
@@ -1316,6 +1549,8 @@ impl ReapHold {
 }
 impl Drop for ReapHold {
     fn drop(&mut self) {
+        #[cfg(test)]
+        release_hook::fire();
         self.0.unreaped.fetch_sub(1, Ordering::AcqRel);
         self.0.waiters.fetch_sub(1, Ordering::AcqRel);
     }
@@ -3012,6 +3247,290 @@ mod windows_tests {
         assert!(status.success());
     }
 
+    /// #2611: cancelling an op mid-exchange (dropping its [`InUse`]) on a
+    /// worker with a child and a grandchild must stop EVERY descendant before
+    /// it releases the project hold (the slot's waiter place) and the
+    /// live-process budget ticket. Otherwise a new op could start while the
+    /// old children still hold the project's files.
+    ///
+    /// Current-thread runtime on purpose: the detached teardown cannot run
+    /// before this test next awaits, so the "holds are taken" assertions right
+    /// after the cancellation cannot race a teardown that already finished.
+    #[tokio::test]
+    async fn cancelled_op_stops_descendants_before_releasing_holds() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-data-worker-win-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_pid = dir.join("child.pid");
+        let grandchild_pid = dir.join("grandchild.pid");
+        // Launcher (cmd.exe running the `.cmd` shim) -> child (powershell)
+        // -> grandchild (ping). The child records both pids, then lingers.
+        let script = dir.join("worker.ps1");
+        let script_body = [
+            "$g = Start-Process -PassThru -NoNewWindow -FilePath ping \
+             -ArgumentList '-n','300','127.0.0.1'"
+                .to_string(),
+            format!(
+                "Set-Content -Path '{}' -Value $g.Id",
+                grandchild_pid.display()
+            ),
+            format!("Set-Content -Path '{}' -Value $PID", child_pid.display()),
+            "Start-Sleep -Seconds 300".to_string(),
+        ]
+        .join("\r\n");
+        std::fs::write(&script, script_body).unwrap();
+        let shim = dir.join("urban.cmd");
+        // `<NUL`: the child must not wait on the worker's open stdin pipe.
+        let shim_body = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive \
+             -ExecutionPolicy Bypass -File \"{}\" <NUL\r\n",
+            script.display()
+        );
+        std::fs::write(&shim, shim_body).unwrap();
+
+        let lim = DataGatewayLimiter::with_timeout(2, 8, Duration::from_secs(10));
+        let slot = lim.workers.slot_for(&dir);
+        let w = spawn_worker(&shim, &dir, 0).unwrap();
+        let launcher = w.child.id().expect("launcher pid");
+
+        // Wait for the whole tree to exist. The child writes its own pid
+        // last, after the grandchild's.
+        let read_pid =
+            |p: &Path| -> Option<u32> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (child, grandchild) = loop {
+            if let (Some(c), Some(g)) = (read_pid(&child_pid), read_pid(&grandchild_pid)) {
+                break (c, g);
+            }
+            assert!(Instant::now() < deadline, "worker tree never started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // Open the processes now: a handle pins each identity, so pid reuse
+        // cannot fake an exit (or a survivor) later.
+        let handles: Vec<(&str, HANDLE)> = [
+            ("launcher", launcher),
+            ("child", child),
+            ("grandchild", grandchild),
+        ]
+        .into_iter()
+        .map(|(name, pid)| {
+            // SAFETY: plain query/synchronize access; checked for null.
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            assert!(!h.is_null(), "open {name} (pid {pid})");
+            (name, h)
+        })
+        .collect();
+        // SAFETY: zero-timeout wait on a live handle we own.
+        let exited = |h: HANDLE| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+        for (name, h) in &handles {
+            assert!(!exited(*h), "{name} exited before the cancellation");
+        }
+        assert_eq!(lim.reaping.count.load(Ordering::Acquire), 0);
+        assert_eq!(slot.waiters.load(Ordering::Acquire), 0);
+
+        // Check the tree synchronously at the moment each hold is released,
+        // so a release that precedes the kill fails even if the descendants
+        // die before the next sample.
+        let violations: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        {
+            let violations = violations.clone();
+            let pinned: Vec<(&'static str, usize)> =
+                handles.iter().map(|(n, h)| (*n, *h as usize)).collect();
+            super::release_hook::set(Some(Box::new(move || {
+                for (name, h) in &pinned {
+                    // SAFETY: zero-timeout wait on a handle the test owns and
+                    // closes only after the hook is removed.
+                    if unsafe { WaitForSingleObject(*h as HANDLE, 0) } != WAIT_OBJECT_0 {
+                        violations
+                            .borrow_mut()
+                            .push(format!("{name} still running at hold release"));
+                    }
+                }
+            })));
+        }
+
+        // Cancel the op mid-exchange: its future drops its `InUse`.
+        drop(InUse {
+            limiter: &lim,
+            slot: slot.clone(),
+            worker: Some(w),
+        });
+        assert!(
+            lim.reaping.count.load(Ordering::Acquire) > 0,
+            "budget ticket released before the teardown began"
+        );
+        assert!(
+            slot.waiters.load(Ordering::Acquire) > 0,
+            "project hold released before the teardown began"
+        );
+
+        // While any descendant lives, both holds must still be held. Sample
+        // the holds first: once both read released, every descendant must
+        // already have exited.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ticket = lim.reaping.count.load(Ordering::Acquire);
+            let hold = slot.waiters.load(Ordering::Acquire);
+            if ticket == 0 || hold == 0 {
+                for (name, h) in &handles {
+                    assert!(
+                        exited(*h),
+                        "{name} still running after release (ticket={ticket}, hold={hold})"
+                    );
+                }
+                if ticket == 0 && hold == 0 {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "teardown never released its holds"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        super::release_hook::set(None);
+        assert!(
+            violations.borrow().is_empty(),
+            "holds released before the tree died: {:?}",
+            violations.borrow()
+        );
+        for (_, h) in handles {
+            // SAFETY: each handle was opened above and is closed once.
+            unsafe { CloseHandle(h) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2611: a failed pin is sticky. Once pinning fails, a member may have
+    /// left the job unseen, so even a later successful, empty job query must
+    /// not report the tree gone (which would release both holds).
+    #[tokio::test]
+    async fn failed_pin_stays_fail_closed_after_job_empties() {
+        let budget = Arc::new(ReapBudget::default());
+        let mut child = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let tree = Tree::contain(&child);
+        let job = tree.job.as_ref().expect("launcher not assigned to a job");
+        job.fail_pins
+            .store(true, std::sync::atomic::Ordering::Release);
+        job.terminate();
+        job.fail_pins
+            .store(false, std::sync::atomic::Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("terminate did not kill the member")
+            .unwrap();
+        assert_eq!(budget.liveness(&tree), Liveness::Eperm);
+    }
+
+    /// #2611: a failed seal is sticky too. A member could have started a
+    /// helper after the listing, so an empty job does not prove it exited.
+    #[tokio::test]
+    async fn failed_seal_stays_fail_closed_after_job_empties() {
+        let budget = Arc::new(ReapBudget::default());
+        let mut child = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let tree = Tree::contain(&child);
+        let job = tree.job.as_ref().expect("launcher not assigned to a job");
+        job.fail_seals
+            .store(true, std::sync::atomic::Ordering::Release);
+        tree.seal_members();
+        job.fail_seals
+            .store(false, std::sync::atomic::Ordering::Release);
+        job.terminate();
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("terminate did not kill the member")
+            .unwrap();
+        assert_eq!(budget.liveness(&tree), Liveness::Eperm);
+    }
+
+    /// #2611: a worker that reacts to the stdin EOF by starting a helper must
+    /// not get one during graceful retirement: it could leave the job between
+    /// two probes, never pinned, while still exiting. The first half proves
+    /// the worker does start its helper when the job is not sealed.
+    #[tokio::test]
+    async fn graceful_retirement_refuses_eof_created_helpers() {
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-data-worker-win-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready.txt");
+        let helper = dir.join("helper.txt");
+        let shim = dir.join("urban.cmd");
+        // `set /p` blocks until the EOF. The quoted redirection belongs to
+        // the helper, so only a helper that ran creates the file.
+        std::fs::write(
+            &shim,
+            "@echo off\r\necho ready>ready.txt\r\nset /p x=\r\n\
+             cmd /C \"echo started>helper.txt\"\r\n",
+        )
+        .unwrap();
+        let spawn_ready = async || {
+            let _ = std::fs::remove_file(&ready);
+            let w = spawn_worker(&shim, &dir, 0).unwrap();
+            assert!(w.pid.job.is_some(), "launcher not assigned to a job");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "worker never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            w
+        };
+
+        // Control: an unsealed worker starts its helper on EOF. `w` stays
+        // bound: dropping its tree would close, and so kill, the job.
+        let mut w = spawn_ready().await;
+        drop(w.stdin);
+        tokio::time::timeout(Duration::from_secs(60), w.child.wait())
+            .await
+            .expect("worker did not exit on EOF")
+            .unwrap();
+        assert!(helper.exists(), "the worker must start a helper on EOF");
+        std::fs::remove_file(&helper).unwrap();
+
+        let lim = DataGatewayLimiter::with_timeout(2, 8, Duration::from_secs(10));
+        let slot = lim.workers.slot_for(&dir);
+        let w = spawn_ready().await;
+        assert!(teardown_owned(&lim, &slot, w, true).await);
+        assert!(
+            !helper.exists(),
+            "a helper started after the members were pinned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An empty job is gone; a job whose last handle drops kills its members.
     #[tokio::test]
     async fn dropping_the_job_kills_the_tree() {
@@ -3026,8 +3545,9 @@ mod windows_tests {
         drop(tree);
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
-            .expect("kill-on-close did not kill the member")
-            .unwrap();
-        assert!(!status.success());
+            .expect("kill-on-close did not kill the member");
+        // Ending long before the 120 pings is the proof of the kill: Windows
+        // ends kill-on-close members with exit code 0.
+        status.unwrap();
     }
 }

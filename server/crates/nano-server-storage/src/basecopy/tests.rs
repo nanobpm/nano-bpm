@@ -1513,6 +1513,105 @@ fn every_persisted_step_of_the_copy_and_adoption_survives_a_crash() {
     assert_eq!(adopt_steps, 5, "every persisted step of the adoption");
 }
 
+/// #4424: the persisted steps of a pull ([`crate::basecopy_transfer`]'s
+/// `start` and `finish`) and of the attach's recovery
+/// ([`crate::basecopy_transfer::recover_pulled_copy`], then
+/// [`crate::basecopy_transfer::finish_recovery`]) stop in turn, and the attach
+/// runs again: it ends at the source's state at `B`, with the copied archive
+/// adopted and no recovery record left. A crash once the pull finished moves
+/// no bytes again.
+#[test]
+fn every_persisted_step_of_the_pull_and_its_recovery_survives_a_crash() {
+    use crate::basecopy_transfer::{
+        DirSource, PullOptions, check_attached, finish_recovery, pull_base_copy, record_attached,
+        recover_pulled_copy,
+    };
+    let (node, sources) = archived_node("crash-pull");
+    let outbox = temp_dir("crash-pull-outbox");
+    let manifest = node.copy_with(&outbox, &sources, &|_| {}).unwrap();
+    let total: u64 = manifest.files.iter().map(|f| f.bytes).sum();
+    let b = manifest.base_position;
+    let pull =
+        |dest: &Path| pull_base_copy(&mut DirSource::new(&outbox), dest, &PullOptions::default());
+    // One attach: the pull, then the recovery, then the record goes.
+    let attach = |dest: &Path| -> io::Result<u64> {
+        let moved = pull(dest)
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .transferred;
+        let (_, recovery, m) = recover_pulled_copy(dest, Some(&copied_binding(dest)))?;
+        assert_eq!(m, manifest);
+        assert_eq!(recovery.total_events, b);
+        // As `standby attach` ends: the attach record, then the recovery
+        // record goes, as the last durable step.
+        record_attached(dest, "http://source.example.com", "journal", None)?;
+        finish_recovery(dest)?;
+        Ok(moved)
+    };
+    let attached = |dest: &Path, step: usize| {
+        assert!(!dest.join(RECOVERING_NAME).exists(), "step {step}");
+        assert!(!dest.join(MANIFEST_NAME).exists(), "step {step}");
+        assert!(!dest.join(ADOPTING_NAME).exists(), "step {step}");
+        assert!(!dest.join(IN_PROGRESS_NAME).exists(), "step {step}");
+        check_attached(dest, "http://source.example.com").unwrap();
+        assert_eq!(provenance(dest), [Some(COPIED_ARCHIVE); 2], "step {step}");
+        let (engine, recovery) = crate::seglog::recover(dest).unwrap();
+        assert_eq!(recovery.total_events, b, "step {step}");
+        let reference =
+            nanobpmn_engine_core::Engine::replay(node.events[..b as usize].iter().cloned());
+        assert_eq!(engine_json(&engine), engine_json(&reference), "step {step}");
+    };
+
+    let mut steps = 0;
+    let mut pulled_at = None;
+    loop {
+        let dest = temp_dir(&format!("crash-pull-{steps}"));
+        crash_at(Some(steps));
+        let out = attach(&dest);
+        crash_at(None);
+        match out {
+            Err(e) if injected(&e) => {
+                // The pull ended once the in-progress marker is gone; every
+                // byte is on disk once it wrote the manifest.
+                let pulled = !dest.join(IN_PROGRESS_NAME).exists();
+                let all_bytes = pulled
+                    || dest.join(MANIFEST_NAME).exists()
+                    || dest.join(RECOVERING_NAME).exists();
+                if pulled && pulled_at.is_none() {
+                    pulled_at = Some(steps);
+                }
+                if pulled && !dest.join(RECOVERING_NAME).exists() {
+                    // Cut off at its last step: the attach is done.
+                    check_attached(&dest, "http://source.example.com").unwrap();
+                    attached(&dest, steps);
+                    steps += 1;
+                    continue;
+                }
+                // Run the attach again.
+                let moved = attach(&dest).unwrap();
+                if all_bytes {
+                    assert_eq!(moved, 0, "step {steps}: no byte moves again");
+                } else {
+                    assert!(moved <= total, "step {steps}");
+                }
+                attached(&dest, steps);
+                steps += 1;
+            }
+            Err(e) => panic!("step {steps}: {e}"),
+            Ok(moved) => {
+                assert_eq!(moved, total);
+                attached(&dest, steps);
+                break;
+            }
+        }
+    }
+    // start: 2, finish: 4, adoption: 5, finish_recovery: 1.
+    assert_eq!(
+        steps, 12,
+        "every persisted step of the pull and its recovery"
+    );
+    assert_eq!(pulled_at, Some(5), "the pull ends at its last step");
+}
+
 /// A listed file replaced by a symlink (to a byte-identical file, so the
 /// checksums still match) is refused: the restored node would open the link
 /// target, e.g. the source's journal, for append.
