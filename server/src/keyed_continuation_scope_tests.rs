@@ -68,3 +68,27 @@ async fn later_targets_continue_unattributed_after_the_first_accepts() {
         vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
     );
 }
+
+/// #4575: a continuation forwarded to a remote leader keeps its internal
+/// scope there. The peer marks the frame `internalWork`, and only the
+/// authenticated cluster channel honours the mark; a client claiming it on
+/// `/falcon` is still admitted as a client command.
+#[test]
+fn only_the_cluster_channel_honours_the_internal_work_mark() {
+    use nano_falcon_protocol::{Channel, ClientFrame, encode_forwarded_work};
+    let frame = ClientFrame::Heartbeat;
+    let marked = encode_forwarded_work(&frame, None, false, true).expect("encodes");
+    let plain = encode_forwarded_work(&frame, None, false, false).expect("encodes");
+    assert!(crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        &marked
+    ));
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Client,
+        &marked
+    ));
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        &plain
+    ));
+}

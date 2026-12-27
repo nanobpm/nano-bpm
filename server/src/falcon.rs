@@ -1398,9 +1398,12 @@ async fn reader_loop(
                     },
                 };
                 // #4020: a frame is a client's inbound command, so every
-                // queue in front of the engine bounds its wait.
-                nano_server_raft::caller::ingress(
+                // queue in front of the engine bounds its wait — unless a peer
+                // forwarded it on the cluster channel as internal work (#4575).
+                let internal_work = frame_is_internal_work(channel, &text);
+                nano_server_raft::caller::forwarded(
                     caller,
+                    internal_work,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;
@@ -4328,6 +4331,13 @@ pub(crate) fn strict_admits_on(
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
     operator || strict_admits(server, frame)
+}
+
+/// Whether a frame received on `channel` runs as internal work (#4575): only
+/// a peer on the authenticated cluster channel can mark it
+/// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
+pub(crate) fn frame_is_internal_work(channel: Channel, text: &str) -> bool {
+    matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_internal_work(text)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit

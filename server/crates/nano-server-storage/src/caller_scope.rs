@@ -90,6 +90,26 @@ pub async fn ingress<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Outp
         .await
 }
 
+/// Runs a command a peer forwarded on the authenticated cluster channel as
+/// `caller`: a client's inbound command ([`ingress`]) unless the forwarding
+/// node ran it as internal work (#4575: the continuation of an accepted
+/// request), which keeps that internal scope here, outside client admission.
+pub async fn forwarded<F: Future>(
+    caller: Option<CallerClaims>,
+    internal_work: bool,
+    fut: F,
+) -> F::Output {
+    AMBIENT
+        .scope(
+            Ambient {
+                caller: caller.map(Arc::new),
+                client: !internal_work,
+            },
+            fut,
+        )
+        .await
+}
+
 /// Whether this task runs a client's inbound command (see [`ingress`]).
 pub fn is_client_command() -> bool {
     AMBIENT.try_with(|a| a.client).unwrap_or(false)
@@ -189,6 +209,23 @@ mod tests {
         assert!(!bare, "a plain spawn is engine work");
         assert!(!cleared, "internal work is not the client's command");
         assert!(!scope(None, async { is_client_command() }).await);
+    }
+
+    /// #4575: a forwarded frame stays internal work on the owner only when
+    /// the forwarding node marked it so; otherwise it is a client command.
+    #[tokio::test]
+    async fn forwarded_keeps_the_forwarding_nodes_work_kind() {
+        let x = CallerClaims::user("x");
+        let client = forwarded(Some(x.clone()), false, async {
+            (is_client_command(), current())
+        })
+        .await;
+        assert_eq!(client, (true, Some(x.clone())));
+        let internal_work = forwarded(Some(x.clone()), true, async {
+            (is_client_command(), current())
+        })
+        .await;
+        assert_eq!(internal_work, (false, Some(x)));
     }
 
     #[test]

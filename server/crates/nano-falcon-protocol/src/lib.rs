@@ -2747,7 +2747,25 @@ pub fn encode_forwarded_frame(
     caller: Option<&nanobpmn_engine_core::CallerClaims>,
     operator: bool,
 ) -> serde_json::Result<String> {
-    if caller.is_none() && !operator {
+    encode_forwarded_work(frame, caller, operator, false)
+}
+
+/// Marks a forwarded frame as internal work of the forwarding node (#4575:
+/// the continuation of a request some partition already accepted), never a
+/// client's inbound command, so the receiving owner runs it outside client
+/// admission exactly as the forwarding node did. Additive like
+/// [`OPERATOR_MEMBER`]: an older peer ignores it, and it is honoured ONLY on
+/// the authenticated cluster channel; a client-supplied member is ignored.
+pub const INTERNAL_WORK_MEMBER: &str = "internalWork";
+
+/// [`encode_forwarded_frame`], plus `"internalWork": true` when `internal`.
+pub fn encode_forwarded_work(
+    frame: &ClientFrame,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    operator: bool,
+    internal: bool,
+) -> serde_json::Result<String> {
+    if caller.is_none() && !operator && !internal {
         return serde_json::to_string(frame);
     }
     let mut value = serde_json::to_value(frame)?;
@@ -2757,6 +2775,9 @@ pub fn encode_forwarded_frame(
         }
         if operator {
             members.insert(OPERATOR_MEMBER.to_string(), Value::Bool(true));
+        }
+        if internal {
+            members.insert(INTERNAL_WORK_MEMBER.to_string(), Value::Bool(true));
         }
     }
     serde_json::to_string(&value)
@@ -2774,6 +2795,21 @@ pub fn decode_frame_operator(text: &str) -> bool {
     serde_json::from_str::<Probe>(text)
         .ok()
         .and_then(|p| p.operator)
+        .is_some_and(|v| v == Value::Bool(true))
+}
+
+/// Whether a received frame's text carries `"internalWork": true`. Fails
+/// closed: an absent, non-boolean or unparsable member is `false`, so the
+/// frame is admitted as an ordinary client command.
+pub fn decode_frame_internal_work(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default, rename = "internalWork")]
+        internal: Option<Value>,
+    }
+    serde_json::from_str::<Probe>(text)
+        .ok()
+        .and_then(|p| p.internal)
         .is_some_and(|v| v == Value::Bool(true))
 }
 
@@ -2818,6 +2854,25 @@ mod caller_member_tests {
 
     /// #4092: the operator-origin member round-trips, is additive, and fails
     /// closed on anything but `true`.
+    #[test]
+    fn internal_work_member_round_trips_and_fails_closed() {
+        let frame = ClientFrame::Heartbeat;
+        let plain = encode_forwarded_work(&frame, None, false, false).unwrap();
+        assert!(!decode_frame_internal_work(&plain));
+        assert_eq!(plain, serde_json::to_string(&frame).unwrap());
+        let marked = encode_forwarded_work(&frame, None, false, true).unwrap();
+        assert!(decode_frame_internal_work(&marked));
+        assert!(!decode_frame_operator(&marked));
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(&marked).unwrap(),
+            ClientFrame::Heartbeat
+        ));
+        assert!(!decode_frame_internal_work(
+            r#"{"type":"heartbeat","internalWork":"true"}"#
+        ));
+        assert!(!decode_frame_internal_work("not json"));
+    }
+
     #[test]
     fn operator_member_round_trips_and_fails_closed() {
         let frame = ClientFrame::Heartbeat;
