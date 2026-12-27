@@ -11278,18 +11278,53 @@ mod tests {
         );
     }
 
+    /// Points `HOME` at `home` until dropped (also on panic). Hold [`lock`] for
+    /// the guard's lifetime: the variable is process-global.
+    struct HomeGuard(Option<std::ffi::OsString>);
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let saved = std::env::var_os("HOME");
+            // SAFETY: serialized on the crate-wide env lock; restored on drop.
+            unsafe { std::env::set_var("HOME", home) };
+            Self(saved)
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`; the caller still holds the env lock.
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn browse_dir_defaults_to_a_readable_root_when_no_path_given() {
         let _g = lock();
-        let _root = temp_root();
-        // With no path the browser opens on a real directory (home or `/`) and
-        // returns a canonical absolute path — never an error.
-        let r = browse_dir(None).expect("default root browses");
-        assert!(
-            r.path.starts_with('/'),
-            "canonical absolute path: {}",
-            r.path
-        );
+        // A home the test owns: the real one may be unreadable (sandboxed agent
+        // runs deny it, #4576).
+        let home = scratch_dir("browse-home");
+        std::fs::create_dir_all(home.join("my-app")).unwrap();
+        let _home = HomeGuard::set(&home);
+
+        // With no path (or a blank one) the browser opens on the home directory
+        // and returns its canonical absolute path.
+        let canon = std::fs::canonicalize(&home).unwrap();
+        for path in [None, Some("  ")] {
+            let r = browse_dir(path).expect("default root browses");
+            assert_eq!(r.path, canon.to_str().unwrap());
+            let names: Vec<&str> = r.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["my-app"]);
+        }
+
+        // A home that does not exist falls back to the filesystem root.
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(default_browse_root(), PathBuf::from("/"));
     }
 
     // --- discover_deployables --------------------------------------------

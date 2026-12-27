@@ -370,6 +370,30 @@ mod tests {
         assert!(serde_json::from_str::<Control>(r#"{"type":"bogus"}"#).is_err());
     }
 
+    /// Opens a PTY for a test, or prints why and returns `None` (the test then
+    /// skips) where the host denies PTYs, as sandboxed agent runs do (#4576).
+    /// In CI a PTY is always available, so there a failure panics rather than
+    /// silently dropping the coverage.
+    #[cfg(unix)]
+    fn open_test_pty() -> Option<portable_pty::PtyPair> {
+        match native_pty_system().openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "CI must be able to open a PTY: {e}"
+                );
+                eprintln!("SKIPPED: cannot open a PTY on this host: {e}");
+                None
+            }
+        }
+    }
+
     /// Regression guard for the runtime-wedge defect class (#500): a PTY
     /// teardown must never run the blocking `waitpid` on the async worker.
     ///
@@ -387,14 +411,9 @@ mod tests {
     async fn detach_wait_does_not_block_the_async_worker() {
         use std::time::{Duration, Instant};
 
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("openpty");
+        let Some(pair) = open_test_pty() else {
+            return;
+        };
         // A long-lived child so a *blocking* inline `wait()` would hold the
         // worker for seconds, while the correct `spawn_blocking` enqueue
         // returns in sub-millisecond time — a gap far wider than any CI
