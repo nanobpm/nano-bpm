@@ -43,15 +43,16 @@ export function parseVariableJson(
  * keys are numeric strings, so a lexicographic sort would place "10" before
  * "2").
  *
- * Active elements are intentionally *not* a source here: `ActiveElement` carries
- * no scope key (only `element_id` / `element_type`), so the addressable nested
- * scopes are exactly those already witnessed on a variable.
+ * `viewedScopeKey` is the scope the panel shows: always offered, so a selected
+ * scope that holds no variables yet can still get its first one (#4583).
  */
 export function scopeKeyOptions(
   instanceKey: string,
   variables: ReadonlyArray<Pick<Variable, "scope_key">>,
+  viewedScopeKey: string = instanceKey,
 ): string[] {
   const others = new Set<string>();
+  if (viewedScopeKey !== instanceKey) others.add(viewedScopeKey);
   for (const v of variables) {
     if (v.scope_key !== instanceKey) others.add(v.scope_key);
   }

@@ -24,9 +24,28 @@ const ROOT_TYPES = new Set([
   "bpmn:Definitions",
 ]);
 
+/// Diagram elements that never run, so selecting one could show nothing:
+/// connections, data, artifacts and pools/lanes.
+const NON_RUNNABLE_TYPES = new Set([
+  "bpmn:SequenceFlow",
+  "bpmn:MessageFlow",
+  "bpmn:Association",
+  "bpmn:DataInputAssociation",
+  "bpmn:DataOutputAssociation",
+  "bpmn:DataObjectReference",
+  "bpmn:DataStoreReference",
+  "bpmn:DataInput",
+  "bpmn:DataOutput",
+  "bpmn:TextAnnotation",
+  "bpmn:Group",
+  "bpmn:Participant",
+  "bpmn:Lane",
+]);
+
 /**
  * Resolve the BPMN element id a click should select, or `null` when the click
- * should be ignored (empty canvas / diagram root, or an element with no id).
+ * should be ignored (empty canvas / diagram root, an element that never runs, or
+ * one with no id).
  * A click on a label resolves to the element the label belongs to.
  */
 export function selectedElementId(
@@ -38,5 +57,6 @@ export function selectedElementId(
   const id = target.id;
   if (!id) return null;
   if (target.type && ROOT_TYPES.has(target.type)) return null;
+  if (target.type && NON_RUNNABLE_TYPES.has(target.type)) return null;
   return id;
 }
