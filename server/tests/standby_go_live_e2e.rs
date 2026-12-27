@@ -6,6 +6,10 @@
 //! serve at that moment, then run the documented recovery (start the source
 //! again, run `standby go-live` again) and check that exactly one node leads
 //! and every acknowledged instance is there once.
+//!
+//! The `cross_release_*` tests (#4568) run the source on an older build. They
+//! are ignored unless `scripts/upgrade-harness.sh go-live-run` provides it
+//! (nightly, `upgrade-harness-nightly.yml`).
 
 #![cfg(unix)]
 #![allow(
@@ -42,10 +46,17 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// The binary that runs the source, `None` for this build. The standby is
+    /// always this build.
+    source_bin: Option<PathBuf>,
 }
 
 impl Pair {
     fn new(tag: &str) -> Self {
+        Self::with_source(tag, None)
+    }
+
+    fn with_source(tag: &str, source_bin: Option<PathBuf>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "nanobpmn-go-live-{tag}-{}-{}",
@@ -55,7 +66,11 @@ impl Pair {
         std::fs::create_dir_all(root.join("source")).unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let internal = free.local_addr().unwrap().port();
-        Self { root, internal }
+        Self {
+            root,
+            internal,
+            source_bin,
+        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -80,7 +95,7 @@ impl Pair {
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
         all.extend_from_slice(env);
-        Node::boot(dir, &all)
+        Node::boot_with(self.source_bin.as_deref(), dir, &all)
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -112,9 +127,12 @@ impl Pair {
         self.root.join("release.json")
     }
 
-    /// Runs one half of a rollback on `dir`.
+    /// Runs one half of a rollback on `dir`, each with its own side's binary.
     fn rollback(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut command = Command::new(common::server_bin());
+        let mut command = Command::new(match &self.source_bin {
+            Some(bin) if sub == "rollback-resume" => bin.clone(),
+            _ => common::server_bin(),
+        });
         command
             .args(["standby", sub, "--data-dir"])
             .arg(dir)
@@ -185,8 +203,12 @@ struct Node {
 }
 
 impl Node {
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        let mut command = common::server_command();
+    /// Runs `bin`, or this build for `None`.
+    fn spawn(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let mut command = match bin {
+            Some(bin) => common::server_command_for(bin),
+            None => common::server_command(),
+        };
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
@@ -198,7 +220,11 @@ impl Node {
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::spawn(data, env);
+        Self::boot_with(None, data, env)
+    }
+
+    fn boot_with(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = Self::spawn(bin, data, env);
         let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
         let (tx, ports) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -345,7 +371,11 @@ fn is_fenced(port: u16) {
 
 /// The server does not start on `dir`, and says why.
 fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
-    let mut child = Node::spawn(dir, env);
+    refuses_to_serve_with(None, dir, env);
+}
+
+fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) {
+    let mut child = Node::spawn(bin, dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
 }
@@ -356,6 +386,12 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
 #[test]
 fn a_go_live_under_load_moves_everything_once() {
     let pair = Pair::new("load");
+    go_live_under_load(&pair, true);
+}
+
+/// `same_schema`: both sides are one build, so their read models are equal
+/// row for row. A newer standby may have migrated its own.
+fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let mut source = pair.source(&[]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
@@ -399,12 +435,14 @@ fn a_go_live_under_load_moves_everything_once() {
     source.restarted();
     is_fenced(source.port);
     assert_eq!(pair.leaders(), (false, true));
-    // The history both sides hold at the fence is the same, row for row.
-    let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
-    let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
-    assert!(old["process_instances"].len() >= acked.len());
-    for (table, rows) in &old {
-        assert_eq!(Some(rows), new.get(table), "table {table}");
+    if same_schema {
+        // The history both sides hold at the fence is the same, row for row.
+        let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
+        let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+        assert!(old["process_instances"].len() >= acked.len());
+        for (table, rows) in &old {
+            assert_eq!(Some(rows), new.get(table), "table {table}");
+        }
     }
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
@@ -580,7 +618,7 @@ fn two_nodes_never_share_an_archive() {
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
     let first = Node::boot(&one, &env);
-    let mut second = Node::spawn(&two, &env);
+    let mut second = Node::spawn(None, &two, &env);
     until("the second node refuses to start", || {
         second.exited().is_some()
     });
@@ -724,6 +762,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     source.died();
     let internal = format!("127.0.0.1:{}", pair.internal);
     let mut restarted = Node::spawn(
+        None,
         &pair.source_dir(),
         &[
             ("NANOBPMN_STANDBY_SOURCE", "1"),
@@ -1336,4 +1375,103 @@ fn a_source_with_a_local_document_store_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("DOCUMENT_STORE"), "{err}");
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// The older build that runs the source in the `cross_release_*` tests.
+fn old_bin() -> PathBuf {
+    let bin = std::env::var_os("NANO_UPGRADE_OLD_BIN")
+        .expect("NANO_UPGRADE_OLD_BIN must name an older server binary that has `standby go-live`");
+    PathBuf::from(bin)
+}
+
+/// From an older source to this build, under load: exactly one node leads and
+/// no acknowledged write is lost.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_go_live_under_load_moves_everything_once() {
+    go_live_under_load(&Pair::with_source("cross-load", Some(old_bin())), false);
+}
+
+/// The way back from an upgrade: this build gives the lead up, the older
+/// source reads its proof, starts again and leads with every write.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_rollback_returns_the_lead_to_the_older_source() {
+    let old = old_bin();
+    let pair = Pair::with_source("cross-rollback", Some(old.clone()));
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 5);
+    pair.attach();
+    acked.extend(create_n(source.port, 5));
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    source.kill();
+
+    let new_dir = pair.standby_dir();
+    for (sub, dir) in [
+        ("rollback-release", new_dir.clone()),
+        ("rollback-resume", pair.source_dir()),
+    ] {
+        let (code, _, err) = pair.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+    assert_eq!(pair.leaders(), (true, false));
+    // Neither build leads on the directory that gave the lead back.
+    refuses_to_serve(&new_dir, &[]);
+    refuses_to_serve_with(Some(&old), &new_dir, &[]);
+
+    let mut source = pair.source(&[]);
+    holds_all(source.port, &acked);
+    acked.extend(create_n(source.port, 1));
+    holds_all(source.port, &acked);
+    assert_eq!(activate(source.port, 5000, 600_000).len(), acked.len());
+    source.kill();
+
+    // This build reads the older one's `resumed` record, also without the
+    // field that says whether the directory took over.
+    for strip in [false, true] {
+        if strip {
+            strip_took_over(&pair.source_dir());
+        }
+        let source = Node::boot(&pair.source_dir(), &[]);
+        holds_all(source.port, &acked);
+    }
+}
+
+/// Each build keeps a source fenced that the other one fenced, also when the
+/// record lacks the `took_over` field.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_fences_hold_for_the_other_build() {
+    let old = Some(old_bin());
+    for (writer, reader) in [(&old, &None), (&None, &old)] {
+        let pair = Pair::with_source("cross-fence", writer.clone());
+        let mut source = pair.source(&[]);
+        create_n(source.port, 5);
+        pair.attach();
+        let (code, _, err) = pair.go_live(&[]);
+        assert_eq!(code, 0, "{err}");
+        source.restarted();
+        source.kill();
+        for strip in [false, true] {
+            if strip {
+                strip_took_over(&pair.source_dir());
+            }
+            let fenced = Node::boot_with(reader.as_deref(), &pair.source_dir(), &[]);
+            is_fenced(fenced.port);
+            drop(fenced);
+            assert_eq!(pair.leaders(), (false, true));
+        }
+    }
+}
+
+/// Rewrites the record in `dir` as a build without `took_over` writes it.
+fn strip_took_over(dir: &Path) {
+    let path = dir.join(handover::HANDOVER_NAME);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("took_over");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }

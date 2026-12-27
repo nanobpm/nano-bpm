@@ -43,6 +43,11 @@ on:
       - 'server/tests/cluster_tls_interop_e2e.rs'
       # Downgrade refusal with the previous release's binary (#4005).
       - 'server/tests/downgrade_refusal_e2e.rs'
+      # Go-live from an older source (#4568).
+      - 'server/tests/standby_go_live_e2e.rs'
+      - 'server/src/standby.rs'
+      - 'server/src/standby/**'
+      - 'server/crates/nano-server-runtime/src/takeover.rs'
       - 'server/tests/support/tls_cluster.rs'
       - 'server/crates/nano-server-net/src/cluster_tls*.rs'
       - 'server/crates/nano-server-net/src/cluster_ca.rs'
@@ -287,3 +292,48 @@ jobs:
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore
           retention-days: 7
+
+  # Planned go-live and no-write rollback with an older source (#4568): the
+  # newest release that has `standby go-live` (until one exists, the commit that
+  # added it) hands over to HEAD under load, takes the lead back, and each build
+  # respects the other's fence.
+  standby-go-live:
+    name: standby-go-live (older source -> HEAD, go-live and rollback)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the older source
+        # Always derived: the dispatch `tag` input names a capability baseline,
+        # which may predate go-live.
+        id: old
+        run: |
+          tag=$(scripts/upgrade-harness.sh go-live-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Cache the older binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the cross-release go-live scenarios
+        env:
+          OLD_REF: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh go-live-run "$RUNNER_TEMP/upgrade" "$OLD_REF"

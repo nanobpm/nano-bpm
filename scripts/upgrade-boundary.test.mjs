@@ -332,3 +332,42 @@ test("no `producer | grep -q` in a pipefail shell script (SIGPIPE reads a match 
   }
   assert.deepEqual(offenders, []);
 });
+
+test("go-live-ref takes the newest release with go-live, else the commit that added it (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const commit = (text) => {
+      writeFileSync(src, text);
+      git("add", "-A");
+      git("commit", "-qm", text);
+      return git("rev-parse", "HEAD").trim();
+    };
+    const ref = () => {
+      const r = f.run(["go-live-ref"], "0.3.0");
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    assert.notEqual(f.run(["go-live-ref"], "0.3.0").status, 0, "HEAD without go-live fails");
+
+    mkdirSync(dirname(src), { recursive: true });
+    const added = commit("added");
+    commit("changed");
+    assert.equal(ref(), added);
+
+    // A release that has it takes over, also across an upgrade boundary.
+    git("tag", "v0.2.1");
+    commit("changed again");
+    assert.equal(ref(), "v0.2.1");
+    git("tag", "v0.2.10");
+    commit("and again");
+    assert.equal(ref(), "v0.2.10");
+
+    // A build without go-live is refused as the source before anything is built.
+    const r = f.run(["go-live-run", resolve(f.dir, "out"), "v0.1.0"], "0.3.0");
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /cannot be the source/);
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+  } finally { f.cleanup(); }
+});

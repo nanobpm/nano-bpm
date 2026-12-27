@@ -30,6 +30,10 @@
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
 #   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
+#   scripts/upgrade-harness.sh go-live-ref            # newest v* tag with `standby go-live`
+#                                                     # (until one exists: the commit that added it)
+#   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # build REF + go-live from it to HEAD
+#                                                     # (server/tests/standby_go_live_e2e.rs, #4568)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -373,7 +377,70 @@ cmd_downgrade_run() {
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The older source for the cross-release go-live (#4568): the newest v* release
+# tag in HEAD's history that has `standby go-live`. Until a release has it, the
+# commit that added it, the oldest build that can take part, so the scenarios
+# are never skipped and move to a real release by themselves. A standby applies
+# events and never mixes into a cluster, so the upgrade-boundary ledger does
+# not apply (ADR 0074 section 1).
+GO_LIVE_SRC=server/src/standby/handover.rs
+# Prints `yes` when REF has go-live, else `no`. A tree that cannot be listed is
+# an error, never proof of absence.
+ref_has_go_live() {
+  local listing
+  if ! listing=$(git -C "$ROOT" ls-tree --name-only "$1" -- "$GO_LIVE_SRC"); then
+    echo "::error::could not list $GO_LIVE_SRC at $1" >&2
+    return 1
+  fi
+  if [ -n "$listing" ]; then echo yes; else echo no; fi
+}
+cmd_go_live_ref() {
+  local tag has commits
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  has=$(ref_has_go_live HEAD) || return 1
+  if [ "$has" != yes ]; then
+    echo "::error::HEAD has no $GO_LIVE_SRC; update GO_LIVE_SRC if it moved" >&2
+    return 1
+  fi
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    has=$(ref_has_go_live "$tag") || return 1
+    if [ "$has" = yes ]; then
+      echo "$tag"
+      return 0
+    fi
+    # Older releases lack it too.
+    break
+  done
+  commits=$(git -C "$ROOT" rev-list --first-parent HEAD -- "$GO_LIVE_SRC") || return 1
+  echo "::notice::no release has \`standby go-live\` yet; using the unreleased commit that added it" >&2
+  tail -n1 <<<"$commits"
+}
+
+cmd_go_live_run() {
+  local out="$1" tag="${2:-}" has
+  [ -n "$tag" ] || tag=$(cmd_go_live_ref)
+  has=$(ref_has_go_live "$tag")
+  if [ "$has" != yes ]; then
+    echo "::error::$tag has no \`standby go-live\`, so it cannot be the source" >&2
+    exit 1
+  fi
+  echo "older source for the cross-release go-live: $tag" >&2
+  local old listed; old=$(build_ref "$out" "$tag")
+  cd "$ROOT/server"
+  # A filter that matches no test passes, so check that it matches.
+  listed=$(cargo test --test standby_go_live_e2e -- --ignored --list cross_release_)
+  if ! grep -q '^cross_release_.*: test$' <<<"$listed"; then
+    echo "::error::standby_go_live_e2e has no cross_release_ tests" >&2
+    exit 1
+  fi
+  NANO_UPGRADE_OLD_BIN="$old" \
+    cargo test --test standby_go_live_e2e -- --ignored --test-threads=1 --nocapture cross_release_
+}
+
 case "${1:-}" in
+  go-live-ref) cmd_go_live_ref ;;
+  go-live-run) shift; cmd_go_live_run "$@" ;;
   downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
   downgrade-run) shift; cmd_downgrade_run "$@" ;;
   tls-ref) cmd_tls_ref ;;
@@ -381,5 +448,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,48p' "$0"; exit 2 ;;
+  *) sed -n '2,52p' "$0"; exit 2 ;;
 esac
