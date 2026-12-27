@@ -1,6 +1,6 @@
 # ADR 0075 — Split the read model into a hot store and a history store, with an external history sink
 
-Status: **Proposed**
+Status: **Accepted**
 Date: 2026-12-27
 Relates to: issue https://github.com/nanobpm/nano-bpm/issues/4557 (this decision); ADR 0073
 (`0073-declarative-read-model-query-layer.md`), ADR 0074 (`0074-standby-catch-up-and-planned-go-live.md`), ADR 0066
@@ -271,17 +271,17 @@ S2 requires deterministic projection, which does not hold today: the projector s
 
 ## Slices
 
-To be filed in the milestone **after this ADR is accepted**, in this order. Each slice designs its mechanics and proves
+To be built in this order. Each slice designs its mechanics and proves
 its invariants. The failure cases found in review are required tests. The full list, grouped by slice, is in
 https://github.com/nanobpm/nano-bpm/pull/4558#issuecomment-8110194356 and is copied into the slice issues.
 
 | Slice | Design tasks | Proves | Required tests include |
 |---|---|---|---|
-| **1. Local split** (lands switched off) | Mover and crash recovery; proof of ownership after loss of the hot file; amendments, deletion and retraction; remote-correlation exchange; bucket sizes and retention; live-copy procedure; migration | H1–H7, L1–L5 | A crash at every step; a change between copy and commit; hot file lost mid-move; deletion of a tree whose middle instance has expired; a copy taken while everything runs; too little disk space |
-| **2. Query routing and merge** | Resource ranges, identities, connection and budget limits | Q1–Q5 | The three parity suites; overlapping buckets; equal local numbers in two stores; more buckets than connections |
-| **3. Sink contract in nano-exporter** | Record format and cursor; outbox; fencing; replication gate; deterministic projection; projection on voters | S1–S6, L2 for the new contract | Leader change during export; several records per event and events per log entry; deletions before and after local expiry; records of two replicas compared byte for byte |
-| **4. Postgres target** | Replica progress by LSN; opt-in query proxy | P1–P3 | Paging both ways through rows only Postgres holds; text and null order; a lagging replica |
-| **5. Parquet target** | Atomic cursor on S3-compatible storage; applying patches and deletes | S1–S5 for this target | A crash between data and cursor; a deletion after export |
+| **1. Local split** (lands switched off), https://github.com/nanobpm/nano-bpm/issues/4593 | Mover and crash recovery; proof of ownership after loss of the hot file; amendments, deletion and retraction; remote-correlation exchange; bucket sizes and retention; live-copy procedure; migration | H1–H7, L1–L5 | A crash at every step; a change between copy and commit; hot file lost mid-move; deletion of a tree whose middle instance has expired; a copy taken while everything runs; too little disk space |
+| **2. Query routing and merge**, https://github.com/nanobpm/nano-bpm/issues/4594 | Resource ranges, identities, connection and budget limits | Q1–Q5 | The three parity suites; overlapping buckets; equal local numbers in two stores; more buckets than connections |
+| **3. Sink contract in nano-exporter**, https://github.com/nanobpm/nano-bpm/issues/4595 | Record format and cursor; outbox; fencing; replication gate; deterministic projection; projection on voters | S1–S6, L2 for the new contract | Leader change during export; several records per event and events per log entry; deletions before and after local expiry; records of two replicas compared byte for byte |
+| **4. Postgres target**, https://github.com/nanobpm/nano-bpm/issues/4596 | Replica progress by LSN; opt-in query proxy | P1–P3 | Paging both ways through rows only Postgres holds; text and null order; a lagging replica |
+| **5. Parquet target**, https://github.com/nanobpm/nano-bpm/issues/4597 | Atomic cursor on S3-compatible storage; applying patches and deletes | S1–S5 for this target | A crash between data and cursor; a deletion after export |
 
 Two gates apply:
 
