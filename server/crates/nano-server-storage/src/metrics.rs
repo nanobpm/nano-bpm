@@ -402,7 +402,8 @@ struct Metrics {
     /// can show each pressure signal's headroom to its shed point.
     admission_limit: prometheus::IntGaugeVec,
     /// Which term binds each active-backlog cap (`1` = binding), labelled by `cap`
-    /// (`setpoint` = the credit servo's, `shed` = the reject threshold) and `term`
+    /// (`setpoint` = the credit servo's, `shed` / `create_shed` = the reject
+    /// thresholds for runnable jobs / queued creates) and `term`
     /// (`fixed`, `auto`, `memory`, `recovery`). All `0` = that cap is off (#4353).
     backlog_cap_term: prometheus::IntGaugeVec,
     /// Live state of the auto-mode active-backlog governor, labelled by `field`
@@ -1189,7 +1190,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let admission_limit = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_admission_limit",
-            "Configured admission shed thresholds (limit=backlog|backlog_effective|backlog_shed|backlog_recovery|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
+            "Configured admission shed thresholds (limit=backlog|backlog_effective|backlog_shed|create_backlog_shed|backlog_recovery|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
         ),
         &["limit"],
     )
@@ -1197,7 +1198,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let backlog_cap_term = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_backlog_cap_term",
-            "Which term binds each active-backlog cap (1 = binding; cap=setpoint is nanobpm_admission_limit{limit=\"backlog_effective\"}, cap=shed is limit=\"backlog_shed\"; term=fixed|auto|memory|recovery). All 0 = that cap is off (#4353).",
+            "Which term binds each active-backlog cap (1 = binding; cap=setpoint is nanobpm_admission_limit{limit=\"backlog_effective\"}, cap=shed is limit=\"backlog_shed\" (runnable jobs), cap=create_shed is limit=\"create_backlog_shed\" (queued creates); term=fixed|auto|memory|recovery). All 0 = that cap is off (#4353).",
         ),
         &["cap", "term"],
     )

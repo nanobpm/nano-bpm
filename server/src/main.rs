@@ -34137,6 +34137,30 @@ impl ServerImpl {
         }
     }
 
+    /// The shed caps to publish, one per backlog the rail compares, each derived
+    /// from its own count: `shed` for runnable jobs, `create_shed` for queued
+    /// creates. The memory backstop depends on the count, so a single gauge would
+    /// misreport the threshold that rejected the other backlog (#4353).
+    fn published_backlog_shed_caps(
+        &self,
+        runnable: usize,
+        create_queue: usize,
+        resident: u64,
+    ) -> [(&'static str, &'static str, Option<backlog_cap::BacklogCap>); 2] {
+        [
+            (
+                "shed",
+                "backlog_shed",
+                self.published_backlog_shed_cap(runnable, resident),
+            ),
+            (
+                "create_shed",
+                "create_backlog_shed",
+                self.published_backlog_shed_cap(create_queue, resident),
+            ),
+        ]
+    }
+
     /// Evaluates the active-backlog rail for one `count`: the shed message (naming
     /// the binding term) when it is at or above its cap, else `None`.
     fn backlog_shed(
@@ -44953,17 +44977,23 @@ async fn main() {
                     let setpoint = monitor_server.refresh_effective_backlog_cap(backlog);
                     let effective_cap = setpoint.map_or(0, |c| c.cap);
                     crate::metrics::set_admission_limit("backlog_effective", effective_cap as i64);
-                    // The shed cap for the runnable backlog, and which term binds
-                    // each of the two caps (#4353).
-                    let shed_cap = monitor_server.published_backlog_shed_cap(
+                    // The shed caps for the runnable backlog and the create
+                    // queue, each from its own count, and which term binds each
+                    // cap (#4353).
+                    let shed_caps = monitor_server.published_backlog_shed_caps(
                         monitor_server.runnable_backlog.load(Ordering::Relaxed),
+                        monitor_server.engine.pending_create_queue(),
                         monitor_server.mem_pressure_bytes.load(Ordering::Relaxed),
                     );
-                    crate::metrics::set_admission_limit(
-                        "backlog_shed",
-                        shed_cap.map_or(0, |c| c.cap as i64),
-                    );
-                    for (cap, resolved) in [("setpoint", setpoint), ("shed", shed_cap)] {
+                    for (_, limit, resolved) in shed_caps {
+                        crate::metrics::set_admission_limit(
+                            limit,
+                            resolved.map_or(0, |c| c.cap as i64),
+                        );
+                    }
+                    let caps = std::iter::once(("setpoint", setpoint))
+                        .chain(shed_caps.iter().map(|&(cap, _, resolved)| (cap, resolved)));
+                    for (cap, resolved) in caps {
                         for term in backlog_cap::BacklogCapTerm::ALL {
                             crate::metrics::set_backlog_cap_term(
                                 cap,

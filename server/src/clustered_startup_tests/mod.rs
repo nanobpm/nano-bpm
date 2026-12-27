@@ -30159,3 +30159,28 @@ fn published_shed_cap_is_none_when_the_backlog_rail_is_disarmed() {
     assert!(!node.backlog_rail_armed());
     assert_eq!(node.published_backlog_shed_cap(10, 15_900 << 20), None);
 }
+
+/// #4353: the memory backstop depends on the count it bounds, so runnable jobs
+/// and queued creates are published as separate caps, each from its own count:
+/// a single gauge would name a threshold that did not reject the other backlog.
+#[test]
+fn published_shed_caps_derive_each_cap_from_its_own_count() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 2_000, 15_900);
+    let resident = 4_513u64 << 20;
+    let [
+        (runnable_cap, runnable_limit, runnable),
+        (create_cap, create_limit, create),
+    ] = node.published_backlog_shed_caps(1_000, 800_000, resident);
+    assert_eq!((runnable_cap, runnable_limit), ("shed", "backlog_shed"));
+    assert_eq!(
+        (create_cap, create_limit),
+        ("create_shed", "create_backlog_shed")
+    );
+    assert_eq!(runnable, node.backlog_shed_cap(1_000, resident));
+    assert_eq!(create, node.backlog_shed_cap(800_000, resident));
+    assert_ne!(
+        runnable, create,
+        "the two counts must yield distinct caps here"
+    );
+}
