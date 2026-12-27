@@ -32,14 +32,14 @@
 //! it is recoverable when *all* sealed segments have been compacted away).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     Engine, EngineSnapshot, Event, EventDecodeError, SNAPSHOT_FORMAT_VERSION, decode_record_json,
-    partition_of,
+    may_be_loss_lifecycle_json, partition_of,
 };
 
 use crate::migration_progress::{MigrationProgress, SnapshotOutcome};
@@ -514,14 +514,46 @@ fn has_content(bytes: &[u8]) -> bool {
 fn read_segment_with<T>(
     path: &Path,
     tail: TailPolicy,
+    parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
+) -> io::Result<(Vec<T>, u64)> {
+    read_segment_span(path, SegmentSpan::WHOLE, tail, parse)
+}
+
+/// The part of a segment file a [`read_segment_span`] reads.
+#[derive(Clone, Copy)]
+struct SegmentSpan {
+    /// The byte offset to start at: 0, or an end a previous read returned.
+    from: u64,
+    /// Stop before the physical record that would exceed this many events.
+    limit: u64,
+}
+
+impl SegmentSpan {
+    const WHOLE: Self = Self {
+        from: 0,
+        limit: u64::MAX,
+    };
+}
+
+/// [`read_segment_with`] over one `span` of the file. The returned end is an
+/// offset into the whole file.
+fn read_segment_span<T>(
+    path: &Path,
+    span: SegmentSpan,
+    tail: TailPolicy,
     mut parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
 ) -> io::Result<(Vec<T>, u64)> {
     let mut out = Vec::new();
-    let mut valid_end = 0u64;
+    let mut valid_end = span.from;
     if !path.exists() {
         return Ok((out, valid_end));
     }
-    let (records, incomplete) = decode_segment_records(&fs::read(path)?)?;
+    let mut raw = Vec::new();
+    let mut file = File::open(path)?;
+    file.seek(io::SeekFrom::Start(span.from))?;
+    file.read_to_end(&mut raw)?;
+    let (records, incomplete) = decode_segment_records(&raw)?;
+    drop(raw);
     if incomplete && tail == TailPolicy::Strict {
         return Err(incomplete_sealed_record(path));
     }
@@ -532,6 +564,9 @@ fn read_segment_with<T>(
     for (idx, record) in records.iter().enumerate() {
         if !carries(record) {
             continue;
+        }
+        if out.len() as u64 >= span.limit {
+            break;
         }
         let torn_tail = tail == TailPolicy::DropTorn && Some(idx) == last;
         let mut parsed = Vec::new();
@@ -569,8 +604,11 @@ fn read_segment_with<T>(
         }
         match failure {
             None => {
+                if (out.len() + parsed.len()) as u64 > span.limit {
+                    break;
+                }
                 out.extend(parsed);
-                valid_end = record.end as u64;
+                valid_end = span.from + record.end as u64;
             }
             Some((true, e)) if torn_tail => {
                 tracing::warn!(
@@ -1774,6 +1812,12 @@ fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     Ok(segs)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Journal lines this thread fully decoded ([`decode_journal_event`]).
+    pub(crate) static FULL_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// THE journal-line decoder every segment / cold-archive reader goes through
 /// (#1556): a line is a [`Record`](nanobpmn_engine_core::Record) — the
 /// `{"event":…,"operation_reference":N}` envelope or a legacy bare `Event` —
@@ -1781,7 +1825,30 @@ fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 /// `UnknownVariant` rejection. Replay needs only the event; the reference is
 /// read-side metadata ([`read_segment_records`]).
 fn decode_journal_event(json: &str) -> Result<Event, EventDecodeError> {
+    #[cfg(test)]
+    FULL_DECODES.with(|n| n.set(n.get() + 1));
     decode_record_json(json).map(|record| record.event)
+}
+
+/// [`decode_journal_event`] for a reader that wants only the loss-lifecycle
+/// events (the #1608 backfill): an empty slot for any other record, whose
+/// payload is not parsed (#4569).
+fn decode_loss_lifecycle(json: &str) -> Result<LossSlot, EventDecodeError> {
+    if !may_be_loss_lifecycle_json(json) {
+        return Ok(LossSlot(None));
+    }
+    decode_journal_event(json).map(LossSlot::from)
+}
+
+/// One journal position read for the backfill: its event if that is a
+/// loss-lifecycle one. Boxed, so the positions of a segment's other records
+/// cost a pointer each while it is read.
+struct LossSlot(Option<Box<Event>>);
+
+impl From<Event> for LossSlot {
+    fn from(event: Event) -> Self {
+        Self(event.is_loss_lifecycle().then(|| Box::new(event)))
+    }
 }
 
 /// Reads every journal record (event + `operationReference`, #1556) from a
@@ -1824,30 +1891,49 @@ fn read_segment_events_tagged_with(
     num_partitions: usize,
     tail: TailPolicy,
 ) -> io::Result<Vec<(u64, Event)>> {
+    read_segment_tagged_by(
+        path,
+        SegmentSpan::WHOLE,
+        num_partitions,
+        tail,
+        decode_journal_event,
+    )
+    .map(|(events, _)| events)
+}
+
+/// THE tagged segment reader: `decode` turns the event JSON of a TAGGED line
+/// into the caller's value. An untagged line is always decoded in full, since
+/// its partition and the attribution check come from the event itself.
+fn read_segment_tagged_by<T: From<Event>>(
+    path: &Path,
+    span: SegmentSpan,
+    num_partitions: usize,
+    tail: TailPolicy,
+    decode: impl Fn(&str) -> Result<T, EventDecodeError>,
+) -> io::Result<(Vec<(u64, T)>, u64)> {
     // The attribution check runs after the read so a fail-closed rejection is
     // never mistaken for (and dropped as) a torn tail by `read_segment_with`.
     let mut unattributed: Option<io::Error> = None;
-    let events = read_segment_with(path, tail, |line| {
+    let read = read_segment_span(path, span, tail, |line| {
         let (tag, json) = match line.split_once('\t') {
             Some((t, rest)) => (t.parse::<u64>().ok(), rest),
             None => (None, line),
         };
+        if let Some(tag) = tag {
+            return Ok((tag, decode(json)?));
+        }
         let event = decode_journal_event(json)?;
         if unattributed.is_none()
-            && let Err(e) =
-                check_cluster_variable_attribution(&event, tag.is_some(), num_partitions)
+            && let Err(e) = check_cluster_variable_attribution(&event, false, num_partitions)
         {
             unattributed = Some(e);
         }
-        let tag = tag.unwrap_or_else(|| {
-            (event.owning_partition() as usize).min(num_partitions.saturating_sub(1)) as u64
-        });
-        Ok((tag, event))
-    })
-    .map(|(events, _)| events)?;
+        let tag = (event.owning_partition() as usize).min(num_partitions.saturating_sub(1)) as u64;
+        Ok((tag, event.into()))
+    })?;
     match unattributed {
         Some(e) => Err(e),
-        None => Ok(events),
+        None => Ok(read),
     }
 }
 
@@ -2615,6 +2701,14 @@ pub fn cold_archive_span(dir: &Path) -> io::Result<Option<(u64, u64)>> {
 /// so the migrator routes it to fail-closed (#1066) rather than reconstructing
 /// from a partial history.
 fn parse_cold_file(path: &Path) -> io::Result<Vec<Event>> {
+    parse_cold_file_by(path, decode_journal_event)
+}
+
+/// [`parse_cold_file`], each record decoded by `decode`.
+fn parse_cold_file_by<T>(
+    path: &Path,
+    decode: impl Fn(&str) -> Result<T, EventDecodeError>,
+) -> io::Result<Vec<T>> {
     let plaintext = inflate_all(&fs::read(path)?)?;
     let mut events = Vec::new();
     for line in plaintext.split(|&b| b == b'\n') {
@@ -2623,8 +2717,7 @@ fn parse_cold_file(path: &Path) -> io::Result<Vec<Event>> {
         if line.trim().is_empty() {
             continue;
         }
-        let event = decode_journal_event(line)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let event = decode(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         events.push(event);
     }
     Ok(events)
@@ -2635,6 +2728,16 @@ fn parse_cold_file(path: &Path) -> io::Result<Vec<Event>> {
 /// falls back to the event's key partition, exactly as the hot tagged reader.
 /// Decode failures are FATAL (never a torn tail).
 fn parse_cold_file_tagged(path: &Path, num_partitions: usize) -> io::Result<Vec<(u64, Event)>> {
+    parse_cold_file_tagged_by(path, num_partitions, decode_journal_event)
+}
+
+/// [`parse_cold_file_tagged`], each TAGGED record decoded by `decode` (an
+/// untagged one is always decoded in full, as in [`read_segment_tagged_by`]).
+fn parse_cold_file_tagged_by<T: From<Event>>(
+    path: &Path,
+    num_partitions: usize,
+    decode: impl Fn(&str) -> Result<T, EventDecodeError>,
+) -> io::Result<Vec<(u64, T)>> {
     let plaintext = inflate_all(&fs::read(path)?)?;
     let mut events = Vec::new();
     for line in plaintext.split(|&b| b == b'\n') {
@@ -2665,13 +2768,15 @@ fn parse_cold_file_tagged(path: &Path, num_partitions: usize) -> io::Result<Vec<
             }
             None => (None, line),
         };
-        let event = decode_journal_event(json)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        check_cluster_variable_attribution(&event, tag.is_some(), num_partitions)?;
-        let tag = tag.unwrap_or_else(|| {
-            (event.owning_partition() as usize).min(num_partitions.saturating_sub(1)) as u64
-        });
-        events.push((tag, event));
+        let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+        if let Some(tag) = tag {
+            events.push((tag, decode(json).map_err(invalid)?));
+            continue;
+        }
+        let event = decode_journal_event(json).map_err(invalid)?;
+        check_cluster_variable_attribution(&event, false, num_partitions)?;
+        let tag = (event.owning_partition() as usize).min(num_partitions.saturating_sub(1)) as u64;
+        events.push((tag, event.into()));
     }
     Ok(events)
 }
@@ -2732,9 +2837,16 @@ pub(crate) fn read_cold_prefix(dir: &Path) -> io::Result<(Vec<Event>, u64)> {
 pub(crate) fn read_cold_retained(dir: &Path, tag: Option<(u64, usize)>, floor: u64) -> Vec<Event> {
     match tag {
         None => at_or_above(
-            cold_retained_run(dir, parse_cold_file, Event::is_loss_lifecycle),
+            cold_retained_run(
+                dir,
+                |path| parse_cold_file_by(path, decode_loss_lifecycle),
+                |slot| slot.0.is_some(),
+            ),
             floor,
-        ),
+        )
+        .into_iter()
+        .filter_map(|slot| slot.0.map(|e| *e))
+        .collect(),
         Some((partition, num_partitions)) => only_partition(
             read_cold_retained_tagged(dir, num_partitions, floor),
             partition,
@@ -2748,11 +2860,14 @@ fn read_cold_retained_tagged(dir: &Path, num_partitions: usize, floor: u64) -> V
     at_or_above(
         cold_retained_run(
             dir,
-            |path| parse_cold_file_tagged(path, num_partitions),
-            |(_, e): &(u64, Event)| e.is_loss_lifecycle(),
+            |path| parse_cold_file_tagged_by(path, num_partitions, decode_loss_lifecycle),
+            |(_, slot)| slot.0.is_some(),
         ),
         floor,
     )
+    .into_iter()
+    .filter_map(|(tag, slot)| Some((tag, *slot.0?)))
+    .collect()
 }
 
 /// Drops every indexed event below the backfill `floor`, keeping the events.
@@ -2947,36 +3062,200 @@ fn only_partition(tagged: Vec<(u64, Event)>, partition: u64) -> Vec<Event> {
         .collect()
 }
 
-/// The retained hot history of a live segmented log, in chronological order:
-/// every still-sealed segment (oldest first), then the active segment. `tag`
-/// as for [`read_cold_retained`]. Best-effort like it: an unreadable segment
-/// ends the history there (a later segment after a hole would fold out of
-/// order). Each segment is given with its absolute start index; events below
-/// the backfill `floor` are excluded.
-pub(crate) fn read_hot_retained(
-    sealed: &[(u64, PathBuf)],
-    active: (u64, &Path),
+/// Which retained history a partition's loss-settlement backfill (#1608)
+/// folds, captured on the engine thread so it can be read off it.
+#[derive(Clone)]
+pub struct LossHistorySource {
+    shared: Arc<SegShared>,
+    /// As for [`read_cold_retained`].
     tag: Option<(u64, usize)>,
-    floor: u64,
-) -> Vec<Event> {
-    let mut events = Vec::new();
-    for (start, path) in sealed
-        .iter()
-        .map(|(start, path)| (*start, path.as_path()))
-        .chain(std::iter::once(active))
-    {
-        let skip = below(floor, start);
-        let decoded = match tag {
-            None => read_segment_events(path).map(|d| d.into_iter().skip(skip).collect()),
-            Some((partition, num_partitions)) => read_segment_events_tagged(path, num_partitions)
-                .map(|tagged| only_partition(tagged.into_iter().skip(skip).collect(), partition)),
-        };
-        match decoded {
-            Ok(decoded) => events.extend(decoded.into_iter().filter(Event::is_loss_lifecycle)),
-            Err(_) => break,
+    /// The key of the [backfill floor](read_backfill_floor).
+    floor_partition: Option<u64>,
+}
+
+impl LossHistorySource {
+    pub(crate) fn new(
+        shared: Arc<SegShared>,
+        tag: Option<(u64, usize)>,
+        floor_partition: Option<u64>,
+    ) -> Self {
+        Self {
+            shared,
+            tag,
+            floor_partition,
         }
     }
-    events
+
+    fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+            && self.tag == other.tag
+            && self.floor_partition == other.floor_partition
+    }
+}
+
+/// The loss-lifecycle events of a live segmented log's retained history, in
+/// chronological order: the cold run, every still-sealed segment (oldest
+/// first), then the active segment. Best-effort like [`read_cold_retained`]:
+/// an unreadable segment ends the history there (a later segment after a hole
+/// would fold out of order). Events below the backfill floor are excluded.
+struct LossHistory {
+    tag: Option<(u64, usize)>,
+    floor: u64,
+    events: Vec<Event>,
+    /// How far the segment being read was read: its events and bytes.
+    read: (u64, u64),
+    /// An unreadable sealed segment ended the history.
+    ended: bool,
+}
+
+impl LossHistory {
+    fn new(tag: Option<(u64, usize)>, floor: u64, events: Vec<Event>) -> Self {
+        Self {
+            tag,
+            floor,
+            events,
+            read: (0, 0),
+            ended: false,
+        }
+    }
+
+    /// Reads everything before the active segment of `source`.
+    fn before_active(source: &LossHistorySource) -> Self {
+        let shared = &source.shared;
+        let floor = read_backfill_floor(&shared.dir, source.floor_partition);
+        let cold = read_cold_retained(&shared.dir, source.tag, floor);
+        let mut history = Self::new(source.tag, floor, cold);
+        let sealed = shared
+            .sealed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for seg in &sealed {
+            history.read_sealed(seg.start, &seg.path);
+        }
+        history
+    }
+
+    fn read_sealed(&mut self, start: u64, path: &Path) {
+        self.ended = self.ended || self.read_on(start, path, u64::MAX).is_err();
+        self.read = (0, 0);
+    }
+
+    /// Reads the active segment on from where the last call stopped, up to
+    /// the absolute event index `end`. An error reads nothing.
+    fn read_active(&mut self, shared: &SegShared, end: u64) {
+        if self.ended {
+            return;
+        }
+        let start = shared.active_start.load(Ordering::Acquire);
+        if let Err(e) = self.read_on(start, &shared.active_path, end) {
+            tracing::debug!("active segment not read for the settlement backfill: {e}");
+        }
+    }
+
+    fn read_on(&mut self, start: u64, path: &Path, end: u64) -> io::Result<()> {
+        let (records, bytes) = self.read;
+        let first = start + records;
+        let span = SegmentSpan {
+            from: bytes,
+            limit: end.saturating_sub(first),
+        };
+        let tail = TailPolicy::DropTorn;
+        // Every record keeps its slot, so the floor counts records.
+        let (slots, read_to): (Vec<LossSlot>, u64) = match self.tag {
+            None => read_segment_span(path, span, tail, decode_loss_lifecycle)?,
+            Some((partition, num_partitions)) => {
+                let (tagged, read_to) = read_segment_tagged_by(
+                    path,
+                    span,
+                    num_partitions,
+                    tail,
+                    decode_loss_lifecycle,
+                )?;
+                let own = |(tag, slot): (u64, LossSlot)| {
+                    if tag == partition {
+                        slot
+                    } else {
+                        LossSlot(None)
+                    }
+                };
+                (tagged.into_iter().map(own).collect(), read_to)
+            }
+        };
+        self.read = (records + slots.len() as u64, read_to);
+        self.events.extend(
+            slots
+                .into_iter()
+                .skip(below(self.floor, first))
+                .filter_map(|slot| slot.0.map(|e| *e)),
+        );
+        Ok(())
+    }
+}
+
+/// A partition's loss history read ahead of a snapshot adoption, off the
+/// engine thread (#4569), so the adoption turn reads only what was appended
+/// since.
+///
+/// It owns the checkpoint permit it was read under, because the permit is what
+/// keeps the read position valid. While it is held nothing is archived, pruned
+/// or sealed ([`ActiveSegment::maybe_seal`] defers, and every other seal and
+/// compaction is part of a permit holder's cycle), so the only possible change
+/// is an append to the same active file, past the recorded position.
+pub struct AdoptionHistory {
+    source: LossHistorySource,
+    history: LossHistory,
+    permit: CheckpointPermit,
+}
+
+impl AdoptionHistory {
+    /// Reads the history appended so far. Blocking: call it off the engine
+    /// thread and off the async runtime.
+    pub fn read(source: LossHistorySource, permit: CheckpointPermit) -> io::Result<Self> {
+        if !permit.is_for(&source.shared) {
+            return Err(io::Error::other(
+                "the adoption history must be read under its own directory's checkpoint permit",
+            ));
+        }
+        let started = std::time::Instant::now();
+        let mut history = LossHistory::before_active(&source);
+        // Only counted events: the count follows the complete write, so a
+        // batch still being written is left for the adoption turn.
+        let written = source.shared.total_events.load(Ordering::Acquire);
+        history.read_active(&source.shared, written);
+        tracing::info!(
+            partition = source.tag.map_or(0, |(partition, _)| partition),
+            events = history.events.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "read the retained journal ahead of a snapshot adoption"
+        );
+        Ok(Self {
+            source,
+            history,
+            permit,
+        })
+    }
+
+    pub(crate) fn into_parts(self) -> (LossHistoryRead, CheckpointPermit) {
+        (LossHistoryRead(self.source, self.history), self.permit)
+    }
+}
+
+/// The read half of an [`AdoptionHistory`], whose permit its user still holds.
+pub(crate) struct LossHistoryRead(LossHistorySource, LossHistory);
+
+/// The whole loss history of `source` as of now, continuing from `ahead` when
+/// that was read from the same source.
+pub(crate) fn loss_history(
+    source: &LossHistorySource,
+    ahead: Option<LossHistoryRead>,
+) -> Vec<Event> {
+    let mut history = ahead
+        .filter(|LossHistoryRead(read, _)| read.is_same(source))
+        .map(|LossHistoryRead(_, history)| history)
+        .unwrap_or_else(|| LossHistory::before_active(source));
+    history.read_active(&source.shared, u64::MAX);
+    history.events
 }
 
 /// [`read_cold_prefix`] with write-partition tags (multi-partition path).
@@ -6349,6 +6628,20 @@ pub(crate) mod tests {
     /// adopting partition's own, and (b) fold sealed segments BEFORE the
     /// active one, so a later termination in the active segment clears the
     /// quarantine an older sealed segment recorded.
+    fn read_hot_retained(
+        sealed: &[(u64, PathBuf)],
+        (active_start, active): (u64, &Path),
+        tag: Option<(u64, usize)>,
+        floor: u64,
+    ) -> Vec<Event> {
+        let mut history = LossHistory::new(tag, floor, Vec::new());
+        for (start, path) in sealed {
+            history.read_sealed(*start, path);
+        }
+        history.read_on(active_start, active, u64::MAX).unwrap();
+        history.events
+    }
+
     #[test]
     fn hot_retained_history_is_partition_tagged_and_chronological() {
         let dir = temp_dir("hot-retained-order");

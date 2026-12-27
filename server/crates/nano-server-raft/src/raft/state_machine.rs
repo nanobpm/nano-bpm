@@ -496,10 +496,30 @@ impl PartitionStateMachine {
         // the base publication, which a crash would leave as an old snapshot
         // paired with adopted variables.
         let permit = self.adoption_checkpoint_permit().await;
-        self.engine
-            .with(move |journal| journal.adopt_snapshot_as_base(captured, permit.as_ref()))
-            .await
-            .map_err(|e| anyhow::anyhow!("checkpointing the adopted Raft snapshot failed: {e}"))
+        // The adoption folds the journal's retained history, which can be
+        // hundreds of MiB: read it under the permit but off the engine
+        // thread, so the partition keeps answering meanwhile (#4569).
+        let source = self
+            .engine
+            .with(|journal| journal.loss_history_source())
+            .await;
+        let adopted = match (source, permit) {
+            (Some(source), Some(permit)) => {
+                let history = tokio::task::spawn_blocking(move || {
+                    nano_server_storage::seglog::AdoptionHistory::read(source, permit)
+                })
+                .await??;
+                self.engine
+                    .with(move |journal| journal.adopt_snapshot_with_history(captured, history))
+                    .await
+            }
+            (_, permit) => {
+                self.engine
+                    .with(move |journal| journal.adopt_snapshot_as_base(captured, permit.as_ref()))
+                    .await
+            }
+        };
+        adopted.map_err(|e| anyhow::anyhow!("checkpointing the adopted Raft snapshot failed: {e}"))
     }
 
     /// Re-seeds the digest ledger (#1664) from the journal's last applied
