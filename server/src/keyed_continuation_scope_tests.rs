@@ -81,14 +81,51 @@ fn only_the_cluster_channel_honours_the_internal_work_mark() {
     let plain = encode_forwarded_work(&frame, None, false, false).expect("encodes");
     assert!(crate::falcon::frame_is_internal_work(
         Channel::Cluster,
-        &marked
+        &marked,
+        &frame
     ));
     assert!(!crate::falcon::frame_is_internal_work(
         Channel::Client,
-        &marked
+        &marked,
+        &frame
     ));
     assert!(!crate::falcon::frame_is_internal_work(
         Channel::Cluster,
-        &plain
+        &plain,
+        &frame
     ));
+}
+
+/// A Raft frame never carries the internal-work mark, so the receiver never
+/// probes its text: even a Raft frame whose text says `"internalWork":true`
+/// on `/cluster` is not internal work, and the probe is not called.
+#[test]
+fn a_raft_frame_is_never_internal_work_and_is_never_probed() {
+    use nano_falcon_protocol::{Channel, ClientFrame};
+    let frame = ClientFrame::Raft {
+        corr: 1,
+        partition: 0,
+        rpc: String::new(),
+        zip: false,
+    };
+    let text = r#"{"type":"raft","corr":1,"partition":0,"rpc":"","internalWork":true}"#;
+    assert!(!crate::falcon::frame_is_internal_work(
+        Channel::Cluster,
+        text,
+        &frame
+    ));
+    let mut probed = false;
+    assert!(!crate::falcon::frame_is_internal_work_with(
+        Channel::Cluster,
+        text,
+        &frame,
+        |_| {
+            probed = true;
+            true
+        }
+    ));
+    assert!(
+        !probed,
+        "a Raft frame must not be re-parsed for internalWork"
+    );
 }

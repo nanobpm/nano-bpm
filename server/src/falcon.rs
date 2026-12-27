@@ -1400,7 +1400,7 @@ async fn reader_loop(
                 // #4020: a frame is a client's inbound command, so every
                 // queue in front of the engine bounds its wait — unless a peer
                 // forwarded it on the cluster channel as internal work (#4575).
-                let internal_work = frame_is_internal_work(channel, &text);
+                let internal_work = frame_is_internal_work(channel, &text, &frame);
                 nano_server_raft::caller::forwarded(
                     caller,
                     internal_work,
@@ -4332,14 +4332,34 @@ pub(crate) fn strict_admits_on(
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
     // #4575: the continuation of a request this cluster already accepted
     // (marked internal by a peer on `/cluster`) is not a new client write.
-    operator || frame_is_internal_work(channel, text) || strict_admits(server, frame)
+    operator || frame_is_internal_work(channel, text, frame) || strict_admits(server, frame)
 }
 
 /// Whether a frame received on `channel` runs as internal work (#4575): only
 /// a peer on the authenticated cluster channel can mark it
 /// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
-pub(crate) fn frame_is_internal_work(channel: Channel, text: &str) -> bool {
-    matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_internal_work(text)
+///
+/// A Raft frame never carries the mark (`encode_forwarded_work` never marks
+/// one), so it is answered without parsing the text again: replication RPCs
+/// pay no extra JSON parse.
+pub(crate) fn frame_is_internal_work(channel: Channel, text: &str, frame: &ClientFrame) -> bool {
+    frame_is_internal_work_with(
+        channel,
+        text,
+        frame,
+        nano_falcon_protocol::decode_frame_internal_work,
+    )
+}
+
+/// [`frame_is_internal_work`] with the text probe injected, so a test can
+/// prove the probe is never called for a frame that cannot carry the mark.
+pub(crate) fn frame_is_internal_work_with(
+    channel: Channel,
+    text: &str,
+    frame: &ClientFrame,
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    matches!(channel, Channel::Cluster) && !matches!(frame, ClientFrame::Raft { .. }) && probe(text)
 }
 
 /// Refuses a frame before it runs, handing back a create's submission credit
