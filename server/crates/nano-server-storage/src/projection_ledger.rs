@@ -86,12 +86,14 @@ impl ProjectionLedger {
             .map_or(applied, |first| applied.min(first.saturating_sub(1)))
     }
 
-    /// The instances that ended at or below `projected`.
-    pub fn covered_by(&self, projected: u64) -> Vec<Key> {
+    /// At most `limit` instances that ended at or below `projected`, in key
+    /// order; the rest are returned once these leave the ledger.
+    pub fn covered_by(&self, projected: u64, limit: usize) -> Vec<Key> {
         self.ended_at
             .iter()
             .filter(|&(_, &at)| at <= projected)
             .map(|(&k, _)| k)
+            .take(limit)
             .collect()
     }
 
@@ -129,8 +131,8 @@ mod tests {
         let mut l = ProjectionLedger::seeded(3, [50]);
         l.record(5, [20]);
         l.record(6, [10]);
-        assert_eq!(l.covered_by(2), Vec::<Key>::new());
-        assert_eq!(l.covered_by(5), vec![20, 50]);
+        assert_eq!(l.covered_by(2, usize::MAX), Vec::<Key>::new());
+        assert_eq!(l.covered_by(5, usize::MAX), vec![20, 50]);
         assert_eq!(l.first_uncovered(Some(5)), Some(10));
         assert_eq!(l.first_uncovered(Some(3)), Some(10));
         assert_eq!(l.first_uncovered(Some(6)), None);
@@ -138,11 +140,21 @@ mod tests {
     }
 
     #[test]
+    fn covered_by_stops_at_the_limit() {
+        let mut l = ProjectionLedger::seeded(0, []);
+        l.record(1, [3, 1, 2]);
+        assert_eq!(l.covered_by(1, 2), vec![1, 2]);
+        l.projected(&[1, 2]);
+        assert_eq!(l.covered_by(1, 2), vec![3]);
+        assert_eq!(l.covered_by(1, 0), Vec::<Key>::new());
+    }
+
+    #[test]
     fn a_restarted_log_restamps_older_ends() {
         let mut l = ProjectionLedger::seeded(500, [1]);
         l.record(2, [2]);
         assert_eq!(l.projected_through(2), 1);
-        assert_eq!(l.covered_by(2), vec![1, 2]);
+        assert_eq!(l.covered_by(2, usize::MAX), vec![1, 2]);
     }
 
     #[test]
@@ -154,6 +166,6 @@ mod tests {
         assert!(l.prune_due());
         l.prune(|k| k == 5_000);
         assert!(!l.prune_due());
-        assert_eq!(l.covered_by(2), vec![5_000]);
+        assert_eq!(l.covered_by(2, usize::MAX), vec![5_000]);
     }
 }

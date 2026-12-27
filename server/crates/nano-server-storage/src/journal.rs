@@ -4904,8 +4904,9 @@ impl Journal {
     /// no Raft entry was applied yet.
     pub fn projected_through(&mut self) -> Option<u64> {
         let applied = self.engine.raft_applied().map(|(index, _)| *index)?;
-        self.projection_ledger_at(applied);
-        self.prune_projection_ledger();
+        if self.projection_ledger_at(applied).prune_due() {
+            self.prune_projection_ledger();
+        }
         Some(
             self.projection_ledger_at(applied)
                 .projected_through(applied),
@@ -4925,12 +4926,17 @@ impl Journal {
         max_remove: usize,
     ) -> usize {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
-        let mut covered = projected
-            .map(|p| self.projection_ledger_at(applied).covered_by(p))
+        let covered = projected
+            .map(|p| self.projection_ledger_at(applied).covered_by(p, max_remove))
             .unwrap_or_default();
-        covered.truncate(max_remove);
         let reaped = self.retire_instances(&covered);
-        self.prune_projection_ledger();
+        // Covered entries are projected whether or not they were still resident,
+        // so they leave the ledger here; a full prune stays amortized.
+        let ledger = self.projection_ledger_at(applied);
+        ledger.projected(&covered);
+        if ledger.prune_due() {
+            self.prune_projection_ledger();
+        }
         let low_water = self
             .projection_ledger_at(applied)
             .first_uncovered(projected)
@@ -4941,8 +4947,14 @@ impl Journal {
     /// Forgets the spilled rows of instances an out-of-band reap removed,
     /// moving the set into the forget worker (this runs on the single-writer
     /// replica actor). Returns how many were reaped.
-    fn forget_reaped(&self, reaped: Vec<Key>) -> usize {
+    fn forget_reaped(&mut self, reaped: Vec<Key>) -> usize {
         let n = reaped.len();
+        // A reaped instance is no longer resident, so it no longer awaits
+        // projection here (#4517); dropping it keeps the ledger pruned without
+        // a full scan per tick.
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.projected(&reaped);
+        }
         if n > 0
             && let Some(store) = self.spill_store()
         {
