@@ -31,11 +31,16 @@ pub fn reserve_ports<const N: usize>() -> [u16; N] {
         let port = LEASED.start + ((start + i) % len) as u16;
         let lease = File::create(dir.join(format!("{port}.lock"))).ok()?;
         lease.try_lock().ok()?;
-        // A listener answers a connect; a socket bound but not listening only
+        // A listener answers (or stalls) a connect; a socket bound but not listening only
         // fails a trial `bind`. std opens sockets close-on-exec, so a server
         // another thread spawns meanwhile does not keep the probe open.
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return None;
+        // Bounded: a listener with a full accept backlog never answers, so an
+        // unbounded connect would wait for the OS TCP timeout while holding
+        // `LEASES`. Only a prompt refusal proves nothing listens.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            _ => return None,
         }
         drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
         leases.push(lease);
