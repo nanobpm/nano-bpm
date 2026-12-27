@@ -419,6 +419,29 @@ pub(crate) fn recover_at_boot_locked(
     Ok(marker)
 }
 
+/// Per partition, the formed-epoch watermark `(in memory, on disk)` captured
+/// before a manual observer promotion raised it (#4231).
+pub(crate) type FormedPriors = std::collections::BTreeMap<u64, (Option<u64>, Option<u64>)>;
+
+/// Whether a rolled-back manual observer promotion must restore the
+/// formed-epoch watermark of a partition to `prior` (#4231). The staged
+/// lineage at `staged` was never published, so its epoch need not be kept;
+/// keeping it would leave the watermark above the marker of a later, lower
+/// generation, and the next boot would refuse to resume that lineage. Only a
+/// watermark this promotion raised (`staged` above `prior`) and nothing raised
+/// further since (`current` is still `staged`) is restored.
+pub(crate) fn restores_formed_watermark(
+    prior: Option<u64>,
+    staged: u64,
+    current: Option<u64>,
+) -> bool {
+    let raised = match prior {
+        Some(p) => staged > p,
+        None => true,
+    };
+    raised && current == Some(staged)
+}
+
 /// Checks the lineage recovered for partition `p` against the marker:
 /// this node (`me`) must be the sole voter of the recovered membership
 /// (`voters`), and the persisted formed-epoch watermark (`formed_epoch`)
@@ -675,6 +698,18 @@ mod tests {
         assert!(staging_path(root.path()).exists(), "left for the rollback");
         assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+    }
+
+    /// #4231: only a watermark the rolled-back promotion raised, and nothing
+    /// raised further since, is restored.
+    #[test]
+    fn a_rollback_restores_only_the_watermark_it_raised() {
+        assert!(restores_formed_watermark(None, 5, Some(5)));
+        assert!(restores_formed_watermark(Some(3), 5, Some(5)));
+        assert!(!restores_formed_watermark(Some(5), 5, Some(5)), "not raised");
+        assert!(!restores_formed_watermark(Some(7), 5, Some(7)), "not raised");
+        assert!(!restores_formed_watermark(Some(3), 5, Some(6)), "raised since");
+        assert!(!restores_formed_watermark(None, 5, None), "never raised");
     }
 
     /// #3703: staging over a committed marker is refused before anything

@@ -576,7 +576,90 @@ impl ServerImpl {
         {
             tracing::warn!("observer promotion: cannot discard the staged lineage: {e}");
         }
+        for (q, &epoch_q) in (0u64..).zip(epochs) {
+            self.restore_formed_watermark(q, epoch_q);
+        }
         rolled_back
+    }
+
+    /// Captures the formed-epoch watermark of partitions `0..n` before a
+    /// manual observer promotion raises it (#4231), for
+    /// [`Self::restore_formed_watermark`]. An unreadable watermark fails the
+    /// promotion before anything changes.
+    pub(crate) fn capture_formed_watermarks(&self, n: u64) -> Result<(), ObserverPromotionError> {
+        let mut priors = promoted_lineage::FormedPriors::new();
+        {
+            let formed = self
+                .promotion_formed_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in 0..n {
+                let disk = match self.formed_epoch_marker(p) {
+                    Some(m) => read_formed_epoch_file(&m)
+                        .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?,
+                    None => None,
+                };
+                priors.insert(p, (formed.get(&p).copied(), disk));
+            }
+        }
+        *self
+            .observer_formed_priors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = priors;
+        Ok(())
+    }
+
+    /// Restores the formed-epoch watermark of `p` a rolled-back manual
+    /// observer promotion raised to `staged` (#4231; see
+    /// [`promoted_lineage::restores_formed_watermark`]): the file first, then
+    /// the in-memory value. A failure keeps the raised watermark (the
+    /// conservative side) and is logged.
+    fn restore_formed_watermark(&self, p: u64, staged: u64) {
+        let Some((mem, disk)) = self
+            .observer_formed_priors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p)
+        else {
+            return;
+        };
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = self.formed_epoch_marker(p);
+        let current = match restart_safe_formed_epoch(formed.get(&p).copied(), marker.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "observer promotion: cannot read the formed epoch to restore: {e}"
+                );
+                return;
+            }
+        };
+        if !promoted_lineage::restores_formed_watermark(mem.max(disk), staged, current) {
+            return;
+        }
+        let res = match (marker.as_deref(), disk) {
+            (Some(m), Some(d)) => promoted_lineage::write_atomic(m, format!("{d}\n").as_bytes()),
+            (Some(m), None) => promoted_lineage::remove_file_if_present(m).and_then(|()| {
+                m.parent()
+                    .map_or(Ok(()), promoted_lineage::sync_dir_if_present)
+            }),
+            (None, _) => Ok(()),
+        };
+        if let Err(e) = res {
+            tracing::error!(
+                partition = p,
+                "observer promotion: cannot restore the formed epoch after a rollback: {e}"
+            );
+            return;
+        }
+        match mem {
+            Some(v) => formed.insert(p, v),
+            None => formed.remove(&p),
+        };
     }
 
     /// Fences partition `p` after a marker retirement whose persistence is
@@ -1788,5 +1871,20 @@ impl ServerImpl {
         ) {
             self.discard_adopted_voting_log(p);
         }
+    }
+}
+
+/// The formed-epoch watermark file's value (#4231): `None` when it is absent,
+/// an error when it is unreadable or torn.
+fn read_formed_epoch_file(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse::<u64>().map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }

@@ -2786,6 +2786,157 @@ async fn failed_marker_retirement_fences_the_member() {
     );
 }
 
+/// #4231: a first promotion that fails part-way at a HIGH generation, then a
+/// successful one at a LOWER generation, must never leave a formed-epoch
+/// watermark (in memory or on disk) above the committed marker's epoch:
+/// otherwise the next boot either refuses to resume the lineage or forms a
+/// fresh log past it. The marker, the watermark and the restarted node's
+/// register all agree, and the acknowledged writes survive the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_marker() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+        create_obs_on(leader, p).await;
+        let idx = leader
+            .raft_registry()
+            .get(p)
+            .expect("leader hosts p")
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    }
+    kill_every_voter(&nodes).await;
+
+    // Generation 5 promotes p0 and p1 locally, then fails at p2: rolled back.
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = Some(2);
+    assert!(matches!(
+        observer.promote_observer(5).await.err(),
+        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
+    ));
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = None;
+    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+
+    // A LOWER generation then succeeds.
+    let report = observer
+        .promote_observer(3)
+        .await
+        .expect("a lower generation after a rolled-back one");
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
+    assert_eq!(marker.generation, 3);
+    for r in &report {
+        let p = r.partition;
+        let marked = marker.epoch_of(p).expect("marked partition");
+        assert_eq!(r.epoch, marked, "p{p}: the report names the marker's epoch");
+        let on_disk = crate::restart_safe_formed_epoch(
+            None,
+            observer.formed_epoch_marker(p).as_deref(),
+        )
+        .expect("readable watermark");
+        assert!(
+            on_disk.is_none_or(|w| w <= marked),
+            "p{p}: the persisted formed-epoch watermark {on_disk:?} is above the marker's \
+             epoch {marked}"
+        );
+        let in_memory = observer
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        assert!(
+            in_memory.is_none_or(|w| w <= marked),
+            "p{p}: the in-memory formed-epoch watermark {in_memory:?} is above the marker's \
+             epoch {marked}"
+        );
+        assert_eq!(observer.current_app_epoch(p), marked, "p{p}: register");
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
+    }
+
+    // A restart resumes exactly the marked lineage.
+    for p in 0..3u64 {
+        if let Some(part) = observer.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root.path());
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
+            "the restarted node leads p{p} again"
+        );
+        assert_eq!(
+            restarted.current_app_epoch(p),
+            marker.epoch_of(p).expect("marked partition"),
+            "p{p} resumes at the marker's epoch"
+        );
+        let part = restarted.raft_registry().get(p).expect("resumed group");
+        part.raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(
+                part.raft.metrics().borrow().last_log_index,
+                "the resumed lineage re-applies its log",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        assert_eq!(
+            obs_jobs(&restarted, p).await,
+            2,
+            "p{p}'s acknowledged writes survive the restart"
+        );
+    }
+    for p in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
 /// Builds a fresh process for `node` over the same topology: empty in-memory
 /// engines, no Raft member hosted yet.
 fn restart_process(node: &ServerImpl) -> ServerImpl {

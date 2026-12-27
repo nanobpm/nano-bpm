@@ -53,6 +53,9 @@ experimental = ["wrapper-scripts"]
 # that run by default in that binary boot none.
 # `binary(handoff_receiver_crash_e2e)` boots a real 3-process RF=3 cluster and
 # SIGKILLs and restarts a hand-off receiver (#4405).
+# `binary(promoted_observer_crash_e2e)` boots a real 5-process cluster (three
+# voters, two observers) and SIGKILLs a promoted observer around its marker
+# commit, its Raft snapshots and a superseding adoption (#4231).
 #
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale
@@ -70,7 +73,7 @@ serial-heavy = { max-threads = 1 }
 real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or binary(promoted_observer_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 

@@ -2787,6 +2787,11 @@ pub struct ServerImpl {
     /// from solicit answers and learner reconciliation, so no peer learns of
     /// a lineage that a later partition's failure would roll back.
     staged_observer_lineages: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+    /// Per partition, the formed-epoch watermark `(in memory, on disk)` before
+    /// the running manual observer promotion raised it (#4231): a rollback
+    /// restores it, so a rolled-back higher generation never leaves the
+    /// watermark above a later, lower generation's marker.
+    observer_formed_priors: Arc<std::sync::Mutex<crate::promoted_lineage::FormedPriors>>,
     /// Per partition, the `(epoch, leader)` whose receiver rebuild this node
     /// COMPLETED (#3590). Distinct from `promotion_epoch`, which the fence
     /// updates before the rebuild runs: a duplicate announcement counts as
@@ -3753,6 +3758,7 @@ impl ServerImpl {
             staged_observer_lineages: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
+            observer_formed_priors: Arc::default(),
             receiver_adopted: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             receiver_adopted_member: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -27084,6 +27090,8 @@ impl ServerImpl {
         }
 
         let me = u64::from(topology.node_id);
+        // #4231: remember the watermarks a rollback must restore.
+        self.capture_formed_watermarks(n)?;
         // #3703: stage the durable lineage before any lineage changes.
         let root = self.stage_promoted_lineage(n)?;
         // Phase 1, LOCAL only: promote every partition without telling any
