@@ -47,15 +47,7 @@ const RESTART_DELAY: Duration = Duration::from_millis(300);
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 
 fn crash_point(at: &str) {
-    if handover::hooked(at) {
-        eprintln!("nanobpm: {}={at}", handover::CRASH_ENV);
-        #[cfg(unix)]
-        // SAFETY: signals this process only; no memory is involved.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
-        }
-        std::process::abort();
-    }
+    handover::crash_point(at);
 }
 
 // ----------------------------------------------------------------- source
