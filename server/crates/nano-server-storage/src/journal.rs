@@ -4877,25 +4877,22 @@ impl Journal {
         self.retire_instances(&keys)
     }
 
-    /// Acknowledges a read-model backfill (#4517 review): the ended instances
-    /// it seeded are projected, so they leave the ledger. Without this a member
-    /// that starts projecting after they ended never sees their ends again, and
-    /// they pin [`projected_through`](Self::projected_through).
+    /// Acknowledges a read-model backfill (#4517 review): it projected every
+    /// instance this engine holds, so nothing that ended so far awaits
+    /// projection. Without this a member that starts projecting after they
+    /// ended never sees their ends again, and they pin
+    /// [`projected_through`](Self::projected_through).
+    ///
+    /// Starts an empty ledger instead of clearing keys from the current one:
+    /// after a snapshot adoption or an engine rebuild there is none yet, and one
+    /// seeded later would count the retained shells as pending again.
     ///
     /// Their shells stay in the engine: a backfilled shard may be in memory
     /// only (a promoted observer), and a later snapshot plus restart rebuilds
     /// it from this engine, so evicting them here would lose them for good.
-    /// Returns how many were acknowledged.
-    pub fn acknowledge_backfill(&mut self) -> usize {
-        let cold = self.cold.as_ref().map(|c| &c.index);
-        let ended: Vec<Key> = self
-            .engine
-            .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k)))
-            .collect();
-        if let Some(ledger) = self.projection_ledger.as_mut() {
-            ledger.projected(&ended);
-        }
-        ended.len()
+    pub fn acknowledge_backfill(&mut self) {
+        let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
+        self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -20236,12 +20233,39 @@ mod tests {
         let mut member = Journal::in_memory();
         let key = ended_at_entry_three(&mut member);
         assert_eq!(member.projected_through(), Some(2), "the end is pending");
-        assert_eq!(member.acknowledge_backfill(), 1);
+        member.acknowledge_backfill();
         assert!(
             member.instance(key).is_some(),
             "the shell stays: an in-memory shard is rebuilt from this engine"
         );
         assert_eq!(member.projected_through(), Some(4));
+    }
+
+    /// #4517 review: adopting a snapshot or replacing the engine leaves no
+    /// ledger until the next Raft entry. A backfill acknowledged before that
+    /// still counts: the retained shell is not seeded as pending afterwards.
+    #[test]
+    fn acknowledging_a_backfill_counts_before_the_ledger_exists() {
+        let mut leader = Journal::in_memory();
+        let key = ended_at_entry_three(&mut leader);
+        let mut adopted = Journal::in_memory();
+        adopted
+            .restore_engine_from_snapshot(leader.engine_snapshot())
+            .expect("adopts");
+        let mut rebuilt = Journal::in_memory();
+        rebuilt.replace_engine(Engine::from_snapshot(leader.engine_snapshot()));
+        for (case, mut member) in [("adopted", adopted), ("rebuilt", rebuilt)] {
+            member.acknowledge_backfill();
+            assert!(member.instance(key).is_some(), "{case}: the shell stays");
+            assert_eq!(member.projected_through(), Some(4), "{case}");
+            // A later end is still pending.
+            let next = apply_raft_entry(&mut member, 5, Command::create_instance("demo"))
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            apply_raft_entry(&mut member, 6, Command::cancel_instance(next));
+            assert_eq!(member.projected_through(), Some(5), "{case}");
+        }
     }
 
     /// #4517 review: a mark ahead of the replica's own apply comes from a log
