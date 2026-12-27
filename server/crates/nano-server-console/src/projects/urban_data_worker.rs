@@ -148,9 +148,19 @@ impl From<Option<u32>> for Tree {
 }
 
 impl Tree {
-    /// Whether liveness comes from a Job Object. A job's `ActiveProcesses`
-    /// counts only running members (Windows has no zombies), so a nonempty
-    /// job is never released on the zombie grace (#1879).
+    /// Pin the tree's current members so a later liveness probe waits for
+    /// their real exit even if they exit by themselves (#2611). No-op without
+    /// a Job Object.
+    fn pin_members(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.pin_members();
+        }
+    }
+
+    /// Whether liveness comes from a Job Object. A job's members are only
+    /// running or exiting processes (Windows has no zombies), so a job that is
+    /// not gone is never released on the zombie grace (#1879).
     fn job_backed(&self) -> bool {
         #[cfg(windows)]
         return self.job.is_some();
@@ -162,24 +172,34 @@ impl Tree {
 /// Windows Job Object containment for a data worker's tree (#1879): the
 /// counterpart of the Unix process group. The job is created with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the last handle kills any
-/// survivor; teardown calls `TerminateJobObject`, and an empty job
-/// (`ActiveProcesses == 0`) is the liveness test that holds the `Reaping`
-/// ticket and the `ReapHold`.
+/// survivor; teardown calls `TerminateJobObject`. The liveness test that holds
+/// the `Reaping` ticket and the `ReapHold` is an empty job
+/// (`ActiveProcesses == 0`) **and** every pinned member's process object
+/// signalled: the job stops counting a member when its exit begins, while it
+/// can still have the project's files open (#2611).
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;
+    use std::sync::{Mutex, MutexGuard};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    };
 
     use super::Liveness;
 
@@ -191,14 +211,7 @@ mod win_job {
         if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
-        struct Snapshot(HANDLE);
-        impl Drop for Snapshot {
-            fn drop(&mut self) {
-                // SAFETY: the snapshot handle is owned and closed exactly once.
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-        let snap = Snapshot(snap);
+        let snap = Owned(snap);
         // SAFETY: an all-zero struct with `dwSize` set is a valid in/out buffer.
         let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
         te.dwSize = size_of_u32::<THREADENTRY32>();
@@ -233,13 +246,35 @@ mod win_job {
         }
     }
 
-    pub(super) struct Job(HANDLE);
+    /// An owned kernel handle, closed once on drop.
+    struct Owned(HANDLE);
 
-    // SAFETY: a job handle is a kernel object handle, usable from any thread;
-    // every operation on it here is a thread-safe Win32 call.
-    unsafe impl Send for Job {}
+    // SAFETY: a kernel object handle is usable from any thread; every use of
+    // one here is a thread-safe Win32 call.
+    unsafe impl Send for Owned {}
     // SAFETY: as above; no interior state beyond the handle.
-    unsafe impl Sync for Job {}
+    unsafe impl Sync for Owned {}
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned and closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A member held open: its pid cannot be reused while this lives.
+    struct Pinned {
+        pid: u32,
+        process: Owned,
+    }
+
+    /// Dropping the job closes its last handle, which (kill-on-close) kills
+    /// any survivor.
+    pub(super) struct Job {
+        handle: Owned,
+        /// Members seen so far whose process object is not yet signalled.
+        members: Mutex<Vec<Pinned>>,
+    }
 
     impl Job {
         /// Create a kill-on-close job and assign `process` to it. Processes
@@ -250,15 +285,33 @@ mod win_job {
             if h.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-            let job = Job(h);
+            let job = Self {
+                handle: Owned(h),
+                members: Mutex::default(),
+            };
+            job.set_limits(false)?;
+            // SAFETY: both handles are valid for the duration of the call.
+            if unsafe { AssignProcessToJobObject(job.handle.0, process) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        /// Kill-on-close, always; `sealed` also stops members from starting
+        /// new processes (the starter alone already fills the limit of one).
+        fn set_limits(&self, sealed: bool) -> std::io::Result<()> {
             // SAFETY: an all-zero struct is a valid "no limits" value.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if sealed {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = 1;
+            }
             // SAFETY: `info` is the struct this information class expects, and
             // the size passed is its size.
             let ok = unsafe {
                 SetInformationJobObject(
-                    job.0,
+                    self.handle.0,
                     JobObjectExtendedLimitInformation,
                     std::ptr::from_ref(&info).cast::<c_void>(),
                     size_of_u32::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
@@ -267,17 +320,19 @@ mod win_job {
             if ok == 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // SAFETY: both handles are valid for the duration of the call.
-            if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(job)
+            Ok(())
         }
 
-        /// Kill every process in the job.
+        /// Kill every process in the job. Seals the job and pins its members
+        /// first, so no member can die unseen: [`Self::liveness`] then waits
+        /// for each one's real exit (#2611).
         pub(super) fn terminate(&self) {
+            if let Err(error) = self.set_limits(true) {
+                tracing::warn!(%error, "data worker: sealing the Job Object failed");
+            }
+            self.pin_members();
             // SAFETY: the handle is valid until `drop`.
-            if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+            if unsafe { TerminateJobObject(self.handle.0, 1) } == 0 {
                 tracing::warn!(
                     error = %std::io::Error::last_os_error(),
                     "data worker: TerminateJobObject failed"
@@ -285,16 +340,113 @@ mod win_job {
             }
         }
 
-        /// `Gone` once the job holds no active process. A failed query fails
-        /// closed (`Eperm`: never released as gone or as zombies).
+        /// Open a handle to every current member not pinned yet.
+        pub(super) fn pin_members(&self) {
+            if let Err(error) = self.try_pin(&mut self.members()) {
+                tracing::warn!(%error, "data worker: listing the Job Object's members failed");
+            }
+        }
+
+        fn members(&self) -> MutexGuard<'_, Vec<Pinned>> {
+            self.members.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn try_pin(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
+            for pid in self.member_pids()? {
+                if members.iter().any(|m| m.pid == pid) {
+                    continue;
+                }
+                // SAFETY: plain open of a pid; checked below.
+                let h = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if h.is_null() {
+                    let e = std::io::Error::last_os_error();
+                    // No such process: it has fully exited since the listing.
+                    if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_INVALID_PARAMETER) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                let process = Owned(h);
+                let mut in_job = 0;
+                // SAFETY: both handles are valid; `in_job` is a valid out-buffer.
+                if unsafe { IsProcessInJob(process.0, self.handle.0, &mut in_job) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Not a member: the pid was reused since the listing.
+                if in_job != 0 {
+                    members.push(Pinned { pid, process });
+                }
+            }
+            Ok(())
+        }
+
+        /// Pids of the job's members.
+        fn member_pids(&self) -> std::io::Result<Vec<u32>> {
+            const HEADER: usize =
+                std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                    / std::mem::size_of::<usize>();
+            let mut capacity = 64;
+            loop {
+                // `usize` words: aligned for the header and for the pid array.
+                let mut buf = vec![0usize; HEADER + capacity];
+                let bytes = u32::try_from(std::mem::size_of_val(buf.as_slice()))
+                    .map_err(std::io::Error::other)?;
+                // SAFETY: `buf` is a writable, aligned buffer of `bytes` bytes.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle.0,
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_MORE_DATA) {
+                        capacity *= 2;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                // SAFETY: the buffer is aligned and larger than the struct,
+                // whose header the successful call filled in.
+                let listed = unsafe {
+                    (*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>())
+                        .NumberOfProcessIdsInList
+                } as usize;
+                return Ok(buf
+                    .into_iter()
+                    .skip(HEADER)
+                    .take(listed)
+                    .filter_map(|pid| u32::try_from(pid).ok())
+                    .collect());
+            }
+        }
+
+        /// `Gone` once the job holds no active process and every pinned
+        /// member has fully exited. A failed query fails closed (`Eperm`:
+        /// never released as gone or as zombies).
         pub(super) fn liveness(&self) -> Liveness {
+            let mut members = self.members();
+            // Pin before counting: a member listed here is waited for even if
+            // the job has stopped counting it by the query below.
+            if self.try_pin(&mut members).is_err() {
+                return Liveness::Eperm;
+            }
             // SAFETY: an all-zero struct is a valid out-buffer.
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: `info` is the struct this information class fills, and
             // the size passed is its size.
             let ok = unsafe {
                 QueryInformationJobObject(
-                    self.0,
+                    self.handle.0,
                     JobObjectBasicAccountingInformation,
                     std::ptr::from_mut(&mut info).cast::<c_void>(),
                     size_of_u32::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
@@ -304,19 +456,15 @@ mod win_job {
             if ok == 0 {
                 return Liveness::Eperm;
             }
-            if info.ActiveProcesses == 0 {
+            // Forget members that have fully exited. A failed wait keeps the
+            // member, so it fails closed.
+            // SAFETY: zero-timeout wait on a handle the member owns.
+            members.retain(|m| unsafe { WaitForSingleObject(m.process.0, 0) } != WAIT_OBJECT_0);
+            if info.ActiveProcesses == 0 && members.is_empty() {
                 Liveness::Gone
             } else {
                 Liveness::Signalable
             }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // Kill-on-close: closing the last handle kills any survivor.
-            // SAFETY: the handle is owned and closed exactly once.
-            unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -681,7 +829,7 @@ fn group_alive(pid: &Tree) -> bool {
 }
 
 /// Probe the worker's tree: on Unix the process group led by its pid, on
-/// Windows its Job Object (empty job = gone, #1879). A Windows worker whose job
+/// Windows its Job Object (empty job, every member exited = gone, #1879). A Windows worker whose job
 /// could not be created has no probe, so it reports none.
 fn group_liveness(pid: &Tree) -> Liveness {
     #[cfg(windows)]
@@ -1234,6 +1382,8 @@ async fn retire_child(
     stdin: ChildStdin,
     pid: &Tree,
 ) -> bool {
+    // Before the EOF: descendants may exit by themselves during the grace.
+    pid.pin_members();
     drop(stdin);
     if tokio::time::timeout(RETIRE_GRACE, child.wait())
         .await
@@ -3230,8 +3380,9 @@ mod windows_tests {
         drop(tree);
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
-            .expect("kill-on-close did not kill the member")
-            .unwrap();
-        assert!(!status.success());
+            .expect("kill-on-close did not kill the member");
+        // Ending long before the 120 pings is the proof of the kill: Windows
+        // ends kill-on-close members with exit code 0.
+        status.unwrap();
     }
 }
