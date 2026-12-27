@@ -48,6 +48,9 @@ experimental = ["wrapper-scripts"]
 # cluster and drives a failover and a restart (#2757).
 # `binary(orphan_sweep_cluster_e2e)` boots a real 3-process RF=3 cluster
 # through a follower restart, a snapshot install and a leader restart (#4462).
+# `test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers)` in
+# `upgrade_e2e` boots a real 3-process RF=3 cluster (#4560); the other tests
+# that run by default in that binary boot none.
 # `binary(handoff_receiver_crash_e2e)` boots a real 3-process RF=3 cluster and
 # SIGKILLs and restarts a hand-off receiver (#4405).
 #
@@ -67,7 +70,7 @@ serial-heavy = { max-threads = 1 }
 real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(orphan_sweep_cluster_e2e) or binary(handoff_receiver_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 

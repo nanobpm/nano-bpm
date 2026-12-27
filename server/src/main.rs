@@ -39892,6 +39892,111 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
         .expect("peers debug response builds")
 }
 
+/// One partition's part of [`instances_debug_body`]. `instances` and `jobs`
+/// count everything this member holds, cold-spilled instances included (#4560):
+/// each member spills on its own memory pressure, so resident-only counts would
+/// make replicas that agree look divergent. Every other figure, and the sample,
+/// covers resident state only; `cold_instances` says how many are not in it.
+fn instances_debug_summary(journal: &Journal, now: u64) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let s = journal.engine().state();
+    let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for state in journal.held_instance_states() {
+        let label = match state {
+            ProcessInstanceState::Active => "Active",
+            ProcessInstanceState::Completed => "Completed",
+            ProcessInstanceState::Terminated => "Terminated",
+            ProcessInstanceState::Terminating => "Terminating",
+            ProcessInstanceState::Suspended => "Suspended",
+        };
+        *inst_states.entry(label).or_default() += 1;
+    }
+    let mut active_no_job = 0usize; // Active instance, no owning job at all
+    let mut active_with_incident = 0usize;
+    let mut sample = String::new();
+    let mut sampled = 0usize;
+    for inst in s.instances.values() {
+        if !matches!(inst.state, ProcessInstanceState::Active) {
+            continue;
+        }
+        if !inst.incidents.is_empty() {
+            active_with_incident += 1;
+        }
+        // Jobs owned by this instance and their live state.
+        let job_keys = s.jobs_by_instance.get(&inst.key);
+        let has_job = job_keys.is_some_and(|js| !js.is_empty());
+        if !has_job {
+            active_no_job += 1;
+        }
+        if sampled < 20 {
+            sampled += 1;
+            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
+            let jobs: Vec<String> = job_keys
+                .map(|js| {
+                    js.iter()
+                        .filter_map(|k| s.jobs.get(k))
+                        .map(|j| {
+                            let due = j
+                                .deadline
+                                .map(|d| if d <= now { "DUE" } else { "future" })
+                                .unwrap_or("none");
+                            format!(
+                                "{:?}(act={} dl={:?} due={} worker={:?})",
+                                j.state, j.activated, j.deadline, due, j.worker
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                sample,
+                "    inst={} elems={:?} incidents={} jobs={:?}",
+                inst.key,
+                elems,
+                inst.incidents.len(),
+                jobs
+            );
+        }
+    }
+    let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for state in journal.held_job_states() {
+        let label = match state {
+            nanobpmn_engine_core::JobState::Created => "Created",
+            nanobpmn_engine_core::JobState::Activated => "Activated",
+            nanobpmn_engine_core::JobState::Failed => "Failed",
+            nanobpmn_engine_core::JobState::Errored => "Errored",
+            nanobpmn_engine_core::JobState::Canceled => "Canceled",
+            nanobpmn_engine_core::JobState::Completed => "Completed",
+        };
+        *job_states.entry(label).or_default() += 1;
+    }
+    let activated_due = s
+        .activated_jobs
+        .iter()
+        .filter(|k| {
+            s.jobs
+                .get(*k)
+                .and_then(|j| j.deadline)
+                .is_some_and(|d| d <= now)
+        })
+        .count();
+    let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
+    format!(
+        "  instances={inst_states:?} jobs={job_states:?} \
+         activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
+         active_no_job={active_no_job} active_with_incident={active_with_incident} \
+         active_incidents_total={} cold_instances={}\n{sample}",
+        s.activated_jobs.len(),
+        s.incidents
+            .values()
+            .filter(|i| matches!(i.state, IncidentState::Active))
+            .count(),
+        journal.cold_count(),
+    )
+}
+
 /// Diagnostic dump of non-terminal instance / job state, per partition this node
 /// hosts (owned or replica). Characterizes "wedged" instances that remain
 /// `Active` after load drains: for each partition it reports state histograms
@@ -39903,7 +40008,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
 async fn instances_debug_body(server: &ServerImpl) -> Response {
-    use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
     let now = now_millis();
@@ -39923,100 +40027,7 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             continue;
         };
         let summary = handle
-            .with(move |journal| {
-                let s = journal.engine().state();
-                let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
-                let mut active_no_job = 0usize; // Active instance, no owning job at all
-                let mut active_with_incident = 0usize;
-                let mut sample = String::new();
-                let mut sampled = 0usize;
-                for inst in s.instances.values() {
-                    let label = match inst.state {
-                        ProcessInstanceState::Active => "Active",
-                        ProcessInstanceState::Completed => "Completed",
-                        ProcessInstanceState::Terminated => "Terminated",
-                        ProcessInstanceState::Terminating => "Terminating",
-                        ProcessInstanceState::Suspended => "Suspended",
-                    };
-                    *inst_states.entry(label).or_default() += 1;
-                    if !matches!(inst.state, ProcessInstanceState::Active) {
-                        continue;
-                    }
-                    if !inst.incidents.is_empty() {
-                        active_with_incident += 1;
-                    }
-                    // Jobs owned by this instance and their live state.
-                    let job_keys = s.jobs_by_instance.get(&inst.key);
-                    let has_job = job_keys.is_some_and(|js| !js.is_empty());
-                    if !has_job {
-                        active_no_job += 1;
-                    }
-                    if sampled < 20 {
-                        sampled += 1;
-                        let elems: Vec<String> =
-                            inst.active.values().map(|e| e.to_string()).collect();
-                        let jobs: Vec<String> = job_keys
-                            .map(|js| {
-                                js.iter()
-                                    .filter_map(|k| s.jobs.get(k))
-                                    .map(|j| {
-                                        let due = j
-                                            .deadline
-                                            .map(|d| if d <= now { "DUE" } else { "future" })
-                                            .unwrap_or("none");
-                                        format!(
-                                            "{:?}(act={} dl={:?} due={} worker={:?})",
-                                            j.state, j.activated, j.deadline, due, j.worker
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let _ = writeln!(
-                            sample,
-                            "    inst={} elems={:?} incidents={} jobs={:?}",
-                            inst.key,
-                            elems,
-                            inst.incidents.len(),
-                            jobs
-                        );
-                    }
-                }
-                let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
-                for j in s.jobs.values() {
-                    let label = match j.state {
-                        nanobpmn_engine_core::JobState::Created => "Created",
-                        nanobpmn_engine_core::JobState::Activated => "Activated",
-                        nanobpmn_engine_core::JobState::Failed => "Failed",
-                        nanobpmn_engine_core::JobState::Errored => "Errored",
-                        nanobpmn_engine_core::JobState::Canceled => "Canceled",
-                        nanobpmn_engine_core::JobState::Completed => "Completed",
-                    };
-                    *job_states.entry(label).or_default() += 1;
-                }
-                let activated_due = s
-                    .activated_jobs
-                    .iter()
-                    .filter(|k| {
-                        s.jobs
-                            .get(*k)
-                            .and_then(|j| j.deadline)
-                            .is_some_and(|d| d <= now)
-                    })
-                    .count();
-                let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
-                format!(
-                    "  instances={inst_states:?} jobs={job_states:?} \
-                     activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
-                     active_no_job={active_no_job} active_with_incident={active_with_incident} \
-                     active_incidents_total={}\n{sample}",
-                    s.activated_jobs.len(),
-                    s.incidents
-                        .values()
-                        .filter(|i| matches!(i.state, IncidentState::Active))
-                        .count(),
-                )
-            })
+            .with(move |journal| instances_debug_summary(journal, now))
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
     }
