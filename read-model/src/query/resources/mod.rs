@@ -50,6 +50,11 @@ pub struct Family {
     /// number of [`pair_shapes`](super::cost_scaling::pair_shapes) that are
     /// not flat, and the issue tracking them. Absent means none.
     pub pair_cost_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// The `$eq` × one-sided range cost ratchet (#4577): per resource, the
+    /// exact number of
+    /// [`eq_range_shapes`](super::cost_scaling::eq_range_shapes) that are
+    /// not flat, and the issue tracking them. Absent means none.
+    pub eq_range_cost_ratchet: &'static [(&'static str, usize, &'static str)],
     /// Same-shape twins of the family's resources that searches also read
     /// (#3982), as `(base resource name, twin)`: the cost guard measures
     /// every twin against its base's `cost_gaps` and `pair_cost_ratchet`, so
@@ -67,6 +72,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: jobs::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: jobs::COST_GAPS,
         pair_cost_ratchet: jobs::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: jobs::EQ_RANGE_COST_RATCHET,
         cost_twins: jobs::COST_TWINS,
     },
     Family {
@@ -77,6 +83,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: message_subscriptions::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: message_subscriptions::COST_GAPS,
         pair_cost_ratchet: message_subscriptions::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: message_subscriptions::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
     Family {
@@ -87,6 +94,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: decisions::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: decisions::COST_GAPS,
         pair_cost_ratchet: decisions::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: decisions::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
     Family {
@@ -97,6 +105,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: process::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: process::COST_GAPS,
         pair_cost_ratchet: process::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: process::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
     Family {
@@ -107,6 +116,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: element_instances::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: element_instances::COST_GAPS,
         pair_cost_ratchet: element_instances::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: element_instances::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
     Family {
@@ -117,6 +127,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: remaining::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: remaining::COST_GAPS,
         pair_cost_ratchet: remaining::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: remaining::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
     Family {
@@ -127,6 +138,7 @@ pub const FAMILIES: &[Family] = &[
         unbounded_ratchet: agent_wait::UNBOUNDED_SHAPE_RATCHET,
         cost_gaps: agent_wait::COST_GAPS,
         pair_cost_ratchet: agent_wait::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: agent_wait::EQ_RANGE_COST_RATCHET,
         cost_twins: &[],
     },
 ];

@@ -731,10 +731,10 @@ fn walk_with_change(store: &ReadStore, spec: &QuerySpec, between: impl FnOnce())
 /// is never duplicated by, nor hides, its neighbours).
 ///
 /// Scope: this pins the read-model keyset walk, whose cursor carries the
-/// boundary row's sort value as read. The REST cursor is key-only and the
-/// handler re-reads the boundary row's current sort value, so a toggle of
-/// the boundary row itself is not covered by this guarantee at the REST
-/// layer (#4235).
+/// boundary row's sort value as read. The REST cursor pins the same value
+/// (#4235); the handler-level walk is pinned by
+/// `boundary_row_toggled_between_pages_never_skips_or_repeats_other_rows`
+/// in `server/src/search/process/tests.rs`.
 fn incident_toggled_between_pages_never_repeats_or_skips_other_rows() {
     let rows = instances();
     let mut orders = vec![None];
