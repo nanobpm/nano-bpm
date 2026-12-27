@@ -1604,6 +1604,74 @@ fn a_file_shared_with_another_directory_is_refused() {
     assert_serves_copied_archive(&dest);
 }
 
+/// #4382: a control file read before the directory walk (the manifest, the
+/// adoption marker) is checked before it is opened, so a link to a device is
+/// refused unread; and a dangling link counts as present, so it never passes
+/// for an ordinary directory that needs no verification.
+#[cfg(unix)]
+#[test]
+fn a_linked_control_file_is_refused_before_it_is_read() {
+    let (node, sources) = archived_node("linked-control");
+    let dest = temp_dir("linked-control-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let missing = temp_dir("linked-control-missing").join("gone");
+    let binding = copied_binding(&dest);
+    let start = || startup_check(&dest, Some(&binding));
+    let refused = |name: &str, r: Result<(), BaseCopyError>| {
+        assert!(
+            matches!(&r, Err(BaseCopyError::Corrupt(m))
+                if m.contains(name) && m.contains("not a regular file")),
+            "{name}: {r:?}"
+        );
+    };
+
+    let manifest = dest.join(MANIFEST_NAME);
+    let raw = fs::read(&manifest).unwrap();
+    for to in [Path::new("/dev/null"), &missing] {
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(to, &manifest).unwrap();
+        refused(MANIFEST_NAME, verify_base_copy(&dest).map(|_| ()));
+        refused(MANIFEST_NAME, start());
+        let layout = StoreLayout {
+            segmented: false,
+            partitions: 1,
+            single_node: true,
+        };
+        assert!(check_store_paths(&dest, None, None, layout).is_err());
+    }
+    fs::remove_file(&manifest).unwrap();
+    fs::write(&manifest, &raw).unwrap();
+
+    let marker = dest.join(ADOPTING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &marker).unwrap();
+        refused(ADOPTING_NAME, start());
+        fs::remove_file(&marker).unwrap();
+    }
+
+    let in_progress = dest.join(IN_PROGRESS_NAME);
+    std::os::unix::fs::symlink(&missing, &in_progress).unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    assert!(matches!(start(), Err(BaseCopyError::Incomplete)));
+    fs::remove_file(&in_progress).unwrap();
+
+    let record = dest.join(RECOVERING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &record).unwrap();
+        refused(
+            RECOVERING_NAME,
+            read_own_file(&dest, RECOVERING_NAME).map(|_| ()),
+        );
+        fs::remove_file(&record).unwrap();
+    }
+
+    start().unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
 /// A torn console-settings read (the console writes it in place, outside the
 /// barrier) refuses the copy instead of shipping bytes that fall back to
 /// defaults on the restored node.

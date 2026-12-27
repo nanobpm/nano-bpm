@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 
 use crate::basecopy::{
     ADOPTING_NAME, ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest,
-    ManifestFile, RECOVERING_NAME, recover_base_copy, startup_check, verify_base_copy,
+    ManifestFile, RECOVERING_NAME, read_own_file, recover_base_copy, startup_check,
+    verify_base_copy,
 };
 use crate::seglog::SegRecovery;
 
@@ -425,12 +426,11 @@ fn adoption_started(dest: &Path) -> bool {
 }
 
 fn read_recovering(dest: &Path) -> Result<Option<Manifest>, PullError> {
-    match fs::read(dest.join(RECOVERING_NAME)) {
-        Ok(raw) => serde_json::from_slice(&raw)
+    match read_own_file(dest, RECOVERING_NAME).map_err(io::Error::from)? {
+        Some(raw) => serde_json::from_slice(&raw)
             .map(Some)
             .map_err(|e| PullError::Io(io::Error::other(format!("{RECOVERING_NAME}: {e}")))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        None => Ok(None),
     }
 }
 
@@ -761,7 +761,7 @@ impl DirSource {
     }
 
     pub fn read_manifest(&self) -> io::Result<Manifest> {
-        let raw = fs::read(self.dir.join(MANIFEST_NAME))?;
+        let raw = read_own_file(&self.dir, MANIFEST_NAME)?.ok_or(io::ErrorKind::NotFound)?;
         serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }

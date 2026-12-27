@@ -1403,14 +1403,10 @@ impl From<BaseCopyError> for io::Error {
 /// the recorded size and SHA-256, the read model at the base position, and
 /// its full history digest equal to the one the source recorded (#4397).
 pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
-    if dir.join(IN_PROGRESS_NAME).exists() {
+    if own_metadata(&dir.join(IN_PROGRESS_NAME))?.is_some() {
         return Err(BaseCopyError::Incomplete);
     }
-    let raw = match fs::read(dir.join(MANIFEST_NAME)) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BaseCopyError::Incomplete),
-        Err(e) => return Err(BaseCopyError::Io(e)),
-    };
+    let raw = read_own_file(dir, MANIFEST_NAME)?.ok_or(BaseCopyError::Incomplete)?;
     let manifest: Manifest = serde_json::from_slice(&raw)
         .map_err(|e| BaseCopyError::Corrupt(format!("manifest: {e}")))?;
     if manifest.version != MANIFEST_VERSION {
@@ -1532,6 +1528,30 @@ fn require_own_file(rel: &str, meta: &fs::Metadata) -> Result<(), BaseCopyError>
     Ok(())
 }
 
+/// Reads the control file `name` at the root of the copy `dir`, or `None`
+/// when there is none. The file is checked ([`require_own_file`]) before it is
+/// opened: a link to a pipe or device must be refused, not read, and these
+/// files are read before [`reject_unlisted`] walks the directory.
+pub(crate) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, BaseCopyError> {
+    let path = dir.join(name);
+    let Some(meta) = own_metadata(&path)? else {
+        return Ok(None);
+    };
+    require_own_file(name, &meta)?;
+    fs::read(&path).map(Some).map_err(BaseCopyError::Io)
+}
+
+/// The metadata of `path` itself, not of a link's target; `None` when there is
+/// no such name. Unlike [`Path::exists`], a dangling link counts as present and
+/// an unreadable path is an error, so neither skips a check.
+fn own_metadata(path: &Path) -> Result<Option<fs::Metadata>, BaseCopyError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BaseCopyError::Io(e)),
+    }
+}
+
 /// Verifies and adopts a base copy ([`startup_check`]), then recovers its
 /// engine with the normal [`recover`](seglog::recover) and checks the journal
 /// ends at `B`.
@@ -1592,24 +1612,23 @@ struct Adopting {
 /// that crashes in between translates again (an id already translated counts
 /// as done). The source's data is never touched.
 pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(), BaseCopyError> {
-    if dir.join(IN_PROGRESS_NAME).exists() {
+    if own_metadata(&dir.join(IN_PROGRESS_NAME))?.is_some() {
         return Err(BaseCopyError::Incomplete);
     }
     let marker = dir.join(ADOPTING_NAME);
-    let pending = match fs::read(&marker) {
-        Ok(raw) => Some(
+    let pending = match read_own_file(dir, ADOPTING_NAME)? {
+        Some(raw) => Some(
             serde_json::from_slice::<Adopting>(&raw)
                 .map_err(|e| BaseCopyError::Corrupt(format!("{ADOPTING_NAME}: {e}")))?
                 .source_history_archive_id,
         ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(BaseCopyError::Io(e)),
+        None => None,
     };
     let source_id = match pending {
         // The copy was verified before the marker was written.
         Some(id) => Some(id),
         None => {
-            if !dir.join(MANIFEST_NAME).exists() {
+            if own_metadata(&dir.join(MANIFEST_NAME))?.is_none() {
                 return Ok(());
             }
             let manifest = verify_base_copy(dir)?;
@@ -1671,7 +1690,9 @@ pub fn check_store_paths(
     read_model: Option<&Path>,
     layout: StoreLayout,
 ) -> Result<(), BaseCopyError> {
-    if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
+    if own_metadata(&dir.join(MANIFEST_NAME))?.is_none()
+        && own_metadata(&dir.join(ADOPTING_NAME))?.is_none()
+    {
         return Ok(());
     }
     check_layout(dir, journal, read_model, layout)
