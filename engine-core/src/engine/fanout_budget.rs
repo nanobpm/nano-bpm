@@ -236,6 +236,36 @@ pub fn admit_announcement(
     matches!(spent.checked_add(cost), Some(t) if t <= budget)
 }
 
+/// How many of a finished scope teardown's leftover announcement stages
+/// (#4055) one command clears, given each stage's
+/// `FanoutContinuationCleared` emission bytes in clearing order
+/// (`clear_bytes`) and the chunk `budget`: the longest prefix whose total
+/// fits the budget, and always at least the first stage (progress: a chain
+/// of chunks clears every stage). Zero only when there is no stage. Total:
+/// an overflowing total fits no budget.
+pub fn plan_stage_clear(clear_bytes: &[u64], budget: u64) -> usize {
+    let mut spent: u64 = 0;
+    let mut taken: usize = 0;
+    let mut i: usize = 0;
+    while i < clear_bytes.len() {
+        let bytes = match clear_bytes.get(i) {
+            Some(b) => *b,
+            None => return taken,
+        };
+        let fits = match spent.checked_add(bytes) {
+            Some(total) => total <= budget,
+            None => false,
+        };
+        if taken > 0 && !fits {
+            return taken;
+        }
+        spent = spent.saturating_add(bytes);
+        taken = taken.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    taken
+}
+
 /// Whether a broadcast chunk starts a scope teardown whose fixed metadata
 /// (continuation record and replay fence) costs `metadata` bytes, having
 /// spent `spent` of `budget` on `delivered` recipients before it (#4034

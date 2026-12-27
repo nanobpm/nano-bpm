@@ -66,6 +66,15 @@ pub const LEGACY_FANOUT_BYTE_BUDGET: u64 = u64::MAX;
 /// (#2584 review r4907687236).
 pub const UNBOUNDED_FANOUT_BYTE_BUDGET: u64 = u64::MAX - 1;
 
+/// The capability (#4055) under which a finished scope teardown leaves its
+/// announcement stages behind and clears them incrementally, a byte-admitted
+/// batch per `ContinueFanout` chunk, instead of all of them in the command
+/// that clears the teardown. Activated only through the generic one-way latch
+/// (#4237): every replica then runs the new semantics from the same applied
+/// entry on, and a release that does not know the name fails closed on the
+/// `CapabilitiesActivated` record (the replay fence).
+pub const SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY: &str = "scope-teardown-stage-cleanup-v1";
+
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
         && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
@@ -1783,7 +1792,11 @@ impl Engine {
         if let Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) =
             self.state.pending_fanouts.get(&key)
         {
-            if !Self::is_announcement_stage(key, c) {
+            // #4055: under incremental cleanup the stages outlive the
+            // teardown record (they keep the scope halted and its
+            // announcements suppressed) and are cleared by their own
+            // byte-admitted chunks.
+            if !Self::is_announcement_stage(key, c) && !self.incremental_stage_cleanup() {
                 keys.extend(self.state.pending_fanouts.iter().filter_map(
                     |(k, other)| match other {
                         state::FanoutContinuation::ScopeTeardown {
@@ -2259,9 +2272,60 @@ impl Engine {
                     self.state.pending_fanouts.get(&subscription_key),
                     Some(state::FanoutContinuation::ScopeTeardown { .. })
                 ) {
-                    self.clear_fanout(log, key);
+                    if self.incremental_stage_cleanup() {
+                        self.clear_leftover_stages(log, subscription_key);
+                    } else {
+                        self.clear_fanout(log, key);
+                    }
                 }
             }
+        }
+    }
+
+    /// Whether this partition clears a finished scope teardown's
+    /// announcement stages incrementally (#4055): see
+    /// [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`].
+    fn incremental_stage_cleanup(&self) -> bool {
+        self.state
+            .activated_capabilities
+            .contains(SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY)
+    }
+
+    /// The announcement stages left by the finished scope teardown keyed
+    /// `subscription_key` (#4055), in key order.
+    fn leftover_stages(&self, subscription_key: Key) -> Vec<Key> {
+        self.state
+            .pending_fanouts
+            .iter()
+            .filter(|(key, c)| {
+                matches!(c, state::FanoutContinuation::ScopeTeardown {
+                    subscription_key: sub, ..
+                } if *sub == subscription_key && **key != subscription_key)
+            })
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// One chunk of incremental stage cleanup (#4055): clears, in key
+    /// order, the leading leftover stages of the finished teardown keyed
+    /// `subscription_key` whose `FanoutContinuationCleared` records fit the
+    /// byte budget (at least one, so the chain ends). The scope stays halted
+    /// and its announcements suppressed until the last one is cleared.
+    fn clear_leftover_stages(&mut self, log: &mut Vec<Event>, subscription_key: Key) {
+        let stages = self.leftover_stages(subscription_key);
+        let partition = self.partition_id;
+        let bytes: Vec<u64> = stages
+            .iter()
+            .map(|key| {
+                self.emission_bytes(&Event::FanoutContinuationCleared {
+                    partition,
+                    key: *key,
+                })
+            })
+            .collect();
+        let n = fanout_budget::plan_stage_clear(&bytes, self.fanout_byte_budget);
+        for key in stages.into_iter().take(n) {
+            self.clear_fanout(log, key);
         }
     }
 
@@ -2347,17 +2411,27 @@ impl Engine {
     /// cleared with its scope teardown — so it is left out while that
     /// teardown is pending (#4034 review); an orphaned one is listed so its
     /// chunk clears it.
+    ///
+    /// Under incremental stage cleanup (#4055) one chunk clears a batch of a
+    /// finished teardown's stages, so only its lowest-keyed leftover stage
+    /// is listed: proposing every stage would make each round propose
+    /// (quadratically many) no-op chunks for stages an earlier chunk of the
+    /// same round already cleared.
     pub fn pending_fanout_keys(&self) -> Vec<Key> {
+        let incremental = self.incremental_stage_cleanup();
+        let mut listed: BTreeSet<Key> = BTreeSet::new();
         self.state
             .pending_fanouts
             .iter()
             .filter(|(key, c)| match c {
                 state::FanoutContinuation::ScopeTeardown {
                     subscription_key, ..
-                } if Self::is_announcement_stage(**key, c) => !matches!(
-                    self.state.pending_fanouts.get(subscription_key),
-                    Some(state::FanoutContinuation::ScopeTeardown { .. })
-                ),
+                } if Self::is_announcement_stage(**key, c) => {
+                    !matches!(
+                        self.state.pending_fanouts.get(subscription_key),
+                        Some(state::FanoutContinuation::ScopeTeardown { .. })
+                    ) && (!incremental || listed.insert(*subscription_key))
+                }
                 _ => true,
             })
             .map(|(key, _)| *key)

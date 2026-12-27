@@ -3214,3 +3214,203 @@ fn a_staged_teardown_resumes_identically_after_snapshot_restore() {
         );
     }
 }
+
+/// Drives [`drive_sibling_teardown`]'s staged teardown with the #4055
+/// incremental stage cleanup activated (or not) through the generic latch
+/// before the instance is created.
+fn drive_sibling_teardown_cleanup(
+    def: &ProcessDefinition,
+    budget: u64,
+    incremental: bool,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(true);
+    let mut log = Vec::new();
+    if incremental {
+        engine.set_capability_activation_envelope(vec![
+            crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into(),
+        ]);
+    }
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    (engine, commands, log)
+}
+
+fn stage_clears(out: &[Event]) -> usize {
+    out.iter()
+        .filter(|e| matches!(e, Event::FanoutContinuationCleared { .. }))
+        .count()
+}
+
+/// The announcement-stage keys (#3698) recorded anywhere in `log`.
+fn stage_keys(log: &[Event]) -> BTreeSet<Key> {
+    log.iter()
+        .filter_map(|e| match e {
+            Event::FanoutContinuationRecorded {
+                key,
+                continuation:
+                    crate::state::FanoutContinuation::ScopeTeardown {
+                        subscription_key, ..
+                    },
+                ..
+            } if key != subscription_key => Some(*key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `FanoutContinuationCleared` records of `out` that clear a stage.
+fn stage_clear_events(out: &[Event], stages: &BTreeSet<Key>) -> Vec<Event> {
+    out.iter()
+        .filter(|e| matches!(e, Event::FanoutContinuationCleared { key, .. } if stages.contains(key)))
+        .cloned()
+        .collect()
+}
+
+/// Red/green for #4055: a teardown that accumulated many announcement
+/// stages finalizes with every command within the byte budget. Without the
+/// capability the finalizing command clears every stage at once and
+/// overshoots; with it the stages outlive the teardown record and are
+/// cleared in byte-admitted batches by chunks of their own, one chunk
+/// proposed per teardown per round. The journal keeps the #3698 invariants
+/// and replays to the same state.
+#[test]
+fn many_teardown_stages_are_cleared_within_the_budget() {
+    const BUDGET: u64 = 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let (legacy_engine, legacy, log) = drive_sibling_teardown_cleanup(&def, BUDGET, false);
+        assert!(legacy_engine.state().pending_fanouts.is_empty());
+        let stages = stage_keys(&log);
+        assert!(stages.len() > 20, "many stages accumulated ({})", stages.len());
+        assert!(
+            legacy.iter().any(|c| {
+                let clears = stage_clear_events(c, &stages);
+                measured_bytes(&clears) > BUDGET && clears.len() == stages.len()
+            }),
+            "the legacy finalization clears every stage at once, past the budget"
+        );
+
+        let (engine, commands, log) = drive_sibling_teardown_cleanup(&def, BUDGET, true);
+        assert!(engine.capability_activated(crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY));
+        let stages = stage_keys(&log);
+        assert!(stages.len() > 20, "many stages accumulated ({})", stages.len());
+        let mut clearing = 0usize;
+        for out in &commands {
+            let clears = stage_clear_events(out, &stages);
+            if clears.is_empty() {
+                continue;
+            }
+            clearing += 1;
+            assert_eq!(clears.len(), out.len(), "a stage chunk only clears stages");
+            let bytes = measured_bytes(out);
+            assert!(
+                bytes <= BUDGET || clears.len() == 1,
+                "a stage chunk emitted {bytes} > {BUDGET}"
+            );
+        }
+        assert!(clearing > 2, "the stages were cleared across commands");
+        // The stages add no no-op chunk to the ones the legacy run has
+        // (the chunks that wait on their recipient's teardown).
+        let no_ops = |cs: &[Vec<Event>]| cs.iter().filter(|c| c.is_empty()).count();
+        assert_eq!(no_ops(&commands), no_ops(&legacy), "no no-op stage chunk");
+        assert_sibling_teardown_journal("incremental", &log);
+        assert!(engine.state().pending_fanouts.is_empty());
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
+    }
+}
+
+/// #4055: a finished teardown's leftover stages keep the scope halted and
+/// its announcements suppressed until the last one is cleared, and the tick
+/// lists one chunk per teardown, not one per stage.
+#[test]
+fn leftover_stages_keep_the_scope_halted_until_the_last_is_cleared() {
+    let mut engine = engine_with(&catch(), 0, 8 * 1024);
+    engine.set_capability_activation_envelope(vec![
+        crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into(),
+    ]);
+    engine
+        .apply_command(Command::create_instance_with(
+            "await-signal",
+            BTreeMap::new(),
+        ))
+        .unwrap();
+    let instance_key = *engine.state().instances.keys().next().unwrap();
+    let scope = 2;
+    let stage = |announced: Key| crate::state::FanoutContinuation::ScopeTeardown {
+        instance_key,
+        scope_element_instance_key: scope,
+        subscription_key: 10,
+        signal_key: 0,
+        operation_reference: None,
+        announced: vec![announced],
+    };
+    let record = |engine: &mut Engine, key: Key, continuation| {
+        crate::state::apply(
+            &mut engine.state,
+            &Event::FanoutContinuationRecorded {
+                partition: 0,
+                key,
+                continuation,
+            },
+        );
+    };
+    for key in [11, 12, 13] {
+        record(&mut engine, key, stage(key + 100));
+    }
+    record(
+        &mut engine,
+        20,
+        crate::state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            scope_element_instance_key: 3,
+            subscription_key: 30,
+            signal_key: 0,
+            operation_reference: None,
+            announced: vec![],
+        },
+    );
+    // Stage 20's teardown (30) is gone too: one key per finished teardown.
+    assert_eq!(engine.pending_fanout_keys(), vec![11, 20]);
+    assert!(engine.scope_teardown_halts(instance_key, scope));
+    // A budget fitting two clears: two chunks finish the teardown's stages.
+    let one = engine.emission_bytes(&Event::FanoutContinuationCleared {
+        partition: engine.partition_id,
+        key: 11,
+    });
+    engine.set_fanout_byte_budget(2 * one);
+    let out = engine
+        .apply_command(Command::ContinueFanout { key: 11 })
+        .unwrap();
+    assert_eq!(stage_clears(&out), 2);
+    assert!(engine.scope_teardown_halts(instance_key, scope));
+    assert_eq!(engine.pending_fanout_keys(), vec![13, 20]);
+    let out = engine
+        .apply_command(Command::ContinueFanout { key: 13 })
+        .unwrap();
+    assert_eq!(stage_clears(&out), 1);
+    assert!(!engine.scope_teardown_halts(instance_key, scope));
+    assert_eq!(engine.pending_fanout_keys(), vec![20]);
+}
