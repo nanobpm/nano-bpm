@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
 
-use super::split::{LogRange, Place, RetentionMode, SplitConfig};
-use super::{HistoryError, Scope, TableRows, UnitId, codec, hot};
+use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
+use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -893,4 +893,152 @@ fn a_remote_correlation_outlives_its_instance_but_not_its_deletion() {
         messages.open().unwrap();
         assert!(found(&messages).is_empty());
     }
+}
+
+/// An archive with one instance the hot store also has, and a tree it has not.
+fn with_archive(config: SplitConfig) -> Rig {
+    let mut rig = Rig::with(config);
+    rig.lose_hot();
+    for f in rig.files("ledger").into_iter().chain(rig.files("segment")) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let plain = ReadStore::open(Some(&rig.path())).unwrap();
+    rig.log = vec![
+        created(1, None),
+        completed(1),
+        created(8, None),
+        created(9, Some(8)),
+        completed(9),
+        completed(8),
+    ];
+    let all: Vec<&Event> = rig.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    // As after an eviction, or an archive recovery that was interrupted.
+    let conn = plain.conn.lock().unwrap();
+    for k in [8, 9] {
+        codec::delete_rows(&conn, UnitId::Instance(k)).unwrap();
+    }
+    drop(conn);
+    drop(plain);
+    rig
+}
+
+fn incomplete(rig: &Rig) -> u64 {
+    rig.store().incomplete_records().unwrap().0
+}
+
+#[test]
+fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
+    let start = with_archive(SplitConfig::default());
+    let archive = |rig: &Rig| ReadStore::terminal_archive_path(&rig.path());
+    // A restart at every step of the takeover.
+    for n in 0.. {
+        let mut rig = Rig::new();
+        rig.lose_hot();
+        for f in rig.files("ledger") {
+            std::fs::remove_file(f).unwrap();
+        }
+        for f in std::fs::read_dir(&start.dir).unwrap() {
+            let f = f.unwrap().path();
+            std::fs::copy(&f, rig.dir.join(f.file_name().unwrap())).unwrap();
+        }
+        rig.log = start.log.clone();
+        let split = Split::new(
+            Box::new(sqlite::SqliteHistory::beside(
+                &rig.path(),
+                0,
+                Box::new(|| None),
+            )),
+            rig.config.clone(),
+            rig.range(),
+        );
+        let mut left = n;
+        *split.on_step.lock().unwrap() = Some(Box::new(move |name| {
+            if left == 0 {
+                return Err(HistoryError::Database(format!("crash: {name}")));
+            }
+            left -= 1;
+            Ok(())
+        }));
+        let finished = super::incomplete::take_over_archive(&rig.path(), &split).is_ok();
+        drop(split);
+        rig.open().unwrap();
+        assert!(!archive(&rig).exists());
+        assert_eq!(incomplete(&rig), 2);
+        rig.drain();
+        assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [1]);
+        // A deletion reaches the tree, also when a crash comes between.
+        rig.push([deleted(8)]);
+        rig.crash_at(0);
+        assert!(rig.store().move_completed().is_err());
+        rig.crash();
+        rig.drain();
+        assert_eq!(incomplete(&rig), 0);
+        if finished {
+            assert!(n >= 4, "only {n} steps");
+            break;
+        }
+    }
+}
+
+#[test]
+fn incomplete_records_outlive_every_budget_unless_history_may_be_deleted() {
+    let limits = |retention, max_instances| SplitConfig {
+        retention,
+        max_bytes: 0,
+        max_instances,
+        ..SplitConfig::default()
+    };
+    for (config, kept) in [
+        (limits(RetentionMode::Off, 0), 2),
+        (limits(RetentionMode::Archive, 0), 2),
+        (limits(RetentionMode::Archive, 1), 2),
+        (limits(RetentionMode::Drop, 0), 0),
+        (limits(RetentionMode::Off, 1), 0),
+    ] {
+        let mut rig = with_archive(config.clone());
+        rig.open().unwrap();
+        rig.drain();
+        let mut take = |_: &[String]| Ok(());
+        let done = rig.store().enforce_retention(Some(&mut take)).unwrap();
+        assert_eq!(incomplete(&rig), kept, "{config:?}");
+        assert_eq!(done.incomplete, 2 - kept, "{config:?}");
+        if config.retention == RetentionMode::Off {
+            // They went first, and that was enough.
+            assert_eq!(rig.places().len(), 1, "{config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_disk_that_fills_during_the_move_loses_nothing() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=3);
+    rig.store = None;
+    let asked = AtomicUsize::new(0);
+    let space = move || {
+        Some(if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            u64::MAX
+        } else {
+            0
+        })
+    };
+    let store = ReadStore::open_split(
+        &rig.path(),
+        rig.config.clone(),
+        rig.range(),
+        1 << 20,
+        Box::new(space),
+    )
+    .unwrap();
+    assert_eq!(store.move_completed().unwrap().moved, 1);
+    assert!(matches!(store.move_completed(), Err(HistoryError::NoRoom)));
+    rig.store = Some(Arc::new(store));
+    rig.check("one moved");
+    rig.open().unwrap();
+    rig.drain();
+    rig.check("room again");
 }

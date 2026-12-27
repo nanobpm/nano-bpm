@@ -11,7 +11,8 @@ use rusqlite::{Connection, params};
 use super::projection::{Route, SplitBatch, next_queued};
 use super::split::{LogRange, Split, SplitConfig, is_visible};
 use super::{
-    HistoryError, HistoryStore, Ownership, Purge, PurgeReason, Scope, UnitId, codec, hot, sqlite,
+    HistoryError, HistoryStore, Ownership, Purge, PurgeReason, Scope, UnitId, codec, hot,
+    incomplete, sqlite,
 };
 use crate::store::{ReadStore, now_ms, terminal_state_predicate};
 
@@ -25,6 +26,14 @@ fn new_store_id() -> i64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(now_ms());
     ((h.finish() >> 1) as i64).max(1)
+}
+
+/// Whether the file at `path` is a store the split owns.
+fn is_split_file(path: &Path) -> Result<bool, HistoryError> {
+    if !crate::store::archive_present(path)? {
+        return Ok(false);
+    }
+    Ok(hot::is_split(&Connection::open(path)?)?)
 }
 
 impl ReadStore {
@@ -49,6 +58,9 @@ impl ReadStore {
         history: Box<dyn HistoryStore>,
     ) -> Result<Self, HistoryError> {
         let split = Split::new(history, config, log);
+        if !is_split_file(path)? {
+            incomplete::take_over_archive(path, &split)?;
+        }
         let mut store = Self::open_for_split(path)?;
         store.join_history(&split)?;
         store.split = Some(split);

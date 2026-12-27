@@ -81,6 +81,21 @@ pub struct SqliteHistory {
 /// and the exhaustive ones would take an hour with it.
 pub(super) const DURABLE: &str = if cfg!(test) { "OFF" } else { "FULL" };
 
+/// Makes a file created, renamed or deleted at `path` durable.
+pub(super) fn sync_parent(path: &Path) -> Result<(), HistoryError> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    // Elsewhere a directory cannot be opened as a file.
+    if cfg!(unix) {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| HistoryError::Database(format!("sync {}: {e}", dir.display())))?;
+    }
+    Ok(())
+}
+
 /// Opens an existing file; never creates one.
 fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
@@ -192,14 +207,7 @@ impl SqliteHistory {
     }
 
     fn sync_dir(&self) -> Result<(), HistoryError> {
-        let dir = if self.dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            &self.dir
-        };
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| HistoryError::Database(format!("sync {}: {e}", dir.display())))
+        sync_parent(&self.ledger_path())
     }
 
     fn remove_files(&self, path: &Path) -> Result<(), HistoryError> {

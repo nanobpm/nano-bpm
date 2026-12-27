@@ -274,6 +274,7 @@ impl ReadStore {
     /// it. The record is mirrored first: what a lost hot store would forget is
     /// never removed early.
     pub(super) fn apply_pending_removals(&self, split: &Split) -> Result<(), HistoryError> {
+        self.delete_incomplete(split)?;
         let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             conn.query_row(

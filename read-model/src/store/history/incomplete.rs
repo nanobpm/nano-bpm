@@ -1,0 +1,188 @@
+//! The incomplete records (L4 of the issue, L5 of the ADR): instances only the
+//! old terminal archive holds. It never kept jobs, incidents or element
+//! instances, so they are set apart in a file of their own. Nothing searches
+//! or exports it. Only a user deletion, or retention that may delete without
+//! an archive, removes from it.
+//!
+//! The file is the old archive itself, renamed. It is local to the node
+//! wherever the history is, because it is a leftover and not part of it.
+
+use std::path::{Path, PathBuf};
+
+use nanobpmn_engine_core::Key;
+use rusqlite::{Connection, OpenFlags};
+
+use super::split::Split;
+use super::{HistoryError, hot, sqlite};
+use crate::store::{
+    ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive,
+};
+
+/// Where the incomplete records of the store at `base` are.
+pub(crate) fn path_beside(base: &Path) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .map_or_else(|| "read-model".into(), |s| s.to_string_lossy().into_owned());
+    base.with_file_name(format!("{stem}.incomplete.sqlite"))
+}
+
+fn io_error(what: &str, path: &Path, e: &std::io::Error) -> HistoryError {
+    HistoryError::Database(format!("{what} {}: {e}", path.display()))
+}
+
+/// Turns the terminal archive beside `base` into the incomplete records. Every
+/// step can be repeated, and the archive keeps its name until the last one.
+pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), HistoryError> {
+    let archive = ReadStore::terminal_archive_path(base);
+    let target = path_beside(base);
+    if !archive_present(&archive)? {
+        return Ok(());
+    }
+    if archive_present(&target)? {
+        return Err(HistoryError::Blocked(format!(
+            "both {} and {} exist: another build used this store; move one of them away",
+            archive.display(),
+            target.display()
+        )));
+    }
+    // The previous format's own opening finishes what that format had pending:
+    // schema changes, queued captures and queued retractions.
+    drop(ReadStore::open(Some(base))?);
+    split.step("archive settled")?;
+    {
+        let conn = Connection::open(base)?;
+        attach_archive(&conn, &archive)?;
+        // What the hot store holds is complete, or was restored and searchable
+        // before: it moves like any other instance.
+        let held = (|| -> rusqlite::Result<()> {
+            let keys: Vec<Key> = conn
+                .prepare(
+                    "SELECT key FROM terminal_archive.process_instances \
+                     WHERE key IN (SELECT key FROM main.process_instances)",
+                )?
+                .query_map([], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+                .collect::<rusqlite::Result<_>>()?;
+            for part in keys.chunks(500) {
+                let tx = conn.unchecked_transaction()?;
+                delete_archived_history(&tx, part, usize::MAX)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })();
+        detach_archive(&conn);
+        held?;
+    }
+    split.step("archive reduced")?;
+    // One file, without a log beside it that a rename would leave behind.
+    let conn = Connection::open(&archive)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    drop(conn);
+    if mode != "delete" {
+        return Err(HistoryError::Blocked(format!(
+            "{} is in use",
+            archive.display()
+        )));
+    }
+    std::fs::File::open(&archive)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io_error("sync", &archive, &e))?;
+    split.step("archive closed")?;
+    std::fs::rename(&archive, &target).map_err(|e| io_error("rename", &archive, &e))?;
+    sqlite::sync_parent(&target)?;
+    split.step("archive renamed")?;
+    let count = count(&target)?;
+    tracing::info!(
+        records = count,
+        file = %target.display(),
+        "the terminal archive is retired; what only it held is incomplete and kept apart"
+    );
+    Ok(())
+}
+
+fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
+    if !archive_present(path)? {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "synchronous", sqlite::DURABLE)?;
+    Ok(Some(conn))
+}
+
+fn count(path: &Path) -> Result<u64, HistoryError> {
+    let Some(conn) = open(path)? else {
+        return Ok(0);
+    };
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))?;
+    Ok(n as u64)
+}
+
+impl ReadStore {
+    /// How many incomplete records are kept, and the bytes they take.
+    pub fn incomplete_records(&self) -> Result<(u64, u64), HistoryError> {
+        let (_, path) = self.split_on()?;
+        let path = path_beside(path);
+        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        Ok((count(&path)?, bytes))
+    }
+
+    /// Carries out user deletions in the incomplete records.
+    pub(super) fn delete_incomplete(&self, split: &Split) -> Result<(), HistoryError> {
+        let (_, path) = self.split_on()?;
+        let (keys, version) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let done = hot::control(&conn, "incomplete_applied")?;
+            let keys: Vec<i64> = conn
+                .prepare_cached("SELECT key FROM split_tombstones WHERE version > ?1")?
+                .query_map([done], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            (keys, hot::control(&conn, "version")?)
+        };
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let file = path_beside(path);
+        if archive_present(&file)? {
+            let conn = Connection::open_in_memory()?;
+            attach_archive(&conn, &file)?;
+            let tx = conn.unchecked_transaction()?;
+            for key in keys {
+                // The records' own parent links are all there is of the tree.
+                let tree: Vec<Key> = tx
+                    .prepare_cached(
+                        "WITH RECURSIVE t(key) AS (SELECT ?1 UNION \
+                         SELECT p.key FROM terminal_archive.process_instances p \
+                         JOIN t ON p.parent_process_instance_key = t.key) SELECT key FROM t",
+                    )?
+                    .query_map([key], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+                    .collect::<rusqlite::Result<_>>()?;
+                delete_archived_history(&tx, &tree, usize::MAX)?;
+            }
+            tx.commit()?;
+        }
+        split.step("incomplete records deleted, not recorded")?;
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        hot::set(&conn, "incomplete_applied", version)?;
+        Ok(())
+    }
+
+    /// Expires the incomplete records, all at once. Returns how many.
+    pub(super) fn expire_incomplete(&self, split: &Split) -> Result<u64, HistoryError> {
+        let (_, path) = self.split_on()?;
+        let file = path_beside(path);
+        let n = count(&file)?;
+        tracing::warn!(
+            records = n,
+            file = %file.display(),
+            "retention deletes the incomplete records of the old terminal archive first"
+        );
+        split.step("incomplete records about to expire")?;
+        std::fs::remove_file(&file).map_err(|e| io_error("delete", &file, &e))?;
+        sqlite::sync_parent(&file)?;
+        Ok(n)
+    }
+}

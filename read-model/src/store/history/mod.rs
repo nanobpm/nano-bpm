@@ -22,6 +22,7 @@
 pub(crate) mod codec;
 mod exchange;
 pub(super) mod hot;
+mod incomplete;
 mod mover;
 pub(super) mod projection;
 mod recovery;
