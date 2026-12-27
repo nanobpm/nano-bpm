@@ -15,13 +15,13 @@ const script = page.match(/```bash\n(# caught-up\.sh [\s\S]*?)```/)?.[1];
 
 const URLS = ['http://n0', 'http://n1', 'http://n2'];
 
-/** One `/debug/raft` row, in the format of `raft_debug_body` in server/src/main.rs. */
+/** One `/debug/raft` row, in the format of `raft_debug_body` in server/src/main.rs. An `undefined` field is left out. */
 const row = (node, partition, over = {}) => {
   const f = {
     partition, node, state: node === partition % 3 ? 'Leader' : 'Follower', term: 3, leader: partition % 3,
     last_log: 900, applied: 900, apply_lag: 0, snapshot: -1, purged: -1, ...over,
   };
-  return Object.entries(f).map(([k, v]) => `${k}=${v}`).join(' ');
+  return Object.entries(f).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`).join(' ');
 };
 const report = (node, partitions = [0, 1, 2]) => `${partitions.map((p) => row(node, p)).join('\n')}\n`;
 const healthy = () => URLS.map((_, node) => ({ body: report(node) }));
@@ -120,4 +120,31 @@ test('no leader, two leaders, an old term, a lag and a stopped member are refuse
   refuses(withRow(1, { term: 2 }), /behind/);
   refuses(withRow(1, { applied: 849 }), /behind/);
   refuses(withRow(1, { state: 'Shutdown' }), /state Shutdown/);
+});
+
+// A field the script compares but cannot read must not count as 0 or as equal.
+for (const field of ['partition', 'node', 'state', 'term', 'leader', 'applied']) {
+  test(`a missing, empty or unreadable ${field} is refused`, () => {
+    for (const value of [undefined, '', '?', '-1', '9x']) {
+      const broken = (nodes) => run(URLS.map((_, n) => ({
+        body: `${[row(n, 0, nodes.includes(n) ? { [field]: value } : {}), row(n, 1), row(n, 2)].join('\n')}\n`,
+      })));
+      refuses(broken([0])); // the leader
+      refuses(broken([1])); // a follower
+      refuses(broken([0, 1, 2])); // every node, so the values agree
+    }
+  });
+}
+
+test('a leader without its applied index does not let empty followers pass', () => {
+  const nodes = URLS.map((_, n) => ({
+    body: `${[row(n, 0, { applied: n === 0 ? undefined : 0 }), row(n, 1), row(n, 2)].join('\n')}\n`,
+  }));
+  refuses(run(nodes), /http:\/\/n0: unreadable row/);
+});
+
+test('an answer that is not a raft report is refused', () => {
+  const nodes = healthy();
+  nodes[2].body += '<html>partial</html>\n';
+  refuses(run(nodes), /http:\/\/n2: unreadable row/);
 });

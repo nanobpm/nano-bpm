@@ -76,6 +76,10 @@ for u in "$@"; do
 done | awk -v want="$#" -v parts="$partitions" '
   / DOWN$/ { print; bad = 1; next }
   { delete f; for (i = 1; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] }
+    ok = f["state"] != ""   # a missing number would compare as 0
+    split("partition node term leader applied", need, " ")
+    for (i in need) if (f[need[i]] !~ /^[0-9]+$/) ok = 0
+    if (!ok) { print f["url"] ": unreadable row: " $0; bad = 1; next }
     n++; p = f["partition"]; key[n] = p; node[n] = f["url"]; state[n] = f["state"]
     if (!((p, f["node"]) in had)) { had[p, f["node"]] = 1; seen[p]++ }
     app[n] = f["applied"] + 0; term[n] = f["term"]; lead[n] = f["leader"]
@@ -102,8 +106,9 @@ bash caught-up.sh 3 http://a.example.com:8080 http://b.example.com:8080 http://c
 
 It prints `caught up` and exits 0 when all three nodes answer and report every
 expected partition, each partition has exactly one leader, and no node is more
-than 50 log entries behind. Otherwise it names the problem and exits with an error. It reads `/debug/raft`, which needs
-the API token from another machine.
+than 50 log entries behind. Otherwise it names the problem and exits with an
+error. A row with a missing or unreadable value also counts as a problem. The
+script reads `/debug/raft`, which needs the API token from another machine.
 
 Two other views are easy to misread:
 
