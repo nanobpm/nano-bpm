@@ -1147,6 +1147,44 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     assert_eq!(activate(b.port, 5000, 600_000).len(), acked.len());
 }
 
+/// #4548: a node that took over without a local document store keeps one
+/// elsewhere; after it handed that over and got the lead back, it still starts
+/// on it (A without documents to B, B to C with documents, back to B).
+#[test]
+fn a_former_standby_keeps_its_own_document_store_through_a_later_rollback() {
+    let first = Pair::new("chain-documents");
+    let mut a = first.source(&[]);
+    create_n(a.port, 2);
+    first.attach();
+    let (code, _, err) = first.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    a.restarted();
+    a.kill();
+
+    let b_dir = first.standby_dir();
+    let second = Pair::new("chain-documents-next");
+    let (elsewhere, theirs) = stores(&second);
+    let mut b = second.source_on(&b_dir, &local(&elsewhere));
+    let mut known = Known::new();
+    put(b.port, &mut known, "a", "content a");
+    second.attach();
+    let (code, _, err) = second.go_live(&local(&theirs));
+    assert_eq!(code, 0, "{err}");
+    b.restarted();
+    b.kill();
+    for (sub, dir) in [
+        ("rollback-release", second.standby_dir()),
+        ("rollback-resume", b_dir.clone()),
+    ] {
+        let (code, _, err) = second.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+
+    assert!(!b_dir.join("external/documents").exists());
+    let b = Node::boot(&b_dir, &local(&elsewhere));
+    serves_documents(b.port, &known);
+}
+
 /// The no-write rollback: the new node gives the lead up for good, then the
 /// old source serves again. Killed between its steps, it still ends that way.
 /// With a write on the new leader it is refused.

@@ -469,7 +469,11 @@ fn a_resumed_directory_is_checked_only_if_it_took_over() {
         };
         crate::handover::store(
             &dest,
-            &crate::handover::Record::Resumed { ticket, took_over },
+            &crate::handover::Record::Resumed {
+                ticket,
+                took_over,
+                took_documents: false,
+            },
         )
         .unwrap();
         let other = || Err(BaseCopyError::Adoption("other stores".into()));

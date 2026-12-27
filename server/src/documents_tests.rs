@@ -1871,6 +1871,33 @@ fn a_replayed_change_during_the_check_is_not_damage() {
     assert!(document_tail::check_contents_with(dir.path(), &read).is_err());
 }
 
+/// #4548: a check whose first content read lands inside a replayed put, and
+/// whose second lands after a delete of the same document, does not call the
+/// document damaged: the delete removed it, so nothing is lost.
+#[test]
+fn a_delete_during_the_check_is_not_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    let reads = std::cell::Cell::new(0);
+    let read = |p: &std::path::Path| {
+        reads.set(reads.get() + 1);
+        match reads.get() {
+            // Inside the put: the metadata is unchanged, the content not there.
+            1 => Err(std::io::ErrorKind::NotFound.into()),
+            // The delete removes both before the second read.
+            2 => {
+                std::fs::remove_file(dir.path().join("a.json")).unwrap();
+                std::fs::remove_file(dir.path().join("a.bin")).unwrap();
+                std::fs::read(p)
+            }
+            _ => std::fs::read(p),
+        }
+    };
+    document_tail::check_contents_with(dir.path(), &read).unwrap();
+    assert_eq!(reads.get(), 2);
+}
+
 /// The generated answers know no 503; the problem's status reaches the client.
 #[tokio::test]
 async fn a_paused_store_answers_503() {

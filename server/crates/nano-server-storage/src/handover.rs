@@ -68,6 +68,10 @@ pub enum Record {
         /// See [`Record::took_over`].
         #[serde(default)]
         took_over: bool,
+        /// See [`Record::took_documents`]: kept from the record before, since
+        /// `ticket` is of a later handover in which this was the source.
+        #[serde(default)]
+        took_documents: bool,
     },
     /// Standby: applied and synced through `F`; does not know of a fence.
     Applied { ticket: Ticket, new_leader: String },
@@ -95,6 +99,10 @@ pub enum Record {
         /// See [`Record::took_over`].
         #[serde(default)]
         took_over: bool,
+        /// See [`Record::took_documents`]: kept from the record before, since
+        /// `ticket` is of a later handover in which this was the source.
+        #[serde(default)]
+        took_documents: bool,
     },
 }
 
@@ -115,8 +123,15 @@ impl Record {
     /// (#4548): it must then serve exactly that store, also when its directory
     /// is gone.
     pub fn took_documents(&self) -> bool {
-        let standby = matches!(self, Self::Applied { .. } | Self::FenceProof { .. });
-        (standby || self.took_over()) && self.ticket().documents.is_some()
+        match self {
+            Self::Fenced { took_documents, .. } | Self::Resumed { took_documents, .. } => {
+                *took_documents
+            }
+            Self::Applied { ticket, .. }
+            | Self::FenceProof { ticket }
+            | Self::Leading { ticket, .. }
+            | Self::RolledBack { ticket } => ticket.documents.is_some(),
+        }
     }
 
     /// Whether this directory once took over from a source. It then holds a
@@ -239,10 +254,12 @@ fn replacing() -> MutexGuard<'static, ()> {
 /// After an error the fence may be on disk (see [`store`]).
 pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Record> {
     let _one = replacing();
+    let previous = load(dir)?;
     let record = Record::Fenced {
         ticket,
         new_leader,
-        took_over: load(dir)?.is_some_and(|r| r.took_over()),
+        took_over: previous.as_ref().is_some_and(Record::took_over),
+        took_documents: previous.as_ref().is_some_and(Record::took_documents),
     };
     store(dir, &record)?;
     Ok(record)
@@ -384,6 +401,7 @@ mod tests {
                     ticket: t(),
                     new_leader: new_leader.clone(),
                     took_over: false,
+                    took_documents: false,
                 },
                 false,
             ),
@@ -409,6 +427,7 @@ mod tests {
                 Record::Resumed {
                     ticket: t(),
                     took_over: true,
+                    took_documents: false,
                 },
                 true,
             ),
@@ -451,6 +470,7 @@ mod tests {
         let resumed = |took_over| Record::Resumed {
             ticket: ticket.clone(),
             took_over,
+            took_documents: false,
         };
         assert!(!fenced().took_over(), "never a standby");
         store(&dir, &resumed(false)).unwrap();

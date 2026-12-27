@@ -452,9 +452,8 @@ pub(crate) fn inventory(dir: &Path) -> io::Result<String> {
     Ok(content_hash(all.as_bytes()))
 }
 
-/// Checks the content of every document in the standby's directory `dir`
-/// against its content hash. [`apply`] may run meanwhile: it checks what it
-/// writes, so a document that changed since its metadata was read is skipped.
+/// Checks the content of every document in the store directory `dir` against
+/// its content hash, for a store no one applies to meanwhile.
 pub(crate) fn check_contents(dir: &Path) -> io::Result<()> {
     check_contents_with(dir, &|p: &Path| fs::read(p))
 }
@@ -465,26 +464,50 @@ pub(crate) fn check_contents_with(
     dir: &Path,
     read_content: &dyn Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
+    recheck_contents(dir, &suspect_contents_with(dir, read_content)?)
+}
+
+/// The ids of the documents in the standby's directory `dir` whose content
+/// looks damaged. [`apply`] may run meanwhile, so a read can race with a
+/// change: [`recheck_contents`] decides, where nothing applies.
+pub(crate) fn suspect_contents(dir: &Path) -> io::Result<Vec<String>> {
+    suspect_contents_with(dir, &|p: &Path| fs::read(p))
+}
+
+fn suspect_contents_with(
+    dir: &Path,
+    read_content: &dyn Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<String>> {
+    let mut suspects = Vec::new();
     for id in document_ids(dir)? {
         let (bin, json) = document_files(dir, &id);
         let Some(meta) = if_present(fs::read(&json))? else {
             continue;
         };
-        let intact = |content: Option<Vec<u8>>| {
-            serde_json::from_slice::<StoredMetadata>(&meta).is_ok_and(|m| {
-                content
-                    .is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
-            })
-        };
-        if intact(if_present(read_content(&bin))?) {
+        if intact(&meta, if_present(read_content(&bin))?) {
             continue;
         }
         // `apply` removes the metadata before it touches the content, but a
-        // replayed change writes the same metadata again: the document is
+        // replayed change writes the same metadata again: the document looks
         // damaged only if its content still fails once the metadata is back.
         if if_present(fs::read(&json))?.as_ref() == Some(&meta)
-            && !intact(if_present(read_content(&bin))?)
+            && !intact(&meta, if_present(read_content(&bin))?)
         {
+            suspects.push(id);
+        }
+    }
+    Ok(suspects)
+}
+
+/// Fails if one of the documents `ids` in `dir` that still has metadata does
+/// not match its content hash. The caller excludes changes.
+pub(crate) fn recheck_contents(dir: &Path, ids: &[String]) -> io::Result<()> {
+    for id in ids {
+        let (bin, json) = document_files(dir, id);
+        let Some(meta) = if_present(fs::read(&json))? else {
+            continue;
+        };
+        if !intact(&meta, if_present(fs::read(&bin))?) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("document {id} does not match its content hash"),
@@ -492,6 +515,13 @@ pub(crate) fn check_contents_with(
         }
     }
     Ok(())
+}
+
+/// Whether `content` is what the metadata `meta` names.
+fn intact(meta: &[u8], content: Option<Vec<u8>>) -> bool {
+    serde_json::from_slice::<StoredMetadata>(meta).is_ok_and(|m| {
+        content.is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
+    })
 }
 
 /// Refuses a store in `dir` holding content without metadata: what a

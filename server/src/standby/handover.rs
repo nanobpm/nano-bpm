@@ -956,7 +956,7 @@ fn apply_through_fence(
     // meanwhile is checked as it arrives.
     let mut contents = takes_documents(dir, &go.source).map_err(failed)?.map(|_| {
         let dir = documents_dir.clone();
-        std::thread::spawn(move || document_tail::check_contents(&dir))
+        std::thread::spawn(move || document_tail::suspect_contents(&dir))
     });
     let followed = follow_blocking(remote, handle, dir, &go.source, &mut |round| {
         let other = |e: String| FollowError::Other(e);
@@ -973,9 +973,12 @@ fn apply_through_fence(
                 return Ok(false);
             }
             if let Some(checked) = contents.take() {
-                checked
+                let suspects = checked
                     .join()
                     .unwrap_or_else(|_| Err(io::Error::other("the document check failed")))
+                    .map_err(|e| other(e.to_string()))?;
+                // Here, between applied rounds, no change races the reads.
+                document_tail::recheck_contents(&documents_dir, &suspects)
                     .map_err(|e| other(e.to_string()))?;
             }
             let drained = post(
@@ -1232,7 +1235,10 @@ fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
     match handover::load_settled(dir).map_err(failed)? {
         Some(Record::Resumed { ticket, .. }) if ticket == released => {}
         Some(Record::Fenced {
-            ticket, took_over, ..
+            ticket,
+            took_over,
+            took_documents,
+            ..
         }) => {
             let resumed = SourceAction::Resume {
                 release_current: ticket == released,
@@ -1240,7 +1246,12 @@ fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
             if source_step(SourcePhase::Fenced, resumed) != SourcePhase::Serving {
                 return Err(failed("the release is for another handover"));
             }
-            handover::store(dir, &Record::Resumed { ticket, took_over }).map_err(failed)?;
+            let resumed = Record::Resumed {
+                ticket,
+                took_over,
+                took_documents,
+            };
+            handover::store(dir, &resumed).map_err(failed)?;
             crash_point("rollback-resumed");
         }
         _ => return Err(failed("this data directory is not fenced")),
@@ -1302,12 +1313,14 @@ mod tests {
             ticket: ticket.clone(),
             new_leader: "http://new.example.com".into(),
             took_over: false,
+            took_documents: false,
         };
         handover::store(&dir, &fenced).unwrap();
         assert!(lock_fenced(&dir).unwrap().is_some());
         let resumed = Record::Resumed {
             ticket,
             took_over: false,
+            took_documents: false,
         };
         handover::store(&dir, &resumed).unwrap();
         assert!(lock_fenced(&dir).unwrap().is_none());

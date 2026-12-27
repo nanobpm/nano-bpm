@@ -1696,6 +1696,64 @@ fn a_recorded_document_handover_requires_its_store() {
     check(Some(&own)).unwrap();
 }
 
+/// #4548: whether a directory took documents over is its own history, not
+/// the ticket of a later handover in which it was the source: a node that
+/// took over from a source without a local store, and then handed over with
+/// one kept elsewhere, still starts on that store after the rollback.
+#[test]
+fn a_later_handover_does_not_make_a_source_take_documents_over() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    for took in [false, true] {
+        let dir = temp_dir("layout-documents-later-handover");
+        fs::create_dir_all(&dir).unwrap();
+        let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+        let ticket = |documents| crate::handover::Ticket {
+            attempt: "a".into(),
+            position: 1,
+            standby_id: "s".into(),
+            documents,
+        };
+        let leading = crate::handover::Record::Leading {
+            ticket: ticket(took.then_some(2)),
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        };
+        crate::handover::store(&dir, &leading).unwrap();
+        let fenced =
+            crate::handover::fence(&dir, ticket(Some(3)), "http://new.example.com".into()).unwrap();
+        assert_eq!(fenced.took_documents(), took);
+        let crate::handover::Record::Fenced {
+            ticket,
+            took_over,
+            took_documents,
+            ..
+        } = fenced
+        else {
+            panic!("not fenced");
+        };
+        let resumed = crate::handover::Record::Resumed {
+            ticket,
+            took_over,
+            took_documents,
+        };
+        assert_eq!(resumed.took_documents(), took);
+        crate::handover::store(&dir, &resumed).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        let result = check_layout(&dir, Some(&journal), Some(&db), layout, Some(&elsewhere));
+        if took {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("missing"), "{err}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 #[test]
 fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
     assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));
