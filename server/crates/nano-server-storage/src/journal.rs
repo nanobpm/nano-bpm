@@ -3349,6 +3349,21 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// The state of every instance this journal holds, resident or cold
+    /// (#4560). Which instances are cold depends on this process's own memory
+    /// pressure, so only the union is comparable between replicas.
+    pub fn held_instance_states(&self) -> impl Iterator<Item = ProcessInstanceState> + '_ {
+        let cold = self.cold.iter().flat_map(|c| c.index.instance_states());
+        self.state().instances.values().map(|i| i.state).chain(cold)
+    }
+
+    /// The state of every job this journal holds, including the jobs of cold
+    /// instances (#4560).
+    pub fn held_job_states(&self) -> impl Iterator<Item = JobState> + '_ {
+        let cold = self.cold.iter().flat_map(|c| c.index.job_states());
+        self.state().jobs.values().map(|j| j.state).chain(cold)
+    }
+
     /// Every instance key this journal still holds, in ANY state (hot, incl.
     /// resident terminal shells awaiting exporter eviction, plus cold). The
     /// remote in-flight reconcile (#2634) keeps a retired key's terminal
