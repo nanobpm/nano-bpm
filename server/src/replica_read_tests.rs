@@ -335,3 +335,17 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
         "a retired member confirms nothing"
     );
 }
+
+/// #4706 review: a non-ACTIVE replica answer is served only by the member
+/// that took the leader-confirmed fence, still installed and caught up.
+#[test]
+fn replica_answer_member_current_requires_the_fenced_member() {
+    for replaced in [false, true] {
+        for awaiting in [false, true] {
+            assert_eq!(
+                replica_answer_member_current(replaced, awaiting),
+                !replaced && !awaiting
+            );
+        }
+    }
+}

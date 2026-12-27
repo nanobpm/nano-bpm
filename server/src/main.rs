@@ -35459,7 +35459,9 @@ impl ServerImpl {
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
-        let first = match self.call_hierarchy_node(key).await {
+        // #4706 review: an owner that failed one hop is not waited on again.
+        let mut owners_down = std::collections::BTreeSet::new();
+        let first = match self.call_hierarchy_node(key, &mut owners_down).await {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
@@ -35483,7 +35485,7 @@ impl ServerImpl {
             if chain.iter().any(|n| n.key == parent_key) {
                 break;
             }
-            match self.call_hierarchy_node(parent_key).await {
+            match self.call_hierarchy_node(parent_key, &mut owners_down).await {
                 Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
@@ -35521,7 +35523,11 @@ impl ServerImpl {
     /// instance; `Err` = the owner could not answer (never shown as absent).
     /// Definitions are replicated to every node, so the gateway resolves the
     /// definition name itself.
-    async fn call_hierarchy_node(&self, key: u64) -> Result<Option<CallHierarchyNode>, String> {
+    async fn call_hierarchy_node(
+        &self,
+        key: u64,
+        owners_down: &mut std::collections::BTreeSet<u32>,
+    ) -> Result<Option<CallHierarchyNode>, String> {
         let Some(owner) = self.read_route(key) else {
             return Ok(self
                 .store
@@ -35533,7 +35539,9 @@ impl ServerImpl {
                     process_definition_id: inst.process_definition_id,
                 }));
         };
-        let (status, body) = self.forward_instance_get(owner, key).await;
+        let (status, body) = self
+            .forward_instance_get_with(owner, key, owners_down)
+            .await;
         call_hierarchy_node_from_owner(owner, status, body)
     }
 
