@@ -328,6 +328,47 @@ where C: RaftTypeConfig
         }
     }
 
+    /// Replicate to `target` by snapshot, because the logs of the request in flight are gone from the
+    /// local log store.
+    ///
+    /// If the current snapshot does not cover the missing logs, build one that does. The next
+    /// heartbeat then retries.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub(crate) fn handle_missing_logs(&mut self, target: C::NodeId, request_id: RequestId) {
+        let snapshot_last = self.state.snapshot_last_log_id().cloned();
+
+        let Some(p) = self.leader.progress.get_mut(&target) else {
+            return;
+        };
+
+        let first_missing = match &p.inflight {
+            Inflight::Logs { log_id_range, .. } if p.inflight.is_my_id(request_id) => log_id_range.prev.next_index(),
+            _ => {
+                tracing::debug!("ignore stale missing-logs report: {}, progress: {}", request_id, p);
+                return;
+            }
+        };
+
+        if let Some(inflight) = p.fallback_to_snapshot(first_missing, snapshot_last) {
+            Self::send_to_target(self.output, &target, inflight);
+        } else {
+            tracing::error!(
+                "log {} needed by target={} is missing and not covered by the current snapshot({})",
+                first_missing,
+                target,
+                self.state.snapshot_last_log_id().display()
+            );
+
+            // A snapshot can only cover applied logs.
+            if self.state.io_applied().next_index() > first_missing {
+                self.snapshot_handler().trigger_snapshot();
+            }
+        }
+
+        // The logs are no longer in use by this target.
+        self.try_purge_log();
+    }
+
     /// Update replication streams to reflect replication progress change.
     #[tracing::instrument(level = "debug", skip_all)]
     pub(crate) fn rebuild_replication_streams(&mut self) {
