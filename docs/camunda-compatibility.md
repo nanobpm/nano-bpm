@@ -121,7 +121,9 @@ enclosing scope reaches every tool once the container has completed. Cancelled
 paths, and an interrupted container, drop their subscriptions. An
 `isForCompensation` activity wired to a compensation boundary is a handler, not a
 tool: it cannot be activated by id. A compensation throw nested in an event
-sub-process directly inside the container is rejected at deploy. Pinned by
+sub-process directly inside the container is rejected at deploy. During a rolling
+upgrade, a definition using any of this is refused with a retryable `503` until
+every member advertises `adhoc-compensation-v1`. Pinned by
 `engine/tests/adhoc_compensation.rs`.
 
 | Element | Status | Evidence |

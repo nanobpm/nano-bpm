@@ -58,10 +58,12 @@ orchestration, where the ad-hoc container is an ordinary job worker and its
   gateways / events) is retained in the executable graph and, on activation,
   mints its inner instance, injects a token at the body's start event, and
   completes only when the body reaches its end event, feeding the loop like any
-  other tool (cancel tears the body down across the tool boundary; #872).
+  other tool (cancel tears the body down across the tool boundary; #872);
+  **compensation inside ad-hoc** — a completed tool's handler runs for a throw
+  on its own execution path, or for one in the enclosing scope once the
+  container has completed (#633).
 - **Deferred:** the `BPMN_TASK` `activeElementsCollection` declarative variant
-  (v1.1); compensation inside ad-hoc; per-tool
-  retries/priority (currently defaulted).
+  (v1.1); per-tool retries/priority (currently defaulted).
 
 **Observability.** Every tool activation is a first-class **read-model element
 instance** — the engine emits the standard `ElementActivated`/`ElementCompleted`
