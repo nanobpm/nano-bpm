@@ -1390,6 +1390,24 @@ mod tests {
         );
     }
 
+    /// #4131: an unknown escape keeps its backslash (feel-scala
+    /// `translateEscapes`), so regex classes like `\s` reach the builtins.
+    #[test]
+    fn unknown_string_escape_keeps_backslash() {
+        let c = ctx(&[]);
+        let s = |v: &str| Value::Str(v.into());
+        assert_eq!(eval(r#"string length("\s")"#, &c), Ok(Value::Int(2)));
+        assert_eq!(
+            eval(r#"split("ux, security", "\s*,\s*")"#, &c),
+            Ok(Value::List(vec![s("ux"), s("security")]))
+        );
+        assert_eq!(eval(r#"replace("a1b", "\d", "-")"#, &c), Ok(s("a-b")));
+        assert_eq!(eval(r#"matches("a b", "a\sb")"#, &c), Ok(Value::Bool(true)));
+        // Known escapes still translate.
+        assert_eq!(eval(r#""a\\b""#, &c), Ok(s("a\\b")));
+        assert_eq!(eval(r#""\n\t\b\f""#, &c), Ok(s("\n\t\u{8}\u{c}")));
+    }
+
     #[test]
     fn builtin_functions() {
         let c = ctx(&[]);
