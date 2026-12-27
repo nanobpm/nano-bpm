@@ -13,10 +13,16 @@
 //!    without ever serving, and without changing a byte of the storage (no
 //!    silent skip of the record, no rewind to an older state).
 //!
+//! A control run (#4346) repeats the scenario with enforcement off, so this
+//! build writes neither the policy (which the previous release can decode) nor
+//! its fence. There the same binary must start, serve and hold this build's
+//! state, both from the snapshot and by replaying the whole journal, the path
+//! on which it refuses the fence. Nothing else in the storage makes it refuse.
+//!
 //! The previous release is the newest release that predates the record under
 //! test (`EnforcementPolicyFenced`, the only record this scenario writes),
 //! built from its tag by `scripts/upgrade-harness.sh downgrade-run`, which CI runs
-//! nightly (`.github/workflows/upgrade-harness-nightly.yml`). The test is
+//! nightly (`.github/workflows/upgrade-harness-nightly.yml`). Both tests are
 //! ignored unless `NANO_DOWNGRADE_OLD_BIN` names that binary.
 
 #![allow(
@@ -41,8 +47,12 @@ use std::{
 const VARIANT: &str = "EnforcementPolicyFenced";
 /// From spawn until this build reports its port and answers HTTP.
 const READY: Duration = Duration::from_secs(60);
-/// Until the previous release exits over the fenced storage.
+/// Until the previous release exits over the fenced storage, or serves the
+/// unfenced one.
 const REFUSAL: Duration = Duration::from_secs(120);
+/// The administrator grant this build writes: the gateway's `loopback` caller,
+/// granted every AUTHORIZATION permission (enforcement needs one).
+const ADMIN_GRANT: &str = r#"{"ownerId":"loopback","ownerType":"CLIENT","resourceType":"AUTHORIZATION","resourceId":"*","permissionTypes":["CREATE","READ","UPDATE","DELETE"]}"#;
 
 fn scratch() -> PathBuf {
     let nanos = SystemTime::now()
@@ -57,12 +67,16 @@ fn scratch() -> PathBuf {
     root
 }
 
-/// Starts the server `cmd` over `data` with stdout and stderr written to `log`.
-fn spawn(mut cmd: Command, data: &Path, log: &Path) -> Child {
+/// Starts the server `cmd` over `data` with stdout and stderr written to `log`,
+/// asking for engine authorization enforcement or not.
+fn spawn(mut cmd: Command, data: &Path, log: &Path, enforce: bool) -> Child {
     let file = fs::File::create(log).unwrap();
     cmd.env("NANOBPMN_DATA_DIR", data)
         .env("PORT", "0")
-        .env("NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT", "true")
+        .env(
+            "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT",
+            enforce.to_string(),
+        )
         // No periodic maintenance: a periodic snapshot prunes the cold
         // archive, which could drop the fence from replayable history. The
         // test snapshots and compacts once itself, without pruning.
@@ -191,38 +205,55 @@ fn listening_port_in(log: &str) -> Option<u16> {
     })
 }
 
-/// The status of `GET path`, `None` when the server did not answer.
-fn get(port: u16, path: &str) -> Option<u16> {
+/// Sends `request` and returns the status and the raw response, `None` when
+/// the server did not answer.
+fn exchange(port: u16, request: &str) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
-    let mut head = String::new();
-    let _ = stream.read_to_string(&mut head);
-    head.split_whitespace().nth(1)?.parse().ok()
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let status = response.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, response))
 }
 
-/// The status of a JSON `POST path`, `None` when the server did not answer.
-fn post(port: u16, path: &str, body: &str) -> Option<u16> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
-    write!(
-        stream,
+/// The status of `GET path`, `None` when the server did not answer.
+fn get(port: u16, path: &str) -> Option<u16> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    exchange(port, &request).map(|(status, _)| status)
+}
+
+/// The status and raw response of a JSON `POST path`, `None` when the server
+/// did not answer.
+fn post(port: u16, path: &str, body: &str) -> Option<(u16, String)> {
+    let request = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .ok()?;
-    let mut head = String::new();
-    let _ = stream.read_to_string(&mut head);
-    head.split_whitespace().nth(1)?.parse().ok()
+    );
+    exchange(port, &request)
+}
+
+/// Waits until `server` announces its port and answers the topology, and
+/// returns the port. `Err` when it exits first or `within` passes.
+fn await_ready(server: &mut Guard, log: &Path, within: Duration) -> Result<u16, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(port) = listening_port(log)
+            && get(port, "/v2/topology") == Some(200)
+        {
+            return Ok(port);
+        }
+        if let Some(status) = server.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("exited during start-up ({status})"));
+        }
+        if started.elapsed() >= within {
+            return Err(format!("not ready within {within:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The directory holding this build's segmented journal under `data`.
@@ -247,21 +278,55 @@ fn journal_dir(data: &Path) -> PathBuf {
 }
 
 /// Takes one snapshot of the stopped node's journal in `dir` and compacts the
-/// covered prefix into the cold archive, never pruning it.
-fn snapshot_and_compact(dir: &Path) {
+/// covered prefix into the cold archive, never pruning it. The journal must
+/// hold the fence exactly when `fenced`.
+fn snapshot_and_compact(dir: &Path, fenced: bool) {
     use nano_server_storage::{
         journal::Journal,
         seglog::{compact, write_snapshot},
     };
     let (mut journal, recovery) = Journal::open_segmented(dir).expect("open segmented");
-    assert!(
+    assert_eq!(
         journal.engine().enforcement_policy_fenced(),
-        "this build's journal holds no fence"
+        fenced,
+        "whether this build's journal holds the fence"
     );
     let shared = std::sync::Arc::clone(&recovery.shared);
     let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
     write_snapshot(dir, snap, covered).expect("write snapshot");
     assert!(compact(&shared, covered) >= 1, "nothing compacted");
+}
+
+/// Stamps the snapshot in `dir` with the format version the fence selects,
+/// leaving its payload alone, so the previous release takes the same path as
+/// over fenced storage: it refuses the snapshot and migrates by replaying the
+/// whole journal.
+fn stamp_snapshot_with_fenced_format(dir: &Path) {
+    let snapshots: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("snapshot."))
+        })
+        .collect();
+    let [snapshot] = snapshots.as_slice() else {
+        panic!("expected one snapshot, found {snapshots:?}");
+    };
+    // The envelope: a one-line JSON header, then the payload.
+    let bytes = fs::read(snapshot).unwrap();
+    let end = bytes.iter().position(|b| *b == b'\n').expect("header line");
+    let mut header: serde_json::Value = serde_json::from_slice(&bytes[..end]).unwrap();
+    let fenced = nanobpmn_engine_core::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION;
+    let version = header.get_mut("format_version").expect("format_version");
+    assert!(
+        version.as_u64().unwrap() < u64::from(fenced),
+        "unfenced storage already has a snapshot format the fence selects: {version}"
+    );
+    *version = fenced.into();
+    let mut stamped = serde_json::to_vec(&header).unwrap();
+    stamped.extend_from_slice(&bytes[end..]);
+    fs::write(snapshot, stamped).unwrap();
 }
 
 /// Whether the journal files in `files` (the storage inventory) hold the whole
@@ -401,6 +466,36 @@ fn refusal_verdict(
         return Err(format!("the refusal wrote storage: {added:?}"));
     }
     Ok(())
+}
+
+/// Pure verdict over the previous release's answer to repeating
+/// [`ADMIN_GRANT`] over this build's unfenced storage. `None` while it is not
+/// conclusive (no answer, or not accepting commands yet). Only a conflict
+/// naming the existing grant proves the engine recovered this build's state:
+/// accepting the grant again means it serves an older or empty one.
+fn replayed_verdict(answer: Option<&(u16, String)>) -> Option<Result<(), String>> {
+    match answer {
+        None | Some((503, _)) => None,
+        Some((409, body)) if body.contains("already exists") => Some(Ok(())),
+        Some((200..=299, _)) => Some(Err(
+            "it accepted the grant again, so it did not recover this build's state".into(),
+        )),
+        Some((status, body)) => Some(Err(format!("unexpected answer {status}: {body}"))),
+    }
+}
+
+#[test]
+fn replayed_verdict_accepts_only_the_existing_grant() {
+    let verdict = |status: u16, body: &str| replayed_verdict(Some(&(status, body.to_string())));
+    assert_eq!(replayed_verdict(None), None);
+    assert_eq!(verdict(503, "no leader yet"), None);
+    let exists = "an authorization for this resource identifier already exists";
+    assert_eq!(verdict(409, exists), Some(Ok(())));
+    // Served, but over an older or empty state.
+    assert!(matches!(verdict(201, ""), Some(Err(_))));
+    // A conflict or failure that does not name the grant proves nothing.
+    assert!(matches!(verdict(409, "invalid state"), Some(Err(_))));
+    assert!(matches!(verdict(500, exists), Some(Err(_))));
 }
 
 #[cfg(unix)]
@@ -561,67 +656,72 @@ fn exited_guard_still_kills_its_group() {
         .unwrap();
 }
 
-#[test]
-#[ignore = "needs NANO_DOWNGRADE_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
-fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
-    let old_bin = PathBuf::from(
-        std::env::var("NANO_DOWNGRADE_OLD_BIN")
-            .expect("NANO_DOWNGRADE_OLD_BIN must name the previous release's server binary"),
-    );
-    let old_tag = std::env::var("NANO_DOWNGRADE_OLD_TAG").unwrap_or_else(|_| "previous".into());
-    let root = scratch();
-    let data = root.join("data");
-    eprintln!("[downgrade] scratch {}", root.display());
+/// The previous release's binary and its ref, from the environment.
+fn old_release() -> (PathBuf, String) {
+    let bin = std::env::var("NANO_DOWNGRADE_OLD_BIN")
+        .expect("NANO_DOWNGRADE_OLD_BIN must name the previous release's server binary");
+    let tag = std::env::var("NANO_DOWNGRADE_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    (PathBuf::from(bin), tag)
+}
 
-    // (1) This build writes fenced, snapshotted storage.
+/// Runs this build over the fresh directory `root/data` with engine
+/// authorization enforcement on or off, then stops it and leaves snapshotted,
+/// compacted storage holding the administrator grant and, exactly when
+/// `enforce`, the enforcement policy and its fence. Returns the data
+/// directory. Everything else is the same for both settings.
+fn write_storage(root: &Path, enforce: bool) -> PathBuf {
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
     let new_log = root.join("new.log");
-    let mut new = Guard::new(spawn(common::server_command(), &data, &new_log));
-    let started = Instant::now();
-    let port = loop {
-        if let Some(port) = listening_port(&new_log)
-            && get(port, "/v2/topology") == Some(200)
-        {
-            break port;
-        }
-        assert!(
-            new.try_wait().unwrap().is_none(),
-            "this build exited during start-up:\n{}",
-            fs::read_to_string(&new_log).unwrap_or_default()
-        );
-        assert!(started.elapsed() < READY, "this build never became ready");
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let log = || fs::read_to_string(&new_log).unwrap_or_default();
+    let mut new = Guard::new(spawn(common::server_command(), &data, &new_log, enforce));
+    let port = await_ready(&mut new, &new_log, READY)
+        .unwrap_or_else(|why| panic!("this build never became ready: {why}\n{}", log()));
     eprintln!("[downgrade] this build ready on port {port}");
-    // Enforcement needs an administrator: the gateway's `loopback` caller,
-    // granted every AUTHORIZATION permission.
-    let admin = r#"{"ownerId":"loopback","ownerType":"CLIENT","resourceType":"AUTHORIZATION","resourceId":"*","permissionTypes":["CREATE","READ","UPDATE","DELETE"]}"#;
     let started = Instant::now();
-    while !post(port, "/v2/authorizations", admin).is_some_and(|s| (200..300).contains(&s)) {
+    while !post(port, "/v2/authorizations", ADMIN_GRANT)
+        .is_some_and(|(status, _)| (200..300).contains(&status))
+    {
         assert!(
             started.elapsed() < READY,
             "the administrator grant never committed"
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The policy commits with the fence (#3958), then a snapshot covers it.
+    // Enforcement on: the policy commits with the fence (#3958). Off: the
+    // reconciler has read the policy and left it alone.
+    let settled = if enforce {
+        "engine authorization enforcement enabled"
+    } else {
+        "engine authorization enforcement matches the setting"
+    };
     let started = Instant::now();
-    while !fs::read_to_string(&new_log)
-        .unwrap_or_default()
-        .contains("engine authorization enforcement enabled")
-    {
+    while !log().contains(settled) {
         assert!(
             started.elapsed() < READY,
-            "this build never enabled enforcement:\n{}",
-            fs::read_to_string(&new_log).unwrap_or_default()
+            "this build never logged {settled:?}:\n{}",
+            log()
         );
         std::thread::sleep(Duration::from_millis(200));
     }
     // Stop the node, then snapshot and compact its storage once, without
     // pruning the cold archive (as `cross_release_recovery.rs` does), so the
-    // storage holds a snapshot and the fence stays in replayable history.
+    // storage holds a snapshot and the whole history stays replayable.
     new.kill();
     drop(new);
-    snapshot_and_compact(&journal_dir(&data));
+    snapshot_and_compact(&journal_dir(&data), enforce);
+    data
+}
+
+#[test]
+#[ignore = "needs NANO_DOWNGRADE_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
+    let (old_bin, old_tag) = old_release();
+    let root = scratch();
+    eprintln!("[downgrade] scratch {}", root.display());
+
+    // (1) This build writes fenced, snapshotted storage.
+    let data = write_storage(&root, true);
     let before = inventory(&data);
     eprintln!(
         "[downgrade] this build's storage: {:?}",
@@ -631,7 +731,12 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     // (2) The previous release must refuse it, fail closed.
     // A fixed name: a ref may contain `/`; the verdict names the ref.
     let old_log = root.join("old.log");
-    let mut old = Guard::new(spawn(common::server_command_for(&old_bin), &data, &old_log));
+    let mut old = Guard::new(spawn(
+        common::server_command_for(&old_bin),
+        &data,
+        &old_log,
+        true,
+    ));
     let started = Instant::now();
     let mut served = false;
     let exit = loop {
@@ -658,5 +763,75 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
         panic!("{old_tag} did not refuse this build's storage fail closed: {why}\n{log}");
     }
     eprintln!("[downgrade] {old_tag} refused this build's storage fail closed");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs the control scenario in `root`: this build writes storage without the
+/// fence, and the previous release must start over it, serve it and hold the
+/// state it records. With `replay`, it must get there by replaying the whole
+/// journal instead of loading the snapshot.
+fn assert_serves_unfenced_storage(root: &Path, replay: bool) {
+    let (old_bin, old_tag) = old_release();
+    // (1) This build writes unfenced, snapshotted storage.
+    let data = write_storage(root, false);
+    if replay {
+        stamp_snapshot_with_fenced_format(&journal_dir(&data));
+    }
+    let before = inventory(&data);
+    assert!(
+        history_from_zero(&before),
+        "the control storage lost the history from event 0: {:?}",
+        before.keys().collect::<Vec<_>>()
+    );
+
+    // (2) The previous release, started exactly as in the refusal run.
+    let old_log = root.join("old.log");
+    let mut old = Guard::new(spawn(
+        common::server_command_for(&old_bin),
+        &data,
+        &old_log,
+        true,
+    ));
+    let served = await_ready(&mut old, &old_log, REFUSAL).and_then(|port| {
+        let started = Instant::now();
+        loop {
+            let answer = post(port, "/v2/authorizations", ADMIN_GRANT);
+            if let Some(verdict) = replayed_verdict(answer.as_ref()) {
+                return verdict;
+            }
+            if started.elapsed() >= READY {
+                return Err(format!("it never accepted commands, last: {answer:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    old.kill();
+    drop(old);
+    let log = fs::read_to_string(&old_log).unwrap_or_default();
+    if let Err(why) = served {
+        panic!(
+            "{old_tag} did not serve this build's unfenced storage (replay: {replay}), so the \
+             fence is not the only reason it refuses: {why}\n{log}"
+        );
+    }
+    // The arm took the path it is named for.
+    assert_eq!(
+        log.contains("snapshot-format migration"),
+        replay,
+        "whether {old_tag} migrated by replay:\n{log}"
+    );
+    eprintln!("[downgrade] {old_tag} served this build's unfenced storage (replay: {replay})");
+}
+
+/// The control for the refusal above (#4346): the same scenario with
+/// enforcement off, so this build writes no fence. If the previous release
+/// refused this storage too, something other than the fence would be a cause.
+#[test]
+#[ignore = "needs NANO_DOWNGRADE_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_serves_this_builds_unfenced_storage() {
+    let root = scratch();
+    eprintln!("[downgrade] control scratch {}", root.display());
+    assert_serves_unfenced_storage(&root.join("snapshot"), false);
+    assert_serves_unfenced_storage(&root.join("replay"), true);
     let _ = fs::remove_dir_all(&root);
 }

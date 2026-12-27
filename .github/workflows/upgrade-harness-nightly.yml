@@ -236,7 +236,9 @@ jobs:
   # writes fenced, snapshotted storage on a single node; the newest release
   # whose Event enum predates the fence record (derived from git, cached by
   # tag) must refuse it fail closed, without serving it and without changing
-  # the journal or snapshot. The in-process counterpart with a frozen reader
+  # the journal or snapshot. A control run (#4346) writes storage without
+  # the fence, which that release must serve, both from the snapshot and by
+  # replay, so nothing but the fence makes it refuse. The in-process counterpart with a frozen reader
   # contract is crates/nano-server-storage/tests/cross_release_recovery.rs.
   downgrade-refusal:
     name: downgrade-refusal (previous release binary over HEAD's fenced storage)
