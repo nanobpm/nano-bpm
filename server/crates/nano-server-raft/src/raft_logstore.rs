@@ -47,6 +47,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -764,6 +766,14 @@ pub struct RaftLogStore {
     bytes: Arc<AtomicI64>,
     /// Stop-and-join handshake for the background flusher thread (#4497).
     flusher: Arc<FlusherStop>,
+    /// Fixes the order of log mutations (append, truncate, purge, vote and
+    /// committed writes). An offloaded append moves its owned guard into the
+    /// blocking task, so a cancelled `append` future still holds the order until
+    /// the write it started finishes: no later log I/O can overtake it.
+    io_order: Arc<tokio::sync::Mutex<()>>,
+    /// Test-only: offloaded appends whose blocking write has started.
+    #[cfg(test)]
+    offloaded_started: Arc<AtomicU64>,
 }
 
 /// The stop-and-join handshake of a store's background flusher (#4497).
@@ -1075,12 +1085,20 @@ impl RaftLogStore {
     /// partition's Raft core and RPC handlers, so a healthy follower misses the
     /// leader's 1 s AppendEntries deadline on unrelated partitions, and a leader
     /// stalled the same way misses its heartbeats and loses leadership. openraft
-    /// awaits each append before the next log I/O, so ordering is unchanged.
+    /// awaits each append before the next log I/O. Dropping this future (core
+    /// shutdown or restart) does not stop a started blocking write, so the task
+    /// owns the `io_order` guard: every later mutation waits for it to finish.
     async fn append_offloaded(&self, entries: Vec<Entry<RaftConfig>>) -> io::Result<()> {
+        let order = Arc::clone(&self.io_order).lock_owned().await;
         let mut store = self.clone();
-        tokio::task::spawn_blocking(move || store.append_entries(entries))
-            .await
-            .map_err(|e| io::Error::other(format!("raft log append task: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            let _order = order;
+            #[cfg(test)]
+            store.offloaded_started.fetch_add(1, Ordering::SeqCst);
+            store.append_entries(entries)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("raft log append task: {e}")))?
     }
 
     /// Test-only: populate a store through the exact production durable mutation
@@ -1382,6 +1400,9 @@ impl RaftLogStore {
             })),
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
             flusher: fence,
+            io_order: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            offloaded_started: Arc::default(),
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -1697,6 +1718,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // The vote must hit disk before openraft acts on it.
         let bytes = serde_json::to_vec(vote).map_err(io_err)?;
@@ -1731,6 +1754,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     }
 
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         // Remove everything from `log_id.index` onward (inclusive), then rewrite at
         // most the single straddled segment (log conflicts are rare and bounded).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1756,6 +1781,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         // Drop everything up to and including `log_id.index`, keep the rest. This is
         // deliberately cheap: split the in-memory index, reclaim whole sealed
         // segments by unlinking them (never a rewrite), and persist the small purge
@@ -1771,6 +1798,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         &mut self,
         committed: Option<LogId<NodeId>>,
     ) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.committed = committed;
         // Defer the committed marker to the background flusher when either the store
@@ -1855,6 +1884,44 @@ mod tests {
         );
         let got = store.try_get_log_entries(0..3).await.unwrap();
         assert_eq!(got.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4590 review: cancelling an `append` after its blocking write started
+    /// must not let a later log mutation overtake that write. The next
+    /// mutation waits for the in-flight append, so a truncate issued after the
+    /// cancel always sees the appended entries.
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the held store lock parks the in-flight write on purpose"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_append_still_orders_before_the_next_log_io() {
+        let dir = tmp_dir("append-cancel-order");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        // Park the blocking write on the store lock so it is in flight when cancelled.
+        let held = store.inner.lock().unwrap();
+        let mut appender = store.clone();
+        let task = tokio::spawn(async move {
+            openraft::storage::RaftLogStorageExt::blocking_append(
+                &mut appender,
+                vec![entry(0), entry(1), entry(2)],
+            )
+            .await
+        });
+        // Wait until the blocking write itself has started (and owns the order).
+        while store.offloaded_started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert!(
+            store.io_order.try_lock().is_err(),
+            "a cancelled append released the log I/O order while its write is in flight"
+        );
+        drop(held);
+        store.truncate(log_id(1)).await.unwrap();
+        assert_eq!(indices_in(&mut store).await, vec![0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
