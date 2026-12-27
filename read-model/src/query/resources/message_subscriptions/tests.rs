@@ -1453,3 +1453,45 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
         Ok(())
     });
 }
+
+/// R9316 (#4136): a correlation whose instance (and consumption-time
+/// snapshot's instance) is not projected on this shard, as when the message
+/// and the instance are on different partitions, is hidden from a caller
+/// limited to certain processes and is not counted, but is visible to a
+/// caller who may read every process.
+#[test]
+fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
+    with_seeded(|c| {
+        c.execute_batch(
+            "INSERT INTO process_definitions (key, process_id, version) VALUES (70, 'vis', 1);
+             INSERT INTO process_instances (key, process_id, process_definition_id, \
+               process_definition_key, version, state, start_date_ms, has_incident, tags) \
+             VALUES (10, 'vis', 'vis', '70', 1, 0, 0, 0, '');
+             INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+               instance_key, element_instance_key, element_id, message_name, correlation_key, \
+               correlation_time_ms, partition_id) VALUES \
+               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);",
+        )?;
+        let visible = vec!["vis".to_owned()];
+        let all_before = correlations(c, vec![], 10_000, false)?.len();
+        let limited_before = correlations_visible(c, vec![], 10_000, false, Some(&visible))?.len();
+        // The cross-shard row: its instance 999 is projected on another shard.
+        c.execute_batch(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+               instance_key, element_instance_key, element_id, message_name, correlation_key, \
+               correlation_time_ms, partition_id) VALUES (8001, 8001, 999, 1, 'e', 'm', 'k', 0, 1);
+             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70');",
+        )?;
+        let has = |rows: &[CorrelatedMessageSubscriptionRow], k: u64| {
+            rows.iter().any(|r| r.message_key == k)
+        };
+        let all = correlations(c, vec![], 10_000, false)?;
+        assert!(has(&all, 8000) && has(&all, 8001));
+        assert_eq!(all.len(), all_before + 1);
+        let limited = correlations_visible(c, vec![], 10_000, false, Some(&visible))?;
+        assert!(has(&limited, 8000));
+        assert!(!has(&limited, 8001));
+        assert_eq!(limited.len(), limited_before);
+        Ok(())
+    });
+}

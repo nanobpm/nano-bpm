@@ -286,6 +286,15 @@ process-instance search still loads every instance before filtering
   the query-layer fast path, which has no restriction predicate). With
   enforcement off, or a wildcard grant, every read is unchanged and keeps the
   fast path.
+- **Correlated message subscriptions across partitions (accepted limit).**
+  A correlation's process is resolved on the partition that holds its
+  history row, from the consumption-time definition snapshot or the owning
+  instance. In a multi-partition cluster, a caller limited to certain
+  processes may see fewer rows and lower counts when the message and the
+  instance are on different partitions: such a row cannot be attributed
+  there and is hidden. Nothing leaks, and a caller who may read every
+  process sees every row. Follow-up:
+  https://github.com/nanobpm/nano-bpm/issues/4692.
 - **Gets** of a row the caller cannot read answer `403` with Camunda's
   `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
   detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
