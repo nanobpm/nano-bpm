@@ -6,11 +6,19 @@
 set -euo pipefail
 outcomes="$1"
 
-# A cost violation is its own failure, never a harness's.
-[[ "${GUARD_OUTCOME:-}" == failure ]] && echo "error cost-guard guard-failed"
+harnesses="$(jq -r '.[]' <<<"${HARNESSES_JSON:-[]}" 2>/dev/null || true)"
+
+# The guard step is its own failure, never a harness's. Only `success` passes: a
+# cancelled or missing outcome is incomplete. Without a list, a guard that never
+# started is just a consequence of the list failure below.
+case "${GUARD_OUTCOME:-}" in
+  success) ;;
+  failure) echo "error cost-guard guard-failed" ;;
+  '' | skipped) [[ -z "$harnesses" ]] || echo "error cost-guard guard-incomplete" ;;
+  *) echo "error cost-guard guard-incomplete" ;;
+esac
 
 # Fail closed: with no harness list no proof ran, which is itself a failure.
-harnesses="$(jq -r '.[]' <<<"${HARNESSES_JSON:-[]}" 2>/dev/null || true)"
 if [[ -z "$harnesses" ]]; then
   echo "error harness-list list-unavailable"
   exit 0

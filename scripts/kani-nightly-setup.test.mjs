@@ -215,6 +215,16 @@ test('report-entries names the guard, the list or the harness that failed (#4228
     reportEntries({ HARNESSES_JSON, GUARD_OUTCOME: 'failure' }, { a: 'memory a over-60pct' }),
     ['error cost-guard guard-failed', 'memory a over-60pct', 'error b timeout-or-lost'],
   );
+  // A guard that never finished passed nothing: fail closed, but as incomplete,
+  // not as a violation.
+  for (const GUARD_OUTCOME of ['cancelled', 'skipped', '']) {
+    assert.deepEqual(reportEntries({ HARNESSES_JSON, GUARD_OUTCOME }, pass), ['error cost-guard guard-incomplete']);
+  }
+  assert.deepEqual(reportEntries({ HARNESSES_JSON }, pass), ['error cost-guard guard-incomplete']);
+  assert.deepEqual(reportEntries({ HARNESSES_JSON: '', GUARD_OUTCOME: 'cancelled' }), [
+    'error cost-guard guard-incomplete',
+    'error harness-list list-unavailable',
+  ]);
   // No list: fail closed, whatever stopped it (a skipped guard is no violation).
   for (const json of ['', '[]', 'not json']) {
     assert.deepEqual(reportEntries({ HARNESSES_JSON: json, GUARD_OUTCOME: 'skipped' }), [
@@ -235,10 +245,17 @@ test('the workflow report uses report-entries, and its body blames no harness fo
     });
   const guard = body('cost-guard', 'guard-failed');
   assert.match(guard, /Repro: `formal\/kani\/cost-guard\.sh`/);
+  // The step also self-tests, fetches the baseline and checks the grandfather
+  // list, so its failure alone does not prove a missing or over-cap RSS.
+  assert.match(guard, /diagnostic/);
+  assert.doesNotMatch(guard, /a harness has no measured/);
+  const incomplete = body('cost-guard', 'guard-incomplete');
+  assert.match(incomplete, /did not finish/);
+  assert.match(incomplete, /no cost violation was established/);
   const list = body('harness-list', 'list-unavailable');
   assert.match(list, /Repro: `formal\/kani\/check\.sh --list`/);
   assert.match(list, /No proof ran/);
-  for (const b of [guard, list]) {
+  for (const b of [guard, incomplete, list]) {
     assert.ok(b.startsWith('<!-- m -->\n'));
     assert.doesNotMatch(b, /defect in its bound|check\.sh (cost-guard|harness-list)/);
   }
