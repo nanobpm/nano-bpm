@@ -26194,7 +26194,7 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return false;
         };
-        let (voters, learners, last_log) = observer_voting_view(&part);
+        let (voters, learners, last_log) = observer_hand_back::observer_voting_view(&part);
         let observer_votes = voters
             .iter()
             .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
@@ -40996,42 +40996,6 @@ fn parse_recovery_generation(raw: Option<&str>) -> Result<u64, String> {
     }
 }
 
-/// `POST /debug/cluster/hand-back` (#4104): the operator's hand-back of
-/// every partition THIS manually promoted observer leads to a caught-up
-/// returning voter. 409 when refused (nothing changed), 500 when a membership
-/// change failed part-way (retry hands back the rest). Runs in its own
-/// caller-preserving task, like the promotion.
-async fn observer_hand_back_handler(server: ServerImpl) -> Response {
-    use observer_hand_back::ObserverHandBackError as E;
-    let outcome = nano_server_storage::caller_scope::spawn(async move {
-        server.hand_back_observer_promotion().await
-    })
-    .await
-    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-    let (status, body) = match outcome {
-        Ok(parts) => (StatusCode::OK, serde_json::json!({ "partitions": parts })),
-        Err(
-            e @ (E::NotPromoted
-            | E::InProgress
-            | E::NoCaughtUpVoter { .. }
-            | E::DiskBacked { .. }
-            | E::StorageUnknown { .. }),
-        ) => (
-            StatusCode::CONFLICT,
-            serde_json::json!({ "detail": e.to_string() }),
-        ),
-        Err(e @ E::Failed { .. }) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "detail": e.to_string() }),
-        ),
-    };
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
 /// `POST /debug/cluster/promote-observer?generation=<N>` (#3590): the
 /// operator's manual disaster-recovery promotion of THIS observer node at
 /// recovery generation `N`. 400 without a valid generation, 409 when refused.
@@ -41725,44 +41689,6 @@ fn live_promoted_observer_leads(leader_is_observer: bool, leader_live: bool) -> 
 /// (which must not demote such a leader) key on. Pure and total.
 fn published_manual_promotion(is_observer: bool, my_epoch: u64, staged: bool) -> bool {
     is_observer && my_epoch != 0 && !staged
-}
-
-/// Partition `part`'s voters, its non-voting learners with their matched log
-/// index (leader-only replication metrics) and its last log index: the inputs
-/// [`voters_without_observers`] picks a voting transfer from. Shared by the
-/// automatic observer demotion and the operator hand-back (#4104).
-fn observer_voting_view(part: &crate::raft::RaftPartition) -> (Vec<u64>, Vec<(u64, u64)>, u64) {
-    let voters: Vec<u64> = part
-        .raft
-        .metrics()
-        .borrow()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .collect();
-    // Non-voting learners with their matched log index (leader-only), so a
-    // group whose every voter is an observer can hand voting to the most
-    // caught-up eligible learner instead of keeping the observer voting.
-    let (last_log, learners): (u64, Vec<(u64, u64)>) = {
-        let metrics = part.raft.metrics();
-        let m = metrics.borrow();
-        let last_log = m.last_log_index.unwrap_or(0);
-        let repl = m.replication.as_ref();
-        let learners = m
-            .membership_config
-            .membership()
-            .learner_ids()
-            .map(|n| {
-                let matched = repl
-                    .and_then(|r| r.get(&n))
-                    .and_then(|l| l.as_ref().map(|id| id.index))
-                    .unwrap_or(0);
-                (n, matched)
-            })
-            .collect();
-        (last_log, learners)
-    };
-    (voters, learners, last_log)
 }
 
 /// ADR 0072 membership validation (#3620): the voter set partition leaders
@@ -44184,7 +44110,7 @@ async fn main() {
                 "/debug/cluster/hand-back",
                 axum::routing::post(move || {
                     let srv = hand_back_srv.clone();
-                    async move { observer_hand_back_handler(srv).await }
+                    async move { observer_hand_back::observer_hand_back_handler(srv).await }
                 }),
             );
 

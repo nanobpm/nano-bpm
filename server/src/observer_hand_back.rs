@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use crate::{ServerImpl, observer_voting_view, voters_without_observers};
+use crate::{ServerImpl, voters_without_observers};
 
 /// One partition's outcome of an operator hand-back (#4104).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -509,6 +509,85 @@ impl ServerImpl {
         *done = None;
         Ok(out)
     }
+}
+
+/// `POST /debug/cluster/hand-back` (#4104): the operator's hand-back of
+/// every partition THIS manually promoted observer leads to a caught-up
+/// returning voter. 409 when refused (nothing changed), 500 when a membership
+/// change failed part-way (retry hands back the rest). Runs in its own
+/// caller-preserving task, like the promotion.
+pub(crate) async fn observer_hand_back_handler(server: ServerImpl) -> axum::response::Response {
+    use ObserverHandBackError as E;
+    let outcome = nano_server_storage::caller_scope::spawn(async move {
+        server.hand_back_observer_promotion().await
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+    let (status, body) = match outcome {
+        Ok(parts) => (
+            axum::http::StatusCode::OK,
+            serde_json::json!({ "partitions": parts }),
+        ),
+        Err(
+            e @ (E::NotPromoted
+            | E::InProgress
+            | E::NoCaughtUpVoter { .. }
+            | E::DiskBacked { .. }
+            | E::StorageUnknown { .. }),
+        ) => (
+            axum::http::StatusCode::CONFLICT,
+            serde_json::json!({ "detail": e.to_string() }),
+        ),
+        Err(e @ E::Failed { .. }) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "detail": e.to_string() }),
+        ),
+    };
+    axum::response::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}
+
+/// Partition `part`'s voters, its non-voting learners with their matched log
+/// index (leader-only replication metrics) and its last log index: the inputs
+/// [`voters_without_observers`] picks a voting transfer from. Shared by the
+/// automatic observer demotion and the operator hand-back (#4104).
+pub(crate) fn observer_voting_view(
+    part: &crate::raft::RaftPartition,
+) -> (Vec<u64>, Vec<(u64, u64)>, u64) {
+    let voters: Vec<u64> = part
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    // Non-voting learners with their matched log index (leader-only), so a
+    // group whose every voter is an observer can hand voting to the most
+    // caught-up eligible learner instead of keeping the observer voting.
+    let (last_log, learners): (u64, Vec<(u64, u64)>) = {
+        let metrics = part.raft.metrics();
+        let m = metrics.borrow();
+        let last_log = m.last_log_index.unwrap_or(0);
+        let repl = m.replication.as_ref();
+        let learners = m
+            .membership_config
+            .membership()
+            .learner_ids()
+            .map(|n| {
+                let matched = repl
+                    .and_then(|r| r.get(&n))
+                    .and_then(|l| l.as_ref().map(|id| id.index))
+                    .unwrap_or(0);
+                (n, matched)
+            })
+            .collect();
+        (last_log, learners)
+    };
+    (voters, learners, last_log)
 }
 
 #[cfg(test)]

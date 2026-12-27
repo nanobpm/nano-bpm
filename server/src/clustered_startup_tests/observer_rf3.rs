@@ -2752,7 +2752,7 @@ fn cluster_admin_cli_parses_hand_back() {
 #[tokio::test]
 async fn hand_back_endpoint_refuses_without_a_promotion() {
     let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
-    let resp = crate::observer_hand_back_handler(server).await;
+    let resp = crate::observer_hand_back::observer_hand_back_handler(server).await;
     assert_eq!(resp.status(), http::StatusCode::CONFLICT);
     let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
         .await
@@ -2930,7 +2930,8 @@ async fn hand_back_to_voter_0(nodes: &[ServerImpl]) {
     assert!(
         eventually(|| (0..3u64).all(|p| {
             observer.raft_registry().get(p).is_some_and(|part| {
-                let (voters, learners, last) = crate::observer_voting_view(&part);
+                let (voters, learners, last) =
+                    crate::observer_hand_back::observer_voting_view(&part);
                 crate::voters_without_observers(&voters, &learners, last, observers)
                     == Some(vec![0])
             })
@@ -3227,7 +3228,8 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     assert!(
         eventually(|| (1..3u64).all(|p| {
             observer.raft_registry().get(p).is_some_and(|part| {
-                let (voters, learners, last) = crate::observer_voting_view(&part);
+                let (voters, learners, last) =
+                    crate::observer_hand_back::observer_voting_view(&part);
                 crate::voters_without_observers(&voters, &learners, last, &[OBSERVER])
                     == Some(vec![0])
             })
@@ -3349,7 +3351,7 @@ async fn assert_hand_back_refused(
         observer.hand_back_observer_promotion().await.err(),
         Some(want)
     );
-    let resp = crate::observer_hand_back_handler(observer.clone()).await;
+    let resp = crate::observer_hand_back::observer_hand_back_handler(observer.clone()).await;
     assert_eq!(resp.status(), http::StatusCode::CONFLICT);
     let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
         .await
