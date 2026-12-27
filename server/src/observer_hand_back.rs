@@ -257,6 +257,10 @@ pub(crate) fn transfer_step(
     }
 }
 
+/// One planned transfer: the partition's member, the voters it goes to and
+/// what is left to do.
+type Transfer = (Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep);
+
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
 const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -411,8 +415,7 @@ impl ServerImpl {
         let n = topology.num_partitions;
         let me = u64::from(topology.node_id);
         let mut led = Vec::new();
-        let mut targets: Vec<Option<(Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep)>> =
-            Vec::new();
+        let mut targets: Vec<Option<Transfer>> = Vec::new();
         for p in 0..n {
             let part = self.raft.get(p);
             let published = crate::published_manual_promotion(
