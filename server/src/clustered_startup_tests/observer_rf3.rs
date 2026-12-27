@@ -61,29 +61,37 @@ fn serve_peer_facing(
     })
 }
 
-/// [`start_cluster_with_observers`], also returning each node's listening
-/// address and serve task, so a test can stop a node's process and serve a
-/// restarted one on the same address.
+/// A second handle to `listener`'s socket. While it lives the port stays
+/// bound, so a node can be stopped and served again on its address without a
+/// parallel test claiming the port in between.
+fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
+    let clone = listener.try_clone().expect("clone listener");
+    clone.set_nonblocking(true).expect("nonblocking listener");
+    tokio::net::TcpListener::from_std(clone).expect("register listener")
+}
+
+/// [`start_cluster_with_observers`], also returning a second handle to each
+/// node's listening socket ([`same_socket`]) and its serve task, so a test can
+/// stop a node's process and serve a restarted one on the same address.
 async fn start_served_cluster_with_observers(
     observers: &[u32],
 ) -> (
     Vec<ServerImpl>,
-    Vec<std::net::SocketAddr>,
+    Vec<std::net::TcpListener>,
     Vec<tokio::task::JoinHandle<()>>,
 ) {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
-    let mut addrs = Vec::new();
+    let mut ports = Vec::new();
     for i in 0..count {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|_| panic!("bind node {i}"));
-        addrs.push(l.local_addr().expect("addr"));
+        let l =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| panic!("bind node {i}"));
+        ports.push(l.local_addr().expect("addr").port());
         listeners.push(l);
     }
-    let peers: Vec<String> = addrs
+    let peers: Vec<String> = ports
         .iter()
-        .map(|a| crate::test_peer_url::peer_url(a.port()))
+        .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
         let topology = cluster::Topology {
@@ -102,12 +110,12 @@ async fn start_served_cluster_with_observers(
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
     let mut handles = Vec::new();
-    for server in &nodes {
-        handles.push(serve_peer_facing(server, listeners.remove(0)));
+    for (server, listener) in nodes.iter().zip(&listeners) {
+        handles.push(serve_peer_facing(server, same_socket(listener)));
     }
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    (nodes, addrs, handles)
+    (nodes, listeners, handles)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2432,7 +2440,7 @@ async fn shutdown_partitions(nodes: &[&ServerImpl]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let (nodes, addrs, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
     let (a, b) = (&nodes[3], &nodes[4]);
     let root = tempfile::tempdir().expect("tempdir");
     set_promotion_root(a, root.path());
@@ -2444,7 +2452,8 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         "A's promotion is durable"
     );
 
-    // Stop A's process: its Raft cores and its listener.
+    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
+    // A's port bound until the restarted process serves it.
     shutdown_partitions(&[a]).await;
     handles[3].abort();
     let _ = (&mut handles[3]).await;
@@ -2461,15 +2470,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     for i in [0u32, 1, 2, 4] {
         restarted.peers.fail_node(i).await;
     }
-    let mut listener = None;
-    for _ in 0..250 {
-        if let Ok(l) = tokio::net::TcpListener::bind(addrs[3]).await {
-            listener = Some(l);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    handles[3] = serve_peer_facing(&restarted, listener.expect("rebind A's address"));
+    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
 
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
@@ -2533,6 +2534,37 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     }
 }
 
+/// The peer on `port` answers `promotionLineages` on the wire exactly as the
+/// real decode-failure path answers a frame type nobody knows: an uncorrelated
+/// (`corr: 0`) `malformed frame` 400. B's refusal alone cannot show this, as
+/// discovery treats a dropped request and any non-200 reply alike.
+async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
+    use futures_util::SinkExt;
+    let (mut ws, _) = tokio_tungstenite::connect_async(versioned_cluster_request(&format!(
+        "ws://127.0.0.1:{port}/cluster"
+    )))
+    .await
+    .expect("dial the peer's cluster channel");
+    for frame_type in ["frameTypeNobodyKnows", "promotionLineages"] {
+        let frame = serde_json::json!({ "type": frame_type, "corr": 7 });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            frame.to_string().into(),
+        ))
+        .await
+        .expect("send frame");
+        let reply = next_command_result(&mut ws).await;
+        assert_eq!(reply["corr"], 0, "{frame_type}: {reply}");
+        assert_eq!(reply["status"], 400, "{frame_type}: {reply}");
+        let expected = format!("malformed frame: unknown variant `{frame_type}`");
+        assert!(
+            reply["body"]
+                .as_str()
+                .is_some_and(|b| b.starts_with(&expected)),
+            "{frame_type}: {reply}"
+        );
+    }
+}
+
 /// #4443: a peer observer running a binary that predates the
 /// `PromotionLineages` frame answers the dial but cannot report its lineage.
 /// B must refuse as inconclusive, never read the missing report as "no
@@ -2540,12 +2572,16 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
-    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
     let (a, b) = (&nodes[3], &nodes[4]);
     observer_a_promotes_while_b_is_cut_off(&nodes).await;
     a.rebuild_depth_probe
         .pre_promotion_lineages_peer
         .store(true, std::sync::atomic::Ordering::Release);
+    assert_answers_lineages_like_an_unknown_frame(
+        listeners[3].local_addr().expect("A's address").port(),
+    )
+    .await;
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
     assert_eq!(
