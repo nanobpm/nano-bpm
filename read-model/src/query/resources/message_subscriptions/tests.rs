@@ -1495,3 +1495,45 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
         Ok(())
     });
 }
+
+/// #4136: the consumption-time snapshot stores the definition key as unsigned
+/// text, `process_definitions.key` as its signed bit pattern. A key at or
+/// above 2^63 must still join, so a correlation consumed under `pa` before the
+/// instance migrated to `pb` stays visible to a `pa`-only reader. A plain
+/// `CAST(.. AS INTEGER)` saturates to `i64::MAX` and hides it.
+#[test]
+fn high_bit_snapshot_definition_key_is_attributed() {
+    for def_key in [
+        (5000u64 << 51) | 3,
+        1u64 << 63,
+        u64::MAX,
+        9_999_999_999_999_999_999,
+    ] {
+        with_seeded(|c| {
+            c.execute(
+                "INSERT INTO process_definitions (key, process_id, version) VALUES (?1, 'pa', 1)",
+                [def_key as i64],
+            )?;
+            c.execute_batch(
+                "INSERT INTO process_definitions (key, process_id, version) VALUES (71, 'pb', 1);
+                 INSERT INTO process_instances (key, process_id, process_definition_id, \
+                   process_definition_key, version, state, start_date_ms, has_incident, tags) \
+                 VALUES (11, 'pb', 'pb', '71', 1, 0, 0, 0, '');
+                 INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                   instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                   correlation_time_ms, partition_id) VALUES (8100, 8100, 11, 1, 'e', 'm', 'k', 0, 1);",
+            )?;
+            c.execute(
+                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1)",
+                [def_key.to_string()],
+            )?;
+            let pa = vec!["pa".to_owned()];
+            let pb = vec!["pb".to_owned()];
+            let rows = correlations_visible(c, vec![], 10_000, false, Some(&pa))?;
+            assert!(rows.iter().any(|r| r.message_key == 8100), "key {def_key}");
+            let rows = correlations_visible(c, vec![], 10_000, false, Some(&pb))?;
+            assert!(!rows.iter().any(|r| r.message_key == 8100), "key {def_key}");
+            Ok(())
+        });
+    }
+}

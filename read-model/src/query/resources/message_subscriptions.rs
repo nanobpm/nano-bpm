@@ -676,9 +676,22 @@ pub fn correlations(
 /// every process (who passes no visibility) sees it. Bound by
 /// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
 /// rows are never read and never count against a candidate or group budget.
+///
+/// The snapshot stores the definition key as unsigned decimal text while
+/// `process_definitions.key` holds its signed (`as i64`) bit pattern, so a key
+/// at or above 2^63 is converted losslessly (text - 2^64, split into a high and
+/// a low ten-digit half so no intermediate overflows) rather than `CAST`, which
+/// saturates to `i64::MAX` and would miss the definition.
 pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
      (SELECT d.process_id FROM message_correlation_definitions s \
-      JOIN process_definitions d ON d.key = CAST(s.process_definition_key AS INTEGER) \
+      JOIN process_definitions d ON d.key = (CASE \
+        WHEN length(s.process_definition_key) = 20 \
+          OR (length(s.process_definition_key) = 19 \
+              AND s.process_definition_key > '9223372036854775807') \
+        THEN (CAST(substr(s.process_definition_key, 1, length(s.process_definition_key) - 10) AS INTEGER) \
+              - 1844674406) * 10000000000 \
+             + (CAST(substr(s.process_definition_key, -10) AS INTEGER) - 13709551616) \
+        ELSE CAST(s.process_definition_key AS INTEGER) END) \
       WHERE s.message_key = correlated_message_subscriptions.message_key \
         AND s.subscription_key = correlated_message_subscriptions.subscription_key \
         AND EXISTS (SELECT 1 FROM process_instances i \
