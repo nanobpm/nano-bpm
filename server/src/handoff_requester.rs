@@ -108,7 +108,9 @@ impl ServerImpl {
             let guard = self.partition_rebuild_lock(partition).lock_owned().await;
             let cur = self.raft.get(partition);
             if handoff_receiver_needs_rebuild(
-                cur.is_some(),
+                // #4312: a suspended core never runs again, so it is no
+                // receiver: replace it rather than move the vote onto it.
+                cur.as_ref().is_some_and(|c| !c.is_suspended()),
                 self.i_lead_raft(partition),
                 member_dir.is_some(),
                 cur.as_ref().is_some_and(|c| {
@@ -237,6 +239,14 @@ impl ServerImpl {
         // log, BEFORE it acknowledges; a restart then boots it as a receiver
         // and never re-forms the old quorum. A failure leaves the adoption
         // pending, so the member stays fenced and a re-announcement retries.
+        // #4312: the old core is suspended FIRST, so while the record is
+        // unwritten it can neither campaign, replicate nor propose beside the
+        // promoted lineage. Only its replacement resumes the partition.
+        if expected.is_some()
+            && let Some(old) = self.raft.get(p)
+        {
+            old.suspend();
+        }
         if let Some((epoch, _)) = expected
             && !self.persist_adopted_lineage(p, epoch, leader_node)
         {

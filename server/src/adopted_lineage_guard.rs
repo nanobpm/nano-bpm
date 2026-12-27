@@ -71,6 +71,23 @@ pub(crate) fn fence_mode(pinned: bool, adoption_pending: bool) -> (bool, bool) {
     (false, false)
 }
 
+/// Whether a core still on the OLD lineage must be suspended (#4312): sending
+/// no RPC and accepting no proposal. Pure. [`fence_mode`] refuses what the old
+/// lineage sends IN; this stops the old core itself from campaigning or
+/// committing. True while an adoption is pending and the register names
+/// another node; a pending self-promotion is not an adoption.
+pub(crate) fn old_core_must_suspend(
+    adoption_pending: bool,
+    register_leader: Option<u64>,
+    me: u64,
+    no_leader: u64,
+) -> bool {
+    match register_leader {
+        Some(leader) => adoption_pending && leader != me && leader != no_leader,
+        None => false,
+    }
+}
+
 /// Whether an install advances `p`'s pin to the promotion register
 /// (#3704 review): an install that completes the adoption (`token_completes`,
 /// a non-zero adoption token, i.e. the register is durably recorded) always
@@ -306,11 +323,23 @@ mod tests {
         assert!(!refuses(fenced, Some(3), members, Some(3)));
     }
 
+    #[test]
+    fn only_a_pending_peer_adoption_suspends_the_old_core() {
+        const NONE: u64 = u64::MAX;
+        assert!(old_core_must_suspend(true, Some(3), 1, NONE));
+        assert!(!old_core_must_suspend(false, Some(3), 1, NONE));
+        // A pending self-promotion is not an adoption.
+        assert!(!old_core_must_suspend(true, Some(1), 1, NONE));
+        assert!(!old_core_must_suspend(true, Some(NONE), 1, NONE));
+        assert!(!old_core_must_suspend(true, None, 1, NONE));
+    }
+
     use super::{
         PinRelease, RecordState, admitted_leader, discard_old_log_after_publish, fence_mode,
-        fresh_receiver_goes_durable, is_durable_handoff_target, pin_advances, pin_before_publish,
-        pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
-        refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
+        fresh_receiver_goes_durable, is_durable_handoff_target, old_core_must_suspend,
+        pin_advances, pin_before_publish, pin_release, receiver_bound_to,
+        recovered_core_is_handoff_receiver, recovery_rebuild, refuses, sole_voter_election_blocked,
+        volatile_voter_refuses_recovery,
     };
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran

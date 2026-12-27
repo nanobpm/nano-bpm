@@ -24338,19 +24338,7 @@ async fn leadership_handoff_transfers_a_partition_back_to_the_returning_owner() 
         Some((2, 0)),
         "the incumbent advanced its fence to (2, owner)"
     );
-    let mut owner_fence = None;
-    for _ in 0..200 {
-        owner_fence = node0.promotion_epoch.lock().unwrap().get(&0).copied();
-        if owner_fence == Some((2, 0)) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        owner_fence,
-        Some((2, 0)),
-        "the owner adopted the (2, owner) fence from the hand-off completion"
-    );
+    assert_owner_adopts_fence(&node0, (2, 0)).await;
 
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
@@ -24393,6 +24381,26 @@ async fn boot_handoff_incumbent() -> (
         .expect("node 0 has an address")
         .to_string();
     (node0, node1, node2, handles, owner_addr)
+}
+
+/// Waits for `owner` to adopt `fence` for partition 0. The fence arrives in the
+/// incumbent's hand-off completion, a separate message from the replicated
+/// membership: the owner can win its election first, so leading does not imply
+/// the fence.
+async fn assert_owner_adopts_fence(owner: &ServerImpl, fence: (u64, u64)) {
+    let mut seen = None;
+    for _ in 0..200 {
+        seen = owner.promotion_epoch.lock().unwrap().get(&0).copied();
+        if seen == Some(fence) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen,
+        Some(fence),
+        "the owner adopts the fence from the hand-off completion"
+    );
 }
 
 async fn assert_handoff_withheld_and_shutdown(
@@ -24471,11 +24479,7 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
         Some((3, 0)),
         "the incumbent fences the hand-off above the owner's formed epoch"
     );
-    assert_eq!(
-        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
-        Some((3, 0)),
-        "the owner adopts the higher hand-off epoch"
-    );
+    assert_owner_adopts_fence(&node0, (3, 0)).await;
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {

@@ -25423,7 +25423,7 @@ impl ServerImpl {
                         {
                             refuse_to_start(&e);
                         }
-                        server.raft_registry().insert(Arc::new(part));
+                        server.publish_booted_core(p, Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
                             topology.node_id
@@ -25555,7 +25555,7 @@ impl ServerImpl {
                     };
                     match hosted {
                         Ok(part) => {
-                            server.raft_registry().insert(Arc::new(part));
+                            server.publish_booted_core(p, Arc::new(part));
                             tracing::info!(
                                 "raft: node {} hosting owned partition {p} ({})",
                                 topology.node_id,
@@ -29161,6 +29161,19 @@ impl ServerImpl {
             (None, None) => {
                 RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
                     .await
+            }
+            // #4312: the resumed log is the OLD lineage; while a peer's
+            // adoption is pending it boots suspended.
+            (dir @ Some(_), _) if self.peer_adoption_pending(p) => {
+                RaftPartition::bootstrap_member_suspended(
+                    me,
+                    p,
+                    engine,
+                    transport,
+                    dir,
+                    evict_terminal,
+                )
+                .await
             }
             (dir @ Some(_), _) => {
                 RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await

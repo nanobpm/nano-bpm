@@ -3298,6 +3298,8 @@ async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
         "the adopted leader is admitted"
     );
 
+    assert_old_core_is_inert(&nodes, node, p, original).await;
+
     std::fs::remove_dir(&blocked).expect("writable again");
     assert!(
         node.handle_promotion(p, 99, promoted).await,
@@ -3316,6 +3318,165 @@ async fn an_unrecorded_first_adoption_fences_the_old_lineage() {
             part.raft.shutdown().await.ok();
         }
     }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// Asserts that `node`'s installed core of `p` can neither win an election nor
+/// propose (#4312). The original leader is shut down first, so the third voter
+/// is free to grant its vote: an unsuspended core would win with it.
+async fn assert_old_core_is_inert(nodes: &[ServerImpl], node: &ServerImpl, p: u64, original: u64) {
+    nodes[original as usize]
+        .raft_registry()
+        .get(p)
+        .expect("original leader core")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    let me = u64::from(node.engine.topology().node_id);
+    let part = node.raft_registry().get(p).expect("hosted");
+    let committed = part.raft.metrics().borrow().last_applied;
+    // Longer than the voters' leader lease, with an election every 200 ms.
+    for _ in 0..30 {
+        part.raft.trigger().elect().await.expect("core is running");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_ne!(
+            part.raft.metrics().borrow().current_leader,
+            Some(me),
+            "the abandoned core must not win an election while the adoption is pending"
+        );
+    }
+    assert!(
+        matches!(
+            part.propose_result(nanobpmn_engine_core::Command::cancel_instance(1), 1)
+                .await,
+            Err(crate::raft::ProposeError::Leader)
+        ),
+        "an internal proposal is refused"
+    );
+    assert_eq!(
+        part.raft.metrics().borrow().last_applied,
+        committed,
+        "nothing old-lineage was committed"
+    );
+}
+
+/// #4312 review: a voter whose core shuts down while its adoption is
+/// unrecorded resumes its durable OLD-lineage log; the resumed core must be
+/// suspended too, keep its files, and be replaced once the record persists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_recovery_keeps_an_unrecorded_adoptions_old_core_suspended() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let original = leader_view(&nodes[0], p).expect("original leader");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+
+    // Rehost this voter on a durable log (the harness boots volatile ones).
+    let volatile = node.raft_registry().get(p).expect("hosted");
+    drop(volatile.retire().await.expect("retire"));
+    let dir = node.raft_member_dir(p).expect("member dir");
+    let durable = Arc::new(
+        crate::raft::RaftPartition::bootstrap_member(
+            1,
+            p,
+            volatile.sm_engine().clone(),
+            node.raft_transport_for_start().await,
+            Some(dir.clone()),
+            true,
+        )
+        .await
+        .expect("durable member"),
+    );
+    node.raft_registry().insert(durable.clone());
+    let mut voter = false;
+    for _ in 0..500 {
+        voter = durable
+            .raft
+            .with_raft_state(|s| {
+                s.membership_state
+                    .committed()
+                    .membership()
+                    .voter_ids()
+                    .any(|v| v == 1)
+            })
+            .await
+            .expect("raft state");
+        if voter {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(voter, "the leader backfilled the durable voter");
+
+    let blocked = block_record_writes(root.path());
+    let promoted = u64::from(OBSERVER);
+    assert!(!node.handle_promotion(p, 99, promoted).await);
+    durable.raft.shutdown().await.ok();
+    assert!(node.recover_shutdown_partition(p).await, "resumed");
+    assert!(node.promotion_adoption_pending(p));
+    let resumed = node.raft_registry().get(p).expect("resumed core");
+    assert!(!Arc::ptr_eq(&resumed, &durable), "a new core");
+    assert!(resumed.has_durable_log(), "on the old durable log");
+    assert!(dir.exists(), "no file was deleted");
+    assert!(resumed.is_suspended());
+    assert_old_core_is_inert(&nodes, node, p, original).await;
+
+    std::fs::remove_dir(&blocked).expect("writable again");
+    assert!(node.handle_promotion(p, 99, promoted).await, "retried");
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(!receiver.is_suspended(), "the replacement is live");
+    for q in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(q) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4312 review: a promotion announced before boot hosted the partition
+/// finds no core to suspend, so publishing the booted core suspends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_core_booted_into_a_pending_adoption_is_suspended() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let part = node.raft_registry().get(p).expect("hosted");
+    node.publish_booted_core(p, part.clone());
+    assert!(!part.is_suspended(), "no adoption is pending");
+    node.promotion_epoch
+        .lock()
+        .expect("epoch lock")
+        .insert(p, (99, u64::from(OBSERVER)));
+    node.promotion_adoption_pending
+        .lock()
+        .expect("pending lock")
+        .insert(p, 1);
+    node.publish_booted_core(p, part.clone());
+    assert!(part.is_suspended());
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4312: an accepted hand-off replaces a suspended core. Kept as the
+/// receiver, it would be given the vote and never run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_replaces_a_suspended_core() {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let node = &nodes[1];
+    let p = followed_partition(node);
+    let promoted = u64::from(OBSERVER);
+    let old = node.raft_registry().get(p).expect("hosted");
+    let fail = &node.fail_receiver_rebuild_for_test;
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!node.handle_promotion(p, 99, promoted).await);
+    assert!(old.is_suspended());
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    node.handle_handoff_ack(p, 99, true, Some(promoted)).await;
+    let receiver = node.raft_registry().get(p).expect("receiver");
+    assert!(!Arc::ptr_eq(&receiver, &old), "a new receiver");
+    assert!(!receiver.is_suspended());
     shutdown_cluster(&nodes, handles).await;
 }
 

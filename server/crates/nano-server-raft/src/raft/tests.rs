@@ -14083,6 +14083,175 @@ async fn held_proposals_are_refused_until_released() {
         .expect("released member accepts proposals");
 }
 
+/// Waits for a fresh single-voter group's own entries (membership at index 0,
+/// the leader's blank at index 1), so a later log index is a proposal's.
+async fn await_leader_blank_applied(part: &RaftPartition) {
+    assert!(
+        wait_until(5_000, || part
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .is_some_and(|id| id.index >= 1))
+        .await,
+        "the leader's blank entry applied"
+    );
+}
+
+/// #4312: a suspended member refuses proposals and no release reopens it.
+#[tokio::test]
+async fn no_release_reopens_a_suspended_member() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
+        .await
+        .expect("bootstrap single-voter raft");
+    await_leader_blank_applied(&part).await;
+    assert!(!part.is_suspended());
+    part.suspend();
+    part.release_proposals();
+    part.release_outbound().await.expect("no-op");
+    assert!(part.is_suspended());
+    assert!(part.proposals_held());
+    assert!(!part.outbound_released());
+    let before = part.raft.metrics().borrow().last_log_index;
+    assert!(matches!(
+        part.propose_result(wait_process_command(), 1).await,
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    drop(part.retire().await.expect("a suspended member retires"));
+}
+
+/// #4312: a member booted suspended never wins an election its reachable
+/// peer would grant, while the same peer elects an unsuspended candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_booted_suspended_never_wins_an_election() {
+    for suspended in [true, false] {
+        let cluster = crate::raft_net::LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let engine = || DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let candidate = if suspended {
+            RaftPartition::bootstrap_member_suspended(
+                0,
+                0,
+                engine(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+        } else {
+            RaftPartition::bootstrap_member(0, 0, engine(), transport.clone(), None, false).await
+        }
+        .expect("boot candidate");
+        assert_eq!(candidate.is_suspended(), suspended);
+        assert_eq!(candidate.proposals_held(), suspended);
+        let peer = RaftPartition::bootstrap_member(1, 0, engine(), transport, None, false)
+            .await
+            .expect("boot peer");
+        // Only the peer is reachable, so it can grant but never campaign.
+        cluster.register(0, 1, peer.raft.clone());
+        let members = [0, 1]
+            .into_iter()
+            .map(|n| (n, BasicNode::new(format!("local-{n}"))))
+            .collect();
+        candidate.initialize(members).await.expect("form group");
+        let bound = std::time::Duration::from_secs(if suspended { 3 } else { 10 });
+        assert_eq!(candidate.wait_for_self_leadership(bound).await, !suspended);
+        drop(candidate.retire().await.expect("retire candidate"));
+        drop(peer.retire().await.expect("retire peer"));
+    }
+}
+
+/// #4312: a submission already queued when the hold lands never reaches the
+/// log. Red before the fix: the hold was only checked before the enqueue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_queued_before_the_hold_is_refused() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+            .await
+            .expect("bootstrap single-voter raft"),
+    );
+    await_leader_blank_applied(&part).await;
+    let before = part.raft.metrics().borrow().last_log_index;
+    let (unstall_tx, unstall_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let stalled = engine.clone();
+    let stall = tokio::spawn(async move {
+        stalled
+            .with(move |_| {
+                let _ = started_tx.send(());
+                let _ = unstall_rx.recv();
+            })
+            .await
+    });
+    started_rx.await.expect("the engine actor is stalled");
+    let proposer = part.clone();
+    let queued =
+        tokio::spawn(async move { proposer.propose_result(wait_process_command(), 1).await });
+    // The batcher reads the stalled engine before it writes the entry.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    part.suspend();
+    let _ = unstall_tx.send(());
+    stall.await.ok();
+    assert!(matches!(
+        queued.await.expect("proposer"),
+        Err(ProposeError::Leader)
+    ));
+    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+}
+
+/// #4312: a vote or acknowledgement that arrives after the gate closed is
+/// not delivered, so an RPC in flight at a suspension completes no quorum.
+#[tokio::test]
+async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    struct ClosesGate(Arc<AtomicBool>);
+    impl RaftTransport for ClosesGate {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            _req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.0.store(false, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(crate::raft_net::RaftRpcResponse::Vote(
+                    openraft::raft::VoteResponse {
+                        vote: openraft::Vote::new(1, 0),
+                        vote_granted: true,
+                        last_log_id: None,
+                    },
+                ))
+            })
+        }
+    }
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut network = crate::raft_net::PartitionNetwork::with_outbound_gate(
+        Arc::new(ClosesGate(gate.clone())),
+        0,
+        Arc::new(crate::raft_net::SnapshotSendProgress::default()),
+        gate.clone(),
+    );
+    let mut conn = network.new_client(1, &BasicNode::new("local-1")).await;
+    let reply = conn.vote(
+        openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+        RPCOption::new(std::time::Duration::from_secs(1)),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), reply)
+            .await
+            .is_err(),
+        "the granted vote is withheld"
+    );
+    assert!(!gate.load(Ordering::SeqCst));
+}
+
 /// #3772 review: a held member refuses a cascading proposal (one the
 /// batcher stamps through the engine actor) WITHOUT awaiting the actor, so a
 /// stalled actor cannot delay the refusal. Red before the fix: the

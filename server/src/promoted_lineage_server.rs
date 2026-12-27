@@ -699,6 +699,35 @@ impl ServerImpl {
         }
     }
 
+    /// Whether `p` has a pending adoption of ANOTHER node's lineage (#4312):
+    /// a core still on the old lineage must then stay suspended. A pending
+    /// self-promotion names this node in the register and is not one.
+    pub(crate) fn peer_adoption_pending(&self, p: u64) -> bool {
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        crate::adopted_lineage_guard::old_core_must_suspend(
+            self.promotion_adoption_pending(p),
+            register.map(|(_, leader)| leader),
+            u64::from(self.engine.topology().node_id),
+            crate::fence::NO_LEADER,
+        )
+    }
+
+    /// Publishes a core boot hosted for `p`, suspending it when an
+    /// announcement that arrived first left a peer's adoption pending
+    /// (#4312). Checked after the insert: an adoption marked later finds the
+    /// core in the registry and suspends it itself.
+    pub(crate) fn publish_booted_core(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
+        self.raft.insert(part.clone());
+        if self.peer_adoption_pending(p) {
+            part.suspend();
+        }
+    }
+
     /// The adoption token an installer passes to `install_raft_group` for
     /// `p` (#3704 review): `observed` only when the pending adoption is
     /// durably recorded (see [`Self::pending_adoption_persisted`]), else 0,
