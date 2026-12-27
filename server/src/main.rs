@@ -25288,13 +25288,8 @@ impl ServerImpl {
                 {
                     continue;
                 }
-                // A partition this node OWNS is served + exported locally; its
-                // exporter drives terminal-instance eviction. A partition this
-                // node only REPLICATES (follower under RF>1) has no exporter, so
-                // the state machine must evict terminal shells itself or they
-                // grow without bound (the RF>1 hot-state leak).
                 let owned = server.engine.local_for_partition(p);
-                let evict_terminal = owned.is_none();
+                let follows = owned.is_none();
                 let engine = match owned {
                     Some(owned) => owned.clone(),
                     None => match server.replica_engine_for(p).await {
@@ -25312,7 +25307,7 @@ impl ServerImpl {
                 }
                 if let Some(entry) = adopted.get(&p) {
                     server
-                        .host_adopted_receiver(p, *entry, engine, transport.clone(), evict_terminal)
+                        .host_adopted_receiver(p, *entry, engine, transport.clone())
                         .await;
                     continue;
                 }
@@ -25340,9 +25335,9 @@ impl ServerImpl {
                 // shedding the never-resumed durable follower journal). In quorum
                 // mode the follower is a voter whose durable log backs the write
                 // quorum, so it must resume on disk (purge-hole aware).
-                let log_dir = if evict_terminal {
+                let log_dir = if follows {
                     if followed_partition_hosts_fresh(
-                        evict_terminal,
+                        follows,
                         follower_is_disposable_learner(
                             leader_durable,
                             topology.is_local_observer(),
@@ -25394,7 +25389,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         dir.clone(),
-                        evict_terminal,
                         server.legacy_deploy_source(),
                     )
                     .await
@@ -25405,7 +25399,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         log_dir,
-                        evict_terminal,
                     )
                     .await
                 };
@@ -25515,7 +25508,6 @@ impl ServerImpl {
                             p,
                             engine,
                             transport.clone(),
-                            false,
                         )
                         .await
                     } else {
@@ -25533,7 +25525,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                 )
                                 .await
                             }
@@ -25544,7 +25535,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                     server.legacy_deploy_source(),
                                 )
                                 .await
@@ -26861,11 +26851,8 @@ impl ServerImpl {
         // node as the sole voter so it elects itself immediately, then add the
         // reachable survivors as learners so new writes ship to them.
         let transport = self.raft_transport_for_start().await;
-        // No local exporter unless this node statically owns `p`; a promoted
-        // replica must evict terminal shells itself (see bootstrap_member).
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let built = self
-            .bootstrap_promotion_member(me, p, engine, transport, require_seeded, evict_terminal)
+            .bootstrap_promotion_member(me, p, engine, transport, require_seeded)
             .await;
         let part = match built {
             Ok(part) => Arc::new(part),
@@ -29011,10 +28998,6 @@ impl ServerImpl {
         }
 
         let transport = self.raft_transport_for_start().await;
-        // A partition this node does not statically own has no exporter, so its
-        // state machine must evict terminal shells itself (the RF>1 hot-state
-        // leak guard); an owned partition keeps shells for its read path.
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let i_own = topology.leader_of(p) == topology.node_id;
         // Read the dead core's last-known leader BEFORE the swap: a live peer
         // leader means we rejoin as its receiver (fresh log); anything else
@@ -29143,15 +29126,8 @@ impl ServerImpl {
         let rebuilt = match (log_dir, fresh_durable_dir) {
             (None, Some(dir)) => match discard_member_dir(&dir) {
                 Ok(()) => {
-                    RaftPartition::bootstrap_fresh_durable_receiver(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
-                    )
-                    .await
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
                 }
                 Err(e) => Err(anyhow::anyhow!(
                     "cannot discard the superseded member directory {}: {e}",
@@ -29159,11 +29135,10 @@ impl ServerImpl {
                 )),
             },
             (None, None) => {
-                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-                    .await
+                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await
             }
             (dir @ Some(_), _) => {
-                RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
+                RaftPartition::bootstrap_member(me, p, engine, transport, dir).await
             }
         };
         match rebuilt {
@@ -30541,22 +30516,34 @@ impl ServerImpl {
         // best-effort: under load its fire-and-forget frames are dropped, so a
         // follower's replica engine only ever reaps a fraction and the rest leak as
         // never-retired `Active` shells. For every partition we lead, broadcast an
-        // authoritative low-water mark (the smallest key still `Active` on us);
-        // each follower drops every resident replica instance below it. This is
-        // idempotent and re-sent every tick, so a follower converges to the owner's
-        // live set regardless of dropped per-key frames.
-        for p in self.led_partitions() {
+        // authoritative low-water mark (the smallest key still `Active` on us) and
+        // the Raft index up to which every ended instance is projected; each
+        // follower drops the ended instances both cover. This is idempotent and
+        // re-sent every tick, so a follower converges to the owner's live set
+        // regardless of dropped per-key frames.
+        //
+        // Only the member that PROJECTS a partition sends it, leading or not
+        // (#4517): an elected leader without the partition's read model cannot
+        // know what the read model holds yet.
+        for p in self.projected_partitions() {
+            // Read before the engine turn, so the index is never attributed to
+            // a later term than it was read in.
+            let Some((term, leader)) = self.partition_term_and_leader(p) else {
+                continue;
+            };
             let handle = match self.engine_handle_for(p) {
                 Some(h) => h,
                 None => continue,
             };
-            let low_water = match tokio::time::timeout(
+            let (low_water, projected) = match tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                handle.try_with(|journal| journal.retirement_low_water()),
+                handle.try_with(|journal| {
+                    (journal.retirement_low_water(), journal.projected_through())
+                }),
             )
             .await
             {
-                Ok(Some(lw)) => lw,
+                Ok(Some(marks)) => marks,
                 // The owned engine actor DIED with the watermark read queued:
                 // skip this partition this round (the supervisor rebuilds it)
                 // rather than panicking the whole broadcast loop (#1473 review).
@@ -30568,6 +30555,11 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
+            let projected = projected.map(|index| nano_falcon_protocol::ProjectedThrough {
+                index,
+                term,
+                leader,
+            });
             // Every follower AND observer (ADR 0072): an observer replica
             // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
@@ -30580,7 +30572,9 @@ impl ServerImpl {
             for follower in followers {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a dropped mark only delays convergence a tick.
-                    let _ = link.send_retirement_watermark(p, low_water).await;
+                    let _ = link
+                        .send_retirement_watermark(p, low_water, projected)
+                        .await;
                 }
             }
         }
@@ -30615,6 +30609,26 @@ impl ServerImpl {
         }
     }
 
+    /// The partitions whose read model this node maintains: the ones it
+    /// statically owns and the ones it projects through a promotion (#4517).
+    fn projected_partitions(&self) -> Vec<u64> {
+        (0..self.engine.topology().num_partitions)
+            .filter(|&p| {
+                self.engine.local_for_partition(p).is_some() || self.projects_promoted_partition(p)
+            })
+            .collect()
+    }
+
+    /// The term and leader partition `p`'s member currently follows, or `None`
+    /// without a hosted, seeded member that knows its leader.
+    fn partition_term_and_leader(&self, p: u64) -> Option<(u64, u64)> {
+        let part = self.raft.get(p).filter(|part| !part.is_recovering())?;
+        let metrics = part.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics.last_applied?;
+        Some((metrics.current_term, metrics.current_leader?))
+    }
+
     /// Applies a retirement low-water mark received from partition `p`'s owner: on
     /// the follower replica, drops every resident instance below `low_water` that is
     /// terminal in the replica's own applied state (never a live one — #1908), the
@@ -30623,7 +30637,16 @@ impl ServerImpl {
     /// working set is authoritative) or does not replicate it. Bounded per call so a
     /// large accumulated backlog is drained across ticks without stalling the actor;
     /// the owner re-broadcasts the mark every tick, so the follower converges.
-    pub fn apply_retirement_watermark(&self, p: u64, low_water: Key) {
+    ///
+    /// An instance that still awaits projection is kept (#4517). `projected` is
+    /// ignored unless this member follows the same leader in the same term: a
+    /// member still on a superseded log counts other entries by the same index.
+    pub fn apply_retirement_watermark(
+        &self,
+        p: u64,
+        low_water: Key,
+        projected: Option<nano_falcon_protocol::ProjectedThrough>,
+    ) {
         // Cap per-tick reaping so draining a multi-hundred-thousand backlog does
         // not stall the single-writer replica actor against live create replication.
         // Tunable via NANOBPMN_RETIRE_MAX_PER_TICK for soak sweeps. Parsed once and
@@ -30640,6 +30663,9 @@ impl ServerImpl {
         if self.engine.local_for_partition(p).is_some() {
             return;
         }
+        let projected = projected
+            .filter(|m| self.partition_term_and_leader(p) == Some((m.term, m.leader)))
+            .map(|m| m.index);
         let handle = self
             .raft_replicas
             .lock()
@@ -30648,7 +30674,7 @@ impl ServerImpl {
             .cloned();
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
-                journal.retire_below(low_water, max_remove);
+                journal.retire_projected(projected, low_water, max_remove);
             });
         }
     }
@@ -45802,7 +45828,6 @@ async fn host_legacy_partition_owner(
     engine: DeepthiHandle,
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
-    evict_terminal: bool,
     deploy_source: Option<(u64, DeepthiHandle)>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
     let seed_target = engine.clone();
@@ -45812,7 +45837,6 @@ async fn host_legacy_partition_owner(
         engine,
         transport,
         Some(dir.clone()),
-        evict_terminal,
     )
     .await?;
     // A legacy SIBLING's definitions reached it out of the log (#2284 round
@@ -46113,10 +46137,10 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
 ///
 /// A **quorum-mode** follower is a voter whose durable log backs the write quorum,
 /// so it must NEVER be hosted fresh — that would discard committed, quorum-counted
-/// entries. An **owned** partition (`evict_terminal == false`) is likewise never
+/// entries. An **owned** partition (`follows == false`) is likewise never
 /// hosted fresh here (it has no other snapshot source in this loop).
-fn followed_partition_hosts_fresh(evict_terminal: bool, disposable_learner: bool) -> bool {
-    evict_terminal && disposable_learner
+fn followed_partition_hosts_fresh(follows: bool, disposable_learner: bool) -> bool {
+    follows && disposable_learner
 }
 
 /// Whether this node's followed replicas are DISPOSABLE non-voting learners

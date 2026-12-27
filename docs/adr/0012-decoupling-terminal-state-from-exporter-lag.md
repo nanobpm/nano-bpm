@@ -112,6 +112,32 @@ not-yet-final; the durably logged event will make it consistent shortly. The
 control-only shell preserves *engine-side* status resolution during the gap. This
 is an explicit, accepted consequence — the same contract clients already assume.
 
+### Replicas keep the shell until it is projected
+
+(<https://github.com/nanobpm/nano-bpm/issues/4517>)
+
+One member projects a partition: its static owner, or a promoted observer. The other replicas
+have no exporter. They used to drop an ended instance's shell as soon as they applied the entry
+that ended it. When the owner was down and leadership moved between the survivors, the snapshot
+it caught up from no longer held those instances, so it never projected them and they read 404 on
+every member.
+
+Every replica now keeps the shell until the instance is projected:
+
+- Each journal keeps a *projection ledger* (`nano-server-storage/src/projection_ledger.rs`): ended
+  instance to the Raft index that ended it. On the projecting member, the exporter's
+  `evict_instances` clears entries.
+- The projecting member, leading or not, broadcasts in `RetirementWatermark` the index up to which
+  nothing awaits projection, with the term and leader it follows. A replica following the same
+  term and leader reaps the ended instances that index covers. The mark is resent every tick, so a
+  lost one only delays reaping.
+- Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
+  projects the partition.
+
+While the projecting member is down, the survivors hold one control-only shell (no variables) per
+instance that ends, and reap them once it is back and has projected them. During a rolling
+upgrade, a mark from an older member carries no index; its per-key digest still reaps.
+
 ### Admission backpressure triggers (unchanged intent, clarified)
 
 Backpressure fires on **local saturation** only — the node's own ability to sustain

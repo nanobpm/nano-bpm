@@ -33,6 +33,7 @@ use nanobpmn_engine_core::{
 use tokio::sync::oneshot;
 
 use crate::coldspill::ColdIndex;
+use crate::projection_ledger::ProjectionLedger;
 use crate::seglog::{ActiveSegment, SegShared};
 use crate::varspill::VarSpillStore;
 use crate::varstore::VarStore;
@@ -908,6 +909,10 @@ pub struct Journal {
     /// Whether a handover record in this directory already knows that this
     /// node hands out jobs under soft locks (#4333).
     activation_noted: bool,
+    /// Ended instances awaiting projection (#4517). `None` until the first Raft
+    /// entry or retirement round after the engine was (re)placed, which seeds
+    /// it from the ended instances the engine then holds.
+    projection_ledger: Option<ProjectionLedger>,
     /// #2847: job-lock expiries this journal counted into
     /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
     /// assert exact increments per expiry path, independent of the
@@ -2070,6 +2075,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2127,6 +2133,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2172,7 +2179,7 @@ impl Journal {
     /// partitions after a bounce) would otherwise silently stop projecting to the
     /// read model, so its own completed instances would never be eviction-reaped
     /// and would pile up unbounded in hot state. Owned partitions rely on the
-    /// exporter — not self-eviction (`evict_terminal`) — to shed terminal
+    /// exporter to shed terminal
     /// instances, so dropping the exporter leaks the whole reclaimed backlog.
     ///
     /// The received snapshot is a full, self-contained
@@ -2188,7 +2195,9 @@ impl Journal {
     /// as replayed events), so nothing would ever evict them and they would pin
     /// hot state on a reclaiming owner. Shed them here so the installed hot state
     /// holds only in-flight instances — the same invariant the boot replay
-    /// establishes with its post-catch-up `evict_completed` sweep.
+    /// establishes with its post-catch-up `evict_completed` sweep. A replica
+    /// that does not project the partition keeps them instead (#4517), until
+    /// [`retire_projected`](Self::retire_projected) covers them.
     ///
     /// This does NOT lift the #1405 abort fence: only
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) may, and only
@@ -2227,6 +2236,7 @@ impl Journal {
             snapshot.state.subscription_process_id_latched = true;
         }
         self.engine = Engine::from_snapshot(snapshot);
+        self.projection_ledger = None;
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
             .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
@@ -2379,7 +2389,13 @@ impl Journal {
             }
             _ => None,
         };
-        self.evict_completed_retaining_cold_parents();
+        // #4517: only a journal that projects may drop them: the marker above
+        // made them durable. A replica without an exporter keeps them until the
+        // projecting member reports them projected, because it may lead next
+        // and be the one that member catches up from.
+        if adopted.is_some() {
+            self.evict_completed_retaining_cold_parents();
+        }
         let marker = pending.clone();
         if let Some(state) = adopted {
             // #3624 / #4012: the adoption does not truncate the log — events
@@ -2490,6 +2506,7 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is rebuilt with the durable
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
+        self.projection_ledger = None;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.engine
@@ -2510,7 +2527,10 @@ impl Journal {
         // eviction for them — without this sweep the rebuilt engine pins its
         // whole completed history resident indefinitely (the boot path runs the
         // same post-catch-up `evict_completed` for the same reason).
-        self.evict_completed_retaining_cold_parents();
+        // #4517: a replica without an exporter keeps them, as on adoption.
+        if self.exporter_sender().is_some() {
+            self.evict_completed_retaining_cold_parents();
+        }
         // Orphan reports describe the superseded engine (#1574 review).
         self.discard_orphan_reports();
         // #1608: a report whose supersede is DURABLE survives the rebuild —
@@ -2600,6 +2620,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2666,6 +2687,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2740,6 +2762,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -2808,6 +2831,7 @@ impl Journal {
             fenced: false,
             held: false,
             activation_noted: false,
+            projection_ledger: None,
             job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
@@ -4819,6 +4843,10 @@ impl Journal {
             // than aborting the eviction pass.
             let _ = store.forget(keys);
         }
+        // The exporter projected these (#4517).
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.projected(keys);
+        }
         let cold = self.cold.as_ref().map(|c| &c.index);
         self.engine
             .evict_instances_with(keys, &|k| cold.is_some_and(|i| i.contains(k)))
@@ -4847,6 +4875,67 @@ impl Journal {
     /// path, whose caller already owns the key vec.
     pub fn retire_instances_owned(&mut self, keys: Vec<Key>) -> usize {
         self.retire_instances(&keys)
+    }
+
+    /// The projection ledger (#4517), seeded at applied index `index` from the
+    /// ended instances the engine holds if it has none yet.
+    fn projection_ledger_at(&mut self, index: u64) -> &mut ProjectionLedger {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let engine = &self.engine;
+        self.projection_ledger.get_or_insert_with(|| {
+            ProjectionLedger::seeded(
+                index,
+                engine.reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k))),
+            )
+        })
+    }
+
+    /// Drops ledger entries of instances that left the engine by another route.
+    fn prune_projection_ledger(&mut self) {
+        let instances = &self.engine.state().instances;
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.prune(|k| instances.contains_key(&k));
+        }
+    }
+
+    /// The Raft index up to which every instance ended in this partition has
+    /// been projected, on the member that projects it (#4517): what that member
+    /// broadcasts for [`retire_projected`](Self::retire_projected). `None` when
+    /// no Raft entry was applied yet.
+    pub fn projected_through(&mut self) -> Option<u64> {
+        let applied = self.engine.raft_applied().map(|(index, _)| *index)?;
+        self.projection_ledger_at(applied);
+        self.prune_projection_ledger();
+        Some(
+            self.projection_ledger_at(applied)
+                .projected_through(applied),
+        )
+    }
+
+    /// Replica-side reaping for the projecting member's retirement mark (#4517):
+    /// drops the ended instances whose ending Raft entry `projected` covers, then
+    /// sweeps below `low_water` ([`retire_below`](Self::retire_below)) without
+    /// passing an instance that still awaits projection. `projected` is `None`
+    /// from a member that predates it; every recorded instance is then kept for
+    /// the per-key digest, which names projected instances only.
+    pub fn retire_projected(
+        &mut self,
+        projected: Option<u64>,
+        low_water: Key,
+        max_remove: usize,
+    ) -> usize {
+        let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
+        let mut covered = projected
+            .map(|p| self.projection_ledger_at(applied).covered_by(p))
+            .unwrap_or_default();
+        covered.truncate(max_remove);
+        let reaped = self.retire_instances(&covered);
+        self.prune_projection_ledger();
+        let low_water = self
+            .projection_ledger_at(applied)
+            .first_uncovered(projected)
+            .map_or(low_water, |first| low_water.min(first));
+        reaped.saturating_add(self.retire_below(low_water, max_remove.saturating_sub(reaped)))
     }
 
     /// Forgets the spilled rows of instances an out-of-band reap removed,
@@ -5556,6 +5645,14 @@ impl Journal {
                 .map_err(|e| io::Error::other(e.to_string()))?
         };
         self.engine.set_raft_applied(index, raft_state);
+        let ledger = self.projection_ledger_at(index);
+        ledger.record(
+            index,
+            events.iter().filter_map(|e| e.terminal_instance_key()),
+        );
+        if ledger.prune_due() {
+            self.prune_projection_ledger();
+        }
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -9421,14 +9518,25 @@ mod tests {
         );
 
         // The durable replay of that history resurrects the completed shell.
-        let replayed = nanobpmn_engine_core::Engine::replay_partition(0, history);
+        let replayed = nanobpmn_engine_core::Engine::replay_partition(0, history.clone());
         assert!(
             replayed.state().instances.contains_key(&key),
             "the replay resurrects the completed instance"
         );
 
-        // Swapping it in must evict the terminal shell (not leave it resident).
+        // #4517: a replica that projects nothing keeps the shell for the
+        // member that does.
+        let mut replica = Journal::in_memory();
+        replica.replace_engine(nanobpmn_engine_core::Engine::replay_partition(0, history));
+        assert!(
+            replica.instance(key).is_some(),
+            "a replica keeps the ended instance until it is projected"
+        );
+
+        // On a projecting journal, swapping it in must evict the terminal shell.
         let mut target = Journal::in_memory();
+        let (tx, _rx) = mpsc::channel();
+        target.set_exporter(tx, Arc::default());
         target.replace_engine(replayed);
         assert!(
             target.instance(key).is_none(),
@@ -12597,6 +12705,8 @@ mod tests {
         // must: that is the production data-loss defect it guards.
         let snapshot = journal.engine_snapshot();
         let mut recovered = Journal::in_memory();
+        let (tx, _rx) = mpsc::channel();
+        recovered.set_exporter(tx, Arc::default());
         recovered.set_cold_spill(Arc::clone(&store), 1, 0);
         recovered
             .restore_engine_from_snapshot(snapshot)
@@ -14571,6 +14681,9 @@ mod tests {
             key
         };
         let (mut receiver, recovery) = Journal::open_segmented(&dir).expect("reopen receiver");
+        // Only a journal that projects evicts on adoption (#4517).
+        let (tx, _rx) = mpsc::channel();
+        receiver.set_exporter(tx, Arc::default());
         // The sender's snapshot: the target completed (a resident terminal
         // shell) and its ring entry wrapped away, so only the shell proves it.
         let mut snap = receiver.engine_snapshot();
@@ -20010,6 +20123,76 @@ mod tests {
             .map(|(e, _)| e.to_vec())
             .expect("the follower applies the completion");
         assert_eq!(got, completed);
+    }
+
+    /// Runs `command` on `journal` as the Raft entry at `index`.
+    fn apply_raft_entry(journal: &mut Journal, index: u64, command: Command) -> Vec<Event> {
+        journal.begin_raft_entry();
+        let _ = journal.apply_command_at(command, 0).expect("applies");
+        let (events, _) = journal
+            .commit_raft_entry(index, String::new())
+            .expect("the entry commits");
+        events.to_vec()
+    }
+
+    /// Applies entries 1..=4 (deploy, create, cancel, create) and returns the
+    /// ended instance.
+    fn ended_at_entry_three(journal: &mut Journal) -> Key {
+        apply_raft_entry(journal, 1, Command::DeployProcess(demo()));
+        let key = apply_raft_entry(journal, 2, Command::create_instance("demo"))
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        apply_raft_entry(journal, 3, Command::cancel_instance(key));
+        apply_raft_entry(journal, 4, Command::create_instance("demo"));
+        key
+    }
+
+    /// #4517: a replica keeps an ended instance until the projecting member
+    /// projected the entry that ended it, whatever the low-water mark says.
+    #[test]
+    fn a_replica_keeps_an_ended_instance_until_it_is_projected() {
+        let mut owner = Journal::in_memory();
+        let mut replica = Journal::in_memory();
+        let key = ended_at_entry_three(&mut owner);
+        assert_eq!(ended_at_entry_three(&mut replica), key);
+        let low_water = owner.retirement_low_water();
+        assert!(low_water > key, "the mark alone would cover it");
+
+        assert_eq!(owner.projected_through(), Some(2));
+        for projected in [None, owner.projected_through()] {
+            assert_eq!(replica.retire_projected(projected, low_water, 100), 0);
+            assert!(replica.instance(key).is_some(), "not projected yet");
+        }
+
+        // The owner's exporter projected it.
+        assert_eq!(owner.evict_instances(&[key]), 1);
+        assert_eq!(owner.projected_through(), Some(4));
+        let projected = owner.projected_through();
+        assert_eq!(replica.retire_projected(projected, low_water, 100), 1);
+        assert!(replica.instance(key).is_none());
+        assert_eq!(
+            replica.engine().state().instances.len(),
+            1,
+            "the live one stays"
+        );
+    }
+
+    /// #4517: adopting a leader's snapshot keeps its ended instances on a
+    /// replica that projects nothing, under the same retirement rule.
+    #[test]
+    fn an_adopted_snapshot_keeps_ended_instances_until_they_are_projected() {
+        let mut leader = Journal::in_memory();
+        let key = ended_at_entry_three(&mut leader);
+        let mut replica = Journal::in_memory();
+        replica
+            .restore_engine_from_snapshot(leader.engine_snapshot())
+            .expect("adopts");
+        assert!(replica.instance(key).is_some());
+        let low_water = leader.retirement_low_water();
+        assert_eq!(replica.retire_projected(Some(3), low_water, 100), 0);
+        assert!(replica.instance(key).is_some(), "its end is at or below 4");
+        assert_eq!(replica.retire_projected(Some(4), low_water, 100), 1);
     }
 
     /// #1908: a cold-spilled instance is dormant, not terminal — the owner's

@@ -68,7 +68,6 @@ impl ServerImpl {
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
         require_seeded: bool,
-        evict_terminal: bool,
     ) -> anyhow::Result<crate::raft::RaftPartition> {
         let log_dir = if require_seeded {
             self.raft_member_dir(p)
@@ -78,25 +77,12 @@ impl ServerImpl {
         match log_dir {
             Some(dir) => {
                 crate::raft::RaftPartition::bootstrap_fresh_durable_member(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    dir,
-                    evict_terminal,
+                    me, p, engine, transport, dir,
                 )
                 .await
             }
             None => {
-                crate::raft::RaftPartition::bootstrap_member(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    None,
-                    evict_terminal,
-                )
-                .await
+                crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, None).await
             }
         }
     }
@@ -458,7 +444,7 @@ impl ServerImpl {
         let formed = restart_safe_formed_epoch(None, Some(&promotion_formed_epoch_marker(&dir)))
             .map_err(|e| format!("partition {p}: cannot read the formed promotion epoch: {e}"))?;
         let part =
-            crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, Some(dir), true)
+            crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, Some(dir))
                 .await
                 .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
         let voters = match part.effective_voter_ids().await {
@@ -1406,7 +1392,6 @@ impl ServerImpl {
         adopted: adopted_lineage::AdoptedPartition,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-        evict_terminal: bool,
     ) {
         let me = u64::from(self.engine.topology().node_id);
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
@@ -1437,12 +1422,7 @@ impl ServerImpl {
                     match crate::discard_member_dir(&dir) {
                         Ok(()) => {
                             crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
-                                me,
-                                p,
-                                engine,
-                                transport,
-                                dir,
-                                evict_terminal,
+                                me, p, engine, transport, dir,
                             )
                             .await
                         }
@@ -1457,12 +1437,7 @@ impl ServerImpl {
                 // (a crash between pointer publication and adoption).
                 Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
                     crate::raft::RaftPartition::bootstrap_handoff_target_member(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
+                        me, p, engine, transport, dir,
                     )
                     .await
                 }
@@ -1473,14 +1448,8 @@ impl ServerImpl {
                 )),
             },
             None => {
-                crate::raft::RaftPartition::bootstrap_receiver_healing(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    evict_terminal,
-                )
-                .await
+                crate::raft::RaftPartition::bootstrap_receiver_healing(me, p, engine, transport)
+                    .await
             }
         };
         match hosted {

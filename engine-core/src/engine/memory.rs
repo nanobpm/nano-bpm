@@ -465,7 +465,7 @@ impl Engine {
     /// fail-stops the follower (#1908). So the digest is a pure garbage
     /// collector of state no command can address any more — it never changes
     /// what a later log entry does. An instance still live here is reaped by
-    /// the apply-time terminal eviction once its terminating entry applies.
+    /// a later retirement mark once its terminating entry applied (#4517).
     pub fn retire_instances(&mut self, keys: &[Key]) -> Vec<Key> {
         self.retire_instances_with(keys, &|_| false)
     }
@@ -513,6 +513,19 @@ impl Engine {
             ProcessInstanceState::Completed | ProcessInstanceState::Terminated
         ) && !self.child_awaits_release(key)
             && !cold_parent
+    }
+
+    /// Every resident instance an out-of-band reap may remove (see
+    /// [`Engine::retire_instances_with`]).
+    pub fn reapable_instances_with<'a>(
+        &'a self,
+        parent_is_cold: &'a dyn Fn(Key) -> bool,
+    ) -> impl Iterator<Item = Key> + 'a {
+        self.state
+            .instances
+            .keys()
+            .copied()
+            .filter(move |&k| self.is_terminal_instance(k, parent_is_cold))
     }
 
     /// The retirement low-water mark this partition's **owner** broadcasts to its
@@ -693,13 +706,7 @@ impl Engine {
     /// cold (legacy-spilled) instance is retained, because the post-adoption
     /// sweep runs BEFORE the recovery scan can rehydrate that parent (#2145).
     pub fn evict_completed_with(&mut self, parent_is_cold: &dyn Fn(Key) -> bool) -> usize {
-        let done: BTreeSet<Key> = self
-            .state
-            .instances
-            .keys()
-            .copied()
-            .filter(|k| self.is_terminal_instance(*k, parent_is_cold))
-            .collect();
+        let done: BTreeSet<Key> = self.reapable_instances_with(parent_is_cold).collect();
         let done = self.remove_instance_set(&done, parent_is_cold);
         if !done.is_empty() {
             self.shrink();

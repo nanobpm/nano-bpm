@@ -16064,7 +16064,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16078,7 +16077,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -16200,7 +16198,6 @@ async fn a_shutdown_rf1_in_memory_partition_on_a_multi_node_cluster_is_not_recov
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16307,7 +16304,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16320,7 +16316,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -18668,6 +18663,26 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
         applied(lagging, 1),
         lagging.raft_registry().get(1).and_then(|p| p.divergence())
     );
+
+    // Replicas keep the ended instance until its owner (node 1) reports it
+    // projected (#4517); the retirement round then reaps it on all of them.
+    let mut resident = usize::MAX;
+    for _ in 0..500 {
+        nodes[1].run_retirement_digest().await;
+        resident = 0;
+        for node in &nodes {
+            resident += node
+                .engine_handle_for(1)
+                .expect("RF3 hosts p1 everywhere")
+                .with(|j| j.engine().state().instances.len())
+                .await;
+        }
+        if resident == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(resident, 0, "the projected instance is reaped everywhere");
 
     // Every replica of partition 1 ends byte-identical, holding the
     // tombstone, with no divergence latched.
@@ -23701,6 +23716,63 @@ async fn the_retirement_watermark_never_reaps_a_live_instance_from_a_lagging_fol
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_keeps_an_ended_instance_until_the_owner_projected_it() {
+    // #4517: the follower may lead next and serve the snapshot the owner
+    // catches up from, so it reaps only what the owner reports projected, and
+    // ignores a report from a member that follows another term or leader (its
+    // Raft indices count other entries).
+    let (node0, node1, node2) = boot_rf3_leader_durable_cluster().await;
+    let key = create_on_partition0(&node0).await;
+    let _ = node0
+        .propose_partition_command(
+            key,
+            nanobpmn_engine_core::Command::cancel_instance(key),
+            false,
+        )
+        .await
+        .expect("the owner ends it");
+    let follower = node1.engine_handle_for(0).expect("node 1 replicates p0");
+    let mut ended = false;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        ended = follower
+            .with(move |j| {
+                j.instance(key)
+                    .is_some_and(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active)
+            })
+            .await;
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ended, "the follower applies the end and keeps the instance");
+
+    let (term, leader) = node1.partition_term_and_leader(0).expect("follows node 0");
+    let mark = |term| nano_falcon_protocol::ProjectedThrough {
+        index: u64::MAX,
+        term,
+        leader,
+    };
+    for unusable in [None, Some(mark(term + 1))] {
+        node1.apply_retirement_watermark(0, u64::MAX, unusable);
+        assert!(
+            follower.with(move |j| j.instance(key).is_some()).await,
+            "kept: nothing says the owner projected it"
+        );
+    }
+    node1.apply_retirement_watermark(0, u64::MAX, Some(mark(term)));
+    await_reaped(&follower, key).await;
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_durable_recovery_tick_reconciles_a_dropped_learner() {
     // Leader-durable's contract is that every replica tails the leader's log as
     // a learner. The initial `raft_bootstrap` `add_learner` is best-effort (on a
@@ -25855,7 +25927,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
     // it) but NEVER form the group — its owner (node 1) is absent, exactly as
     // in a staggered cold start. Its `current_leader` therefore stays `None`.
     let engine = node0.replica_engine_for(1).await.expect("replica engine");
-    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None, false)
+    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None)
         .await
         .expect("host a replica member for partition 1");
     node0.raft_registry().insert(Arc::new(part));
@@ -26005,7 +26077,7 @@ fn followed_partition_hosts_fresh_only_in_leader_durable() {
         !followed_partition_hosts_fresh(true, false),
         "quorum-mode follower is a voter — must resume its durable (quorum) log, never fresh"
     );
-    // Owned partition (evict_terminal == false): never hosted fresh here,
+    // Owned partition (follows == false): never hosted fresh here,
     // regardless of mode (it has no other snapshot source in this loop).
     assert!(
         !followed_partition_hosts_fresh(false, true),

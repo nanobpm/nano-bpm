@@ -1307,7 +1307,6 @@ async fn host_durable_p0(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node.raft_transport(),
             Some(dir.to_path_buf()),
-            false,
         )
         .await
         .expect("host a durable p0 member"),
@@ -4334,7 +4333,6 @@ async fn a_handoff_target_survives_a_process_restart() {
         engine,
         transport,
         Some(crate::promoted_lineage::member_dir(root.path(), p)),
-        false,
     )
     .await
     .expect("the restarted process reopens the durable log");
@@ -4430,7 +4428,6 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
             engine,
             transport,
             Some(member_dir.clone()),
-            false,
         )
         .await
         .expect("the restarted process reopens the durable log"),
@@ -5213,7 +5210,6 @@ async fn a_delayed_ack_before_committed_membership_keeps_the_durable_log() {
             engine,
             transport,
             Some(member_dir.clone()),
-            false,
         )
         .await
         .expect("a durable core on the member directory"),
@@ -5271,7 +5267,6 @@ async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
             engine,
             transport,
             Some(member_dir.clone()),
-            false,
         )
         .await
         .expect("a durable predecessor"),
