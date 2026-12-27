@@ -190,8 +190,54 @@ impl Config {
     }
 }
 
+/// Reported binary name for `--version`.
+const EXPORTER_NAME: &str = "nano-exporter";
+
+/// The `--version` line: the same release version the server reports
+/// (`NANOBPM_VERSION`, stamped from the tag by `server/build.rs`).
+fn version_line() -> String {
+    format!("{EXPORTER_NAME} {}", env!("NANOBPM_VERSION"))
+}
+
+/// What the command line asks for. The service is configured by environment
+/// variables, so any other argument is ignored, as the server does.
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Version,
+    Help,
+    Run,
+}
+
+fn cli_action<I: IntoIterator<Item = String>>(args: I) -> CliAction {
+    for arg in args {
+        match arg.as_str() {
+            "-V" | "--version" => return CliAction::Version,
+            "-h" | "--help" => return CliAction::Help,
+            _ => {}
+        }
+    }
+    CliAction::Run
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match cli_action(std::env::args().skip(1)) {
+        CliAction::Version => {
+            println!("{}", version_line());
+            return Ok(());
+        }
+        CliAction::Help => {
+            println!(
+                "{}\n\nCentral exporter for export-only targets (Elasticsearch).\n\
+                 Configured by environment variables (NANO_EXPORTER_SECRET,\n\
+                 NANO_EXPORTER_BIND, ...); see docs/nano-exporter.md.\n\n\
+                 Options:\n  -V, --version    Print version\n  -h, --help       Print help",
+                version_line()
+            );
+            return Ok(());
+        }
+        CliAction::Run => {}
+    }
     // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
     if let Err(e) = nano_tls::init_from_env() {
         eprintln!("nano-exporter: {e}");
@@ -1699,6 +1745,19 @@ impl RemoteTarget for StdoutTarget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_flag_reports_the_release_version() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_action(args(&["--version"])), CliAction::Version);
+        assert_eq!(cli_action(args(&["-V"])), CliAction::Version);
+        assert_eq!(cli_action(args(&["-h"])), CliAction::Help);
+        assert_eq!(cli_action(args(&[])), CliAction::Run);
+        assert_eq!(
+            super::version_line(),
+            format!("nano-exporter {}", env!("NANOBPM_VERSION"))
+        );
+    }
+
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
