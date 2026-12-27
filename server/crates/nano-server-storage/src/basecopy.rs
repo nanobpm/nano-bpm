@@ -194,6 +194,8 @@ pub fn classify(name: &str) -> Option<Disposition> {
         || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
         || name == crate::handover::HANDOVER_NAME
         || name == crate::handover::ABORTS_NAME
+        || name == crate::standby_tail::SOURCE_STATE_NAME
+        || name == crate::standby_tail::SOURCE_STATE_STAGING_NAME
         || name.ends_with(".promotion-formed-epoch")
     {
         return Some(NotMoved);
