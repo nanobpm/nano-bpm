@@ -11587,12 +11587,7 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let Some(job_key) = self.parked_job_of_incident(incident_key).await else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
@@ -11629,6 +11624,36 @@ impl ServerImpl {
 
         // Retry granted — the engine will now accept the resolution.
         self.resolve_incident_core(incident_key, None).await
+    }
+
+    /// The job parked by a `JobNoRetries` incident, or `None` for any other
+    /// incident (or one not found). Only the static owner projects a partition
+    /// (#4661), so when this node does not have the incident it is read from the
+    /// owner through the by-key read routing (`read_route` + `forward_get`).
+    async fn parked_job_of_incident(&self, incident_key: u64) -> Option<u64> {
+        if let Some(i) = self.store.incident(incident_key) {
+            return i
+                .job_key
+                .filter(|_| matches!(i.kind, IncidentKind::JobNoRetries));
+        }
+        let node = self.read_route(incident_key)?;
+        match self
+            .forward_get(node, crate::falcon::ReadKind::Incident, incident_key)
+            .await
+        {
+            (200, Some(body)) => Self::parked_job_from_incident_body(&body),
+            _ => None,
+        }
+    }
+
+    /// The parked job key of a peer's incident body (an `IncidentResult`, as
+    /// projected by `incident_result`), when the incident is a job exhaustion.
+    fn parked_job_from_incident_body(body: &serde_json::Value) -> Option<u64> {
+        let expected = serde_json::to_value(models::IncidentErrorTypeEnum::JobNoRetries).ok()?;
+        if body.get("errorType")? != &expected {
+            return None;
+        }
+        body.get("jobKey")?.as_str()?.parse().ok()
     }
 
     /// Surface-independent core of "merge variables into a scope". Mirrors

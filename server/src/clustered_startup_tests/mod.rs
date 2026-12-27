@@ -1,5 +1,6 @@
 use super::*;
 
+mod console_incident_resolution_rf3;
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
