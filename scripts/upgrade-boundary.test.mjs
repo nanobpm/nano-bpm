@@ -428,3 +428,27 @@ test("tls-ref skips a release tag on HEAD itself (#4568)", () => {
     assert.equal(r.stdout.trim(), "v0.1.0");
   } finally { f.cleanup(); }
 });
+
+test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    mkdirSync(dirname(src), { recursive: true });
+    writeFileSync(src, "added");
+    writeFileSync(resolve(f.dir, "server/Cargo.toml"), '[package]\nversion = "0.2.1"\n');
+    git("add", "-A");
+    git("commit", "-qm", "added");
+    git("tag", "v0.2.1");
+    git("tag", "-a", "-m", "annotated", "v0.2.2");
+    const out = resolve(f.dir, "out");
+    for (const cmd of ["go-live-run", "downgrade-run", "tls-run", "run", "build-old"]) {
+      for (const ref of ["HEAD", git("rev-parse", "HEAD").trim(), "v0.2.1", "v0.2.2"]) {
+        const r = f.run([cmd, out, ref], "0.2.5");
+        assert.notEqual(r.status, 0, `${cmd} ${ref}`);
+        assert.match(r.stderr, /is HEAD itself/, `${cmd} ${ref}`);
+        assert.ok(!existsSync(out), `${cmd} ${ref} started a build`);
+      }
+    }
+  } finally { f.cleanup(); }
+});

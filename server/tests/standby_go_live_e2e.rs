@@ -141,10 +141,14 @@ impl Pair {
 
     /// Runs one half of a rollback on `dir`, each with its own side's binary.
     fn rollback(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut command = Command::new(match &self.source_bin {
-            Some(bin) if sub == "rollback-resume" => bin.clone(),
-            _ => common::server_bin(),
-        });
+        run(self.rollback_command(sub, dir, env))
+    }
+
+    fn rollback_command(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> Command {
+        let mut command = match &self.source_bin {
+            Some(bin) if sub == "rollback-resume" => common::server_command_for(bin),
+            _ => common::server_command(),
+        };
         command
             .args(["standby", sub, "--data-dir"])
             .arg(dir)
@@ -152,7 +156,7 @@ impl Pair {
             .arg(self.proof())
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .envs(env.iter().copied());
-        run(command)
+        command
     }
 
     fn record(&self, dir: &Path) -> Option<Record> {
@@ -346,9 +350,21 @@ fn create_of(port: u16, process: &str) -> Option<String> {
 }
 
 fn create_n(port: u16, n: usize) -> BTreeSet<String> {
-    (0..n)
-        .map(|_| create(port).expect("an acknowledged create"))
-        .collect()
+    let mut keys = BTreeSet::new();
+    add_new(
+        &mut keys,
+        (0..n).map(|_| create(port).expect("an acknowledged create")),
+    );
+    keys
+}
+
+/// Adds the keys of acknowledged creates to `acked`. Each must be new: a key
+/// given out twice would count two creates as one and hide a lost instance.
+fn add_new(acked: &mut BTreeSet<String>, keys: impl IntoIterator<Item = String>) {
+    for key in keys {
+        assert!(!acked.contains(&key), "key {key} was given out twice");
+        acked.insert(key);
+    }
 }
 
 /// Background threads that create instances until they are stopped. A test that
@@ -371,7 +387,7 @@ impl Writers {
                     while !stop.load(Ordering::Relaxed) {
                         // No answer or a 503 is the pause, or the fence.
                         if let Some(key) = create_of(port, process) {
-                            assert!(keys.insert(key));
+                            add_new(&mut keys, [key]);
                             created.fetch_add(1, Ordering::Relaxed);
                         }
                         std::thread::sleep(pause);
@@ -390,10 +406,12 @@ impl Writers {
     /// Stops them, and returns the keys of every acknowledged create.
     fn stop(mut self) -> BTreeSet<String> {
         self.stop.store(true, Ordering::Relaxed);
-        std::mem::take(&mut self.threads)
-            .into_iter()
-            .flat_map(|t| t.join().unwrap())
-            .collect()
+        let mut acked = BTreeSet::new();
+        // One at a time: if a writer failed, `drop` still joins the others.
+        while let Some(thread) = self.threads.pop() {
+            add_new(&mut acked, thread.join().unwrap());
+        }
+        acked
     }
 }
 
@@ -529,6 +547,81 @@ fn writers_end_with_a_failing_test() {
     assert_eq!(Arc::strong_count(&stop), 1, "a writer still runs");
 }
 
+/// A writer that failed fails the test, and the others are still joined.
+#[test]
+fn a_failed_writer_does_not_leave_the_others_running() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let failing = || std::thread::spawn(|| panic!("a writer fails"));
+    let slow = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Busy with its last request.
+            std::thread::sleep(Duration::from_millis(300));
+            BTreeSet::new()
+        })
+    };
+    let writers = Writers {
+        stop: Arc::clone(&stop),
+        created: Arc::default(),
+        // Whichever end is joined first, a failed one comes before the slow one.
+        threads: vec![failing(), slow, failing()],
+    };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writers.stop()));
+    assert!(failed.is_err());
+    assert_eq!(Arc::strong_count(&stop), 1, "a writer still runs");
+}
+
+/// Two writers that were given one key fail the test: one create is lost.
+#[test]
+fn a_key_given_to_two_writers_is_not_counted_once() {
+    let writer = || std::thread::spawn(|| BTreeSet::from(["1".to_string()]));
+    let writers = Writers {
+        stop: Arc::default(),
+        created: Arc::default(),
+        threads: vec![writer(), writer()],
+    };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writers.stop()));
+    let message = *failed.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("given out twice"), "{message}");
+}
+
+/// A rollback command dies with the test that runs it, also when the runner
+/// kills the test, so that no guard is dropped.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_rollback_command_does_not_outlive_its_test() {
+    let mut pair = Pair::new("orphan");
+    // A source binary that hangs. A shell writes it: this process may fork
+    // another test's child while it holds the file open, and the exec would
+    // then fail with "text file busy".
+    let bin = pair.root.join("hangs");
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\nexec sleep 30\n' > \"$0\" && chmod +x \"$0\"",
+        ])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    pair.source_bin = Some(bin);
+    let mut command = pair.rollback_command("rollback-resume", &pair.source_dir(), &[]);
+    // The death signal is tied to the thread that spawned the command.
+    let mut child = std::thread::spawn(move || ServerGuard::new(command.spawn().unwrap()))
+        .join()
+        .unwrap();
+    let started = Instant::now();
+    until("the command ends", || child.exited().is_some());
+    assert_eq!(child.exited().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "it ended by itself"
+    );
+}
+
 /// Under load: no acknowledged write is lost, jobs handed out before the
 /// switch stay locked and complete once on the new leader, keys do not
 /// collide, search results match, and the old source stays fenced.
@@ -564,7 +657,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         "100000000",
     ];
     let (code, out, err) = run(pair.command("go-live", &args, &[]));
-    acked.extend(writers.stop());
+    add_new(&mut acked, writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -592,9 +685,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         assert_eq!(complete(leader.port, job), 204);
         assert_ne!(complete(leader.port, job), 204, "completed twice");
     }
-    let new = create_n(leader.port, 5);
-    assert!(new.is_disjoint(&acked), "a key was given out twice");
-    acked.extend(new);
+    add_new(&mut acked, create_n(leader.port, 5));
     holds_all(leader.port, &acked);
 
     // The fence outlives a restart of the source.
@@ -760,7 +851,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     let mut source = pair.source(if on_source { &env } else { &env[1..] });
     let mut acked = create_n(source.port, 5);
     pair.attach();
-    acked.extend(create_n(source.port, 5));
+    add_new(&mut acked, create_n(source.port, 5));
 
     let first = if on_source {
         let mut go_live = pair.start_go_live();
@@ -795,7 +886,9 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     if on_a {
         // Before the fence the source returns to service by itself.
         until("the source serves again", || {
-            create(source.port).is_some_and(|k| acked.insert(k))
+            create(source.port)
+                .map(|key| add_new(&mut acked, [key]))
+                .is_some()
         });
     }
 
@@ -833,7 +926,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     is_fenced(source.port);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
+    add_new(&mut acked, create_n(leader.port, 1));
     holds_all(leader.port, &acked);
 }
 
@@ -1147,7 +1240,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
         }
     };
     refused(&[]);
-    acked.extend(create_n(source.port, 1));
+    add_new(&mut acked, create_n(source.port, 1));
     assert_eq!(pair.leaders(), (true, false));
 
     // Resumed, with the source's fence unknown and then proven.
@@ -1215,7 +1308,7 @@ fn a_new_leader_starts_only_on_the_stores_it_took_over() {
     refused();
     let mut leader = Node::boot(&dir, &[]);
     holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
+    add_new(&mut acked, create_n(leader.port, 1));
     leader.kill();
     refused();
     let leader = Node::boot(&dir, &[]);
@@ -1239,7 +1332,7 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     let b_dir = first.standby_dir();
     let second = Pair::new("chain-next");
     let mut b = second.source_on(&b_dir, &[]);
-    acked.extend(create_n(b.port, 1));
+    add_new(&mut acked, create_n(b.port, 1));
     second.attach();
     let (code, _, err) = second.go_live(&[]);
     assert_eq!(code, 0, "{err}");
@@ -1305,7 +1398,7 @@ fn a_rollback_without_writes_returns_the_lead() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(pair.leaders(), (true, false));
     let source = pair.source(&split);
-    acked.extend(create_n(source.port, 1));
+    add_new(&mut acked, create_n(source.port, 1));
     holds_all(source.port, &acked);
     assert!(!pair.source_dir().join("read-model.sqlite").exists());
 }
@@ -1321,13 +1414,7 @@ fn a_rollback_after_a_write_is_refused() {
     let mut leader = Node::boot(&pair.standby_dir(), &[]);
     create_n(leader.port, 1);
     leader.kill();
-    let mut command = Command::new(common::server_bin());
-    command
-        .args(["standby", "rollback-release", "--data-dir"])
-        .arg(pair.standby_dir())
-        .arg("--proof")
-        .arg(pair.root.join("release.json"));
-    let (code, _, err) = run(command);
+    let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("would lose"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
@@ -1352,13 +1439,7 @@ fn a_rollback_after_only_an_activation_is_refused() {
     };
     let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
     assert_eq!(end.total_events, fence, "the lock itself is not journaled");
-    let mut command = Command::new(common::server_bin());
-    command
-        .args(["standby", "rollback-release", "--data-dir"])
-        .arg(pair.standby_dir())
-        .arg("--proof")
-        .arg(pair.root.join("release.json"));
-    let (code, _, err) = run(command);
+    let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("handed out jobs"), "{err}");
     assert_eq!(pair.leaders(), (false, true));
@@ -1497,7 +1578,7 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     let mut source = pair.source(&[]);
     let mut acked = create_n(source.port, 5);
     pair.attach();
-    acked.extend(create_n(source.port, 5));
+    add_new(&mut acked, create_n(source.port, 5));
     let (code, _, err) = pair.go_live(&[]);
     assert_eq!(code, 0, "{err}");
     source.restarted();
@@ -1530,7 +1611,7 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     let older = record_json(&pair.source_dir());
     let mut source = pair.source(&[]);
     holds_all(source.port, &acked);
-    acked.extend(create_n(source.port, 1));
+    add_new(&mut acked, create_n(source.port, 1));
     holds_all(source.port, &acked);
     assert_eq!(activate(source.port, 5000, 600_000).len(), acked.len());
     source.kill();

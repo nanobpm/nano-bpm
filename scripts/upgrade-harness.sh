@@ -223,8 +223,15 @@ cmd_build_old() {
 
 # Builds REF's server into OUTDIR/bin/REF (reused when present) and prints its
 # path. No rolling-upgrade check: callers that mix it into a cluster check first.
+# Every scenario gets its older binary here, so this is where a REF that is
+# HEAD itself (passed explicitly) is refused: it would pair the build with
+# itself and pass without testing two builds.
 build_ref() {
   local out="$1" tag="$2"
+  if is_head "$tag"; then
+    echo "::error::$tag is HEAD itself, so it is not an older build" >&2
+    exit 1
+  fi
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
@@ -283,14 +290,19 @@ cmd_run() {
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# Whether REF names HEAD's own commit. A REF that does not resolve is an error.
+is_head() {
+  local commit head
+  commit=$(git -C "$ROOT" rev-parse --verify "$1^{commit}") || exit 1
+  head=$(git -C "$ROOT" rev-parse --verify HEAD) || exit 1
+  [ "$commit" = "$head" ]
+}
+
 # Whether TAG is a release older than this build: in HEAD's history, but not
 # HEAD itself. A tag on HEAD would pair the build with itself.
 is_older_release() {
-  local commit head
   git -C "$ROOT" merge-base --is-ancestor "$1" HEAD 2>/dev/null || return 1
-  commit=$(git -C "$ROOT" rev-parse "$1^{commit}") || exit 1
-  head=$(git -C "$ROOT" rev-parse HEAD) || exit 1
-  [ "$commit" != "$head" ]
+  ! is_head "$1"
 }
 
 # The previous release for the /cluster TLS interop scenarios (#2742): the
