@@ -60,7 +60,8 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   (https://github.com/nanobpm/nano-bpm/issues/4055) has no per-entry gate:
   the engine runs the previous release's stage cleanup until the partition
   activates it through the same latch, so it never falls back once
-  activated.
+  activated. A non-replicated journal has no peer to agree with and always
+  runs it, without the latch.
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

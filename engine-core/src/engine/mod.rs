@@ -535,6 +535,12 @@ pub struct Engine {
     /// entry keeps the previous emission on every replica. Host-set, never
     /// persisted.
     scope_teardown_stages: bool,
+    /// Whether a scope teardown clears its spent announcement stages
+    /// incrementally (#4055) although the partition did not activate
+    /// [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    scope_teardown_stage_cleanup: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by

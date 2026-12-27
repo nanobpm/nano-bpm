@@ -70,10 +70,12 @@ pub const UNBOUNDED_FANOUT_BYTE_BUDGET: u64 = u64::MAX - 1;
 /// announcement stages incrementally, a byte-admitted batch per
 /// `ContinueFanout` chunk, before its trigger is delivered and its own record
 /// cleared, instead of all of them in the command that clears the teardown.
-/// Activated only through the generic one-way latch
+/// A replicated partition activates it only through the generic one-way latch
 /// (#4237): every replica then runs the new semantics from the same applied
 /// entry on, and a release that does not know the name fails closed on the
-/// `CapabilitiesActivated` record (the replay fence).
+/// `CapabilitiesActivated` record (the replay fence). A host no other binary
+/// replicates runs them without the latch
+/// ([`Engine::set_scope_teardown_stage_cleanup`]).
 pub const SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY: &str = "scope-teardown-stage-cleanup-v1";
 
 #[cfg(test)]
@@ -2305,12 +2307,15 @@ impl Engine {
     }
 
     /// Whether this partition clears a finished scope teardown's
-    /// announcement stages incrementally (#4055): see
-    /// [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`].
+    /// announcement stages incrementally (#4055): the host setting
+    /// ([`Self::set_scope_teardown_stage_cleanup`]) or the durable
+    /// activation of [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`].
     fn incremental_stage_cleanup(&self) -> bool {
-        self.state
-            .activated_capabilities
-            .contains(SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY)
+        self.scope_teardown_stage_cleanup
+            || self
+                .state
+                .activated_capabilities
+                .contains(SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY)
     }
 
     /// The announcement stages of the scope teardown keyed

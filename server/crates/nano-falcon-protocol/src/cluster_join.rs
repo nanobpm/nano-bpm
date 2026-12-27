@@ -290,12 +290,12 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// teardown clears its spent announcement stages a byte-admitted batch per
 /// `ContinueFanout` chunk, before its trigger is delivered, where a previous release clears them all in
 /// the command that clears the teardown, so replicas would journal different
-/// commands. Activated only through the generic one-way latch
+/// commands. A replicated partition activates it only through the generic one-way latch
 /// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`], #4237): once every member
 /// advertises this, the leader names it in an entry's `activate_capabilities`
 /// and every replica journals `CapabilitiesActivated`, which a release that
-/// does not know the name refuses (the replay fence). The engine runs the
-/// previous semantics until then.
+/// does not know the name refuses (the replay fence). It runs the previous
+/// semantics until then; a non-replicated journal always runs the cleanup.
 pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
     nanobpmn_engine_core::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast

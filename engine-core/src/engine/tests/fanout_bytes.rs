@@ -3228,6 +3228,8 @@ fn drive_sibling_teardown_cleanup(
     engine.set_fanout_byte_budget(budget);
     engine.set_fanout_teardown_continuations(true);
     engine.set_scope_teardown_stages(true);
+    // As a replicated host: only the latch switches the cleanup on.
+    engine.set_scope_teardown_stage_cleanup(false);
     let mut log = Vec::new();
     if incremental {
         engine.set_capability_activation_envelope(vec![
@@ -3377,6 +3379,7 @@ fn a_finished_teardown_clears_its_stages_in_batches_then_itself() {
     use crate::engine::fanout::STAGE_CLEARS_SIZED;
     const STAGES: u64 = 9;
     let mut engine = engine_with(&catch(), 0, 8 * 1024);
+    engine.set_scope_teardown_stage_cleanup(false);
     engine.set_capability_activation_envelope(vec![
         crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into()
     ]);
