@@ -271,6 +271,12 @@ impl Cluster {
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
+        // #4560: a release before this fix leaves cold-spilled instances out
+        // of `/debug/instances`, so it must keep every instance resident for
+        // `assert_same_engine_states` to compare it with its peers.
+        if bin == Bin::Old {
+            cmd.env("NANOBPMN_COLD_SPILL", "0");
+        }
         #[cfg(unix)]
         if bin == Bin::Old {
             use std::os::unix::process::CommandExt;
@@ -4838,7 +4844,8 @@ fn engine_state_summary_ignores_only_finished_instances() {
 }
 
 /// Per partition, the instance and job state counts member `id` holds in its
-/// engine (`/debug/instances`, the `instances={..} jobs={..}` part).
+/// engine (`/debug/instances`, the `instances={..} jobs={..}` part),
+/// cold-spilled instances included.
 fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     let (code, body) = request(c.port(id), "GET", "/debug/instances", None)?;
     if code != 200 {
@@ -4862,6 +4869,63 @@ fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether every member answered, for every partition, with the same states.
+fn engine_states_agree(members: &[Option<Vec<String>>]) -> bool {
+    members.windows(2).all(|w| w[0] == w[1])
+        && members
+            .first()
+            .is_some_and(|m| m.as_ref().is_some_and(|s| s.iter().all(|p| !p.is_empty())))
+}
+
+/// #4560: each member sheds dormant instances to disk on its own memory
+/// pressure. One that did still compares equal to peers that did not; one that
+/// holds fewer instances does not.
+#[test]
+#[cfg_attr(
+    target_env = "msvc",
+    ignore = "memory::resident_bytes() is None on MSVC, so memory pressure never triggers a cold spill"
+)]
+fn a_cold_spilled_member_holds_the_same_engine_states_as_its_peers() {
+    let mut c = Cluster::new("cold-spilled-member");
+    let spilling = NODES - 1;
+    for id in 0..NODES {
+        c.env = if id == spilling {
+            // Any process is above 1 MiB: this member sheds every dormant
+            // instance on its next tick.
+            vec![
+                ("NANOBPMN_COLD_SPILL", "1"),
+                ("NANOBPMN_COLD_SPILL_MB", "1"),
+            ]
+        } else {
+            vec![("NANOBPMN_COLD_SPILL", "0")]
+        };
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    create_on_every_partition(&c, 0, "demo");
+    wait_for(
+        "the memory-pressed member to shed its dormant instances",
+        Duration::from_secs(60),
+        || {
+            c.log_of_boot(spilling, c.last_boot(spilling))
+                .contains("cold spill: shed")
+        },
+        &c,
+    );
+    assert_same_engine_states(&c, "one member cold-spilled");
+
+    let mut states: Vec<_> = (0..NODES).map(|id| engine_states(&c, id)).collect();
+    assert!(engine_states_agree(&states), "{states:?}");
+    let lacking = states[spilling].as_mut().unwrap();
+    assert!(lacking[0].contains("\"Active\""), "{lacking:?}");
+    lacking[0] = "instances={} jobs={}".into();
+    assert!(!engine_states_agree(&states), "{states:?}");
+}
+
 /// Every running member holds the same instance and job states on every
 /// partition (polled while followers apply the tail).
 fn assert_same_engine_states(c: &Cluster, phase: &str) {
@@ -4871,12 +4935,7 @@ fn assert_same_engine_states(c: &Cluster, phase: &str) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let last: Vec<Option<Vec<String>>> = live.iter().map(|&j| engine_states(c, j)).collect();
-        if last.iter().all(Option::is_some)
-            && last.windows(2).all(|w| w[0] == w[1])
-            && last[0]
-                .as_ref()
-                .is_some_and(|s| s.iter().all(|p| !p.is_empty()))
-        {
+        if engine_states_agree(&last) {
             return;
         }
         assert!(

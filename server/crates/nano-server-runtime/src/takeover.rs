@@ -142,7 +142,7 @@ pub enum SourcePhase {
     /// a crash returns the source to `Serving`.
     Draining,
     /// S3/S4: durably fenced at `F` for one standby (the commit point). Never
-    /// leads again without an explicit operator command (not modelled).
+    /// leads again without the rollback of section 8 ([`SourceAction::Resume`]).
     Fenced,
 }
 
@@ -161,6 +161,13 @@ pub enum SourceAction {
     },
     /// The go-live timed out before the fence: resume writes (S1 -> S0).
     Abort,
+    /// The operator brings the new leader's durable release of the lead: serve
+    /// again only when it releases THIS fence (`release_current`). A release
+    /// of an earlier handover never lifts a later fence.
+    Resume {
+        /// The release names the attempt this source is fenced for.
+        release_current: bool,
+    },
     /// Crash and restart: only the durable fence survives.
     Restart,
 }
@@ -171,6 +178,12 @@ pub fn source_step(phase: SourcePhase, action: SourceAction) -> SourcePhase {
         (SourcePhase::Serving, SourceAction::BeginDrain) => SourcePhase::Draining,
         (SourcePhase::Draining, SourceAction::Fence { ack_current: true }) => SourcePhase::Fenced,
         (SourcePhase::Draining, SourceAction::Abort) => SourcePhase::Serving,
+        (
+            SourcePhase::Fenced,
+            SourceAction::Resume {
+                release_current: true,
+            },
+        ) => SourcePhase::Serving,
         (SourcePhase::Fenced, _) => SourcePhase::Fenced,
         (_, SourceAction::Restart) => SourcePhase::Serving,
         (p, _) => p,
@@ -193,6 +206,9 @@ pub enum StandbyPhase {
     FenceProof,
     /// S4: wrote `leading(F)`, ticks and accepts writes.
     Leading,
+    /// Section 8: gave the lead back before it wrote anything. Final: this
+    /// data directory never leads again.
+    RolledBack,
 }
 
 /// What happens to the standby.
@@ -209,6 +225,13 @@ pub enum StandbyAction {
     },
     /// Try to lead (through [`decide_takeover`]).
     Lead,
+    /// The operator rolls back: durably give the lead up, only while the
+    /// journal still ends at `F` and no job was handed out (`no_writes`).
+    Release {
+        /// Nothing was journaled after the fence position, and no soft lock,
+        /// which the journal does not show, was given.
+        no_writes: bool,
+    },
     /// It saw the source serve again (aborted go-live): back to tailing.
     SourceResumed,
     /// Crash and restart (ADR 0074 section 5): before the fence proof the
@@ -234,6 +257,9 @@ pub fn standby_step(
         ) => StandbyPhase::FenceProof,
         (StandbyPhase::Applied, StandbyAction::SourceResumed | StandbyAction::Restart) => {
             StandbyPhase::Tailing
+        }
+        (StandbyPhase::Leading, StandbyAction::Release { no_writes: true }) => {
+            StandbyPhase::RolledBack
         }
         (StandbyPhase::Applied | StandbyPhase::FenceProof, StandbyAction::Lead) => {
             let planned = TakeoverTrigger::Planned {
@@ -292,7 +318,7 @@ pub(crate) mod model {
     };
 
     /// Number of distinct system steps.
-    pub(crate) const STEPS: u8 = 13;
+    pub(crate) const STEPS: u8 = 15;
 
     /// Applies step `k` (0..STEPS). Messages may be lost, re-sent or arrive
     /// late, including after the attempt they belong to was aborted.
@@ -358,6 +384,19 @@ pub(crate) mod model {
             // standby restart past the fence, the standby re-applies through
             // `F` and re-asks for the fence proof.
             12 if s.source != SourcePhase::Serving => n.drain_msg = s.attempt,
+            13 => {
+                n.standby = standby_step(s.standby, StandbyAction::Release { no_writes: true }, 1);
+            }
+            // The operator carries the release to the source, any time later
+            // and any number of times.
+            14 if s.standby == StandbyPhase::RolledBack => {
+                n.source = source_step(
+                    s.source,
+                    SourceAction::Resume {
+                        release_current: s.applied_at == s.attempt,
+                    },
+                );
+            }
             _ => {}
         }
         if n.standby == StandbyPhase::Tailing {
@@ -380,12 +419,19 @@ pub(crate) mod model {
         }
         let applied = matches!(
             s.standby,
-            StandbyPhase::Applied | StandbyPhase::FenceProof | StandbyPhase::Leading
+            StandbyPhase::Applied
+                | StandbyPhase::FenceProof
+                | StandbyPhase::Leading
+                | StandbyPhase::RolledBack
         );
         if applied != (s.applied_at != 0) {
             return false;
         }
-        if s.fenced_msg != 0 && !(s.source == SourcePhase::Fenced && s.fenced_msg == s.attempt) {
+        // A reply can outlive its fence only past a rollback, which is final.
+        if s.fenced_msg != 0
+            && s.standby != StandbyPhase::RolledBack
+            && !(s.source == SourcePhase::Fenced && s.fenced_msg == s.attempt)
+        {
             return false;
         }
         let proof_held = matches!(s.standby, StandbyPhase::FenceProof | StandbyPhase::Leading);
@@ -636,6 +682,37 @@ mod tests {
         assert_eq!(s.standby, StandbyPhase::Leading);
     }
 
+    /// Section 8: a rollback ends with exactly the source leading, whatever
+    /// crashes in between, and an old release never lifts a later fence.
+    #[test]
+    fn no_write_rollback_returns_the_lead_once() {
+        let mut s = INITIAL;
+        for k in [0u8, 5, 1, 7, 8, 13] {
+            s = step(s, k);
+        }
+        assert!(!source_may_lead(s.source) && !standby_may_lead(s.standby));
+        // Both sides restart between the release and the resume.
+        for k in [3u8, 10, 8, 4, 7, 14] {
+            s = step(s, k);
+            assert!(safe(s) && inv(s), "{s:?}");
+        }
+        assert_eq!(s.source, SourcePhase::Serving);
+        assert_eq!(step(s, 8).standby, StandbyPhase::RolledBack);
+        // Fenced again for another attempt: the old release is refused.
+        s.source = SourcePhase::Fenced;
+        s.attempt = 2;
+        assert_eq!(step(s, 14).source, SourcePhase::Fenced);
+        // With writes after F there is no rollback.
+        assert_eq!(
+            standby_step(
+                StandbyPhase::Leading,
+                StandbyAction::Release { no_writes: false },
+                1
+            ),
+            StandbyPhase::Leading
+        );
+    }
+
     /// Liveness over the whole model: from every reachable state whose
     /// source is draining or fenced, some continuation reaches `Leading`. A
     /// state from which the go-live is stuck (no crash window may wedge it)
@@ -654,7 +731,8 @@ mod tests {
             }
         }
         for s0 in seen.iter().copied() {
-            if s0.source == SourcePhase::Serving {
+            // A rolled-back standby is out: another one takes the next go-live.
+            if s0.source == SourcePhase::Serving || s0.standby == StandbyPhase::RolledBack {
                 continue;
             }
             let mut reach: HashSet<System> = HashSet::new();
@@ -723,11 +801,12 @@ mod proofs {
     }
 
     fn any_standby() -> StandbyPhase {
-        match kani::any::<u8>() % 4 {
+        match kani::any::<u8>() % 5 {
             0 => StandbyPhase::Tailing,
             1 => StandbyPhase::Applied,
             2 => StandbyPhase::FenceProof,
-            _ => StandbyPhase::Leading,
+            3 => StandbyPhase::Leading,
+            _ => StandbyPhase::RolledBack,
         }
     }
 
@@ -757,6 +836,9 @@ mod proofs {
         kani::cover!(s.standby == StandbyPhase::FenceProof && n.standby == StandbyPhase::Leading);
         kani::cover!(
             s.standby == StandbyPhase::Applied && n.standby == StandbyPhase::Applied && k == 8
+        );
+        kani::cover!(
+            k == 14 && n.source == SourcePhase::Serving && s.source == SourcePhase::Fenced
         );
         kani::cover!(k == 1 && s.applied_msg != 0 && s.applied_msg != s.attempt);
     }

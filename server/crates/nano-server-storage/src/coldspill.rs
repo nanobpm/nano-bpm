@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
     Command, IncidentState, InstanceSnapshot, JobState, Key, MessageSubscriptionKind,
-    MessageSubscriptionState, TimerKind, TimerState, UserTaskState,
+    MessageSubscriptionState, ProcessInstanceState, TimerKind, TimerState, UserTaskState,
 };
 
 /// Whether a subscription of `kind` is an event sub-process start: a scope
@@ -31,9 +31,13 @@ fn is_scope_trigger(kind: &MessageSubscriptionKind) -> bool {
 /// entries can be removed wholesale when it is rehydrated.
 #[derive(Default)]
 struct ColdFacets {
-    /// Keys of every job the instance owns (any state), for key-targeted
-    /// commands (`CompleteJob`, `FailJob`, `UpdateJobRetries`, ...).
-    jobs: Vec<Key>,
+    /// The instance's lifecycle state (always set by `insert`), so a state
+    /// histogram can include cold instances without reading their rows (#4560).
+    state: Option<ProcessInstanceState>,
+    /// Key and state of every job the instance owns (any state): the key for
+    /// key-targeted commands (`CompleteJob`, `FailJob`, `UpdateJobRetries`,
+    /// ...), the state for the same histogram as `state`.
+    jobs: Vec<(Key, JobState)>,
     /// Job type of each *activatable* (`Created`) job, for worker activation.
     activatable_job_types: Vec<String>,
     /// (message name, correlation key) of each *open* subscription, for
@@ -103,11 +107,14 @@ impl ColdIndex {
     /// Records the routing facets of a freshly cold-spilled `snapshot`.
     pub fn insert(&mut self, snapshot: &InstanceSnapshot) {
         let key = snapshot.instance.key;
-        let mut facets = ColdFacets::default();
+        let mut facets = ColdFacets {
+            state: Some(snapshot.instance.state),
+            ..ColdFacets::default()
+        };
 
         for job in &snapshot.jobs {
             self.by_job.insert(job.key, key);
-            facets.jobs.push(job.key);
+            facets.jobs.push((job.key, job.state));
             if job.state == JobState::Failed {
                 facets.pending_work = true;
             }
@@ -213,7 +220,7 @@ impl ColdIndex {
         let Some(facets) = self.instances.remove(&key) else {
             return;
         };
-        for job in facets.jobs {
+        for (job, _) in facets.jobs {
             self.by_job.remove(&job);
         }
         for job_type in facets.activatable_job_types {
@@ -279,6 +286,19 @@ impl ColdIndex {
                 self.by_legacy_process.remove(&process);
             }
         }
+    }
+
+    /// The lifecycle state of every cold instance (#4560). A cold instance only
+    /// changes once it is rehydrated, so the state recorded at spill is current.
+    pub fn instance_states(&self) -> impl Iterator<Item = ProcessInstanceState> + '_ {
+        self.instances.values().filter_map(|f| f.state)
+    }
+
+    /// The state of every job owned by a cold instance (#4560).
+    pub fn job_states(&self) -> impl Iterator<Item = JobState> + '_ {
+        self.instances
+            .values()
+            .flat_map(|f| f.jobs.iter().map(|&(_, state)| state))
     }
 
     /// One bounded, resumable page of the stranded-child scan (#2145): examines
