@@ -217,6 +217,36 @@ fn evicted_history_is_left_out_on_both_sides() {
     assert!(matches!(other, HistoryComparison::Mismatch { .. }));
 }
 
+/// The audit entry of a rejected command is on the source only and is no
+/// difference; a missing entry of an accepted one is.
+#[test]
+fn rejected_commands_are_no_difference() {
+    let dir = Dir::new("rejected");
+    let (a, b) = (dir.store("a.sqlite", 1), dir.store("b.sqlite", 1));
+    let reject = || {
+        let (facts, caller) = (Default::default(), Default::default());
+        assert!(a.record_audit_failure("create_instance", facts, &caller, None, 1));
+    };
+    reject();
+    let (ta, tb) = (track(&a, &[]), track(&b, &[]));
+    wait(&ta);
+    wait(&tb);
+    reject();
+    let compare = || ta.totals().unwrap().compare(&tb.totals().unwrap());
+    assert_eq!(compare(), HistoryComparison::FullMatch);
+    sql(&a, "UPDATE audit_logs SET actor_id = 'x'");
+    assert_eq!(compare(), HistoryComparison::FullMatch);
+    assert_ne!(full(&a), full(&b), "a base copy compares them");
+    sql(
+        &a,
+        "UPDATE audit_logs SET key = 5 WHERE key = (SELECT MAX(key) FROM audit_logs)",
+    );
+    let HistoryComparison::Mismatch { tables, .. } = compare() else {
+        panic!("a missing entry of an accepted command was not found");
+    };
+    assert_eq!(tables, ["audit_logs"]);
+}
+
 /// What a go-live reads during the write pause does not grow with the
 /// history.
 #[test]

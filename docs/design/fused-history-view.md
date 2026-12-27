@@ -4,6 +4,9 @@ One view over the hot read model and the history archive that
 archive-then-prune (https://github.com/nanobpm/nano-bpm/pull/2272) moves
 evicted instances into.
 
+[ADR 0075](../adr/0075-hot-and-history-read-stores.md) (proposed) would replace
+this cold-read path with a searchable local history store.
+
 ## Decision: bounded engine reads over NDJSON.gz (replaces ATTACH + UNION ALL)
 
 The original idea was to `ATTACH` sealed cold databases next to the hot read

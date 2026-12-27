@@ -7,11 +7,12 @@
 //!
 //! Two plans decide what is hashed ([`DigestPlan`]):
 //!
-//! * **Full** (same schema version on both sides): every column of every
+//! * **Full** (same schema version and same hashing rules,
+//!   [`HISTORY_DIGEST_RULES`], on both sides): every column of every
 //!   history table. A column the read model repairs on every open
 //!   ([`UNGATED_REPAIRS`]) is hashed as its repaired value, so a faithful copy
 //!   this release has not opened yet still matches.
-//! * **Normalized** (different schema versions): only the tables and columns
+//! * **Normalized** (different schema versions or hashing rules): only the tables and columns
 //!   both schemas define, minus the columns a migration between the two
 //!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
 //!   that migration and the older side did not, so those values cannot be
@@ -37,6 +38,19 @@ use std::path::Path;
 use nanobpmn_engine_core::digest::{ConsistencyHasher, DIGEST_FORMAT};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+/// The revision of the full plan's hashing rules: how a history value becomes
+/// digest input at one schema version (the value encoding, the repaired
+/// values of [`UNGATED_REPAIRS`], the tables merged by [`MERGED_TABLES`], and
+/// `DIGEST_FORMAT`). Two releases can share a schema version and still hash
+/// differently, so a full digest is comparable only between equal rules
+/// ([`DigestPlan::between`], #4418).
+///
+/// **Bump it whenever a full digest of an unchanged file changes**; the test
+/// `the_hashing_rules_are_pinned` fails until you do. A base copy records only
+/// the full digest, so a bump also makes this release refuse copies taken
+/// under older rules unless it keeps computing those.
+pub const HISTORY_DIGEST_RULES: u32 = 1;
 
 /// Where a migration's change lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +197,10 @@ impl UngatedRepair {
     }
 }
 
-/// Every [`UngatedRepair`]. A same-version digest hashes the repaired values,
-/// so these columns are fully compared. A cross-version plan leaves them out:
-/// the other release's digest may not apply the same repairs.
+/// Every [`UngatedRepair`]. A full digest hashes the repaired values, so these
+/// columns are fully compared. A normalized plan leaves them out: the other
+/// release's digest may not apply the same repairs. Changing this list changes
+/// the hashing rules: bump [`HISTORY_DIGEST_RULES`].
 pub const UNGATED_REPAIRS: &[UngatedRepair] = &[
     UngatedRepair {
         table: "incidents",
@@ -229,14 +244,19 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         || name.starts_with(DERIVED_PREFIX)
 }
 
-/// One side's schema: its version and the columns of each history table.
+/// One side's schema: its version, the hashing rules its release digests
+/// with, and the columns of each history table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaInfo {
     pub version: i64,
+    /// The [`HISTORY_DIGEST_RULES`] of the release that digests this side. A
+    /// peer's value must come from the peer, never from this build's constant.
+    pub digest_rules: u32,
     pub tables: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Reads the schema version and the history tables' columns.
+/// Reads the schema version and the history tables' columns, for a file this
+/// release digests.
 pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
     let version = meta_value(conn, "schema_version")?.unwrap_or(0);
     let mut tables = BTreeMap::new();
@@ -256,7 +276,11 @@ pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
             .collect::<rusqlite::Result<BTreeSet<String>>>()?;
         tables.insert(name, cols);
     }
-    Ok(SchemaInfo { version, tables })
+    Ok(SchemaInfo {
+        version,
+        digest_rules: HISTORY_DIGEST_RULES,
+        tables,
+    })
 }
 
 pub(crate) fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
@@ -315,7 +339,7 @@ pub const TEXT_SHAPED_COLUMNS: &[&str] = &["lease_token", "job_lease"];
 pub const MERGED_TABLES: &[(&str, &str)] = &[("jobs", "jobs_cold")];
 
 impl DigestPlan {
-    /// Every column of every history table (same schema version).
+    /// Every column of every history table (same schema version and rules).
     pub fn full(schema: &SchemaInfo) -> Self {
         Self {
             tables: schema.tables.clone(),
@@ -324,8 +348,14 @@ impl DigestPlan {
         }
     }
 
-    /// The plan two peers compare: full when their versions match, otherwise
-    /// the normalized projection. Symmetric in its arguments.
+    /// The plan two peers compare: full when their schema versions and hashing
+    /// rules match, otherwise the normalized projection. Symmetric in its
+    /// arguments.
+    ///
+    /// At one schema version with different rules, the projection leaves out
+    /// only the repaired columns ([`UNGATED_REPAIRS`]). If the rules differ in
+    /// something else (the value encoding), the digests differ and the check
+    /// fails: a false mismatch, never a false match.
     ///
     /// `None` when a migration between the two versions may change rows in
     /// any table ([`ChangeScope::AllTables`]), or when both sides claim the
@@ -334,7 +364,12 @@ impl DigestPlan {
     /// a narrowed plan.
     pub fn between(a: &SchemaInfo, b: &SchemaInfo) -> Option<Self> {
         if a.version == b.version {
-            return (a.tables == b.tables).then(|| Self::full(a));
+            if a.tables != b.tables {
+                return None;
+            }
+            if a.digest_rules == b.digest_rules {
+                return Some(Self::full(a));
+            }
         }
         let (low, high) = (a.version.min(b.version), a.version.max(b.version));
         let changes: Vec<&ChangeScope> = MIGRATION_CHANGES
@@ -614,25 +649,32 @@ impl PlannedTable<'_> {
 
     /// Sums the rows of this table, streaming them. The sum is
     /// order-independent, so a row counts the same whichever source holds it.
-    /// Rows of an instance in `excluded` do not count.
+    /// `excluded` is for two live nodes: rows of those instances and the
+    /// [`node_local_from`] rows do not count. `None` counts every row.
     pub(crate) fn sum(
         &self,
         conn: &Connection,
         plan: &DigestPlan,
-        excluded: &HashSet<i64>,
+        excluded: Option<&HashSet<i64>>,
     ) -> rusqlite::Result<RowSum> {
         let width = self.columns.len();
         let mut sum = RowSum::default();
         for source in &self.sources {
             let select = self.select_list(plan, &stored_columns(conn, source)?);
             let instance = instance_column(source).map_or("NULL".into(), quote);
+            let counted = excluded
+                .and_then(|_| node_local_from(source))
+                .map_or(String::new(), |(c, from)| {
+                    format!(" WHERE {} < {from}", quote(c))
+                });
             let mut stmt = conn.prepare(&format!(
-                "SELECT {select}, {instance} FROM {}",
+                "SELECT {select}, {instance} FROM {}{counted}",
                 quote(source)
             ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                if !is_excluded(row.get_ref(width)?, excluded) {
+                let instance = row.get_ref(width)?;
+                if !excluded.is_some_and(|e| is_excluded(instance, e)) {
                     sum = sum.add(hash_row((0..width).map(|i| row.get_ref(i)))?);
                 }
             }
@@ -648,6 +690,13 @@ pub(crate) fn instance_column(table: &str) -> Option<&'static str> {
         .chain(&[("deleted_process_instances", "key")])
         .find(|(t, _)| *t == table)
         .map(|(_, c)| *c)
+}
+
+/// The rows of `table` only the serving node has: those whose column is at or
+/// above the bound. A rejected command journals nothing, so its `FAIL` audit
+/// entry never reaches a standby that follows the journal.
+pub(crate) fn node_local_from(table: &str) -> Option<(&'static str, u64)> {
+    (table == "audit_logs").then_some(("key", crate::audit_log::AUDIT_FAIL_KEY_BASE))
 }
 
 pub(crate) fn is_excluded(instance: ValueRef<'_>, excluded: &HashSet<i64>) -> bool {
@@ -746,7 +795,7 @@ fn digest_in_txn(conn: &Connection, plan: &DigestPlan) -> rusqlite::Result<Histo
     let exported_position = meta_value(conn, "exported_position")?.unwrap_or(0);
     let mut tables = Vec::with_capacity(plan.tables.len());
     for t in planned_tables(conn, plan)? {
-        let rows = t.sum(conn, plan, &HashSet::new())?;
+        let rows = t.sum(conn, plan, None)?;
         tables.push(finish_table(t.name, t.columns, rows));
     }
     Ok(HistoryDigest {

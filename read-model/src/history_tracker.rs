@@ -19,6 +19,9 @@
 //! evicted ([`evictable`]), and the instances the source no longer has
 //! ([`absent`]) are left out on both sides. An instance the source still has
 //! is always compared.
+//!
+//! **Rejected commands.** They journal nothing, so the standby cannot have
+//! their audit entries, and neither side counts them ([`node_local_from`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,8 +35,8 @@ use rusqlite::{Connection, params};
 use crate::ReadStore;
 use crate::digest::{
     DigestPlan, HistoryDigest, NotCompared, RowSum, SchemaInfo, finish_table, hash_row,
-    instance_column, interruptible, is_excluded, meta_value, open_for_digest, planned_tables,
-    quote, stored_columns,
+    instance_column, interruptible, is_excluded, meta_value, node_local_from, open_for_digest,
+    planned_tables, quote, stored_columns,
 };
 
 const DELTA_TABLE: &str = "nano_history_delta";
@@ -325,7 +328,7 @@ fn scan_history(
     interruptible(&mut snapshot, give_up, |conn| {
         planned_tables(conn, plan)?
             .iter()
-            .map(|t| Ok((t.name.to_string(), t.sum(conn, plan, excluded)?)))
+            .map(|t| Ok((t.name.to_string(), t.sum(conn, plan, Some(excluded))?)))
             .collect()
     })
 }
@@ -388,11 +391,14 @@ fn install(
                     .map(|c| format!("{row}.{c} AS {c}", c = quote(c)))
                     .collect();
                 let instance = instance_column(source).map_or("NULL".into(), quote);
+                let counted = node_local_from(source).map_or(String::new(), |(c, from)| {
+                    format!(" AND {row}.{} < {from}", quote(c))
+                });
                 format!(
                     "UPDATE {DELTA_TABLE} SET nano_sum = \
                        (SELECT {ADD_FN}(nano_sum, {sign}, {instance}, {values}) \
                         FROM (SELECT {})) \
-                     WHERE name = '{}';",
+                     WHERE name = '{}'{counted};",
                     columns.join(", "),
                     t.name
                 )

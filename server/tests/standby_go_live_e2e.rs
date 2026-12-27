@@ -6,6 +6,9 @@
 //! serve at that moment, then run the documented recovery (start the source
 //! again, run `standby go-live` again) and check that exactly one node leads
 //! and every acknowledged instance is there once.
+//!
+//! A killed process loses nothing it wrote. What a power loss would leave is
+//! tested in [`power_loss`].
 
 #![cfg(unix)]
 #![allow(
@@ -16,6 +19,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[cfg(target_os = "linux")]
+mod power_loss;
 mod server_guard;
 
 use std::collections::BTreeSet;
@@ -42,6 +47,8 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// Set for every server and command of this pair.
+    env: Vec<(String, String)>,
 }
 
 impl Pair {
@@ -55,7 +62,11 @@ impl Pair {
         std::fs::create_dir_all(root.join("source")).unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let internal = free.local_addr().unwrap().port();
-        Self { root, internal }
+        Self {
+            root,
+            internal,
+            env: Vec::new(),
+        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -72,6 +83,15 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
+        self.with_source_env(env, |all| Node::boot(dir, all))
+    }
+
+    /// Calls `run` with the settings of a source, and `env`.
+    fn with_source_env<T>(
+        &self,
+        env: &[(&str, &str)],
+        run: impl FnOnce(&[(&str, &str)]) -> T,
+    ) -> T {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -79,8 +99,13 @@ impl Pair {
             ("NANOBPMN_STANDBY_OUTBOX", outbox.to_str().unwrap()),
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
+        all.extend(self.shared_env());
         all.extend_from_slice(env);
-        Node::boot(dir, &all)
+        run(&all)
+    }
+
+    fn shared_env(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -93,6 +118,7 @@ impl Pair {
             .args(extra)
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied())
             .stdin(Stdio::null());
         command
@@ -121,6 +147,7 @@ impl Pair {
             .arg("--proof")
             .arg(self.proof())
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied());
         run(command)
     }
@@ -331,6 +358,28 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     let found = searched(port);
     let distinct: BTreeSet<&String> = found.iter().collect();
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
+}
+
+/// Those of `acked` that the journal in `dir` does not recover.
+fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
+    let (engine, _) = seglog::recover(dir).unwrap();
+    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
+    acked.iter().filter(lost).cloned().collect()
+}
+
+/// The node on `port` holds every write in `acked`, then takes a new one. In
+/// this order: a node that lost writes may give their keys out again, and
+/// would then seem to hold them.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+    holds_all(port, acked);
+    until("it takes a new write", || {
+        let Some(key) = create(port) else {
+            return false;
+        };
+        assert!(acked.insert(key), "a key was given out twice");
+        true
+    });
+    holds_all(port, acked);
 }
 
 /// The fenced source answers 503 and names the new leader.
@@ -640,11 +689,23 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     }
     if on_a {
         // Before the fence the source returns to service by itself.
-        until("the source serves again", || {
-            create(source.port).is_some_and(|k| acked.insert(k))
-        });
+        holds_all_and_serves(source.port, &mut acked);
     }
 
+    finish_go_live(&pair, &mut source, acked, point, on_source && on_a);
+}
+
+/// The documented recovery of an interrupted go-live, with the source running:
+/// run the command again until exactly one node leads, with every write in
+/// `acked`. `may_reattach` is whether the source restarted without a fence, so
+/// that the answer may also be a new copy.
+fn finish_go_live(
+    pair: &Pair,
+    source: &mut Node,
+    mut acked: BTreeSet<String>,
+    point: &str,
+    may_reattach: bool,
+) {
     // Run the command again: exactly one node leads.
     let mut all = String::new();
     let mut code = -1;
@@ -660,7 +721,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             // the old copy, and cannot prove that it is not a backup of a
             // fenced one: the documented answer is a new copy.
             3 | 5 => {
-                assert!(on_source && on_a, "{point}: {err}");
+                assert!(may_reattach, "{point}: {err}");
                 std::fs::remove_dir_all(pair.standby_dir()).unwrap();
                 pair.attach();
             }
@@ -677,10 +738,9 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         request(source.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s == 503)
     });
     is_fenced(source.port);
-    let leader = Node::boot(&pair.standby_dir(), &[]);
-    holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
-    holds_all(leader.port, &acked);
+    let env: Vec<_> = pair.shared_env().collect();
+    let leader = Node::boot(&pair.standby_dir(), &env);
+    holds_all_and_serves(leader.port, &mut acked);
 }
 
 #[test]
@@ -1283,7 +1343,8 @@ fn a_changed_or_missing_history_row_stops_the_go_live() {
 #[test]
 fn history_the_source_evicted_does_not_stop_the_go_live() {
     let pair = Pair::new("evicted");
-    let mut source = pair.source(&[("NANOBPMN_HISTORY_MAX_INSTANCES", "4")]);
+    let keep = [("NANOBPMN_HISTORY_MAX_INSTANCES", "4")];
+    let mut source = pair.source(&keep);
     // How many instances the node holds, of those up to `key`.
     let count = |dir: &Path, key: i64| {
         let db = dir.join("read-model.sqlite");
@@ -1312,7 +1373,7 @@ fn history_the_source_evicted_does_not_stop_the_go_live() {
     until("retention evicts the copied instances", || {
         count(&pair.source_dir(), last).0 == 0
     });
-    let (code, _, err) = pair.go_live(&[]);
+    let (code, _, err) = pair.go_live(&keep);
     assert_eq!(code, 0, "{err}");
     source.restarted();
     is_fenced(source.port);
@@ -1400,6 +1461,7 @@ fn a_source_with_a_local_document_store_is_refused() {
         "journal": "any", "standby_id": "s", "new_leader": LEADER,
         "position": 0, "max_lag_events": 1_000_000,
         "comparison": "none",
+        "retention": {"mode": "off"},
     })
     .to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", pair.internal)).unwrap();
@@ -1426,4 +1488,87 @@ fn a_source_with_a_local_document_store_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("DOCUMENT_STORE"), "{err}");
     assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Runs a go-live that must be refused with `why`, then shows that the source
+/// serves on, and that a go-live without the fault moves everything.
+fn refused_then_moves(pair: &Pair, source: &mut Node, env: &[(&str, &str)], why: &str) {
+    let (code, _, err) = pair.go_live(env);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains(why), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
+    let acked = create_n(source.port, 1);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+/// #4339, continuation metadata: a standby at the fence position with every
+/// entity, whose key allocator is behind, would issue a key twice. It does not
+/// lead. Commands the source rejected leave its allocator where replay puts it.
+#[test]
+fn a_standby_whose_key_allocator_is_behind_is_refused() {
+    let pair = Pair::new("allocator");
+    let mut source = pair.source(&[]);
+    create_n(source.port, 2);
+    let job = activate(source.port, 1, 600_000).pop_first().unwrap();
+    assert_eq!(complete(source.port, &job), 204);
+    pair.attach();
+    assert_ne!(complete(source.port, &job), 204, "completed already");
+    let unknown = r#"{"processDefinitionId":"unknown"}"#;
+    let (status, body) = request(source.port, "POST", "/v2/process-instances", unknown).unwrap();
+    assert!((400..500).contains(&status), "{status} {body}");
+    assert!(
+        body.contains("unknown"),
+        "not a refusal by the engine: {body}"
+    );
+    let hook = [(CRASH, "standby-allocator-behind")];
+    refused_then_moves(&pair, &mut source, &hook, "continuation metadata");
+}
+
+/// #4339, soft activation grants: a standby at the fence position without a
+/// lock a worker holds on the source would hand the job out again. It does not
+/// lead. A lock that ended before the drain, which no record says, is no
+/// difference.
+#[test]
+fn a_standby_without_the_sources_job_locks_is_refused() {
+    let pair = Pair::new("locks");
+    let mut source = pair.source(&[]);
+    create_n(source.port, 2);
+    pair.attach();
+    assert_eq!(activate(source.port, 1, 600_000).len(), 1);
+    assert_eq!(activate(source.port, 1, 1).len(), 1);
+    let hook = [(CRASH, "standby-lock-lost")];
+    refused_then_moves(&pair, &mut source, &hook, "set of job locks");
+}
+
+/// #4339, retention: settings changed on one node only are refused before the
+/// source pauses anything, whichever side changed.
+#[test]
+fn a_go_live_with_other_retention_settings_is_refused() {
+    let pair = Pair::new("retention");
+    let keep = [("NANOBPMN_HISTORY_MAX_INSTANCES", "1000")];
+    let mut source = pair.source(&keep);
+    create_n(source.port, 1);
+    pair.attach();
+    let drop = [
+        ("NANOBPMN_HISTORY_RETENTION", "drop"),
+        ("NANOBPMN_HISTORY_RETENTION_MB", "1"),
+    ];
+    for (env, standby) in [(&drop[..], "drop, 1 MiB"), (&[], "off")] {
+        let (code, out, err) = pair.go_live(env);
+        assert_eq!(code, 1, "{err}");
+        let why = format!("source: fixed, 1000 instances; standby: {standby}");
+        assert!(err.contains(&why), "{err}");
+        assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
+        assert_eq!(pair.leaders(), (true, false));
+        create_n(source.port, 1);
+    }
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    assert_eq!(pair.leaders(), (false, true));
 }

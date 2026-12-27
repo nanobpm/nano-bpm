@@ -150,7 +150,7 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Events after the base position | source journal | Replicated | The tail stream. |
 | Cold archive `journal.cold.*.jsonl.z` | data dir (`seglog.rs:2425-2431`) | Copied | `migrate_by_replay` needs it to rebuild on a format break. Without it, the standby's first breaking upgrade fails closed. |
 | Journal sidecars: `journal.head`, `journal.pphead`, `.ppmeta`, `journal.incarnation`, rebase and backfill floors, reseed markers (`seglog.rs:54-62`, `:1084`, `:1129`, `:1198`, `:4366`, `:4577`) | data dir | **Not copied, regenerated** | They describe the source's own files. The standby writes its own when it lays down the copy. **(open)** Whether the rebase floor must carry over. Issue I2 decides, with a test that recovery accepts the copy. |
-| Read model `read-model.sqlite` and shards `read-model.p<N>.sqlite` | data dir (`main.rs:45470`, `:5173-5186`) | Copied, then replicated | It holds history the journal no longer has. The standby projects the tail through its own exporter from the copy's `exported_position`. |
+| Read model `read-model.sqlite` and shards `read-model.p<N>.sqlite` | data dir (`main.rs:45470`, `:5173-5186`) | Copied, then replicated | It holds history the journal no longer has. The standby projects the tail through its own exporter from the copy's `exported_position`. If ADR 0075's split is adopted, the hot and history files must be copied by one coordinated procedure (ADR 0075, invariant L3). |
 | `<shard>.archive-epoch` | data dir (`main.rs:6838-6844`) | Copied | It belongs to the shard it sits next to. |
 | Terminal archive | **(open)**: the path was not located (named in a comment at `seglog.rs:2399`) | Copied | `replay_terminal_archive` needs it to rebuild history. |
 | Variable spill `var-spill.sqlite` | data dir (`main.rs:3490`, `:9689`) | Copied | Snapshots refer into it. **(open)** Whether the event tail keeps it current, or the spill writes are side-effects outside events. Issue I3 must test it. |
@@ -225,10 +225,18 @@ The standby reports lag in events and bytes, and `ready` only when:
   would reject a valid upgrade. The read-model digest is therefore computed over a schema-normalized
   history projection: the `meta` table and other storage bookkeeping are excluded, and each table
   contributes only the columns both release schemas define, with columns a migration backfills
-  compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  compared after the same backfill runs on both sides. Checks at one schema version and one set of
+  hashing rules use the full digest.
   At one schema version, the full digest hashes the columns the store repairs on every open
   (`UNGATED_REPAIRS`) as their repaired values, so a copy not yet opened by the current release
-  still matches.
+  still matches. Two releases at one schema version may still hash differently, so the full digest is
+  also keyed on a hashing-rules version (`HISTORY_DIGEST_RULES`,
+  https://github.com/nanobpm/nano-bpm/issues/4418). When the rules differ, the comparison uses the
+  normalized projection, which leaves the repaired columns out, and is a partial match at most. A
+  test pins the digests of a fixed history, so a change to the rules fails until the version is
+  bumped. The base copy's manifest records the source's rules. It holds only the full digest, so the
+  standby refuses a copy digested under other rules and names both versions; a release that bumps
+  the rules must keep computing the older ones if it is to accept copies from older sources.
   **(open)** I3 (https://github.com/nanobpm/nano-bpm/issues/4332) defines both projections. The
   engine's are in `engine-core/src/digest.rs` (`full_engine_digest`, `neutral_engine_digest`). The
   read model's is in `read-model/src/digest.rs`: each version-gated migration declares the columns
@@ -257,7 +265,8 @@ The standby reports lag in events and bytes, and `ready` only when:
   a cross-version comparison leaves out the same ones. Two schemas that cannot be compared cannot
   go live. The source evicts history by its own clock and the standby evicts nothing, so the source
   pauses its retention for the comparison and tells the standby which of its terminal instances it
-  no longer has. Neither side counts those. The pause ends with the go-live, or 60 seconds after the
+  no longer has. Neither side counts those. Nor do they count the audit entries of rejected
+  commands: such a command journals nothing, so the standby never receives its entry. The pause ends with the go-live, or 60 seconds after the
   standby last asked.
 
 ### 5. Go-live state machine and the durable fence
@@ -268,6 +277,11 @@ state, the handover id, the other side's node identity and the fence position. A
 a record it finds writes it again first: its writer may have died before the directory fsync, and a
 fence, or a release, that a power loss can take back proves nothing. Windows has no directory fsync,
 so go-live and rollback refuse to run there.
+
+Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
+and of the standby's journal append and seal, in the real server and commands. It simulates the loss
+above the file system: it keeps only the file contents and names that were synced, the least that
+POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at
@@ -281,7 +295,7 @@ replaces itself with a fresh one, which finds the fence at boot and serves nothi
 |---|---|---|---|
 | S0 | `Tailing` | serves | applies the tail, may be `ready` |
 | S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
-| S2 | `Applied` | waits | has applied and fsynced through `F`, replies `applied(F, digests)`: the engine's and the history's |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, replies `applied(F, digests)`: those of the engine state, the continuation metadata, the job locks and the history |
 | S3 | `Fenced` | compares the digests with its own at `F`, writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
 | S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
 
@@ -569,8 +583,27 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
   must compare history through the retention cutoff, not raw row counts.
   Section 4 says how the check at the fence position does it.
+  **As built** (https://github.com/nanobpm/nano-bpm/issues/4339): the drain
+  request carries the standby's retention settings (mode, instance cap,
+  configured budget, kind of archive). The source refuses it before it pauses
+  writes when they differ from its own. The archive's location is not
+  compared, because two nodes may not share one.
 - **Continuation.** Everything the engine needs to go on after the last
   applied event (key allocators per partition, timers, subscriptions,
   in-flight jobs) is engine state, rebuilt by the snapshot at `B` plus
   `apply_replayed_events`. The `follow` tests compare the whole engine
   snapshot, key allocators included, with the source's at the same position.
+  A go-live compares it again at `F`
+  (https://github.com/nanobpm/nano-bpm/issues/4339): equal positions do not
+  prove an equal allocator. The digest covers the allocator, every
+  field of each armed timer (when it fires, what that does, whether it
+  re-arms), the buffered messages and their sequence counter, message starts
+  waiting for a correlation lock and those locks, and pending fan-outs and
+  start dispatches. A
+  rejected command leaves no gap in the allocator, so the two sides must be
+  equal.
+- **Job locks at go-live.** A lock is granted in memory, so the drain journals
+  every one still held before it names `F`. The check at `F` compares the locks
+  with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
+  leaves out locks that ended before the source's drain, whose expiry is not
+  journaled.
