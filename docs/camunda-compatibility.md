@@ -629,8 +629,9 @@ recorded as a `FAIL` entry. Where Nano differs:
   process.
 - **Retention.** Entries of a process instance are deleted with that
   instance's history (history retention and explicit deletion). A shard also
-  keeps at most `AUDIT_LOG_MAX_ROWS` (100 000) entries, dropping the oldest
-  first; that bounds the entries that have no process instance, such as
+  keeps only the entries of about the last `AUDIT_LOG_MAX_ROWS` (100 000)
+  journaled commands and, counted separately, of the last 100 000 rejected
+  ones; that bounds the entries that have no process instance, such as
   deployments.
 - **Keys and scope.** A `SUCCESS` entry's key is its lead record's journal
   position, composed with the partition id like every Nano key. A `FAIL` entry

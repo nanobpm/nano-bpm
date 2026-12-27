@@ -22,6 +22,8 @@
 //!
 //! **Rejected commands.** They journal nothing, so the standby cannot have
 //! their audit entries, and neither side counts them ([`node_local_from`]).
+//! Nor do they, or evicted instances, change which other audit entries the
+//! projection drops at the cap (`cap_journaled` in `store/audit.rs`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

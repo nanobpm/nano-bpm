@@ -247,6 +247,69 @@ fn rejected_commands_are_no_difference() {
     assert_eq!(tables, ["audit_logs"]);
 }
 
+/// A full audit log stays equal on both sides, whatever only the source did:
+/// it rejected commands, and its retention took entries of an old instance.
+#[test]
+fn a_full_audit_log_is_no_difference() {
+    let cap = crate::audit_log::AUDIT_LOG_MAX_ROWS;
+    for evicted in [false, true] {
+        let dir = Dir::new(&format!("audit-cap-{evicted}"));
+        let (a, b) = (dir.store("a.sqlite", 0), dir.store("b.sqlite", 0));
+        for store in [&a, &b] {
+            // One before the cap is next enforced, as a store has them.
+            let n = (cap / 256 + 1) * 256 - 1;
+            sql(
+                store,
+                &format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) \
+                     INSERT INTO audit_logs (key, operation_type, entity_type, category, result, \
+                       actor_type, tenant_id, timestamp_ms, process_instance_key, remaining) \
+                     SELECT i, 'CREATE', 'RESOURCE', 'DEPLOYED_RESOURCES', 'SUCCESS', 'USER', \
+                       '<default>', i, CASE WHEN i > {cap} THEN 77 END, 0 FROM n; \
+                     INSERT OR REPLACE INTO meta (k, v) VALUES ('audit_inserts', {n}), \
+                       ('audit_mark_256', 256), \
+                       ('exported_position', {n});"
+                ),
+            );
+        }
+        let gone: &[i64] = if evicted { &[77] } else { &[] };
+        if evicted {
+            sql(&a, "DELETE FROM audit_logs WHERE process_instance_key = 77");
+        }
+        let (ta, tb) = (track(&a, gone), track(&b, gone));
+        wait(&ta);
+        wait(&tb);
+        if evicted {
+            let audited = [
+                nanobpmn_engine_core::Event::CallerAttributed {
+                    command: "create_instance".into(),
+                    caller: Default::default(),
+                    records: 1,
+                },
+                nanobpmn_engine_core::Event::ProcessInstanceCompleted { instance_key: 5 },
+            ];
+            for store in [&a, &b] {
+                store
+                    .export_at_time(None, &audited.iter().collect::<Vec<_>>(), 9)
+                    .unwrap();
+            }
+        } else {
+            for _ in 0..256 {
+                let (facts, caller) = (Default::default(), Default::default());
+                let now = 1 << 40;
+                assert!(a.record_audit_failure("create_instance", facts, &caller, None, now));
+            }
+        }
+        let same = ta.totals().unwrap().compare(&tb.totals().unwrap());
+        assert_eq!(same, HistoryComparison::FullMatch, "evicted: {evicted}");
+        for store in [&a, &b] {
+            // The cap was enforced for the audited command, not for rejections.
+            assert_eq!(store.audit_log(256).is_none(), evicted);
+            assert!(store.audit_log(257).is_some());
+        }
+    }
+}
+
 /// What a go-live reads during the write pause does not grow with the
 /// history.
 #[test]

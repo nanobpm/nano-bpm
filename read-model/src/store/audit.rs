@@ -121,7 +121,8 @@ fn k(key: Option<Key>) -> Option<i64> {
     key.map(|k| k as i64)
 }
 
-/// Inserts a whole entry (`remaining` records still to merge).
+/// Inserts a whole entry (`remaining` records still to merge). Returns whether
+/// it is new: a record projected again keeps its entry.
 #[allow(clippy::too_many_arguments)]
 fn insert_entry(
     conn: &rusqlite::Connection,
@@ -132,9 +133,9 @@ fn insert_entry(
     now_ms: u64,
     facts: &AuditFacts,
     remaining: u64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let (actor_type, actor_id) = actor_of(caller);
-    conn.cexecute(
+    let inserted = conn.cexecute(
         "INSERT OR IGNORE INTO audit_logs (key, operation_type, entity_type, category, result, \
          actor_type, actor_id, tenant_id, timestamp_ms, process_instance_key, \
          element_instance_key, process_definition_key, process_definition_id, job_key, \
@@ -171,25 +172,14 @@ fn insert_entry(
             remaining as i64,
         ],
     )?;
-    Ok(())
+    Ok(inserted > 0)
 }
 
-/// Drops the oldest entries beyond `cap` ([`AUDIT_LOG_MAX_ROWS`]).
-fn enforce_cap(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
-    conn.cexecute(
-        "DELETE FROM audit_logs WHERE timestamp_ms < (SELECT timestamp_ms FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1) \
-         OR (timestamp_ms = (SELECT timestamp_ms FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1) \
-         AND key <= (SELECT key FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1))",
-        params![cap],
-    )?;
-    Ok(())
-}
-
-/// How often (in opened entries) the cap is enforced: amortises its cost.
+/// How often (in recorded entries) a cap is enforced: amortises its cost.
 const CAP_EVERY: i64 = 256;
+
+/// The `meta` key prefix of the marks [`cap_journaled`] leaves.
+const MARK_PREFIX: &str = "audit_mark_";
 
 /// Increments the persisted, monotonic `meta` counter `name` and returns its
 /// new value (1 on first use).
@@ -202,12 +192,43 @@ fn bump_counter(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<i64
     )
 }
 
-/// Records one inserted entry and enforces `cap` every [`CAP_EVERY`]
-/// insertions. Driven by an insertion count, not the journal position, so
-/// the cap fires whatever positions the audited commands land on.
-fn note_insert(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
-    if bump_counter(conn, "audit_inserts")? % CAP_EVERY == 0 {
-        enforce_cap(conn, cap)?;
+/// Counts the journaled entry just inserted at `position`, and every
+/// [`CAP_EVERY`] entries drops those older than the last `cap`.
+///
+/// What it drops follows from the journal alone, so a standby that follows the
+/// journal drops the same entries at the same position (#4542). It must
+/// therefore not depend on the rows present: only the serving node has the
+/// `FAIL` entries of rejected commands, and retention removes entries on that
+/// node only. So it keeps a mark (the position) for each [`CAP_EVERY`] entries
+/// instead of counting rows. A store from before the marks drops nothing
+/// until it has recorded `cap` more entries.
+fn cap_journaled(conn: &rusqlite::Connection, position: u64, cap: i64) -> rusqlite::Result<()> {
+    let n = bump_counter(conn, "audit_inserts")?;
+    if n % CAP_EVERY != 0 {
+        return Ok(());
+    }
+    conn.cexecute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+        params![format!("{MARK_PREFIX}{n}"), position as i64],
+    )?;
+    let old = format!("{MARK_PREFIX}{}", n - cap / CAP_EVERY * CAP_EVERY);
+    conn.cexecute(
+        "DELETE FROM audit_logs WHERE key <= (SELECT v FROM meta WHERE k = ?1)",
+        params![old],
+    )?;
+    conn.cexecute("DELETE FROM meta WHERE k = ?1", params![old])?;
+    Ok(())
+}
+
+/// Every [`CAP_EVERY`] rejections, drops the entries of those older than the
+/// last `cap`; `seq` counts them. Never touches a journaled entry.
+fn cap_rejected(conn: &rusqlite::Connection, seq: i64, cap: i64) -> rusqlite::Result<()> {
+    if seq % CAP_EVERY == 0 {
+        let base = AUDIT_FAIL_KEY_BASE as i64;
+        conn.cexecute(
+            "DELETE FROM audit_logs WHERE key >= ?1 AND key < ?2",
+            params![base, base.saturating_add(seq.saturating_sub(cap))],
+        )?;
     }
     Ok(())
 }
@@ -460,10 +481,16 @@ pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> ru
             params![AUDIT_FAIL_KEY_BASE as i64]
         },
     )?;
-    conn.execute_batch(
+    // A replay leaves its own marks; an old one would drop replayed entries.
+    let marks = if keep_success {
+        format!(" OR substr(k, 1, {}) = '{MARK_PREFIX}'", MARK_PREFIX.len())
+    } else {
+        String::new()
+    };
+    conn.execute_batch(&format!(
         "CREATE TEMP TABLE audit_meta_keep AS SELECT k, v FROM main.meta \
-         WHERE k IN ('audit_inserts', 'audit_fail_seq')",
-    )?;
+         WHERE k IN ('audit_inserts', 'audit_fail_seq'){marks}"
+    ))?;
     Ok(())
 }
 
@@ -565,7 +592,7 @@ pub(super) fn project_audit(
         if let Some(d) = audit_descriptor(command)
             && *records > 0
         {
-            insert_entry(
+            let inserted = insert_entry(
                 tx,
                 position,
                 d,
@@ -575,7 +602,9 @@ pub(super) fn project_audit(
                 &AuditFacts::default(),
                 *records,
             )?;
-            note_insert(tx, AUDIT_LOG_MAX_ROWS)?;
+            if inserted {
+                cap_journaled(tx, position, AUDIT_LOG_MAX_ROWS)?;
+            }
         }
         return Ok(());
     }
@@ -779,7 +808,7 @@ impl ReadStore {
                 Some(a) if a.exists() => super::attach_archive(&conn, a).is_ok(),
                 _ => false,
             };
-        let res = (|| -> rusqlite::Result<()> {
+        let res = (|| -> rusqlite::Result<i64> {
             // A persisted counter that only goes up: a FAIL key is never
             // reused, even after the cap or a history deletion drops every
             // FAIL row.
@@ -803,14 +832,14 @@ impl ReadStore {
             if archived {
                 enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
             }
-            Ok(())
+            Ok(seq)
         })();
         if archived {
             super::detach_archive(&conn);
         }
         // #4467 review: after the detach, so this last main-store write runs
         // with the configured auto-checkpoint threshold restored.
-        let res = res.and_then(|()| note_insert(&conn, AUDIT_LOG_MAX_ROWS));
+        let res = res.and_then(|seq| cap_rejected(&conn, seq, AUDIT_LOG_MAX_ROWS));
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
@@ -1790,9 +1819,32 @@ mod tests {
         }
     }
 
+    fn set_meta(conn: &rusqlite::Connection, k: &str, v: i64) {
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", (k, v))
+            .unwrap();
+    }
+
+    fn journaled(conn: &rusqlite::Connection, position: u64, cap: i64) {
+        let d = super::audit_descriptor("create_instance").unwrap();
+        let (caller, facts) = (CallerClaims::user("u"), super::AuditFacts::default());
+        assert!(super::insert_entry(conn, position, d, "SUCCESS", &caller, 1, &facts, 0).unwrap());
+        super::cap_journaled(conn, position, cap).unwrap();
+    }
+
+    fn keys(conn: &rusqlite::Connection) -> std::collections::BTreeSet<i64> {
+        let mut stmt = conn.prepare("SELECT key FROM audit_logs").unwrap();
+        let keys = stmt.query_map([], |r| r.get(0)).unwrap();
+        keys.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
     #[test]
-    fn the_cap_drops_the_oldest_entries() {
+    fn the_cap_drops_the_oldest_rejections_only() {
         let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            journaled(&conn, 7, 512);
+            set_meta(&conn, "audit_fail_seq", super::CAP_EVERY - 5);
+        }
         for t in 0..5 {
             store.record_audit_rejection(
                 &Command::cancel_instance(1),
@@ -1802,11 +1854,70 @@ mod tests {
             );
         }
         let conn = store.conn.lock().unwrap();
-        super::enforce_cap(&conn, 2).unwrap();
-        drop(conn);
-        let mut times: Vec<u64> = store.audit_logs().iter().map(|r| r.timestamp_ms).collect();
-        times.sort_unstable();
-        assert_eq!(times, vec![3, 4]);
+        super::cap_rejected(&conn, super::CAP_EVERY - 1, 2).unwrap();
+        assert_eq!(keys(&conn).len(), 6, "only every CAP_EVERY rejections");
+        super::cap_rejected(&conn, super::CAP_EVERY, 2).unwrap();
+        let last = super::AUDIT_FAIL_KEY_BASE as i64 + super::CAP_EVERY - 1;
+        assert_eq!(keys(&conn), [7, last - 1, last].into());
+    }
+
+    /// Which journaled entries the cap drops depends on the journal only, not
+    /// on what else a node removed or recorded (#4542).
+    #[test]
+    fn the_cap_drops_the_same_journaled_entries_on_every_node() {
+        const CAP: i64 = 512;
+        let (a, b) = (
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        );
+        let (ca, cb) = (a.conn.lock().unwrap(), b.conn.lock().unwrap());
+        for n in 1..=2_000 {
+            // Not multiples of CAP_EVERY.
+            let position = n * 3 + 1;
+            journaled(&ca, position, CAP);
+            journaled(&cb, position, CAP);
+            // Retention removes entries on one node.
+            if n % 5 == 0 {
+                ca.execute("DELETE FROM audit_logs WHERE key = ?1", [position as i64])
+                    .unwrap();
+            }
+            let mut expected = keys(&cb);
+            assert!(expected.len() as i64 >= CAP.min(n as i64));
+            assert!((expected.len() as i64) < CAP + super::CAP_EVERY);
+            expected.retain(|k| (k - 1) / 3 % 5 != 0);
+            assert_eq!(keys(&ca), expected, "after {n} entries");
+        }
+        let marks: i64 = ca
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE k LIKE 'audit_mark_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marks, CAP / super::CAP_EVERY, "used marks are removed");
+    }
+
+    /// A reseed keeps the marks with the entries. A replay projects the
+    /// entries again, so an old mark would drop them too early.
+    #[test]
+    fn a_rebuild_keeps_the_marks_only_with_their_entries() {
+        for keep in [true, false] {
+            let store = ReadStore::open(None).unwrap();
+            let conn = store.conn.lock().unwrap();
+            set_meta(&conn, "audit_mark_256", 9);
+            super::stash_audit(&conn, keep).unwrap();
+            conn.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                .unwrap();
+            super::restore_audit(&conn).unwrap();
+            let mark: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'audit_mark_256')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(mark, keep);
+        }
     }
 
     #[test]
@@ -1823,27 +1934,6 @@ mod tests {
             .unwrap();
         assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 2));
         assert!(store.audit_logs()[0].key > first);
-    }
-
-    #[test]
-    fn the_cap_fires_by_insert_count_not_position() {
-        let store = ReadStore::open(None).unwrap();
-        // Five entries; their keys are not multiples of CAP_EVERY.
-        for t in 0..5 {
-            store.record_audit_rejection(
-                &Command::cancel_instance(1),
-                &CallerClaims::user("u"),
-                None,
-                t,
-            );
-        }
-        assert_eq!(store.audit_logs().len(), 5);
-        let conn = store.conn.lock().unwrap();
-        for _ in 5..super::CAP_EVERY {
-            super::note_insert(&conn, 2).unwrap();
-        }
-        drop(conn);
-        assert_eq!(store.audit_logs().len(), 2);
     }
 
     /// A UNIQUE table whose two rules both match `"xx"`: evaluating it with
