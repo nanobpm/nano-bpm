@@ -1998,7 +1998,7 @@ thread_local! {
 }
 
 /// The durable steps of [`Journal::checkpoint_base`], in order, short of the
-/// final one (the base snapshot).
+/// final one (confirming the read-model reconcile marker).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BaseStep {
     /// The whole base is staged ([`crate::seglog::stage_base`]).
@@ -2007,18 +2007,20 @@ pub(crate) enum BaseStep {
     Floor,
     /// Its variable delta is in the var store.
     Varstore,
+    /// Its snapshot is the recovery base.
+    Snapshot,
 }
 
 /// Fails after `step` when a test armed the injection there.
 #[cfg(test)]
-fn injected_base_crash(step: BaseStep) -> io::Result<()> {
+pub(crate) fn injected_base_crash(step: BaseStep) -> io::Result<()> {
     if FAIL_AFTER_BASE_STEP.with(|f| f.get()) == Some(step) {
         return Err(io::Error::other(format!("injected crash after {step:?}")));
     }
     Ok(())
 }
 #[cfg(not(test))]
-fn injected_base_crash(_step: BaseStep) -> io::Result<()> {
+pub(crate) fn injected_base_crash(_step: BaseStep) -> io::Result<()> {
     Ok(())
 }
 
@@ -2426,40 +2428,23 @@ impl Journal {
         };
         self.raft_entry = None;
         self.fenced = false;
-        // #2589 review: only once the adopted state is the durable recovery
-        // base may boot reconcile the read model against the recovered engine
-        // state; until then that state predates the marker, and reconciling
-        // it would terminate the adoption's still-active elements.
-        let published = self
-            .checkpoint_adopted_base(permit, marker.as_deref())
-            .and_then(|()| self.fence_diverged_history())
-            .and_then(|()| match &marker {
-                Some(path) => crate::seglog::confirm_reseed_based(path),
-                None => Ok(()),
-            });
+        let published = self.checkpoint_adopted_base(permit, marker.as_deref());
         if published.is_err() {
             self.fenced = true;
         }
         published
     }
 
-    /// During divergence recovery, durably raises this partition's backfill
-    /// floor past the whole diverged pre-recovery journal (#1608 review), so
-    /// no LATER ordinary adoption or restart ever folds it into the
-    /// settlement backfill: checkpointing only rotates and compaction
-    /// archives, so the diverged events otherwise stay readable. Called right
-    /// after the adopted base is checkpointed — the rotation sealed every
-    /// diverged event below `active_start`. Runs before the Raft layer clears
-    /// the divergence marker, so a failure keeps the member in recovery.
-    fn fence_diverged_history(&self) -> io::Result<()> {
-        if !self.divergence_recovery {
-            return Ok(());
-        }
-        let Some(seg) = self.seg.as_ref() else {
-            return Ok(());
-        };
-        let boundary = seg.active_start.load(std::sync::atomic::Ordering::SeqCst);
-        crate::seglog::raise_backfill_floor(&seg.dir, self.floor_partition(), boundary)
+    /// The backfill floor an adoption must publish with its base: during
+    /// divergence recovery, the end of the whole diverged pre-recovery journal
+    /// (#1608 review), so no LATER ordinary adoption or restart ever folds it
+    /// into the settlement backfill: checkpointing only rotates and compaction
+    /// archives, so the diverged events otherwise stay readable. Read right
+    /// after the checkpoint's rotation, which sealed every diverged event below
+    /// `active_start`. `None` outside divergence recovery.
+    fn diverged_history_end(&self, seg: &crate::seglog::SegShared) -> Option<u64> {
+        self.divergence_recovery
+            .then(|| seg.active_start.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The per-partition key of this journal's durable floor files: `None`
@@ -8390,20 +8375,18 @@ impl Journal {
             (snap, covered, Vec::new(), Vec::new())
         };
         let base = crate::seglog::StagedBase::new(covered, varstore.is_some(), snap, marker)
-            .with_vars(upserts, forgets);
+            .with_vars(upserts, forgets)
+            .with_backfill_floor(self.diverged_history_end(&seg));
         // Stage the whole base, THEN publish the rebase floor naming it, and
-        // only then touch any authoritative state (the var store, then the
-        // snapshot). A crash before the floor leaves the old state whole; a
-        // crash after it leaves a floor no older snapshot satisfies, so
-        // recovery never mixes newly adopted variables with the old control
-        // state (#1405) but finishes the staged base instead.
+        // only then touch any authoritative state. A crash before the floor
+        // leaves the old state whole; a crash after it leaves a floor no older
+        // snapshot satisfies, so recovery never mixes newly adopted variables
+        // with the old control state (#1405) but finishes the staged base.
         crate::seglog::stage_base(&seg.dir, floor_partition, &base)?;
         injected_base_crash(BaseStep::Staged)?;
         crate::seglog::publish_rebase_floor(&seg.dir, floor_partition, covered, base.id())?;
         injected_base_crash(BaseStep::Floor)?;
-        crate::seglog::publish_base(&seg.dir, floor_partition, base, varstore.as_deref(), || {
-            injected_base_crash(BaseStep::Varstore)
-        })
+        crate::seglog::publish_base(&seg.dir, floor_partition, base, varstore.as_deref())
     }
 
     /// This journal's segmented seal state, if segmented — the source of the
@@ -14335,6 +14318,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A receiver's retained log holding a resolved loss episode the leader's
+    /// snapshot does not carry (stripped to the pre-#1608 shape, exactly as in
+    /// the ordinary-adoption test above). Returns the episode's instance.
+    fn diverged_receiver_log(dir: &std::path::Path) -> Key {
+        let (mut journal, _recovery) = Journal::open_segmented(dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let events = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let fresh = journal
+            .engine()
+            .orphan_incident_stamp(key, OrphanKind::Resident)
+            .expect("stamp the report");
+        let events = journal
+            .apply_synced(Command::QuarantineOffheapOrphan {
+                instance_key: key,
+                stamp: Some(fresh),
+            })
+            .unwrap();
+        let incident_key = events
+            .iter()
+            .find_map(|e| match e {
+                Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
+                _ => None,
+            })
+            .expect("quarantines");
+        let _ = journal
+            .apply_synced(Command::ResolveIncident { incident_key })
+            .unwrap();
+        key
+    }
+
     /// #1608 review (divergence-recovery arm): a recovery-only receiver's
     /// local journal is KNOWN-DIVERGED (#1701), so its retained prefix is not
     /// the verified committed prefix the leader snapshotted. Adoption must
@@ -14351,40 +14369,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // The diverged receiver's retained log holds a resolved loss episode
-        // the leader's snapshot does not carry (stripped to the pre-#1608
-        // shape, exactly as in the ordinary-adoption test above).
-        let key = {
-            let (mut journal, _recovery) = Journal::open_segmented(&dir).expect("open segmented");
-            let _ = journal
-                .apply_synced(Command::DeployProcess(demo()))
-                .unwrap();
-            let events = journal
-                .apply_synced(Command::create_instance("demo"))
-                .unwrap();
-            let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-            let fresh = journal
-                .engine()
-                .orphan_incident_stamp(key, OrphanKind::Resident)
-                .expect("stamp the report");
-            let events = journal
-                .apply_synced(Command::QuarantineOffheapOrphan {
-                    instance_key: key,
-                    stamp: Some(fresh),
-                })
-                .unwrap();
-            let incident_key = events
-                .iter()
-                .find_map(|e| match e {
-                    Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
-                    _ => None,
-                })
-                .expect("quarantines");
-            let _ = journal
-                .apply_synced(Command::ResolveIncident { incident_key })
-                .unwrap();
-            key
-        };
+        let key = diverged_receiver_log(&dir);
 
         // Reopen the receiver over the diverged retained log and adopt the
         // leader's authoritative snapshot with divergence-recovery mode set —
@@ -14429,40 +14414,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // The diverged receiver's retained log holds a resolved loss episode
-        // the leader's snapshot does not carry (stripped to the pre-#1608
-        // shape, exactly as in the ordinary-adoption test above).
-        let key = {
-            let (mut journal, _recovery) = Journal::open_segmented(&dir).expect("open segmented");
-            let _ = journal
-                .apply_synced(Command::DeployProcess(demo()))
-                .unwrap();
-            let events = journal
-                .apply_synced(Command::create_instance("demo"))
-                .unwrap();
-            let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-            let fresh = journal
-                .engine()
-                .orphan_incident_stamp(key, OrphanKind::Resident)
-                .expect("stamp the report");
-            let events = journal
-                .apply_synced(Command::QuarantineOffheapOrphan {
-                    instance_key: key,
-                    stamp: Some(fresh),
-                })
-                .unwrap();
-            let incident_key = events
-                .iter()
-                .find_map(|e| match e {
-                    Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
-                    _ => None,
-                })
-                .expect("quarantines");
-            let _ = journal
-                .apply_synced(Command::ResolveIncident { incident_key })
-                .unwrap();
-            key
-        };
+        let key = diverged_receiver_log(&dir);
 
         // Reopen the receiver over the diverged retained log and adopt the
         // leader's authoritative snapshot with divergence-recovery mode set —
@@ -14529,6 +14481,48 @@ mod tests {
             "restart recovery never imports the diverged resolved episode"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4500 review: a divergence-recovery adoption killed after its rebase
+    /// floor is finished at boot WITH its backfill fence, so the diverged
+    /// history is not folded into the adopted state there either.
+    #[test]
+    fn an_interrupted_divergence_adoption_keeps_the_diverged_history_fenced() {
+        for step in [BaseStep::Floor, BaseStep::Varstore, BaseStep::Snapshot] {
+            let dir = std::env::temp_dir().join(format!(
+                "nanobpmn-adopt-diverged-kill-{step:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let key = diverged_receiver_log(&dir);
+            {
+                let (mut receiver, recovery) =
+                    Journal::open_segmented(&dir).expect("reopen receiver");
+                receiver.set_divergence_recovery(true);
+                let mut stripped = receiver.engine_snapshot();
+                stripped.state.settled_orphan_episodes.clear();
+                stripped.raft_applied = Some((42, "raft-state".to_string()));
+                let permit = recovery
+                    .shared
+                    .try_checkpoint_permit()
+                    .expect("checkpoint gate free");
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(step)));
+                let res = receiver.adopt_snapshot_as_base(stripped, Some(&permit));
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
+                assert!(res.is_err(), "{step:?}: injected crash");
+            }
+            for boot in 1..=2 {
+                let (reopened, _recovery) = Journal::open_segmented(&dir).expect("restart");
+                let state = reopened.engine().state();
+                assert!(reopened.instance(key).is_some(), "{step:?}: boot {boot}");
+                assert!(
+                    state.settled_orphan_episodes.is_empty(),
+                    "{step:?}: boot {boot}: the diverged resolved episode was imported"
+                );
+                assert!(state.pending_orphan_supersedes.is_empty(), "{step:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A unique on-disk spill-store path, so a test can close and **reopen** the
