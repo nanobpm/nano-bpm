@@ -47,6 +47,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -55,7 +57,7 @@ use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{Entry, LogId, OptionalSend, StorageError, StorageIOError, Vote};
 use serde::{Deserialize, Serialize};
 
-use crate::raft::{NodeId, RaftConfig};
+use crate::raft::{NodeId, RaftConfig, sync_dir};
 
 /// Durability mode for the Raft log store, mirroring the engine journal
 /// ([`crate::journal`]) so a node honours one `NANOBPMN_DURABILITY` setting for
@@ -618,7 +620,7 @@ impl Inner {
         let path = seg_path(&self.dir, start);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         // A fresh empty file needs the directory entry itself to be durable.
-        fsync_dir(&self.dir)?;
+        sync_dir(&self.dir)?;
         self.active_file = file;
         self.active_bytes = 0;
         self.segments.push(SegMeta { start, last: None });
@@ -764,6 +766,18 @@ pub struct RaftLogStore {
     bytes: Arc<AtomicI64>,
     /// Stop-and-join handshake for the background flusher thread (#4497).
     flusher: Arc<FlusherStop>,
+    /// Fixes the order of log I/O (append, truncate, purge, vote and committed
+    /// writes, and range reads). Offloaded I/O moves its owned guard into the
+    /// blocking task (see [`RaftLogStore::offload`]), so a cancelled future still
+    /// holds the order until the I/O it started finishes: no later log I/O can
+    /// overtake it, or block an async worker on `inner` behind it.
+    ///
+    /// Lock order: `io_order`, then `inner`. Never wait for `io_order` while
+    /// holding `inner`.
+    io_order: Arc<tokio::sync::Mutex<()>>,
+    /// Test-only: offloaded appends and reads whose blocking task has started.
+    #[cfg(test)]
+    offloaded_started: Arc<AtomicU64>,
 }
 
 /// The stop-and-join handshake of a store's background flusher (#4497).
@@ -856,11 +870,6 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId<NodeId>>, Option<L
     (state.committed, state.last_purged)
 }
 
-/// `fsync` the directory so a preceding `rename` is itself durable.
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
 /// `sync_all()` a Raft-log data file, timing the barrier into the
 /// `nanobpm_raft_fsync_seconds` histogram. This is the disk-saturation signal the
 /// recovery admission throttle reads: on a failover node carrying a down peer's
@@ -887,7 +896,7 @@ fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    fsync_dir(dir)
+    sync_dir(dir)
 }
 
 /// Migrates a pre-segmentation `log.ndjson` into a `seg-<start>.ndjson` segment so
@@ -922,7 +931,7 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
     match first {
         Some(start) => {
             fs::rename(&legacy, seg_path(dir, start))?;
-            fsync_dir(dir)?;
+            sync_dir(dir)?;
         }
         None => {
             let _ = fs::remove_file(&legacy);
@@ -970,6 +979,8 @@ impl RaftLogStore {
     where
         I: IntoIterator<Item = Entry<RaftConfig>>,
     {
+        #[cfg(test)]
+        append_thread_probe::note_append_on_this_thread();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = 0i64;
         let mut new_bytes = 0usize;
@@ -1064,6 +1075,41 @@ impl RaftLogStore {
         inner.enforce_ram_budget();
         self.bytes.store(inner.log_bytes as i64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Runs [`Self::append_entries`] on the blocking pool (#4590). The durable
+    /// write serializes, maybe compresses and fsyncs every entry: for a very large
+    /// command that is CPU and disk work counted in seconds. Run inline, it
+    /// blocks the RaftCore task and the tokio worker it shares with every other
+    /// partition's Raft core and RPC handlers, so a healthy follower misses the
+    /// leader's 1 s AppendEntries deadline on unrelated partitions, and a leader
+    /// stalled the same way misses its heartbeats and loses leadership. openraft
+    /// awaits each append before the next log I/O. Dropping this future (core
+    /// shutdown or restart) does not stop a started blocking write: see
+    /// [`Self::offload`].
+    async fn append_offloaded(&self, entries: Vec<Entry<RaftConfig>>) -> io::Result<()> {
+        self.offload(move |store| store.append_entries(entries))
+            .await
+    }
+
+    /// Runs blocking log I/O on the blocking pool, in `io_order`. The task owns the
+    /// order guard, so even if this future is dropped, all other log I/O waits
+    /// (asynchronously) until `io` has finished, instead of blocking an async
+    /// worker on the store mutex `io` holds.
+    async fn offload<T: Send + 'static>(
+        &self,
+        io: impl FnOnce(&mut Self) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let order = Arc::clone(&self.io_order).lock_owned().await;
+        let mut store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _order = order;
+            #[cfg(test)]
+            store.offloaded_started.fetch_add(1, Ordering::SeqCst);
+            io(&mut store)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("raft log I/O task: {e}")))?
     }
 
     /// Test-only: populate a store through the exact production durable mutation
@@ -1365,6 +1411,9 @@ impl RaftLogStore {
             })),
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
             flusher: fence,
+            io_order: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            offloaded_started: Arc::default(),
         };
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
@@ -1462,7 +1511,7 @@ impl RaftLogStore {
                 .open(&path)
                 .map_err(io_err)?;
             file.sync_all().map_err(io_err)?;
-            fsync_dir(&inner.dir).map_err(io_err)?;
+            sync_dir(&inner.dir).map_err(io_err)?;
             inner.active_file = file;
             inner.active_bytes = 0;
             inner.unsynced_bytes = 0;
@@ -1645,7 +1694,15 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
-        self.read_planned(self.plan_read(&range)).map_err(io_err)
+        // The store mutex is held through an offloaded append's fsync (#4590),
+        // and disk rehydration is blocking I/O: run the whole read (lock
+        // acquisition included) on the blocking pool, never on the async worker.
+        // It holds `io_order`, so a concurrent vote or committed write awaits it
+        // instead of blocking its worker on the store mutex.
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
+            .await
+            .map_err(io_err)
     }
 }
 
@@ -1671,6 +1728,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // The vote must hit disk before openraft acts on it.
         let bytes = serde_json::to_vec(vote).map_err(io_err)?;
@@ -1698,12 +1757,15 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // method and the `#[cfg(test)]` adapter drive. The `LogFlushed`
         // acknowledgement is the raft core's and stays here, so `append_entries`
         // is callback-free.
-        self.append_entries(entries).map_err(io_err)?;
+        let entries: Vec<Entry<RaftConfig>> = entries.into_iter().collect();
+        self.append_offloaded(entries).await.map_err(io_err)?;
         callback.log_io_completed(Ok(()));
         Ok(())
     }
 
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         // Remove everything from `log_id.index` onward (inclusive), then rewrite at
         // most the single straddled segment (log conflicts are rare and bounded).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1729,6 +1791,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         // Drop everything up to and including `log_id.index`, keep the rest. This is
         // deliberately cheap: split the in-memory index, reclaim whole sealed
         // segments by unlinking them (never a rewrite), and persist the small purge
@@ -1744,6 +1808,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         &mut self,
         committed: Option<LogId<NodeId>>,
     ) -> Result<(), StorageError<NodeId>> {
+        let order = Arc::clone(&self.io_order);
+        let _order = order.lock().await;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.committed = committed;
         // Defer the committed marker to the background flusher when either the store
@@ -1801,6 +1867,151 @@ mod tests {
             bytes.push(b'\n');
         }
         std::fs::write(seg_path(dir, start), bytes).unwrap();
+    }
+
+    /// #4590 regression guard: the durable append of a replicated entry
+    /// (serialize, compress, write, fsync) must run OFF the async worker, so a
+    /// very large command never stalls the RaftCore and RPC tasks of the other
+    /// partitions sharing that worker past the AppendEntries deadline. Asserted
+    /// structurally on a current-thread runtime, and the entries still land.
+    #[tokio::test(flavor = "current_thread")]
+    async fn durable_append_runs_off_the_async_worker() {
+        let dir = tmp_dir("append-off-worker");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        let before = super::append_thread_probe::appends_on_this_thread();
+        // Drive the production `RaftLogStorage::append` trait method (with its
+        // `LogFlushed` callback), so reverting it to an inline write fails here.
+        openraft::storage::RaftLogStorageExt::blocking_append(
+            &mut store,
+            vec![entry(0), entry(1), entry(2)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            super::append_thread_probe::appends_on_this_thread(),
+            before,
+            "the durable append ran on the async worker thread"
+        );
+        let got = store.try_get_log_entries(0..3).await.unwrap();
+        assert_eq!(got.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4590 review: cancelling an `append` after its blocking write started
+    /// must not let a later log mutation overtake that write. The next
+    /// mutation waits for the in-flight append, so a truncate issued after the
+    /// cancel always sees the appended entries.
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the held store lock parks the in-flight write on purpose"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_append_still_orders_before_the_next_log_io() {
+        let dir = tmp_dir("append-cancel-order");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        // Park the blocking write on the store lock so it is in flight when cancelled.
+        let held = store.inner.lock().unwrap();
+        let mut appender = store.clone();
+        let task = tokio::spawn(async move {
+            openraft::storage::RaftLogStorageExt::blocking_append(
+                &mut appender,
+                vec![entry(0), entry(1), entry(2)],
+            )
+            .await
+        });
+        // Wait until the blocking write itself has started (and owns the order).
+        while store.offloaded_started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert!(
+            store.io_order.try_lock().is_err(),
+            "a cancelled append released the log I/O order while its write is in flight"
+        );
+        drop(held);
+        store.truncate(log_id(1)).await.unwrap();
+        assert_eq!(indices_in(&mut store).await, vec![0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parks an offloaded read on the store mutex, then runs `save_vote` and
+    /// `save_committed` on the only async worker. The mutex is released once that
+    /// worker has polled both and is still running; if either blocked the worker,
+    /// the holder times out instead and the assertion fails.
+    async fn assert_slow_read_leaves_the_async_worker_free(tag: &str, cancel_read: bool) {
+        let dir = tmp_dir(tag);
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.append_for_test(&[entry(0), entry(1)]).unwrap();
+
+        // Stands in for a read that keeps the mutex while it clones large entries.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let inner = Arc::clone(&store.inner);
+        let holder = std::thread::spawn(move || {
+            let _held = inner.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        held_rx.recv().unwrap();
+
+        let mut reader = store.clone();
+        let read = tokio::spawn(async move { reader.try_get_log_entries(0..2).await });
+        while store.offloaded_started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let read = if cancel_read {
+            read.abort();
+            assert!(read.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            Some(read)
+        };
+
+        let vote = Vote::new(7, 0);
+        let (mut voter, mut committer) = (store.clone(), store.clone());
+        let writes = tokio::spawn(async move {
+            let (voted, committed) = tokio::join!(
+                voter.save_vote(&vote),
+                committer.save_committed(Some(log_id(1)))
+            );
+            voted.unwrap();
+            committed.unwrap();
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let writes_waited = !writes.is_finished();
+        let _ = release_tx.send(());
+        assert!(
+            holder.join().unwrap(),
+            "a vote or committed write blocked the async worker behind a slow read"
+        );
+        assert!(writes_waited, "a write overtook the in-flight read");
+
+        writes.await.unwrap();
+        if let Some(read) = read {
+            assert_eq!(read.await.unwrap().unwrap().len(), 2);
+        }
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(store.read_committed().await.unwrap(), Some(log_id(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4590 review: a vote or committed write issued during a slow log read must
+    /// await it, not block the async worker on the store mutex.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_read_does_not_block_the_async_worker_on_a_vote() {
+        assert_slow_read_leaves_the_async_worker_free("slow-read-vote", false).await;
+    }
+
+    /// As above, when the awaiting read future is cancelled: its blocking task
+    /// still runs, so it must still own the log I/O order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_slow_read_does_not_block_the_async_worker_on_a_vote() {
+        assert_slow_read_leaves_the_async_worker_free("cancelled-read-vote", true).await;
     }
 
     /// #2302 review: a restart with a reduced RPC cap must see the exact
@@ -2930,5 +3141,23 @@ mod format_compat_tests {
     #[test]
     fn stored_membership_json_is_stable() {
         assert_round_trip::<StoredMembership<NodeId, openraft::BasicNode>>(STORED_MEMBERSHIP);
+    }
+}
+
+/// Records which thread ran the durable append (#4590 regression guard).
+#[cfg(test)]
+mod append_thread_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static APPENDS_ON_THREAD: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_append_on_this_thread() {
+        APPENDS_ON_THREAD.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn appends_on_this_thread() -> u64 {
+        APPENDS_ON_THREAD.with(Cell::get)
     }
 }

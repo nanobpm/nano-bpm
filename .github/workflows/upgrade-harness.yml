@@ -81,6 +81,7 @@ jobs:
           # the engine. Not a capability `old-ref` can derive either: pin the
           # newest release that ships the enforcement setting but not
           # authz-caller-retention-v1. The test checks both on the binary.
+          # Also runs #4304: an observer that lags the roll, then is promoted.
           - feature: engine-authorization-delegation
             allow-unreleased: ''
             tag: v0.29.0
@@ -208,7 +209,10 @@ jobs:
   # writes fenced, snapshotted storage on a single node; the newest release
   # whose Event enum predates the fence record (derived from git, cached by
   # tag) must refuse it fail closed, without serving it and without changing
-  # the journal or snapshot. The in-process counterpart with a frozen reader
+  # the journal or snapshot. A control run (#4346) writes storage without
+  # the fence, which that release must serve, both from the snapshot and by
+  # replay, so nothing but the fence makes it refuse. The in-process
+  # counterpart with a frozen reader
   # contract is crates/nano-server-storage/tests/cross_release_recovery.rs.
   # A second scenario (#4563) interrupts a Raft snapshot adoption after its
   # rebase floor: the newest release without staged bases must refuse it the
