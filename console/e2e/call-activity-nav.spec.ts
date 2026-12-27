@@ -3,12 +3,12 @@
 // WHY THIS SUITE EXISTS: the call-activity navigation epic wires three seams
 // together — the child→parent breadcrumb (#1116), the parent→child "Called
 // Process Instances" section, and the BpmnViewer call-activity cell click that
-// jumps to the child (#1117) — across the Explorer's InstanceDetail. Each slice
+// selects the cell and filters that section to its children (#1117, #4583) — across the Explorer's InstanceDetail. Each slice
 // has unit coverage for its pure helpers (`instanceBreadcrumb.ts`,
 // `calledInstances.ts`), but nothing proves the *whole* journey resolves in a
 // real browser: that a deep-linked child renders a breadcrumb whose hops
 // navigate up, that a parent lists its spawned child and a row navigates down,
-// and that clicking the call-activity shape on the diagram lands on that child.
+// and that clicking the call-activity shape on the diagram leads to that child.
 // A rename of the breadcrumb `aria-label`, a regressed `onNavigateInstance`
 // wiring, or a broken `calling_element_id` match would all pass unit tests and
 // silently break the feature — this guard is the compensating control.
@@ -227,7 +227,7 @@ test.describe("call-activity parent↔child navigation", () => {
     noCrash();
   });
 
-  test("selecting the call-activity cell on the diagram navigates to the child", async ({
+  test("selecting the call-activity cell filters the called instances and stays put", async ({
     page,
   }) => {
     const noCrash = assertNoPageCrash(page);
@@ -237,14 +237,21 @@ test.describe("call-activity parent↔child navigation", () => {
     await detailLoaded(page, PARENT_KEY);
 
     // bpmn-js paints the call-activity as a `.djs-element` group tagged with the
-    // BPMN id. A single spawned child resolves to a direct navigation (Operate
-    // double-click parity), so clicking the shape lands on the child.
+    // BPMN id. A click only selects it (#4583): the child opens from the list.
     const cell = page
       .locator(`.djs-element[data-element-id="${CALL_CELL_ID}"]`)
       .first();
     await expect(cell).toBeVisible();
     await cell.click();
+    await expect(cell).toHaveClass(/nano-selected/);
+    await expect(page.getByRole("button", { name: "Show all" })).toBeVisible();
+    await detailLoaded(page, PARENT_KEY);
 
+    await page
+      .getByRole("button", {
+        name: `Open called instance ${CHILD_PID} ${CHILD_KEY}`,
+      })
+      .click();
     await detailLoaded(page, CHILD_KEY);
     await expect(
       page.getByRole("navigation", { name: "Call chain" }).getByRole("button", {
