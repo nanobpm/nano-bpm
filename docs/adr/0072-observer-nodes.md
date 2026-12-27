@@ -172,6 +172,13 @@ never promotes itself.
   returns 500 listing the partitions already handed back; a retry hands back the rest. A change
   that times out or errors after it committed (the committed membership excludes this node) counts
   as moved.
+  The **promotion identity moves with the vote**: the partition's promotion register goes from the
+  observer to the new voter at the next epoch. No message carries this. Every node derives it from
+  the replicated membership (`moved_vote_register`), because nodes other than the two involved read
+  the register too. So, if the new voter is lost as well, another observer can be promoted while
+  the first one, now a learner, is still reachable. The new voter also takes over the step-down
+  fence: a replica that missed the promotion or the hand-back steps down to its lineage when it
+  returns, in both replication modes.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion

@@ -10,6 +10,11 @@
 //! run on the promoted observer, that transfers each promoted partition's vote
 //! to a caught-up returning voter (the observer stays a learner).
 //!
+//! The promotion identity moves with the vote. It is derived, on every node,
+//! from the replicated membership ([`moved_vote_register`]) rather than sent:
+//! a message could be lost, and nodes other than the two involved read the
+//! register too (another observer's promotion, a replica's self-promotion).
+//!
 //! Accepted limit (ADR 0072): in-memory nodes only. A disk-backed returning
 //! voter keeps a durable adoption record that would make it discard its log
 //! at the next restart although it had become the sole voter, and a
@@ -158,11 +163,160 @@ pub(crate) fn admit_returning_voter(
     }
 }
 
+/// The register `(epoch, leader)` a partition's promotion identity moves to
+/// once an operator hand-back moved its vote, or `None` when it did not move.
+/// `register` names a promoted observer (`leader_is_observer`) and
+/// `sole_voter` is the only voter, if there is exactly one, of the local
+/// member of THAT lineage (`sole_is_observer`: a configured observer).
+///
+/// The identity goes to the new voter at the superseding epoch `epoch + 1`,
+/// as an automatic hand-off does. Every node derives the same value, since
+/// only the operator hand-back moves a promoted observer's vote. The old
+/// leader itself (`i_am_leader`) must see the change `committed`: until then
+/// its hand-back may still fail. On any other node a lone new voter in the
+/// log is proof enough, because Raft logs it only after the joint
+/// configuration, which already needs that voter, committed. Total.
+pub(crate) fn moved_vote_register(
+    register: (u64, u64),
+    leader_is_observer: bool,
+    sole_voter: Option<u64>,
+    sole_is_observer: bool,
+    i_am_leader: bool,
+    committed: bool,
+) -> Option<(u64, u64)> {
+    let (epoch, leader) = register;
+    let voter = sole_voter?;
+    if !leader_is_observer || sole_is_observer || voter == leader || (i_am_leader && !committed) {
+        return None;
+    }
+    Some((epoch.checked_add(1)?, voter))
+}
+
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
 const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ServerImpl {
+    /// [`Self::follow_moved_vote`] for every partition.
+    pub(crate) fn follow_moved_votes(&self) {
+        for p in 0..self.engine.topology().num_partitions {
+            self.follow_moved_vote(p);
+        }
+    }
+
+    /// Moves this node's promotion register of `p` with the vote an operator
+    /// hand-back moved ([`moved_vote_register`]). Called before the register
+    /// is read to pick an incumbent, a leader or an epoch, and periodically.
+    /// The new voter also starts the step-down fence of its lineage, so a
+    /// replica that missed the promotion or the hand-back rejoins it.
+    /// Idempotent; a failed durable write leaves the register for a retry.
+    pub(crate) fn follow_moved_vote(&self, p: u64) {
+        let topology = self.engine.topology();
+        let me = u64::from(topology.node_id);
+        let is_observer = |n: u64| u32::try_from(n).is_ok_and(|n| topology.is_observer(n));
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(&register) = map.get(&p) else {
+            return;
+        };
+        if !is_observer(register.1) || self.observer_lineage_staged(p) {
+            return;
+        }
+        // Until its rebuild is installed, an adoption's register labels a
+        // lineage the local member does not belong to. Checked before the
+        // member is read: an install registers it, then clears the mark.
+        let pending = self
+            .promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p);
+        if pending {
+            return;
+        }
+        let Some(part) = self.raft.get(p) else {
+            return;
+        };
+        let (sole_voter, committed) = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let mut voters = m.membership_config.membership().voter_ids();
+            let first = voters.next();
+            (
+                first.filter(|_| voters.next().is_none()),
+                crate::promoted_lineage_server::membership_provably_committed(
+                    m.membership_config.log_id().as_ref().map(|l| l.index),
+                    m.last_applied.as_ref().map(|l| l.index),
+                ),
+            )
+        };
+        let Some((epoch, voter)) = moved_vote_register(
+            register,
+            true,
+            sole_voter,
+            sole_voter.is_some_and(is_observer),
+            register.1 == me,
+            committed,
+        ) else {
+            return;
+        };
+        let recorded = if voter == me {
+            self.note_assigned_promotion_epoch(p, epoch).is_ok()
+        } else {
+            // A disk-backed follower must restart following the new voter.
+            self.persist_adopted_lineage(p, epoch, voter)
+        };
+        if !recorded {
+            return;
+        }
+        map.insert(p, (epoch, voter));
+        drop(map);
+        tracing::warn!(
+            "observer hand-back: partition {p}'s promotion identity moved from node {} to node \
+             {voter} (epoch {epoch})",
+            register.1
+        );
+        if voter == me {
+            self.spawn_promoted_observer_fence(vec![(p, epoch)]);
+        }
+    }
+
+    /// Announces this node's lineage of `p` to every member of its group that
+    /// never acknowledged an entry from it: a replica that missed the
+    /// hand-back still follows the old leader and refuses ours, so the log
+    /// alone never reaches it. One that already follows us is unaffected.
+    pub(crate) async fn announce_to_unmatched_members(&self, p: u64, epoch: u64) {
+        let topology = self.engine.topology().clone();
+        let me = topology.node_id;
+        let Some(part) = self.raft.get(p) else {
+            return;
+        };
+        let unmatched: Vec<u32> = part
+            .raft
+            .metrics()
+            .borrow()
+            .replication
+            .iter()
+            .flatten()
+            .filter(|(n, matched)| matched.is_none() && **n != u64::from(me))
+            .filter_map(|(n, _)| u32::try_from(*n).ok())
+            .collect();
+        for n in unmatched {
+            if let Ok(link) = self.peers.link(n).await {
+                link.promote_sync(
+                    p,
+                    epoch,
+                    u64::from(me),
+                    topology.peer_addr(me).unwrap_or("").to_string(),
+                    std::time::Duration::from_millis(crate::LEADER_DURABLE_STEPDOWN_ACK_TIMEOUT_MS),
+                )
+                .await
+                .ok();
+            }
+        }
+    }
+
     /// Operator hand-back (#4104): run on a manually promoted observer, hands
     /// every partition it leads through the published promotion back to the
     /// most caught-up returning voter ([`voters_without_observers`]), the only
@@ -243,6 +397,7 @@ impl ServerImpl {
                      node {me} no longer votes; treating the vote as moved"
                 );
             }
+            self.follow_moved_vote(p);
             tracing::warn!(
                 "observer hand-back: node {me} handed partition {p}'s vote to {voters:?} by \
                  operator command (#4104)"
@@ -263,6 +418,49 @@ mod tests {
 
     const MEM: (u64, bool) = (3, false);
     const DISK: (u64, bool) = (3, true);
+
+    #[test]
+    fn the_promotion_identity_moves_with_the_vote() {
+        // On the new voter and on every other node.
+        for committed in [false, true] {
+            assert_eq!(
+                moved_vote_register((7, 3), true, Some(0), false, false, committed),
+                Some((8, 0))
+            );
+        }
+        // The old leader waits for the commit: its hand-back may still fail.
+        assert_eq!(
+            moved_vote_register((7, 3), true, Some(0), false, true, false),
+            None
+        );
+        assert_eq!(
+            moved_vote_register((7, 3), true, Some(0), false, true, true),
+            Some((8, 0))
+        );
+    }
+
+    #[test]
+    fn the_promotion_identity_stays_without_a_completed_hand_back() {
+        for (register, leader_is_observer, sole, sole_is_observer) in [
+            ((7, 3), true, Some(3), true),         // still votes
+            ((7, 3), true, None, false),           // joint, or an empty receiver
+            ((7, 1), false, Some(0), false),       // not a manual promotion
+            ((7, 3), true, Some(4), true),         // never handed to an observer
+            ((u64::MAX, 3), true, Some(0), false), // no superseding epoch
+        ] {
+            assert_eq!(
+                moved_vote_register(
+                    register,
+                    leader_is_observer,
+                    sole,
+                    sole_is_observer,
+                    false,
+                    true
+                ),
+                None
+            );
+        }
+    }
 
     #[test]
     fn nothing_promoted_is_refused() {

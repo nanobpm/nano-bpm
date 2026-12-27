@@ -2635,6 +2635,206 @@ fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
         .expect("probe lock") = Some(root.to_path_buf());
 }
 
+/// Cuts (or heals) the link between nodes `a` and `b`, both directions.
+async fn set_link(nodes: &[ServerImpl], a: u32, b: u32, up: bool) {
+    for (x, y) in [(a, b), (b, a)] {
+        if up {
+            nodes[x as usize].peers.heal_node(y).await;
+        } else {
+            nodes[x as usize].peers.fail_node(y).await;
+        }
+    }
+}
+
+/// Cuts every voter off from every other node; the observers keep talking.
+async fn lose_every_voter(nodes: &[ServerImpl]) {
+    for a in 0..3u32 {
+        for b in (a + 1)..nodes.len() as u32 {
+            set_link(nodes, a, b, false).await;
+        }
+    }
+}
+
+/// `node`'s promotion register of every partition.
+fn registers_of(node: &ServerImpl) -> Vec<Option<(u64, u64)>> {
+    let map = node
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (0..3u64).map(|p| map.get(&p).copied()).collect()
+}
+
+/// Waits until `node`'s member of every partition applied `leader`'s log.
+async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
+    eventually(|| {
+        (0..3u64).all(|p| {
+            let (Some(n), Some(l)) = (node.raft_registry().get(p), leader.raft_registry().get(p))
+            else {
+                return false;
+            };
+            let applied = n.raft.metrics().borrow().last_applied;
+            let last = l.raft.metrics().borrow().last_applied;
+            last.is_some() && applied == last
+        })
+    })
+    .await
+}
+
+/// Hands every partition of the promoted observer back to voter 0.
+async fn hand_back_to_voter_0(nodes: &[ServerImpl]) {
+    let observer = &nodes[OBSERVER as usize];
+    // The command reads the leader's view of the learner (its matched index),
+    // which trails the learner's own applied index: wait on that view.
+    let observers = &observer.engine.topology().observers;
+    assert!(
+        eventually(|| (0..3u64).all(|p| {
+            observer.raft_registry().get(p).is_some_and(|part| {
+                let (voters, learners, last) = crate::observer_voting_view(&part);
+                crate::voters_without_observers(&voters, &learners, last, observers)
+                    == Some(vec![0])
+            })
+        }))
+        .await,
+        "the observer sees voter 0 caught up in every partition"
+    );
+    let handed = observer
+        .hand_back_observer_promotion()
+        .await
+        .expect("the operator hand-back succeeds");
+    assert!(handed.iter().all(|h| h.voters == vec![0]), "{handed:?}");
+    assert_eq!(handed.len(), 3);
+    assert!(
+        eventually(|| (0..3u64).all(|p| nodes[0].i_lead_raft(p))).await,
+        "voter 0 leads every partition after the hand-back"
+    );
+}
+
+/// #4104 review: the hand-back moves the promotion identity with the vote on
+/// EVERY node, not only on the two it involves. A second recovery works: once
+/// the voter that took the vote is lost too, another observer is promoted
+/// although the first promoted observer (now a learner) is still reachable.
+/// Red before the fix: the register still named it as the incumbent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_observer_is_promoted_after_a_hand_back_and_a_second_loss() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    lose_every_voter(&nodes).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let report = a.promote_observer(1).await.expect("A is promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let promoted = registers_of(a);
+    assert!(
+        eventually(|| registers_of(b) == promoted).await,
+        "B follows A's lineage"
+    );
+    for o in [3, 4] {
+        set_link(&nodes, 0, o, true).await;
+    }
+    assert!(applies_every_log(b, a).await, "B catches up");
+    assert!(applies_every_log(&nodes[0], a).await, "voter 0 catches up");
+    hand_back_to_voter_0(&nodes).await;
+    assert!(applies_every_log(b, &nodes[0]).await, "B follows voter 0");
+
+    // Voter 0 is the incumbent now: reachable, it still refuses B.
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(0)
+        )),
+    );
+    for o in [3, 4] {
+        set_link(&nodes, 0, o, false).await;
+    }
+    let report = b
+        .promote_observer(2)
+        .await
+        .expect("B is promoted although A, now a learner, is reachable");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    // The identity moved at the superseding epoch on every node that holds
+    // the membership change, without any message.
+    let moved: Vec<_> = promoted
+        .iter()
+        .map(|r| r.map(|(epoch, _)| (epoch + 1, 0)))
+        .collect();
+    nodes[0].follow_moved_votes();
+    assert_eq!(registers_of(&nodes[0]), moved);
+    shutdown_cluster(&nodes, Vec::new()).await;
+}
+
+/// #4104 review: replicas that return after the hand-back pass the step-down
+/// barrier of the voter that took the vote. Voter 1 missed the promotion and
+/// still hosts the lost lineage; voter 2 followed the promoted observer but
+/// missed the hand-back, so it still refuses every other leader. Red before
+/// the fix: voter 0 held no promotion epoch, so neither ever followed it.
+async fn replicas_returning_after_a_hand_back_follow_the_new_voter(mode: ReplicationMode) {
+    let (nodes, _peers, handles) = boot_observer_cluster(mode).await;
+    lose_every_voter(&nodes).await;
+    let observer = &nodes[OBSERVER as usize];
+    let report = observer.promote_observer(1).await.expect("promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let promoted = registers_of(observer);
+    for v in [0, 2] {
+        set_link(&nodes, v, OBSERVER, true).await;
+    }
+    for v in [0usize, 2] {
+        assert!(
+            applies_every_log(&nodes[v], observer).await,
+            "voter {v} rejoins"
+        );
+    }
+    set_link(&nodes, 2, OBSERVER, false).await;
+    hand_back_to_voter_0(&nodes).await;
+    let loops = spawn_scheduled_reconcile(&nodes[..1], mode);
+    let mut state = RecoveryState::default();
+    if mode == ReplicationMode::LeaderDurable {
+        nodes[0].leader_durable_recovery_tick(1, &mut state).await;
+    }
+    let moved: Vec<_> = promoted
+        .iter()
+        .map(|r| r.map(|(epoch, _)| (epoch + 1, 0)))
+        .collect();
+    assert!(
+        eventually(|| registers_of(&nodes[0]) == moved).await,
+        "voter 0 holds the promotion identity: {:?}",
+        registers_of(&nodes[0])
+    );
+    for v in [1, 2] {
+        set_link(&nodes, 0, v, true).await;
+    }
+    for v in [1usize, 2] {
+        assert!(
+            applies_every_log(&nodes[v], &nodes[0]).await,
+            "voter {v} follows voter 0's lineage: {:?}",
+            registers_of(&nodes[v])
+        );
+        assert_eq!(registers_of(&nodes[v]), moved, "voter {v}");
+        for p in 0..3u64 {
+            assert_replica_state_matches(&nodes[0], &nodes[v], p).await;
+        }
+    }
+    for p in 0..3u64 {
+        assert!(nodes[0].i_lead_raft(p), "voter 0 still leads p{p}");
+    }
+    for h in loops {
+        h.abort();
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_returning_after_a_hand_back_follow_the_new_voter_leader_durable() {
+    replicas_returning_after_a_hand_back_follow_the_new_voter(ReplicationMode::LeaderDurable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_returning_after_a_hand_back_follow_the_new_voter_quorum() {
+    replicas_returning_after_a_hand_back_follow_the_new_voter(ReplicationMode::Quorum).await;
+}
+
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
 /// naming the recovery path, and no membership, promotion marker or
 /// completed-promotion record changes.

@@ -25951,6 +25951,7 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
+                    server.follow_moved_vote(p);
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
@@ -26244,6 +26245,12 @@ impl ServerImpl {
         if self.demote_observer_voters(p, topology).await {
             return;
         }
+        // #4104: a promoted lineage (one handed back to this voter) admits a
+        // member only through the step-down barrier, in either mode.
+        let epoch = self.current_app_epoch(p);
+        if epoch > 0 {
+            return self.reconcile_failover_learners(p, epoch, topology).await;
+        }
         let Some(part) = self.raft.get(p) else {
             return;
         };
@@ -26298,6 +26305,7 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         for p in topology.replica_partitions() {
+            self.follow_moved_vote(p);
             let leader = self
                 .raft
                 .get(p)
@@ -27185,6 +27193,8 @@ impl ServerImpl {
     /// observer is not a configured voter, so these must also be unreachable
     /// before another observer may replace its lineage.
     pub(crate) fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
+        // #4104: a promoted observer that handed its vote back is no incumbent.
+        self.follow_moved_votes();
         let mut out = Vec::new();
         {
             let map = self
@@ -27234,6 +27244,7 @@ impl ServerImpl {
                         server
                             .reconcile_failover_learners(p, epoch, &topology)
                             .await;
+                        server.announce_to_unmatched_members(p, epoch).await;
                         still.push((p, epoch));
                     }
                 }
@@ -28166,6 +28177,8 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #4104: a member that already saw the hand-back follows it in place.
+        self.follow_moved_vote(p);
         // #3703: retire a superseded lineage's marker first, under its lock.
         let (adopt, i_lead_here, adopted_generation) = {
             let marker_guard = promoted_lineage::marker_lock();
