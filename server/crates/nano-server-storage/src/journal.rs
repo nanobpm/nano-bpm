@@ -4878,11 +4878,14 @@ impl Journal {
     }
 
     /// Acknowledges a read-model backfill (#4517 review): the ended instances
-    /// it seeded are projected, so they leave the ledger and hot state exactly
-    /// as the exporter would leave them after projecting their ends. Without
-    /// this a member that starts projecting after they ended never sees their
-    /// ends again, and they pin [`projected_through`](Self::projected_through).
-    /// Returns how many were evicted.
+    /// it seeded are projected, so they leave the ledger. Without this a member
+    /// that starts projecting after they ended never sees their ends again, and
+    /// they pin [`projected_through`](Self::projected_through).
+    ///
+    /// Their shells stay in the engine: a backfilled shard may be in memory
+    /// only (a promoted observer), and a later snapshot plus restart rebuilds
+    /// it from this engine, so evicting them here would lose them for good.
+    /// Returns how many were acknowledged.
     pub fn acknowledge_backfill(&mut self) -> usize {
         let cold = self.cold.as_ref().map(|c| &c.index);
         let ended: Vec<Key> = self
@@ -4892,7 +4895,7 @@ impl Journal {
         if let Some(ledger) = self.projection_ledger.as_mut() {
             ledger.projected(&ended);
         }
-        self.evict_instances(&ended)
+        ended.len()
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -20234,7 +20237,10 @@ mod tests {
         let key = ended_at_entry_three(&mut member);
         assert_eq!(member.projected_through(), Some(2), "the end is pending");
         assert_eq!(member.acknowledge_backfill(), 1);
-        assert!(member.instance(key).is_none());
+        assert!(
+            member.instance(key).is_some(),
+            "the shell stays: an in-memory shard is rebuilt from this engine"
+        );
         assert_eq!(member.projected_through(), Some(4));
     }
 
