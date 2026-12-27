@@ -251,9 +251,14 @@ as Camunda filters on the flow row's own process id, rather than by the
 instance's current process: after a migration from `A` to `B`, a reader of
 `B` only does not see the flows taken under `A`, a reader of `A` only still
 does, and flows taken after the migration are visible to a reader of `B`.
-A migration changes no flow's stamp. This differs from Camunda, which
-re-stamps the flows still waiting at a parallel or inclusive gateway with the
-target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
+A migration re-stamps only the flows on which a token is still parked at
+an open parallel or inclusive join: as Zeebe re-takes those flows under the
+target process, they move to the target, so after a migration from `A` to
+`B` a reader of `B` sees them and a reader of `A` only does not
+(https://github.com/nanobpm/nano-bpm/issues/4207). The read model tracks the
+parked tokens from read-model schema 57 on; a token parked by a flow taken
+before it (no recorded endpoints), or replayed from a journal tail, is not
+re-stamped. A flow
 whose origin is unknown (taken before read-model schema 52, or replayed from
 a journal tail that cannot name its process) is shown only to a caller who
 may read every process.

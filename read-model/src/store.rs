@@ -56,7 +56,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 56;
+const SCHEMA_VERSION: i64 = 57;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -289,7 +289,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6088030316736198431;
+const SCHEMA_FINGERPRINT: i64 = 5838160831716070657;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -350,6 +350,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("message_correlation_definitions", "instance_key"),
     ("sequence_flows_taken", "instance_key"),
     ("sequence_flow_ids_taken", "instance_key"),
+    ("join_waiting_flows", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
     ("audit_logs", "process_instance_key"),
@@ -880,7 +881,29 @@ CREATE TABLE sequence_flow_ids_taken (
     flow_id      TEXT NOT NULL,
     -- Originating process id (#2704), as on `sequence_flows_taken`.
     process_definition_id TEXT NOT NULL DEFAULT '',
+    -- The flow's endpoints (#4207), so a migration can find the flows parked
+    -- at a join. '' = unknown (a row projected before the columns).
+    source_element_id TEXT NOT NULL DEFAULT '',
+    target_element_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (instance_key, flow_id)
+);
+-- Tokens parked at an open parallel / inclusive join (#4207), one row per
+-- join slot and incoming flow, projected from `ParallelJoinTokenArrived` /
+-- `ParallelJoinFired` / `ParallelJoinReset`. A migration re-stamps the taken
+-- flows these name with the target process, as Zeebe re-takes them under the
+-- target (`ProcessInstanceMigrationSequenceFlowBehavior`). `join_element_id`
+-- and `source_element_id` are the ids in force now (remapped by a
+-- migration); `taken_*` are the endpoints the taken-flow rows carry.
+-- `scope_key` is -1 for a legacy event without a scope.
+CREATE TABLE join_waiting_flows (
+    instance_key             INTEGER NOT NULL,
+    scope_key                INTEGER NOT NULL,
+    join_element_id          TEXT NOT NULL,
+    source_element_id        TEXT NOT NULL,
+    taken_source_element_id  TEXT NOT NULL,
+    taken_target_element_id  TEXT NOT NULL,
+    arrivals                 INTEGER NOT NULL,
+    PRIMARY KEY (instance_key, scope_key, join_element_id, source_element_id)
 );
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
@@ -3438,6 +3461,11 @@ fn rebuild_schema_queueing_retractions(
             } else {
                 Vec::new()
             };
+        let join_waiting = if keep == RebuildKeep::ReseedState {
+            join_waiting_flow_rows(conn)?
+        } else {
+            Vec::new()
+        };
         let retained_xml =
             if keep == RebuildKeep::ReseedState && table_exists(conn, "retained_definition_xml")? {
                 retained_definition_xml(conn)?
@@ -3507,11 +3535,36 @@ fn rebuild_schema_queueing_retractions(
                 params![instance_key, source, target, origin],
             )?;
         }
-        for (instance_key, flow_id, origin) in &flow_ids {
+        for row in &flow_ids {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
-                params![instance_key, flow_id, origin],
+                 (instance_key, flow_id, process_definition_id, source_element_id, \
+                  target_element_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.instance_key,
+                    row.flow_id,
+                    row.origin,
+                    row.source,
+                    row.target
+                ],
+            )?;
+        }
+        for JoinWaitingRow(instance_key, scope, join, source, taken_source, taken_target, n) in
+            &join_waiting
+        {
+            conn.execute(
+                "INSERT OR IGNORE INTO join_waiting_flows (instance_key, scope_key, \
+                 join_element_id, source_element_id, taken_source_element_id, \
+                 taken_target_element_id, arrivals) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    instance_key,
+                    scope,
+                    join,
+                    source,
+                    taken_source,
+                    taken_target,
+                    n
+                ],
             )?;
         }
         for key in &tombstones {
@@ -3611,18 +3664,69 @@ fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String,
 /// Every taken flow-id row on `conn` (#3241), read so a reseed can carry them.
 /// A carried row is `(instance, flow id, origin)`; a table from before the
 /// origin column (#2704) carries it as unknown (`''`).
-fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
-    let origin = if column_exists(conn, "sequence_flow_ids_taken", "process_definition_id")? {
-        "process_definition_id"
-    } else {
-        "''"
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<TakenFlowIdRow>> {
+    let column = |name: &'static str| -> rusqlite::Result<&'static str> {
+        Ok(if column_exists(conn, "sequence_flow_ids_taken", name)? {
+            name
+        } else {
+            "''"
+        })
     };
+    let origin = column("process_definition_id")?;
+    let source = column("source_element_id")?;
+    let target = column("target_element_id")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, flow_id, {origin} FROM sequence_flow_ids_taken"
+        "SELECT instance_key, flow_id, {origin}, {source}, {target} FROM sequence_flow_ids_taken"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TakenFlowIdRow {
+            instance_key: r.get(0)?,
+            flow_id: r.get(1)?,
+            origin: r.get(2)?,
+            source: r.get(3)?,
+            target: r.get(4)?,
+        })
+    })?;
     rows.collect()
 }
+
+/// One carried `sequence_flow_ids_taken` row; a column from before #2704 /
+/// #4207 is carried as unknown (`''`).
+struct TakenFlowIdRow {
+    instance_key: i64,
+    flow_id: String,
+    origin: String,
+    source: String,
+    target: String,
+}
+
+/// Every `join_waiting_flows` row on `conn` (#4207), read so a reseed can
+/// carry the tokens parked at a join: the engine state does not name the
+/// taken-flow endpoints a later migration re-stamps.
+fn join_waiting_flow_rows(conn: &Connection) -> rusqlite::Result<Vec<JoinWaitingRow>> {
+    if !table_exists(conn, "join_waiting_flows")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT instance_key, scope_key, join_element_id, source_element_id, \
+         taken_source_element_id, taken_target_element_id, arrivals FROM join_waiting_flows",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(JoinWaitingRow(
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        ))
+    })?;
+    rows.collect()
+}
+
+/// One carried `join_waiting_flows` row, in column order.
+struct JoinWaitingRow(i64, i64, String, String, String, String, i64);
 
 /// Where a projected `SequenceFlowTaken` takes its originating process id
 /// from (#2704).
@@ -3659,7 +3763,8 @@ fn project_taken_flow(
 /// instance). `schema` is always one of those two literals.
 ///
 /// The row is stamped with the process the instance ran under when it first
-/// took the flow (#2704), and a stamp is never changed once known: a
+/// took the flow (#2704), and only a migration of a token parked at a join
+/// changes a known stamp (#4207): a
 /// re-projection (a replay, or the same flow taken again after a migration)
 /// only fills an unknown (`''`) stamp.
 fn project_taken_flow_into(
@@ -3692,10 +3797,15 @@ fn project_taken_flow_into(
         Some(id) => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}"
+                 (instance_key, flow_id, process_definition_id, source_element_id, \
+                  target_element_id) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}, \
+                 source_element_id = CASE WHEN source_element_id = '' \
+                   THEN excluded.source_element_id ELSE source_element_id END, \
+                 target_element_id = CASE WHEN target_element_id = '' \
+                   THEN excluded.target_element_id ELSE target_element_id END"
             ),
-            params![instance_key as i64, id, origin],
+            params![instance_key as i64, id, origin, from, to],
         )?,
         None => conn.cexecute(
             &format!(
@@ -3708,6 +3818,143 @@ fn project_taken_flow_into(
             params![instance_key as i64, from, to, origin],
         )?,
     };
+    Ok(())
+}
+
+/// The `join_waiting_flows` scope key of a join event (#4207): `-1` for a
+/// legacy event without a scope (its element's single join slot).
+fn join_scope_key(scope: Option<Key>) -> i64 {
+    scope.map_or(-1, |s| s as i64)
+}
+
+/// Projects a `ParallelJoinTokenArrived` (#4207): one more token parked at
+/// the join over `from`. An arrival not over a flow parks no flow.
+fn project_join_arrival(
+    conn: &Connection,
+    instance_key: Key,
+    join: &str,
+    scope: Option<Key>,
+    from: &str,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "INSERT INTO join_waiting_flows (instance_key, scope_key, join_element_id, \
+         source_element_id, taken_source_element_id, taken_target_element_id, arrivals) \
+         VALUES (?1, ?2, ?3, ?4, ?4, ?3, 1) \
+         ON CONFLICT(instance_key, scope_key, join_element_id, source_element_id) \
+         DO UPDATE SET arrivals = arrivals + 1",
+        params![instance_key as i64, join_scope_key(scope), join, from],
+    )?;
+    Ok(())
+}
+
+/// Projects a `ParallelJoinFired` (#4207): the join consumes one token per
+/// incoming flow and keeps any surplus, as the engine does.
+fn project_join_fired(
+    conn: &Connection,
+    instance_key: Key,
+    join: &str,
+    scope: Option<Key>,
+) -> rusqlite::Result<()> {
+    let args = params![instance_key as i64, join_scope_key(scope), join];
+    conn.cexecute(
+        "UPDATE join_waiting_flows SET arrivals = arrivals - 1 \
+         WHERE instance_key = ?1 AND scope_key = ?2 AND join_element_id = ?3",
+        args,
+    )?;
+    conn.cexecute(
+        "DELETE FROM join_waiting_flows WHERE instance_key = ?1 AND scope_key = ?2 \
+         AND join_element_id = ?3 AND arrivals <= 0",
+        args,
+    )?;
+    Ok(())
+}
+
+/// Projects a `ParallelJoinReset` (#4207): the join's tokens are gone.
+fn project_join_reset(
+    conn: &Connection,
+    instance_key: Key,
+    join: &str,
+    scope: Option<Key>,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "DELETE FROM join_waiting_flows WHERE instance_key = ?1 AND scope_key = ?2 \
+         AND join_element_id = ?3",
+        params![instance_key as i64, join_scope_key(scope), join],
+    )?;
+    Ok(())
+}
+
+/// The join part of projecting a `ProcessInstanceMigrated` (#4207): every
+/// taken flow a token is still parked at a join over is re-stamped with the
+/// target process, as Zeebe deletes those flows under the source process and
+/// re-takes them under the target. The parked tokens' join and flow-source ids
+/// are remapped by `element_mappings` (by original id, never chained), so a
+/// later fire, reset or migration still finds them.
+fn migrate_join_waiting_flows(
+    conn: &Connection,
+    instance_key: Key,
+    target_process_id: &str,
+    element_mappings: &[(String, String)],
+) -> rusqlite::Result<()> {
+    let ik = instance_key as i64;
+    let rows: Vec<(i64, String, String, String, String, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT scope_key, join_element_id, source_element_id, taken_source_element_id, \
+             taken_target_element_id, arrivals FROM join_waiting_flows WHERE instance_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![ik], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let map = |id: &str| -> String {
+        element_mappings
+            .iter()
+            .find(|(source, _)| source == id)
+            .map_or_else(|| id.to_string(), |(_, target)| target.clone())
+    };
+    conn.cexecute(
+        "DELETE FROM join_waiting_flows WHERE instance_key = ?1",
+        params![ik],
+    )?;
+    for (scope, join, source, taken_source, taken_target, arrivals) in rows {
+        conn.cexecute(
+            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?4 \
+             WHERE instance_key = ?1 AND source_element_id = ?2 AND target_element_id = ?3",
+            params![ik, taken_source, taken_target, target_process_id],
+        )?;
+        conn.cexecute(
+            "UPDATE sequence_flows_taken SET process_definition_id = ?4 \
+             WHERE instance_key = ?1 AND source_element_id = ?2 AND target_element_id = ?3",
+            params![ik, taken_source, taken_target, target_process_id],
+        )?;
+        conn.cexecute(
+            "INSERT INTO join_waiting_flows (instance_key, scope_key, join_element_id, \
+             source_element_id, taken_source_element_id, taken_target_element_id, arrivals) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(instance_key, scope_key, join_element_id, source_element_id) \
+             DO UPDATE SET arrivals = arrivals + excluded.arrivals",
+            params![
+                ik,
+                scope,
+                map(&join),
+                map(&source),
+                taken_source,
+                taken_target,
+                arrivals
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -15883,7 +16130,7 @@ fn project_engine_state_rows(
     // tokens but never activated, so it has no element-instance record (Zeebe
     // rejects the `ACTIVATE_ELEMENT` command): skip it here, or recovery would
     // resurrect an ACTIVE row the event stream never wrote — and the projector
-    // ignores `ParallelJoinReset`, so the row would stay ACTIVE even after the
+    // keeps no element-instance row for `ParallelJoinReset` to close, so the row would stay ACTIVE even after the
     // join is torn down.
     for inst in state.instances.values() {
         for (eik, element_id) in &inst.active {
@@ -19139,6 +19386,26 @@ fn project_event(
                 FlowOrigin::Current,
             )?;
         }
+        Event::ParallelJoinTokenArrived {
+            instance_key,
+            element_id,
+            scope,
+            flow,
+        } => {
+            if let Some(flow) = flow {
+                project_join_arrival(tx, *instance_key, element_id, *scope, &flow.from)?;
+            }
+        }
+        Event::ParallelJoinFired {
+            instance_key,
+            element_id,
+            scope,
+        } => project_join_fired(tx, *instance_key, element_id, *scope)?,
+        Event::ParallelJoinReset {
+            instance_key,
+            element_id,
+            scope,
+        } => project_join_reset(tx, *instance_key, element_id, *scope)?,
         Event::IncidentResolved {
             incident_key,
             instance_key,
@@ -19580,6 +19847,9 @@ fn project_event(
                     )
                 })?;
 
+            // 0) Re-stamp the flows parked at a join with the target (#4207).
+            migrate_join_waiting_flows(tx, *instance_key, target_process_id, element_mappings)?;
+
             // 1) Re-point the instance row itself.
             tx.cexecute(
                 "UPDATE process_instances SET process_id = ?2, process_definition_id = ?2, \
@@ -19885,10 +20155,7 @@ fn project_event(
         | Event::MultiInstanceCompletionConditionFulfilled { .. }
         | Event::MultiInstanceChildCompleted { .. }
         | Event::MultiInstanceCompleted { .. }
-        | Event::ParallelJoinFired { .. }
         | Event::ParallelJoinOpened { .. }
-        | Event::ParallelJoinReset { .. }
-        | Event::ParallelJoinTokenArrived { .. }
         | Event::ProcessInstanceTerminating { .. }
         | Event::ProcessStartTimerArmed { .. }
         | Event::ProcessStartTimerFired { .. }
@@ -33789,13 +34056,15 @@ mod element_instance_tests {
         assert_eq!(inst.version, 3);
     }
 
-    /// #2704 (R9048): a taken flow is stamped with the process the instance
-    /// ran under when it took it, and a migration changes no stamp, not even
-    /// on the flows still waiting at a join (the accepted Camunda difference,
-    /// #4207). A flow taken after the migration is stamped with the target; a
-    /// flow taken again after the migration keeps its first, known stamp.
+    /// #2704 (R9048), #4207: a taken flow is stamped with the process the
+    /// instance ran under when it took it. A migration re-stamps only the
+    /// flows a token is still parked at a join over with the target (Zeebe
+    /// re-takes them under the target); a flow whose join token was consumed,
+    /// or that parked no token, keeps its stamp. A flow taken after the
+    /// migration is stamped with the target; a flow taken again keeps its
+    /// known stamp.
     #[test]
-    fn migration_keeps_every_flow_origin() {
+    fn migration_restamps_only_join_waiting_flows() {
         let store = ReadStore::open(None).unwrap();
         let target = ProcessBuilder::new("p2")
             .start_event("s2")
@@ -33834,6 +34103,22 @@ mod element_instance_tests {
                     }),
                 },
                 &flow("b", "join", None),
+                // A token parked at `join3` and consumed by its firing.
+                &flow("c", "join3", Some("f_c")),
+                &Event::ParallelJoinTokenArrived {
+                    instance_key: INST,
+                    element_id: "join3".to_string(),
+                    scope: Some(0),
+                    flow: Some(nanobpmn_engine_core::IncomingFlow {
+                        from: "c".to_string(),
+                        ordinal: 0,
+                    }),
+                },
+                &Event::ParallelJoinFired {
+                    instance_key: INST,
+                    element_id: "join3".to_string(),
+                    scope: Some(0),
+                },
             ])
             .unwrap();
         let origins = |store: &ReadStore| -> Vec<(String, String)> {
@@ -33852,7 +34137,12 @@ mod element_instance_tests {
             v
         };
         let pair = |f: &str, p: &str| (f.to_string(), p.to_string());
-        let before = vec![pair("b->join", "p"), pair("f_a", "p"), pair("f_start", "p")];
+        let before = vec![
+            pair("b->join", "p"),
+            pair("f_a", "p"),
+            pair("f_c", "p"),
+            pair("f_start", "p"),
+        ];
         assert_eq!(origins(&store), before);
         store
             .export(&[&Event::ProcessInstanceMigrated {
@@ -33868,7 +34158,17 @@ mod element_instance_tests {
                 compensation_migrated: true,
             }])
             .unwrap();
-        assert_eq!(origins(&store), before, "a migration changes no stamp");
+        let migrated = vec![
+            pair("b->join", "p"),
+            pair("f_a", "p2"),
+            pair("f_c", "p"),
+            pair("f_start", "p"),
+        ];
+        assert_eq!(
+            origins(&store),
+            migrated,
+            "only the flow parked at the open join moves to the target"
+        );
         // Retaking a flow (by id and by legacy pair) keeps its known stamp;
         // a new flow is stamped with the target.
         store
@@ -33878,10 +34178,93 @@ mod element_instance_tests {
                 &flow("join2", "e2", Some("f_after")),
             ])
             .unwrap();
-        let mut after = before.clone();
+        let mut after = migrated.clone();
         after.push(pair("f_after", "p2"));
         after.sort();
         assert_eq!(origins(&store), after);
+        // The parked token was remapped onto `join2`: a second migration
+        // still re-stamps its flow, and once the join fires none does.
+        let migrate = |to: &str, mappings: Vec<(String, String)>| Event::ProcessInstanceMigrated {
+            instance_key: INST,
+            target_process_id: to.to_string(),
+            target_process_definition_key: 600,
+            element_mappings: mappings,
+            migrated_flow_scopes: vec![],
+            subscriptions: vec![],
+            child_instances: vec![],
+            join_scoped: true,
+            compensation_subscriptions: vec![],
+            compensation_migrated: true,
+        };
+        store.export(&[&migrate("p3", vec![])]).unwrap();
+        assert!(origins(&store).contains(&pair("f_a", "p3")));
+        store
+            .export(&[
+                &Event::ParallelJoinFired {
+                    instance_key: INST,
+                    element_id: "join2".to_string(),
+                    scope: Some(0),
+                },
+                &migrate("p4", vec![]),
+            ])
+            .unwrap();
+        assert!(
+            origins(&store).contains(&pair("f_a", "p3")),
+            "a fired join keeps no token"
+        );
+    }
+
+    /// #4207: a join reset (its scope torn down) drops the parked tokens, so
+    /// a later migration re-stamps none of their flows.
+    #[test]
+    fn a_reset_join_parks_no_flow_for_migration() {
+        let store = ReadStore::open(None).unwrap();
+        let arrival = Event::ParallelJoinTokenArrived {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope: None,
+            flow: Some(nanobpmn_engine_core::IncomingFlow {
+                from: "a".to_string(),
+                ordinal: 0,
+            }),
+        };
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::SequenceFlowTaken {
+                    instance_key: INST,
+                    from: "a".to_string(),
+                    to: "join".to_string(),
+                    flow_id: Some("f_a".to_string()),
+                },
+                &arrival,
+                &Event::ParallelJoinReset {
+                    instance_key: INST,
+                    element_id: "join".to_string(),
+                    scope: None,
+                },
+                &Event::ProcessInstanceMigrated {
+                    instance_key: INST,
+                    target_process_id: "p".to_string(),
+                    target_process_definition_key: DEF_KEY,
+                    element_mappings: vec![],
+                    migrated_flow_scopes: vec![],
+                    subscriptions: vec![],
+                    child_instances: vec![],
+                    join_scoped: true,
+                    compensation_subscriptions: vec![],
+                    compensation_migrated: true,
+                },
+            ])
+            .unwrap();
+        let rows: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM join_waiting_flows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// #2704: a replayed flow takes the process a preceding creation or
@@ -40667,6 +41050,9 @@ mod history_deletion_tests {
             conn.execute_batch(
                 "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
                  ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN source_element_id;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN target_element_id;
+                 DROP TABLE join_waiting_flows;
                  INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
                  INSERT INTO sequence_flow_ids_taken VALUES (1, 'f1');
                  UPDATE meta SET v = 7 WHERE k = 'exported_position';

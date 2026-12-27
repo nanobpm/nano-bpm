@@ -524,11 +524,13 @@ cannot be updated or deleted nor their authorizations deleted
   (see *Read filtering of searches and gets* in
   `docs/security/authorizations.md`). Each taken sequence flow is authorized
   by the process it was taken under, as Camunda filters on the flow row's own
-  process id. Nano never re-stamps a flow on migration; Camunda re-stamps the
-  flows still waiting at a parallel or inclusive gateway with the target
-  process, so after a migration from `A` to `B` a reader of `B` only does not
-  see those waiting flows in Nano but does in Camunda
-  (https://github.com/nanobpm/nano-bpm/issues/4207). A flow whose origin is
+  process id. Like Camunda, a migration re-stamps the flows still waiting
+  at a parallel or inclusive gateway with the target process, so after a
+  migration from `A` to `B` a reader of `B` sees them and a reader of `A`
+  only does not (https://github.com/nanobpm/nano-bpm/issues/4207). Nano
+  keeps the source flow id on a re-stamped flow, and a waiting flow taken
+  before read-model schema 57 or replayed from a journal tail is not
+  re-stamped. A flow whose origin is
   unknown (taken before read-model schema 52, or replayed from a journal tail
   that cannot name its process) is shown only to a caller who may read every
   process.
