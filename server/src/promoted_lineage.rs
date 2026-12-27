@@ -28,7 +28,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::standby::crash_point;
+use nano_server_storage::handover::crash_point;
 
 /// File name of the committed promotion marker under `<data_dir>/raft`.
 const MARKER_FILE: &str = "observer-promotion.json";

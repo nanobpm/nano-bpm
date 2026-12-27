@@ -456,10 +456,22 @@ impl ServerImpl {
             .ok_or_else(|| format!("partition {p}: no data directory for the promoted lineage"))?;
         let formed = restart_safe_formed_epoch(None, Some(&promotion_formed_epoch_marker(&dir)))
             .map_err(|e| format!("partition {p}: cannot read the formed promotion epoch: {e}"))?;
-        let part =
-            crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, Some(dir), true)
-                .await
-                .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
+        // #4229: boot with outbound replication HELD. The member restores the
+        // promoted snapshot here, and a feature-enabling entry compacted into
+        // it is visible only in that state: `required_features_for` gates
+        // AppendEntries by their payload, never an InstallSnapshot. Nothing
+        // is sent to a peer until the recovered requirements are latched
+        // below and the lineage is validated.
+        let part = crate::raft::RaftPartition::bootstrap_member_held(
+            me,
+            p,
+            engine,
+            transport,
+            Some(dir),
+            true,
+        )
+        .await
+        .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
         let voters = match part.effective_voter_ids().await {
             Ok(v) => v,
             Err(e) => {
@@ -472,6 +484,21 @@ impl ServerImpl {
         if let Err(e) = promoted_lineage::verify_recovered_lineage(me, p, epoch, &voters, formed) {
             part.raft.shutdown().await.ok();
             return Err(e);
+        }
+        // Latch every requirement the restored state carries (fail closed on
+        // an unknown answer), then release replication.
+        if self.required_cluster_features().await.is_none() {
+            part.raft.shutdown().await.ok();
+            return Err(format!(
+                "partition {p}: cannot scan the restored state's feature requirements before \
+                 replicating the promoted lineage (#4229)"
+            ));
+        }
+        if let Err(e) = part.release_outbound().await {
+            part.raft.shutdown().await.ok();
+            return Err(format!(
+                "partition {p}: cannot release the promoted lineage's replication: {e}"
+            ));
         }
         Ok(Arc::new(part))
     }
