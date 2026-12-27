@@ -435,15 +435,22 @@ fn request_as(
     Some((status, body))
 }
 
-fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool, c: &Cluster) {
+fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
+    if !holds_within(limit, f) {
+        panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    }
+}
+
+/// Polls `f` until it holds; `false` once `limit` passes.
+fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if f() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    false
 }
 
 /// Creates `n` `demo` instances through `via`, retrying transient errors
@@ -502,13 +509,32 @@ fn wait_all_partitions_led(c: &Cluster) {
     wait_for(
         "every member to see a leader on every partition",
         Duration::from_secs(90),
-        || {
-            (0..NODES).all(|j| {
-                raft_status(c, j).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
-            })
-        },
+        || (0..NODES).all(|j| knows_every_leader(c, j)),
         c,
     );
+}
+
+/// Whether member `id` answers and reports a known leader on every partition
+/// (a partition it has not hosted yet has none, see [`raft_status`]).
+fn knows_every_leader(c: &Cluster, id: usize) -> bool {
+    raft_status(c, id).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
+}
+
+/// Waits until the ingress `via` can place creates on every partition: it
+/// reports a known leader for each (#4559). [`wait_ready`] returns before a
+/// restarted member has hosted its Raft members; until then `via` forwards a
+/// partition's creates to its static owner, which may lead other partitions
+/// only, so a fixed number of creates can all miss a partition. Only `via` is
+/// asked: a caller may run with another member down. Panics with the placement
+/// diagnostics once `limit` passes.
+fn wait_ingress_knows_every_leader(limit: Duration, c: &Cluster, via: usize) {
+    if !holds_within(limit, || knows_every_leader(c, via)) {
+        panic!(
+            "timed out waiting for node {via} to report a leader for every partition\n{}\n{}",
+            placement_diagnostics(c),
+            tail(&c.all_logs())
+        );
+    }
 }
 
 fn wait_ready(c: &Cluster, id: usize) {
@@ -1315,8 +1341,8 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// After a post-latch restart from snapshot + journal, member `id` must have
 /// caught up and agree with EVERY peer over the committed prefix. Per
 /// partition: the actual leader is resolved through `/debug/raft` (agreed by
-/// the restarted member and the leader itself) and its applied index captured
-/// as the target; the restarted member must locally APPLY up to that target,
+/// every member at one term, see [`CatchUpTarget`]) and its applied index
+/// captured as the target; the restarted member must locally APPLY up to that target,
 /// and its on-disk log must equal every peer's — whole `payload.Normal` per
 /// index (items plus `digest` / `digest_cutover`), compared BY LOG INDEX so a
 /// purged log prefix still aligns — at every index up to the committed floor
@@ -1353,25 +1379,20 @@ fn restarted_matches_prefix(
     use std::collections::BTreeMap;
     for p in 0..PARTITIONS as usize {
         let deadline = Instant::now() + limit;
-        let mut target: Option<i128> = None;
+        let mut target = CatchUpTarget::default();
         let mut last = String::from("no /debug/raft answer yet");
         let mut last_drive: Option<Instant> = None;
         loop {
             let mut starved = false;
             let done = (|| {
-                let mine = raft_status(c, id)?[p];
-                if target.is_none() {
-                    let leader = usize::try_from(mine.0).ok().filter(|l| *l < NODES)?;
-                    let theirs = raft_status(c, leader)?[p];
-                    if theirs.0 != mine.0 {
-                        last = format!("leader disagreement: {} vs {}", mine.0, theirs.0);
-                        return None;
-                    }
-                    target = Some(theirs.1);
-                }
-                let want = target?;
-                if mine.1 < want {
-                    last = format!("applied {} < leader's applied {want}", mine.1);
+                let views: Vec<LeaderView> = leader_views(c)?.iter().map(|m| m[p]).collect();
+                let Some(want) = target.agreed(&views) else {
+                    last = format!("no agreed leader, [leader, term, applied]: {views:?}");
+                    return None;
+                };
+                let applied = views[id][2];
+                if applied < want {
+                    last = format!("applied {applied} < leader's applied {want}");
                     return None;
                 }
                 let floor = committed_floor(c)?[p];
@@ -2071,8 +2092,10 @@ fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Opt
 /// Creates instances of `process` through `via` until the created keys cover
 /// every partition (each create may land on any partition), so a definition
 /// missing from ANY partition's engine fails the call instead of hiding behind
-/// another partition. Returns the keys.
+/// another partition. Attempts count only once `via` knows every partition's
+/// leader ([`wait_ingress_knows_every_leader`]). Returns the keys.
 fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![0usize; PARTITIONS as usize];
     let mut refused: Vec<String> = Vec::new();
@@ -2116,6 +2139,104 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
         keys.push(key);
     }
     keys
+}
+
+/// Serves member `via`'s port in this process: `answer` maps each request line
+/// to a 200 body. The other members stay down. Serves until the test ends.
+fn stub_ingress(c: &Cluster, via: usize, mut answer: impl FnMut(&str) -> String + Send + 'static) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", c.port(via))).unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            // Read the whole request: closing with unread bytes resets the
+            // connection and could lose the answer.
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let want = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.parse::<usize>().unwrap());
+                    if body.len() >= want {
+                        break;
+                    }
+                }
+                match s.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let body = answer(text.lines().next().unwrap_or_default());
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+/// #4559: a restarted ingress answers creates before it has hosted every Raft
+/// member, and until then its creates for the partitions it does not know a
+/// leader of all land on the partition it does. Attempts must be counted only
+/// once it reports a leader for every partition; the other members (down
+/// here) are not asked.
+#[test]
+fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
+    let c = Cluster::new("late-hosting");
+    let mut polls = 0u64;
+    let mut creates = 0u64;
+    stub_ingress(&c, 0, move |line| {
+        if line.starts_with("GET /debug/raft") {
+            polls += 1;
+            // Partition 0 alone, then all hosted but partition 2 still
+            // without a leader, then every leader known.
+            let (hosted, last_leader) = match polls {
+                1 => (1, -1),
+                2 => (PARTITIONS, -1),
+                _ => (PARTITIONS, 1),
+            };
+            return (0..hosted)
+                .map(|p| {
+                    let leader = if p == 2 { last_leader } else { 1 };
+                    format!("partition={p} node=0 leader={leader} applied=1\n")
+                })
+                .collect();
+        }
+        creates += 1;
+        let p = if polls >= 3 { creates % PARTITIONS } else { 0 };
+        let key = nanobpmn_engine_core::compose_key(p, creates);
+        format!(r#"{{"processInstanceKey":"{key}"}}"#)
+    });
+    let keys = create_on_every_partition(&c, 0, "demo");
+    assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// #4559: a partition that never gets a leader fails the wait, naming the
+/// ingress and showing the placement diagnostics.
+#[test]
+fn ingress_leader_wait_fails_with_placement_diagnostics() {
+    let c = Cluster::new("never-led");
+    stub_ingress(&c, 0, |_| {
+        "partition=0 node=0 leader=1 applied=1\npartition=1 node=0 leader=-1 applied=1\n".into()
+    });
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_ingress_knows_every_leader(Duration::from_millis(500), &c, 0);
+    }))
+    .expect_err("partitions 1 and 2 have no leader");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    for expected in [
+        "node 0 to report a leader for every partition",
+        "placement diagnostics",
+        "node 0 /debug/raft: 200 partition=0 node=0 leader=1",
+        "partition=1 node=0 leader=-1",
+        "node 1 /debug/raft: no answer",
+    ] {
+        assert!(failure.contains(expected), "no {expected:?} in: {failure}");
+    }
 }
 
 /// Every member's view of create placement, for a coverage failure: who leads
@@ -4125,21 +4246,27 @@ fn await_tip_snapshots(c: &Cluster, up: &[usize], keys: &mut Vec<String>) {
 /// (`applied`, `snapshot`, `purged`, ...; -1 when none). `None` while the
 /// member does not answer.
 fn raft_field(c: &Cluster, id: usize, key: &str) -> Option<Vec<i128>> {
+    let fields = raft_fields(c, id, [key])?;
+    Some(fields.into_iter().map(|[v]| v).collect())
+}
+
+/// [`raft_field`] for several fields, all read from the same answer.
+fn raft_fields<const N: usize>(c: &Cluster, id: usize, keys: [&str; N]) -> Option<Vec<[i128; N]>> {
     let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
     if code != 200 {
         return None;
     }
-    let mut out = vec![-1i128; PARTITIONS as usize];
+    let mut out = vec![[-1i128; N]; PARTITIONS as usize];
     for line in body.lines() {
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                 .and_then(|v| v.parse::<i128>().ok())
         };
-        if let (Some(p), Some(v)) = (field("partition"), field(key))
+        if let Some(p) = field("partition")
             && let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p))
         {
-            *slot = v;
+            *slot = keys.map(|k| field(k).unwrap_or(-1));
         }
     }
     Some(out)
@@ -4549,8 +4676,10 @@ fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
 }
 
 /// Small probe waiters (`chunk` = 1 character) until one waits on every
-/// partition, so every partition's fan-out delivers recipient output.
+/// partition, so every partition's fan-out delivers recipient output. Like
+/// [`create_on_every_partition`], counts only once `via` knows every leader.
 fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![false; PARTITIONS as usize];
     for _ in 0..20 * PARTITIONS {
@@ -4834,30 +4963,129 @@ fn assert_marked_entries_agree(c: &Cluster, p: u64) {
     );
 }
 
+/// One member's view of one partition: `[leader, term, applied]`.
+type LeaderView = [i128; 3];
+
+/// Every member's [`LeaderView`] of every partition, `[member][partition]`.
+/// `None` while any member does not answer.
+fn leader_views(c: &Cluster) -> Option<Vec<Vec<LeaderView>>> {
+    (0..NODES)
+        .map(|id| raft_fields(c, id, ["leader", "term", "applied"]))
+        .collect()
+}
+
+/// The applied index a restarted member has to reach on one partition, bound
+/// to the leadership it was read under.
+#[derive(Default)]
+struct CatchUpTarget(Option<LeaderView>);
+
+impl CatchUpTarget {
+    /// The index to reach, or `None` unless every member names the same leader
+    /// at the same term. A member that led before it was killed resumes with
+    /// its old vote and names itself, so neither its own view nor its answer as
+    /// that leader is enough (#4564). The index is read once per leadership and
+    /// again when the leader or the term changes.
+    fn agreed(&mut self, views: &[LeaderView]) -> Option<i128> {
+        let &[leader, term, _] = views.first()?;
+        if term < 0 || views.iter().any(|v| v[..2] != [leader, term]) {
+            return None;
+        }
+        let current = *views.get(usize::try_from(leader).ok()?)?;
+        let read = self.0.filter(|t| t[..2] == current[..2]);
+        Some(self.0.insert(read.unwrap_or(current))[2])
+    }
+}
+
+/// A target needs one leadership named by all, is kept while that leadership
+/// lasts, and is read again under the next one.
+#[test]
+fn catch_up_target_follows_the_agreed_leadership() {
+    let mut target = CatchUpTarget::default();
+    // Node 2 still names itself at its old term.
+    assert_eq!(target.agreed(&[[0, 8, 100], [0, 8, 90], [2, 7, 10]]), None);
+    // The same leader at two terms, and no leader or term known.
+    assert_eq!(target.agreed(&[[2, 8, 100], [2, 8, 90], [2, 7, 10]]), None);
+    assert_eq!(target.agreed(&[[-1, 8, 100]; 3]), None);
+    assert_eq!(target.agreed(&[[0, -1, 100]; 3]), None);
+    // Agreed: the leader's index, kept while it moves on.
+    assert_eq!(
+        target.agreed(&[[0, 8, 100], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    assert_eq!(
+        target.agreed(&[[0, 8, 120], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    // A new term, then a new leader.
+    assert_eq!(
+        target.agreed(&[[0, 9, 130], [0, 9, 90], [0, 9, 10]]),
+        Some(130)
+    );
+    assert_eq!(
+        target.agreed(&[[1, 10, 130], [1, 10, 140], [1, 10, 10]]),
+        Some(140)
+    );
+}
+
 /// Waits until member `id` has applied, on every partition, at least what
-/// the partition's leader had applied when the wait started.
+/// the partition's agreed leader had applied ([`CatchUpTarget`]).
 fn wait_caught_up(c: &Cluster, id: usize) {
     wait_all_partitions_led(c);
-    let mut target: Vec<Option<i128>> = vec![None; PARTITIONS as usize];
+    let mut targets: Vec<CatchUpTarget> = (0..PARTITIONS).map(|_| <_>::default()).collect();
     wait_for(
         &format!("node {id} to catch up with every partition leader"),
         Duration::from_secs(180),
         || {
-            let Some(mine) = raft_status(c, id) else {
+            let Some(all) = leader_views(c) else {
                 return false;
             };
-            (0..PARTITIONS as usize).all(|p| {
-                if target[p].is_none() {
-                    target[p] = usize::try_from(mine[p].0)
-                        .ok()
-                        .filter(|l| *l < NODES)
-                        .and_then(|leader| raft_status(c, leader))
-                        .map(|s| s[p].1);
-                }
-                target[p].is_some_and(|want| mine[p].1 >= want)
+            targets.iter_mut().enumerate().all(|(p, target)| {
+                let views: Vec<LeaderView> = all.iter().map(|m| m[p]).collect();
+                target
+                    .agreed(&views)
+                    .is_some_and(|want| views[id][2] >= want)
             })
         },
         c,
+    );
+}
+
+/// #4564: a restarted member that led before it was killed first reports itself
+/// as leader, at its old term. That view must not count as caught up: the wait
+/// lasts until the member applied what the current leader had.
+#[test]
+fn catching_up_ignores_a_restarted_members_stale_self_leadership() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let c = Cluster::new("stale-leader");
+    let view = |node: usize, leader: u64, term: u64, applied: u64| -> String {
+        (0..PARTITIONS)
+            .map(|p| {
+                format!("partition={p} node={node} term={term} leader={leader} applied={applied}\n")
+            })
+            .collect()
+    };
+    for peer in [0, 1] {
+        stub_ingress(&c, peer, move |_| view(peer, 0, 8, 100));
+    }
+    let served = Arc::new(AtomicU64::new(0));
+    let last_applied = Arc::clone(&served);
+    let mut polls = 0;
+    stub_ingress(&c, 2, move |_| {
+        polls += 1;
+        let (leader, term, applied) = match polls {
+            1..=4 => (2, 7, 10),
+            5..=6 => (0, 8, 10),
+            _ => (0, 8, 100),
+        };
+        last_applied.store(applied, Ordering::SeqCst);
+        view(2, leader, term, applied)
+    });
+    wait_caught_up(&c, 2);
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        100,
+        "node 2 counted as caught up before it applied the leader's index"
     );
 }
 
