@@ -290,7 +290,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3434359157860947167;
+const SCHEMA_FINGERPRINT: i64 = 8462426168604660486;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -923,7 +923,9 @@ CREATE TABLE join_waiting_flows (
     process_definition_key   TEXT NOT NULL,
     join_instance_key        INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_join_waiting_flows_instance ON join_waiting_flows(instance_key);
+-- Seeks one join in one scope, and with its last column the open join instance.
+CREATE INDEX idx_join_waiting_flows_slot
+    ON join_waiting_flows(instance_key, join_element_id, scope_key, join_instance_key);
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
     form_id       TEXT NOT NULL,
@@ -3848,6 +3850,28 @@ fn project_taken_flow_into(
     Ok(())
 }
 
+/// Every statement that reads or writes the parked tokens of one join in one
+/// scope (#4207). An instance may hold tokens in many scopes (one per
+/// multi-instance child), so each must seek all three columns of
+/// `idx_join_waiting_flows_slot`: one that seeks only the instance costs
+/// O(N²) over N waiting scopes. `every_join_slot_statement_seeks_its_scope`
+/// checks each query plan.
+mod join_slot_sql {
+    pub const DROP: &str = "DELETE FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+    pub const OPEN: &str = "UPDATE join_waiting_flows SET join_instance_key = ?4 \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+    pub const CONSUME: &str = "DELETE FROM join_waiting_flows WHERE token_seq IN ( \
+         SELECT MIN(token_seq) FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+         GROUP BY source_element_id, flow_ordinal)";
+    pub const OPEN_INSTANCE: &str = "SELECT COALESCE(MIN(join_instance_key), 0) \
+         FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+    #[cfg(test)]
+    pub const ALL: &[&str] = &[DROP, OPEN, CONSUME, OPEN_INSTANCE];
+}
+
 /// Deletes the parked tokens of one join (#4207): of its slot in `scope`, or,
 /// for a legacy event that names no scope, of every slot of the element. Also
 /// how every case is settled in which it is unknown which of them still wait.
@@ -3857,11 +3881,16 @@ fn drop_join_rows(
     join: &str,
     scope: Option<Key>,
 ) -> rusqlite::Result<()> {
-    conn.cexecute(
-        "DELETE FROM join_waiting_flows WHERE instance_key = ?1 AND join_element_id = ?2 \
-         AND (?3 IS NULL OR scope_key = ?3)",
-        params![instance_key, join, scope.map(|s| s as i64)],
-    )?;
+    match scope {
+        Some(scope) => conn.cexecute(
+            join_slot_sql::DROP,
+            params![instance_key, join, scope as i64],
+        )?,
+        None => conn.cexecute(
+            "DELETE FROM join_waiting_flows WHERE instance_key = ?1 AND join_element_id = ?2",
+            params![instance_key, join],
+        )?,
+    };
     Ok(())
 }
 
@@ -3941,26 +3970,15 @@ fn project_join_event(conn: &Connection, event: &Event, position: u64) -> rusqli
             ..
         } => {
             conn.cexecute(
-                "UPDATE join_waiting_flows SET join_instance_key = ?4 \
-                 WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3",
+                join_slot_sql::OPEN,
                 params![ik, element_id, slot_scope, *element_instance_key as i64],
             )?;
         }
         // One token per incoming flow is consumed, the longest parked first.
         // Any surplus waits for the join to reopen.
         Event::ParallelJoinFired { .. } => {
-            conn.cexecute(
-                "DELETE FROM join_waiting_flows WHERE token_seq IN ( \
-                 SELECT MIN(token_seq) FROM join_waiting_flows \
-                 WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
-                 GROUP BY source_element_id, flow_ordinal)",
-                params![ik, element_id, slot_scope],
-            )?;
-            conn.cexecute(
-                "UPDATE join_waiting_flows SET join_instance_key = 0 \
-                 WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3",
-                params![ik, element_id, slot_scope],
-            )?;
+            conn.cexecute(join_slot_sql::CONSUME, params![ik, element_id, slot_scope])?;
+            conn.cexecute(join_slot_sql::OPEN, params![ik, element_id, slot_scope, 0])?;
         }
         Event::ParallelJoinReset { .. } => drop_join_rows(conn, ik, element_id, *scope)?,
         // An arrival over no flow: there is no flow to re-stamp, and the
@@ -4005,8 +4023,7 @@ fn park_join_token(
         .unwrap_or_default();
     // A join already open stays open: the token waits on it too.
     let join_instance: i64 = conn.cquery_row(
-        "SELECT COALESCE(MIN(join_instance_key), 0) FROM join_waiting_flows \
-         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3",
+        join_slot_sql::OPEN_INSTANCE,
         params![ik, join, scope],
         |r| r.get(0),
     )?;
@@ -34862,6 +34879,35 @@ mod element_instance_tests {
         assert_eq!(parked_tokens(&store), vec![]);
         store.export(&[&join_migrated(INST, "B", &[])]).unwrap();
         assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 review: every join event touches one join in one scope, so its
+    /// statements seek that scope instead of scanning all the tokens waiting
+    /// in the instance.
+    #[test]
+    fn every_join_slot_statement_seeks_its_scope() {
+        let store = store_with_parked_tokens();
+        let conn = store.conn.lock().unwrap();
+        for sql in crate::store::join_slot_sql::ALL {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec![0i64; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("(instance_key=? AND join_element_id=? AND scope_key=?")),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|l| l.contains("SCAN") || l.contains("(instance_key=?)")),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     /// #4207 review: a parked token is keyed by its arrival's journal
