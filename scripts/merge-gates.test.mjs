@@ -271,9 +271,9 @@ function testsRunOnPullRequests(workflow, makefile) {
  * The leading lines of a script that are certain to execute as written. Fails
  * closed: comments are dropped, and reading stops at the first line with shell
  * syntax (quotes, pipes, `&&`, heredocs, continuations) or a control-flow or
- * directory-changing word, or at a `set` that turns on noexec (`set -n`,
- * `set -en`, `set -o noexec`), since later lines may then be text, skipped,
- * only parsed, or run elsewhere.
+ * directory-changing word, or at a `set`/`shopt` other than the allowed
+ * `-e`/`-u`/`-x`/`-o pipefail` (any other form may turn on noexec), since later
+ * lines may then be text, skipped, only parsed, or run elsewhere.
  */
 function plainCommands(text) {
   const lines = text
@@ -286,7 +286,8 @@ function plainCommands(text) {
       /^(if|for|while|until|case|select|function|exit|exec|return|cd|pushd)\b/.test(
         line,
       ) ||
-      /^set\b.*(\s-[a-z]*n|\s-o\s+noexec\b)/.test(line),
+      (/(^|\s)(set|shopt)(\s|$)/.test(line) &&
+        !/^set( -[eux]+| -[eux]*o pipefail)+$/.test(line)),
   );
   return end === -1 ? lines : lines.slice(0, end);
 }
@@ -421,12 +422,27 @@ test("a test that a script names but does not run is not counted (#4526)", () =>
     `set -en\n${command}`,
     `set -o noexec\n${command}`,
     `set -e -o noexec\n${command}`,
+    `set -eo noexec\n${command}`,
+    `set -En\n${command}`,
+    `set -nE\n${command}`,
+    `set -euo pipefail -n\n${command}`,
+    `set -euo pipefail -o noexec\n${command}`,
+    `builtin set -n\n${command}`,
+    `shopt -so noexec\n${command}`,
   ])
     assert.ok(!counted(run), run);
   for (const recipe of [`# ${command}`, `echo '${command}'`])
     assert.ok(!counted("make guard", { recipe }), `recipe: ${recipe}`);
   assert.ok(!counted(command, { "working-directory": "console" }));
-  assert.ok(counted(`set -euo pipefail\n${command}`));
+  for (const set of [
+    "set -e",
+    "set -eux",
+    "set -o pipefail",
+    "set -uo pipefail",
+    "set -euo pipefail",
+    "set -e -o pipefail",
+  ])
+    assert.ok(counted(`${set}\n${command}`), set);
   assert.ok(counted(command, { shell: "bash" }));
   assert.ok(!counted(command, { shell: "bash -n {0}" }));
   assert.ok(!counted("make guard", { recipe: `set -n; ${command}` }));
