@@ -5384,7 +5384,7 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
-        self.arm_local_usage_metrics_activation();
+        let usage_armed = self.arm_local_usage_metrics_activation();
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -5408,13 +5408,17 @@ impl Journal {
         // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
         // every apply, so a replaced or restored engine cannot miss it.
         self.engine.set_inline_drain_finalize(false);
-        let records = match self.engine.apply_command_records_attributed_at(
+        let records = self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
             caller,
-        ) {
+        );
+        // The latch armed for THIS timed apply ends with it, landed or not,
+        // so a rejected command never lends it to a later untimed apply.
+        self.disarm_local_usage_metrics_activation(usage_armed);
+        let records = match records {
             Ok(records) => records,
             Err(e) => {
                 if let Some(rejection) = audited {
@@ -6619,8 +6623,9 @@ impl Journal {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
         self.arm_local_start_admission(&Command::TriggerTimers { now });
-        self.arm_local_usage_metrics_activation();
+        let usage_armed = self.arm_local_usage_metrics_activation();
         let events = Arc::new(self.engine.trigger_timers(now));
+        self.disarm_local_usage_metrics_activation(usage_armed);
         let commit = self.persist(&events)?;
         // Fired timers can release waiters into spill candidates without
         // instance growth: charge the backstop window like any applied
@@ -7149,9 +7154,13 @@ impl Journal {
     /// last clock, which after a snapshot restore is the snapshot's instant,
     /// so latching there would date coverage before writes the ledger
     /// never saw.
-    fn arm_local_usage_metrics_activation(&mut self) {
+    ///
+    /// Returns whether it armed; the caller passes that to
+    /// [`disarm_local_usage_metrics_activation`](Self::disarm_local_usage_metrics_activation)
+    /// right after the engine call, so the arming is scoped to that one apply.
+    fn arm_local_usage_metrics_activation(&mut self) -> bool {
         if self.replicated_apply || self.raft_entry.is_some() {
-            return;
+            return false;
         }
         let usage = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
         let unknown =
@@ -7159,6 +7168,18 @@ impl Journal {
         if unknown && !self.engine.capability_activated(usage) {
             self.engine
                 .set_capability_activation_envelope(vec![usage.to_string()]);
+            return true;
+        }
+        false
+    }
+
+    /// Ends a local usage-latch arming (#4441) after its one apply, whether
+    /// the engine accepted or rejected the command. Clears only what
+    /// [`arm_local_usage_metrics_activation`](Self::arm_local_usage_metrics_activation)
+    /// armed, so Raft-entry scoping is untouched.
+    fn disarm_local_usage_metrics_activation(&mut self, armed: bool) {
+        if armed {
+            self.engine.set_capability_activation_envelope(Vec::new());
         }
     }
 
@@ -19993,6 +20014,25 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
             "an untimed apply never latches: {events:?}"
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // A REJECTED timed apply arms the latch but never lands it; the
+        // envelope must not survive into a later untimed apply (review of
+        // #4642), which would latch on the stale snapshot clock.
+        assert!(
+            journal
+                .apply_command_at(Command::create_instance("no-such-process"), 4 * m)
+                .is_err()
+        );
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create after a rejection");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "a rejected timed apply lends no latch to a later untimed one: {events:?}"
         );
         assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
 
