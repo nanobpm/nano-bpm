@@ -31,11 +31,13 @@ pub fn reserve_ports<const N: usize>() -> [u16; N] {
         let port = LEASED.start + ((start + i) % len) as u16;
         let lease = File::create(dir.join(format!("{port}.lock"))).ok()?;
         lease.try_lock().ok()?;
-        // Not a trial `bind`: a server that another test thread forks at that
-        // moment would inherit the listener and keep the port in use.
+        // A listener answers a connect; a socket bound but not listening only
+        // fails a trial `bind`. std opens sockets close-on-exec, so a server
+        // another thread spawns meanwhile does not keep the probe open.
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return None;
         }
+        drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
         leases.push(lease);
         Some(port)
     });
