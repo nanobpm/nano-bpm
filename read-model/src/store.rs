@@ -7764,6 +7764,22 @@ impl ArchivedInstance {
         Ok(rows)
     }
 
+    /// The archived `element_instances` rows (#4583); `Err` when any of them
+    /// does not decode.
+    pub fn element_instance_rows(&self) -> Result<Vec<ElementInstanceRow>, UndecodableRows> {
+        Self::strict(
+            "element_instances",
+            self.owned(
+                self.decode_rows(
+                    "element_instances",
+                    ELEMENT_INSTANCE_COLS,
+                    map_element_instance,
+                ),
+                |e| e.instance_key,
+            ),
+        )
+    }
+
     /// The archived `incidents` rows; `Err` when any of them does not decode.
     pub fn incident_rows(&self) -> Result<Vec<IncidentRow>, UndecodableRows> {
         Self::strict(
@@ -46275,7 +46291,7 @@ mod exporting_state_tests {
 /// the unbounded delivery's do.
 #[cfg(test)]
 mod staged_signal_output_tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use nanobpmn_engine_core::{Command, Engine, Event, IoMapping, Mapping, ProcessBuilder, Value};
 
@@ -47143,6 +47159,395 @@ mod staged_signal_output_tests {
             })
             .unwrap();
         assert_eq!(staged, 0, "the buffer is released on commit");
+    }
+
+    /// A run whose every signal output is recorded batch by batch.
+    struct Recorded {
+        /// The deployment and instance creation.
+        prelude: Vec<Event>,
+        /// One entry per command from the first broadcast on, with the engine
+        /// state it left.
+        batches: Vec<(Vec<Event>, nanobpmn_engine_core::State)>,
+        ik: u64,
+    }
+
+    /// Runs one broadcast per `tags` entry, each to completion, against an
+    /// instance whose signal event maps `copy0..copy11 = tag + blob`: every
+    /// broadcast writes different values, so a lost, stale or duplicated
+    /// chunk shows. With `repeating` the signal is a non-interrupting
+    /// boundary (every broadcast is a new generation of the SAME
+    /// subscription); otherwise a catch event whose completion ends the
+    /// instance.
+    fn record(budget: u64, repeating: bool, tags: &[&str]) -> Recorded {
+        let io = IoMapping {
+            inputs: Vec::new(),
+            outputs: (0..12)
+                .map(|i| Mapping {
+                    source: "=tag + blob".into(),
+                    target: format!("copy{i}"),
+                })
+                .collect(),
+        };
+        let b = ProcessBuilder::new("p").start_event("s").end_event("e");
+        let b = if repeating {
+            b.user_task("work")
+                .non_interrupting_signal_boundary_event("sig", "work", "go")
+                .user_task("after")
+                .connect("s", "work")
+                .connect("work", "e")
+                .connect("sig", "after")
+        } else {
+            b.signal_intermediate_catch_event("sig", "go")
+                .connect("s", "sig")
+                .connect("sig", "e")
+        };
+        let def = b.with_io("sig", io).build().unwrap();
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let mut prelude = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+        prelude.extend(
+            engine
+                .apply_command(Command::create_instance_with("p", blob))
+                .unwrap(),
+        );
+        let ik = prelude
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        let mut batches = Vec::new();
+        for tag in tags {
+            let out = engine
+                .apply_command(Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::from([("tag".to_owned(), Value::Str((*tag).to_owned()))]),
+                    signal_key: None,
+                })
+                .unwrap();
+            batches.push((out, engine.state().clone()));
+            while let Some(key) = engine.pending_fanout_keys().first().copied() {
+                let out = engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap();
+                batches.push((out, engine.state().clone()));
+            }
+        }
+        Recorded {
+            prelude,
+            batches,
+            ik,
+        }
+    }
+
+    /// The `(subscription, signal, seq)` of every staged chunk in `events`.
+    fn chunks<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(u64, u64, u64)> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    seq,
+                    ..
+                } => Some((*subscription_key, *signal_key, *seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every column of the instance's variable rows, by scope and name.
+    fn variable_rows(
+        store: &ReadStore,
+        ik: u64,
+    ) -> Vec<(u64, String, u64, u64, String, String, String)> {
+        let mut rows: Vec<_> = store
+            .instance_variables(ik)
+            .into_iter()
+            .map(|v| {
+                (
+                    v.scope_key,
+                    v.name,
+                    v.key,
+                    v.instance_key,
+                    v.value,
+                    v.process_definition_id,
+                    v.process_definition_key,
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// The element instances that complete in `events`.
+    fn completed(events: &[&Event]) -> BTreeSet<u64> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ElementCompleted {
+                    element_instance_key,
+                    ..
+                } => Some(*element_instance_key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Asserts both stores hold the same variable rows, except the baseline's
+    /// rows local to a `closed` scope. Reports names and sizes only (the
+    /// values are tens of kilobytes).
+    #[track_caller]
+    fn assert_same_rows(
+        store: &ReadStore,
+        baseline: &ReadStore,
+        ik: u64,
+        closed: &BTreeSet<u64>,
+        case: &str,
+    ) {
+        let got = variable_rows(store, ik);
+        let mut want = variable_rows(baseline, ik);
+        want.retain(|r| !closed.contains(&r.0));
+        let brief = |rows: &[(u64, String, u64, u64, String, String, String)]| {
+            rows.iter()
+                .map(|r| format!("{}@{}:{}b", r.1, r.0, r.4.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(brief(&got), brief(&want), "{case}");
+        assert!(got == want, "{case}: same names and sizes, other values");
+    }
+
+    fn staged_rows(store: &ReadStore) -> i64 {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    fn unbounded_store(repeating: bool, tags: &[&str]) -> (ReadStore, u64) {
+        let run = record(u64::MAX, repeating, tags);
+        assert!(
+            chunks(run.batches.iter().flat_map(|(b, _)| b)).is_empty(),
+            "the baseline is unstaged"
+        );
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&run.prelude.iter().collect::<Vec<_>>())
+            .unwrap();
+        for (batch, _) in &run.batches {
+            store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        }
+        (store, run.ik)
+    }
+
+    /// The boot reseed: the store is wiped, rebuilt from `state`, and its
+    /// cursor planted at `cursor`.
+    fn boot_reseed(state: &nanobpmn_engine_core::State, cursor: usize) -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        store.reset_for_reseed().unwrap();
+        store.seed_from_engine_state(state).unwrap();
+        store.advance_exported(cursor).unwrap();
+        store.stamp_job_positions_to_cursor().unwrap();
+        store
+    }
+
+    /// #4072: two broadcasts to one subscription, reseeded from the snapshot
+    /// taken mid-staging of either, then the journal tail through the second
+    /// commit. Both guards against restaging are exercised:
+    ///
+    /// - cursor AT the snapshot: the pre-snapshot events are stale positions,
+    ///   which `staged_signal_fence` ignores;
+    /// - cursor BEHIND the snapshot (it reflects events the exporter has not
+    ///   shipped yet): the tail's chunks are fresh positions, so only the
+    ///   `floor` tells the adopted ones (below it) from the new ones.
+    ///
+    /// Whichever applies, the final rows equal the unbounded run's.
+    #[test]
+    fn a_reseed_mid_staging_then_a_new_generation_matches_the_unbounded_run() {
+        use super::read_surface_tests::replay_at;
+        const TAGS: [&str; 2] = ["a", "b"];
+        let run = record(100_000, true, &TAGS);
+        let (baseline, ik) = unbounded_store(true, &TAGS);
+        assert_eq!(run.ik, ik);
+        let events: Vec<&Event> = run
+            .prelude
+            .iter()
+            .chain(run.batches.iter().flat_map(|(b, _)| b))
+            .collect();
+        let all = chunks(events.iter().copied());
+        assert!(
+            all.iter().all(|c| c.0 == all[0].0),
+            "one subscription receives both broadcasts"
+        );
+        let generations: BTreeSet<u64> = all.iter().map(|c| c.1).collect();
+        assert_eq!(generations.len(), 2);
+
+        let start = run.prelude.len();
+        let mut at = start;
+        let mut cut_in = BTreeSet::new();
+        for (batch, state) in &run.batches {
+            at += batch.len();
+            let Some(staged) = state.staged_signal_outputs.values().next() else {
+                continue;
+            };
+            let floor = staged.chunks;
+            let own = |c: &&(u64, u64, u64)| c.1 == staged.signal_key;
+            let tail = chunks(events[at..].iter().copied());
+            assert!(floor > 0);
+            if tail.iter().any(|c| own(&c)) {
+                cut_in.insert(staged.signal_key);
+            }
+
+            // The cursor at the snapshot: replays below it are stale.
+            let store = boot_reseed(state, at);
+            let adopted = staged_rows(&store);
+            for (i, e) in events[start..at].iter().enumerate() {
+                if matches!(
+                    e,
+                    Event::SignalOutputStaged { .. }
+                        | Event::SignalOutputCommitted { .. }
+                        | Event::SignalOutputStagingCleared { .. }
+                ) {
+                    replay_at(&store, e, (start + i) as u64 + 1, 0);
+                    // After EACH event: a whole replayed prefix could erase
+                    // the buffer and then stage it again.
+                    assert_eq!(staged_rows(&store), adopted, "cut {at}: stale {i}");
+                }
+            }
+            // The exporter re-ships from before the snapshot.
+            store
+                .export_at(Some(start as u64), &events[start..])
+                .unwrap();
+            assert_eq!(store.exported_position(), events.len());
+            assert_eq!(staged_rows(&store), 0, "cut {at}: buffer released");
+            // An element that completed before the snapshot took its local
+            // scope with it: engine state cannot rebuild those rows.
+            let closed = completed(&events[..at]);
+            assert_same_rows(
+                &store,
+                &baseline,
+                ik,
+                &closed,
+                &format!("cursor at cut {at}"),
+            );
+
+            // The cursor behind the snapshot: replays are fresh, and split
+            // by the floor.
+            let store = boot_reseed(state, start);
+            let replayed = chunks(events[start..].iter().copied());
+            assert!(replayed.iter().filter(own).any(|c| c.2 < floor));
+            store
+                .export_at(Some(start as u64), &events[start..])
+                .unwrap();
+            assert_eq!(staged_rows(&store), 0, "cut {at}: buffer released");
+            let none = BTreeSet::new();
+            assert_same_rows(
+                &store,
+                &baseline,
+                ik,
+                &none,
+                &format!("cursor behind cut {at}"),
+            );
+        }
+        assert_eq!(cut_in, generations, "a cut falls inside each staging");
+    }
+
+    /// #4072: a new generation that arrives while the reseeded one still
+    /// holds its replay floor (it never commits here) starts from chunk 0:
+    /// its chunks below the old floor are staged, not skipped, and the
+    /// adopted buffer is dropped, not mixed in. The new generation overwrites
+    /// every output, so the final rows equal the unbounded run's.
+    #[test]
+    fn a_new_generation_resets_the_reseeded_floor() {
+        const TAGS: [&str; 2] = ["a", "b"];
+        let run = record(100_000, true, &TAGS);
+        let (baseline, ik) = unbounded_store(true, &TAGS);
+        let first = chunks(run.batches.iter().flat_map(|(b, _)| b))[0].1;
+        let second_at = run
+            .batches
+            .iter()
+            .position(|(b, _)| chunks(b).iter().any(|c| c.1 != first))
+            .unwrap();
+        // The last snapshot with the first generation still staging.
+        let (cut, floor) = run.batches[..second_at]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, s))| {
+                let staged = s.staged_signal_outputs.values().next()?;
+                Some((i, staged.chunks))
+            })
+            .next_back()
+            .unwrap();
+        assert!(floor >= 2, "several chunk numbers sit below the floor");
+        let cursor = run.prelude.len()
+            + run.batches[..=cut]
+                .iter()
+                .map(|(b, _)| b.len())
+                .sum::<usize>();
+        let store = boot_reseed(&run.batches[cut].1, cursor);
+        assert!(staged_rows(&store) > 0, "the first generation is adopted");
+        for (batch, _) in &run.batches[second_at..] {
+            store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        }
+        assert_eq!(staged_rows(&store), 0);
+        // The first generation's boundary never activated here.
+        let skipped: Vec<&Event> = run.batches[cut + 1..second_at]
+            .iter()
+            .flat_map(|(b, _)| b)
+            .collect();
+        assert_same_rows(
+            &store,
+            &baseline,
+            ik,
+            &completed(&skipped),
+            "new generation",
+        );
+    }
+
+    /// #4072: the variable history a finished instance leaves behind (its
+    /// retained rows, and the durable terminal archive they are restored from
+    /// after a reseed) shows the committed values, exactly as the unbounded
+    /// delivery's does.
+    #[test]
+    fn variable_history_after_the_commit_matches_the_unbounded_run() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (baseline, ik) = unbounded_store(false, &["a"]);
+        assert_eq!(variable_rows(&baseline, ik).len(), 14, "blob, tag, copies");
+        let run = record(100_000, false, &["a"]);
+        assert!(chunks(run.batches.iter().flat_map(|(b, _)| b)).len() >= 2);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "nanobpm-staged-history-{}-{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let store = ReadStore::open(Some(&dir.0.join("rm.sqlite"))).unwrap();
+        store
+            .export(&run.prelude.iter().collect::<Vec<_>>())
+            .unwrap();
+        for (batch, _) in &run.batches {
+            store.export(&batch.iter().collect::<Vec<_>>()).unwrap();
+        }
+        assert_same_rows(&store, &baseline, ik, &BTreeSet::new(), "retained history");
+        while store.drain_terminal_captures(64).unwrap() {}
+        store.reset_for_reseed().unwrap();
+        assert!(variable_rows(&store, ik).is_empty(), "the reset wipes it");
+        store.replay_terminal_archive().unwrap();
+        assert_same_rows(&store, &baseline, ik, &BTreeSet::new(), "archived history");
     }
 }
 

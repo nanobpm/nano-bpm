@@ -206,3 +206,34 @@ async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
     server.reconcile_orphans_once().await;
     assert_eq!(backlog(), 2);
 }
+
+/// The `nanobpm_active_backlog` a scrape of `server` returns.
+async fn scraped_backlog(server: &ServerImpl) -> usize {
+    crate::metrics_body(server)
+        .await
+        .lines()
+        .find_map(|l| l.strip_prefix("nanobpm_active_backlog "))
+        .expect("/metrics exposes nanobpm_active_backlog")
+        .trim()
+        .parse()
+        .expect("an integer gauge")
+}
+
+/// #4500: a scrape reports the backlog as it is now. It used to return the
+/// 1 Hz monitor tick's copy, so the gauge appeared to rise up to a second
+/// after the last create had been counted, with nothing created or completed.
+/// No monitor runs here: only the scrape itself can read the counter.
+#[tokio::test]
+async fn a_scrape_reports_the_live_active_backlog() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handle = server.engine_handle_for(PARTITION).expect("hosted");
+    assert_eq!(scraped_backlog(&server).await, 0);
+
+    let (_, cancelled) = handle.with(shared_prefix).await;
+    projected(&handle).await;
+    assert_eq!(scraped_backlog(&server).await, 2);
+
+    handle.with(move |j| cancel(j, cancelled)).await;
+    projected(&handle).await;
+    assert_eq!(scraped_backlog(&server).await, 1);
+}
