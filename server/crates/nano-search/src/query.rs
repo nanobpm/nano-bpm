@@ -1946,18 +1946,26 @@ const PINNED_CURSOR_VERSION: u8 = 3;
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinnedCursor {
     pub key: u64,
+    /// The sort field the value was read for; empty for a legacy key-only
+    /// cursor. A value pinned for one field is never applied to another.
+    pub field: String,
     /// The sort value as read; `None` for a legacy key-only cursor.
     pub sort_value: Option<nanobpmn_read_model::query::field::Value>,
 }
 
 impl PinnedCursor {
-    /// Version byte, the key, the value (tag + payload), then zero padding to
-    /// a multiple of three bytes (no base64 `=` padding, as the spec charset
-    /// requires).
-    pub fn encode(key: u64, sort_value: &nanobpmn_read_model::query::field::Value) -> String {
+    /// Version byte, the key, the sort field (length + bytes), the value
+    /// (tag + payload), then zero padding to a multiple of three bytes (no
+    /// base64 `=` padding, as the spec charset requires).
+    pub fn encode(
+        key: u64,
+        field: &str,
+        sort_value: &nanobpmn_read_model::query::field::Value,
+    ) -> String {
         use nanobpmn_read_model::query::field::Value;
         let mut out = vec![PINNED_CURSOR_VERSION];
         out.extend_from_slice(&key.to_be_bytes());
+        push_bytes(&mut out, field.as_bytes());
         match sort_value {
             Value::Null => out.push(0),
             Value::Int(n) => {
@@ -1985,6 +1993,7 @@ impl PinnedCursor {
             key.copy_from_slice(&bytes[1..]);
             return Some(Self {
                 key: u64::from_be_bytes(key),
+                field: String::new(),
                 sort_value: None,
             });
         }
@@ -2000,6 +2009,10 @@ impl PinnedCursor {
         };
         let mut key = [0u8; 8];
         key.copy_from_slice(take(&mut pos, 8)?);
+        let mut flen = [0u8; 4];
+        flen.copy_from_slice(take(&mut pos, 4)?);
+        let flen = u32::from_be_bytes(flen) as usize;
+        let field = String::from_utf8(take(&mut pos, flen)?.to_vec()).ok()?;
         let value = match *take(&mut pos, 1)?.first()? {
             0 => Value::Null,
             1 => {
@@ -2021,33 +2034,42 @@ impl PinnedCursor {
         }
         Some(Self {
             key: u64::from_be_bytes(key),
+            field,
             sort_value: Some(value),
         })
     }
 }
 
 /// The sort value pinned in a request's `after` / `before` cursor, if the
-/// cursor carries one (see [`PinnedCursor`]).
+/// cursor carries one pinned for `field` (see [`PinnedCursor`]). A value
+/// pinned for another sort field is ignored, so a cursor reused under a
+/// different sort cannot seek from a foreign value.
 pub fn pinned_sort_value(
     page: Option<&models::SearchQueryPageRequest>,
+    field: &str,
 ) -> Option<nanobpmn_read_model::query::field::Value> {
     let cursor = match page? {
         models::SearchQueryPageRequest::CursorForwardPagination(p) => p.after.as_deref(),
         models::SearchQueryPageRequest::CursorBackwardPagination(p) => p.before.as_deref(),
         _ => None,
     }?;
-    PinnedCursor::decode(cursor)?.sort_value
+    let c = PinnedCursor::decode(cursor)?;
+    if c.field != field {
+        return None;
+    }
+    c.sort_value
 }
 
 /// [`page_response`] whose cursors pin each boundary row's sort value as
 /// read (see [`PinnedCursor`]).
 pub fn pinned_page_response(
     total: i64,
+    field: &str,
     first: Option<(u64, &nanobpmn_read_model::query::field::Value)>,
     last: Option<(u64, &nanobpmn_read_model::query::field::Value)>,
 ) -> models::SearchQueryPageResponse {
     let cursor = |b: Option<(u64, &nanobpmn_read_model::query::field::Value)>| {
-        b.map(|(k, v)| types::Nullable::Present(PinnedCursor::encode(k, v)))
+        b.map(|(k, v)| types::Nullable::Present(PinnedCursor::encode(k, field, v)))
             .unwrap_or(types::Nullable::Null)
     };
     models::SearchQueryPageResponse {
@@ -2261,17 +2283,27 @@ mod tests {
             Value::Text("a".into()),
             Value::Text("ACTIVE".into()),
         ] {
-            let c = PinnedCursor::encode(u64::MAX - 3, &v);
+            let c = PinnedCursor::encode(u64::MAX - 3, "hasIncident", &v);
             assert_eq!(c.len() % 4, 0, "{c}");
             assert!(!c.contains('='));
             let d = PinnedCursor::decode(&c).expect("decodes");
             assert_eq!(d.key, u64::MAX - 3);
+            assert_eq!(d.field, "hasIncident");
             assert_eq!(d.sort_value, Some(v));
             assert_eq!(decode_cursor(&c), Some(u64::MAX - 3));
         }
         // A legacy key cursor still decodes, with no pinned value.
         let legacy = PinnedCursor::decode(&encode_cursor(42)).expect("legacy");
         assert_eq!((legacy.key, legacy.sort_value), (42, None));
+        // A value pinned for one sort field is never applied to another.
+        let c = PinnedCursor::encode(7, "hasIncident", &Value::Int(0));
+        let page: models::SearchQueryPageRequest =
+            serde_json::from_value(serde_json::json!({ "after": c })).expect("page");
+        assert_eq!(
+            pinned_sort_value(Some(&page), "hasIncident"),
+            Some(Value::Int(0))
+        );
+        assert_eq!(pinned_sort_value(Some(&page), "startDate"), None);
         // Another shape (a seek cursor) is not a pinned cursor.
         let seek = SeekCursor {
             vals: vec![SortVal::Null],

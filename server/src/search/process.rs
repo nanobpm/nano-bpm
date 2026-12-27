@@ -463,7 +463,7 @@ impl ServerImpl {
                     // whose sort value changed since would move the seek
                     // and skip or repeat the rows in between.
                     let sort_value = match &sort {
-                        Some(s) => query::pinned_sort_value(page_request)
+                        Some(s) => query::pinned_sort_value(page_request, &s.field)
                             .or_else(|| instance_sort_value(&row, &s.field)),
                         None => Some(Value::Int(key_value(row.key))),
                     };
@@ -500,10 +500,13 @@ impl ServerImpl {
                 )
             {
                 let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-                let mut response = if sort_field.is_some() {
-                    // A mutable sort value: pin it in the cursors (#4235).
+                // Pin a sort value in the cursors (#4235), bound to its field;
+                // key order is immutable and keeps legacy key cursors.
+                let pinned_field = sort_field.as_deref().filter(|f| *f != "processInstanceKey");
+                let mut response = if let Some(field) = pinned_field {
                     query::pinned_page_response(
                         page.total,
+                        field,
                         rows.first().map(|r| r.key).zip(page.sort_values.first()),
                         rows.last().map(|r| r.key).zip(page.sort_values.last()),
                     )

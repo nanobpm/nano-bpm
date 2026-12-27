@@ -818,3 +818,32 @@ async fn boundary_row_toggled_between_pages_never_skips_or_repeats_other_rows() 
         }
     }
 }
+
+/// An explicit `processInstanceKey` sort is immutable key order: its pages
+/// keep issuing legacy 12-character key cursors (#4235).
+#[tokio::test]
+async fn key_sorted_pages_issue_legacy_key_cursors() {
+    let server = seeded().await;
+    for order in ["ASC", "DESC"] {
+        let sort: Vec<models::ProcessInstanceSearchQuerySortRequest> = vec![
+            serde_json::from_value(serde_json::json!({
+                "field": "processInstanceKey", "order": order,
+            }))
+            .unwrap(),
+        ];
+        let r = instances(
+            &server,
+            models::ProcessInstanceSearchQuery {
+                filter: None,
+                sort: Some(sort),
+                page: Some(cursor_page(None, None, 2)),
+            },
+        )
+        .await;
+        for c in [&r.page.start_cursor, &r.page.end_cursor] {
+            let c = cursor_str(c).expect("cursor");
+            assert_eq!(c.len(), 12, "{order}: {c}");
+            assert!(nanobpmn_search::query::decode_cursor(&c).is_some());
+        }
+    }
+}
