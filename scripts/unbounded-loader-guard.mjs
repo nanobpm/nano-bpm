@@ -51,10 +51,10 @@ export const LOADERS = [
 
 /**
  * Argument-less `Vec` APIs that do not read a table (drift-check exemptions):
- * `connections` returns handles; `variable_rows` and `incident_rows` decode
- * the rows inside ONE archived instance record.
+ * `connections` returns handles; `variable_rows`, `incident_rows` and
+ * `element_instance_rows` decode the rows inside ONE archived instance record.
  */
-export const NOT_TABLE_LOADERS = ["connections", "variable_rows", "incident_rows"];
+export const NOT_TABLE_LOADERS = ["connections", "variable_rows", "incident_rows", "element_instance_rows"];
 
 /** True when `rel` (posix path) is test-only code. */
 export function isTestPath(rel) {
