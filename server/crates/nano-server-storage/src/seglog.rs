@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
-    Engine, EngineSnapshot, Event, EventDecodeError, SNAPSHOT_FORMAT_VERSION, decode_record_json,
+    Engine, EngineSnapshot, Event, EventDecodeError,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION, decode_record_json,
     may_be_loss_lifecycle_json, partition_of,
 };
 
@@ -2174,6 +2175,18 @@ pub fn recover(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     Ok((engine, recovery))
 }
 
+/// Whether the build that wrote the snapshot at `covered` folded loss-episode
+/// settlements (#1608), so the snapshot needs no backfill. Every such build
+/// writes at least [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`]. A
+/// snapshot with a Raft position may hold an older peer's state under a newer
+/// version, so it never counts.
+fn snapshot_folds_settlements(dir: &Path, covered: u64, engine: &Engine) -> io::Result<bool> {
+    let path = dir.join(format!("{SNAP_PREFIX}{covered:020}{SNAP_SUFFIX}"));
+    Ok(engine.raft_applied().is_none()
+        && peek_snapshot_format_version(&path)?
+            .is_some_and(|v| v >= PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION))
+}
+
 /// [`recover`] without the post-replay legacy-race refusal.
 fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     fs::create_dir_all(dir)?;
@@ -2273,7 +2286,13 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             // Never fold history below the backfill floor: it is a diverged
             // journal's pre-recovery prefix the leader never committed.
             let floor = read_backfill_floor(dir, None);
-            let cold = read_cold_retained(dir, None, floor);
+            // The cold archive takes about 20 s per GB to decode, so skip it
+            // when the snapshot's writer already folded settlements (#4537).
+            let cold = if snapshot_folds_settlements(dir, covered, &engine)? {
+                Vec::new()
+            } else {
+                read_cold_retained(dir, None, floor)
+            };
             let hot = &events[..skip.min(events.len())];
             engine.backfill_settled_orphan_episodes(
                 cold.iter()
@@ -5477,8 +5496,7 @@ pub(crate) mod tests {
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
-        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
+        PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
     use super::*;
@@ -6563,6 +6581,23 @@ pub(crate) mod tests {
         tag: &str,
         older_generation: bool,
     ) -> (PathBuf, u64, Option<u64>) {
+        let built = stripped_resolved_orphan_dir(tag, older_generation);
+        // Such a build wrote format 3.
+        let path = snapshot_file(&built.0);
+        let raw = fs::read_to_string(&path).unwrap();
+        let (header, body) = raw.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["format_version"] = STREAMING_SNAPSHOT_FORMAT_VERSION.into();
+        fs::write(&path, format!("{header}\n{body}")).unwrap();
+        built
+    }
+
+    /// [`legacy_resolved_orphan_dir_with`], but the snapshot without the
+    /// settlement map keeps the format this build writes.
+    fn stripped_resolved_orphan_dir(
+        tag: &str,
+        older_generation: bool,
+    ) -> (PathBuf, u64, Option<u64>) {
         let dir = temp_dir(tag);
         let (mut journal, recovery) =
             crate::journal::Journal::open_segmented(&dir).expect("open segmented");
@@ -6808,6 +6843,20 @@ pub(crate) mod tests {
             "the retained generation settles the resolved episode"
         );
         assert!(state.settled_orphan_episodes.contains_key(&key));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4537: a start under a snapshot whose writer folded the loss lifecycle
+    /// must not decode the cold archive, which takes about 20 s per GB. The
+    /// missing map would come back if it did.
+    #[test]
+    fn recover_leaves_the_cold_archive_alone_under_a_folded_snapshot() {
+        let (dir, key, _) = stripped_resolved_orphan_dir("folded-snapshot-no-cold", false);
+        let (engine, _) = recover(&dir).expect("recover");
+        assert!(
+            !engine.state().settled_orphan_episodes.contains_key(&key),
+            "the cold archive was decoded"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

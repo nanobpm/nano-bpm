@@ -42,7 +42,7 @@ use nanobpmn_engine_core::{EventDecodeError, Record, decode_record_json, encode_
 use serde::{Deserialize, Serialize};
 
 use crate::handover::hooked;
-use crate::seglog::{ActiveSegment, SegShared};
+use crate::seglog::{self, ActiveSegment, SegShared};
 
 /// The default byte budget of the segment hold: four default segments.
 pub const DEFAULT_HOLD_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -346,6 +346,25 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
     seg.write_all(&buf, records.len() as u64)?;
     seg.fsync()?;
     seg.maybe_seal()?;
+    Ok(())
+}
+
+/// Writes a snapshot at the standby's own position and compacts the journal
+/// before it, like the server's periodic checkpoint. A start then replays only
+/// what follows, not everything since the base copy (#4537). `engine` has
+/// applied the whole journal. Events the read model has not projected (from
+/// `projected` on) stay in the journal.
+pub fn checkpoint(
+    seg: &mut ActiveSegment,
+    engine: &nanobpmn_engine_core::Engine,
+    projected: u64,
+) -> io::Result<()> {
+    let position = seg.seal()?.end;
+    let shared = Arc::clone(seg.shared());
+    if crate::basecopy::latest_snapshot_covered(&shared.dir)? < position {
+        seglog::write_snapshot(&shared.dir, engine.snapshot(), position)?;
+    }
+    seglog::compact(&shared, position.min(projected));
     Ok(())
 }
 

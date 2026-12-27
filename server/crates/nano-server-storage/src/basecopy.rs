@@ -486,19 +486,31 @@ pub fn create_base_copy(
 /// How long the copy waits for in-flight history-archive appends to finish.
 const ARCHIVE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Fails when the WAL of any store still pinned grew past `budget`.
-fn check_wals(wals: &[PathBuf], budget: u64) -> io::Result<()> {
+/// The WAL of a pinned store, and its size when the copy pinned the store.
+/// SQLite keeps the file at its largest size, so only growth counts (#4537).
+#[derive(Clone)]
+struct PinnedWal {
+    path: PathBuf,
+    pinned_bytes: u64,
+}
+
+/// Fails when the WAL of any store still pinned grew by more than `budget`.
+fn check_wals(wals: &[PinnedWal], budget: u64) -> io::Result<()> {
     for wal in wals {
-        let wal_bytes = fs::metadata(wal).map_or(0, |m| m.len());
-        if wal_bytes > budget {
+        let grown = file_bytes(&wal.path).saturating_sub(wal.pinned_bytes);
+        if grown > budget {
             return Err(io::Error::other(format!(
-                "base copy aborted: the WAL {} grew to {wal_bytes} bytes while the copy held it, \
+                "base copy aborted: the WAL {} grew by {grown} bytes while the copy held it, \
                  past the budget of {budget} bytes",
-                wal.display()
+                wal.path.display()
             )));
         }
     }
     Ok(())
+}
+
+fn file_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
 }
 
 fn wal_path(db: &Path) -> PathBuf {
@@ -508,6 +520,7 @@ fn wal_path(db: &Path) -> PathBuf {
 /// A SQLite store held at one committed state by an open read transaction.
 struct PinnedDb {
     src: PathBuf,
+    wal: PinnedWal,
     conn: Connection,
 }
 
@@ -521,6 +534,11 @@ impl PinnedDb {
         )
         .map_err(to_io)?;
         conn.busy_timeout(Duration::from_secs(30)).map_err(to_io)?;
+        let wal = wal_path(src);
+        let wal = PinnedWal {
+            pinned_bytes: file_bytes(&wal),
+            path: wal,
+        };
         // The first read of a deferred transaction fixes its snapshot.
         conn.execute_batch("BEGIN DEFERRED").map_err(to_io)?;
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
@@ -529,6 +547,7 @@ impl PinnedDb {
         .map_err(to_io)?;
         Ok(Self {
             src: src.to_path_buf(),
+            wal,
             conn,
         })
     }
@@ -539,9 +558,9 @@ impl PinnedDb {
     }
 
     /// Writes the pinned state to `dst`, a page batch at a time, aborting when
-    /// the WAL of any still-pinned store (`wals`) grows past `budget` bytes: a
+    /// the WAL of any still-pinned store (`wals`) grows by over `budget` bytes: a
     /// pinned read keeps every later commit in its WAL until it is released.
-    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PathBuf]) -> io::Result<()> {
+    fn backup_to(&self, dst: &Path, budget: u64, wals: &[PinnedWal]) -> io::Result<()> {
         let src = &self.src;
         let to_io = |e: rusqlite::Error| io::Error::other(format!("{}: {e}", src.display()));
         let mut to = Connection::open(dst).map_err(to_io)?;
@@ -948,8 +967,8 @@ fn write(
     // The full history digest of the pinned snapshot the backup writes. The
     // scan keeps every store pinned, so it checks every WAL as it goes.
     let mut read_model = read_model;
-    let mut wals: Vec<PathBuf> = vec![wal_path(&read_model.src)];
-    wals.extend(sqlite.iter().map(|(_, db)| wal_path(&db.src)));
+    let mut wals: Vec<PinnedWal> = vec![read_model.wal.clone()];
+    wals.extend(sqlite.iter().map(|(_, db)| db.wal.clone()));
     let scan_wals = wals.clone();
     let read_model_digest = history_digest::digest_pinned(&mut read_model.conn, move || {
         check_wals(&scan_wals, budget).err().map(|e| e.to_string())

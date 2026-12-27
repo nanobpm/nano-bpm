@@ -201,6 +201,16 @@ fn drain_timeout() -> Duration {
         .map_or(DRAIN_TIMEOUT, Duration::from_millis)
 }
 
+/// Why a drain now would pause writes for too long: the pause lasts until both
+/// the standby and the source's own read model reach the last event.
+fn too_early(events: u64, standby: u64, projected: u64, max: u64) -> Option<String> {
+    let behind = |what: &str, at: u64| {
+        let lag = events.saturating_sub(at);
+        (lag > max).then(|| format!("{what} is {lag} events behind (at most {max})\n"))
+    };
+    behind("the standby", standby).or_else(|| behind("the source's read model", projected))
+}
+
 /// S1: pauses writes and ticks, and names the fence position. A new drain
 /// replaces an unfinished one, whose ticket can then never be fenced.
 async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
@@ -220,16 +230,10 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
             .total_events
             .load(std::sync::atomic::Ordering::Acquire)
     };
-    let lag = events().saturating_sub(req.position);
-    if lag > req.max_lag_events {
+    let projected = shard.exported_position() as u64;
+    if let Some(why) = too_early(events(), req.position, projected, req.max_lag_events) {
         // Nothing was paused: the standby follows on and asks again.
-        return Err((
-            StatusCode::TOO_EARLY,
-            format!(
-                "the standby is {lag} events behind (at most {})\n",
-                req.max_lag_events
-            ),
-        ));
+        return Err((StatusCode::TOO_EARLY, why));
     }
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     let commit = {
@@ -902,15 +906,22 @@ fn apply_through_fence(
     let mut ready_since: Option<Instant> = None;
     let mut ticket: Option<Ticket> = None;
     let mut digest = String::new();
+    let mut checkpointed = false;
     let followed = follow_blocking(remote, handle, dir, &go.source, &mut |round| {
         let other = |e: String| FollowError::Other(e);
         let Some(t) = &ticket else {
             if round.lag_events > go.max_lag_events {
                 ready_since = None;
-                return Ok(false);
+                return Ok(Next::Follow);
+            }
+            // While the source still serves: the start as the new leader
+            // replays only what comes after this, inside the pause (#4537).
+            if !checkpointed {
+                checkpointed = true;
+                return Ok(Next::Checkpoint);
             }
             if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
-                return Ok(false);
+                return Ok(Next::Follow);
             }
             let drained = post(
                 remote,
@@ -929,7 +940,7 @@ fn apply_through_fence(
                 // The source wrote more in the meantime.
                 Err((Some(StatusCode::TOO_EARLY), _)) => {
                     ready_since = None;
-                    return Ok(false);
+                    return Ok(Next::Follow);
                 }
                 Err((_, e)) => return Err(other(e)),
             };
@@ -937,7 +948,7 @@ fn apply_through_fence(
             println!("STANDBY_DRAINED position={}", drained.position);
             ticket = Some(drained);
             crash_point("standby-draining");
-            return Ok(false);
+            return Ok(Next::Follow);
         };
         if round.position > t.position {
             return Err(other(format!(
@@ -946,12 +957,12 @@ fn apply_through_fence(
             )));
         }
         if round.position < t.position || (round.store.exported_position() as u64) < t.position {
-            return Ok(false);
+            return Ok(Next::Follow);
         }
         digest = nanobpmn_engine_core::digest::handover_digest(round.engine.state())
             .map(|d| format!("{d:032x}"))
             .map_err(|e| other(e.to_string()))?;
-        Ok(true)
+        Ok(Next::Stop)
     });
     match (followed, ticket) {
         (Ok(()), Some(ticket)) => Ok((ticket, digest)),
@@ -1158,6 +1169,14 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_drain_waits_for_the_standby_and_the_read_model() {
+        assert_eq!(too_early(100, 90, 90, 10), None);
+        assert!(too_early(100, 89, 100, 10).unwrap().contains("the standby"));
+        let read_model = too_early(100, 100, 89, 10).expect("a slow read model");
+        assert!(read_model.contains("read model is 11 events behind"));
     }
 
     #[test]

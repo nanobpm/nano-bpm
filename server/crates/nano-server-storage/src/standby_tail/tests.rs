@@ -224,3 +224,63 @@ fn selected_events_never_pass_an_undelivered_document() {
         }
     }
 }
+
+/// #4537: after a checkpoint the next start reads the snapshot and only the
+/// records after it, and recovers the same state.
+#[test]
+fn a_checkpoint_leaves_only_the_later_records_to_replay() {
+    use nanobpmn_engine_core::digest::handover_digest;
+    use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+    let dir = std::env::temp_dir().join(format!("nano-tail-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .service_task("work", "demo-work")
+        .end_event("end")
+        .connect("start", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    let mut source = Engine::new();
+    let mut records = |command| -> Vec<Record> {
+        let events = source.apply_command(command).unwrap();
+        events
+            .into_iter()
+            .map(|event| Record {
+                event,
+                operation_reference: None,
+            })
+            .collect()
+    };
+    let mut before = records(Command::DeployProcess(demo));
+    before.extend(records(Command::create_instance("demo")));
+    let after = records(Command::create_instance("demo"));
+
+    let (mut engine, recovery) = seglog::recover(&dir).unwrap();
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    let follow = |engine: &mut Engine, seg: &mut ActiveSegment, records: &[Record]| {
+        append_records(seg, records).unwrap();
+        engine.apply_replayed_events(records.iter().map(|r| r.event.clone()));
+    };
+    follow(&mut engine, &mut seg, &before);
+    let position = before.len() as u64;
+    // Events the read model has not projected stay in the hot journal.
+    checkpoint(&mut seg, &engine, 0).unwrap();
+    assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0);
+    checkpoint(&mut seg, &engine, position).unwrap();
+    // Nothing new: nothing to do.
+    checkpoint(&mut seg, &engine, position).unwrap();
+    follow(&mut engine, &mut seg, &after);
+
+    let (recovered, recovery) = seglog::recover(&dir).unwrap();
+    assert_eq!(recovery.first_index, position);
+    assert_eq!(recovery.events.len(), after.len());
+    assert_eq!(recovery.total_events, position + after.len() as u64);
+    assert_eq!(
+        handover_digest(recovered.state()).unwrap(),
+        handover_digest(engine.state()).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

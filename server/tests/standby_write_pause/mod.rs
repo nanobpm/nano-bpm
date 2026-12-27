@@ -1,0 +1,245 @@
+//! Measures the write pause of a planned go-live (#4537, ADR 0074).
+//!
+//! The pause runs from the source's drain to the new leader's first accepted
+//! write, with `standby go-live --serve` and clients that write throughout.
+//! By default the data is small, and the test checks the measurement. To
+//! measure a real one, use a release build and a disk with room for three
+//! times the data:
+//!
+//! ```text
+//! TMPDIR=<large disk> NANOBPMN_WRITE_PAUSE_BYTES=9500000000 \
+//!   cargo test --release --test standby_go_live_e2e write_pause -- --nocapture
+//! ```
+//!
+//! `NANOBPMN_WRITE_PAUSE_DIR` uses an existing single-node data directory as
+//! the source. Give it a copy: the go-live fences it. Both together fill that
+//! directory up to the size first. In both cases the pause must meet the
+//! ADR's target.
+
+use super::*;
+
+/// The ADR's target for the whole pause, on at least 9 GB.
+const TARGET: Duration = Duration::from_secs(10);
+/// Every how many generated instances one stays active.
+const ACTIVE_EVERY: u64 = 20;
+
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// A JSON string of `len` characters that compresses badly, as real data does.
+fn payload(seed: u64, len: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'a' + (x % 26) as u8)
+        })
+        .collect()
+}
+
+/// Waits until the read model shows instance `key`, and so all before it.
+fn projected(port: u16, key: &str) {
+    let path = format!("/v2/process-instances/{key}");
+    while !request(port, "GET", &path, "").is_some_and(|(status, _)| status == 200) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Creates instances with history, most of them completed, until `dir` holds
+/// `bytes`.
+fn fill(port: u16, dir: &Path, bytes: u64) {
+    let next = AtomicU64::new(1);
+    let full = AtomicBool::new(dir_bytes(dir) >= bytes);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !full.load(Ordering::Relaxed) {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    let body = format!(
+                        r#"{{"processDefinitionId":"demo","variables":{{"n":{n},"data":"{}"}}}}"#,
+                        payload(n, 8000)
+                    );
+                    let created = request(port, "POST", "/v2/process-instances", &body);
+                    let Some((200, raw)) = created else {
+                        // The server sheds load it cannot keep up with.
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    if n % 500 == 0 {
+                        // Do not run ahead of the read model without bound.
+                        projected(port, json(&raw)["processInstanceKey"].as_str().unwrap());
+                    }
+                    if n % ACTIVE_EVERY != 0 {
+                        for job in activate(port, 1, 600_000) {
+                            assert_eq!(complete(port, &job), 204);
+                        }
+                    }
+                    if n % 2000 == 0 {
+                        let size = dir_bytes(dir);
+                        println!("generated {n} instances, {size} bytes");
+                        full.store(size >= bytes, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// When `log` first held a line with `text`, and that line.
+fn seen(log: &Log, text: &str) -> Option<(Instant, String)> {
+    let log = log.lock().unwrap();
+    log.iter().find(|(_, line)| line.contains(text)).cloned()
+}
+
+#[test]
+fn write_pause_of_a_go_live() {
+    let bytes = std::env::var("NANOBPMN_WRITE_PAUSE_BYTES")
+        .ok()
+        .map(|v| v.parse::<u64>().expect("a number of bytes"));
+    let given = std::env::var_os("NANOBPMN_WRITE_PAUSE_DIR").map(PathBuf::from);
+    let measured = bytes.is_some() || given.is_some();
+    let pair = Pair::new("write-pause");
+    let dir = given.unwrap_or_else(|| pair.source_dir());
+    let mut source = pair.source_on(&dir, &[]);
+    match bytes {
+        Some(bytes) => fill(source.port, &dir, bytes),
+        None => drop(create_n(source.port, 20)),
+    }
+    projected(source.port, &create(source.port).expect("a create"));
+    let size = dir_bytes(&dir);
+    let attaching = Instant::now();
+    pair.attach();
+    let attached = attaching.elapsed();
+    let copied =
+        nano_server_storage::basecopy::latest_snapshot_covered(&pair.standby_dir()).unwrap();
+
+    // Clients that write to the source until the pause.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..2)
+        .map(|_| {
+            let (port, stop) = (source.port, Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut keys = BTreeSet::new();
+                while !stop.load(Ordering::Relaxed) {
+                    keys.extend(create(port));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                keys
+            })
+        })
+        .collect();
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let port_env = port.to_string();
+    let args = ["--new-leader", LEADER, "--serve"];
+    let env = [
+        ("PORT", port_env.as_str()),
+        ("NANOBPMN_HISTORY_RESERVE_MB", "0"),
+        ("NO_COLOR", "1"),
+    ];
+    let mut leader = ServerGuard::new(
+        pair.command("go-live", &args, &env)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (log, ports) = watch(&mut leader);
+    let started = Instant::now();
+    while seen(&log, "STANDBY_LEADING").is_none() {
+        assert!(leader.exited().is_none(), "the go-live failed");
+        assert!(measured || started.elapsed() < BUDGET, "no go-live");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = loop {
+        if let Some(key) = create(port) {
+            break key;
+        }
+        assert!(leader.exited().is_none(), "the new leader stopped");
+        assert!(measured || started.elapsed() < BUDGET, "no write accepted");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let accepted = Instant::now();
+    // The new leader replayed only what came after a checkpoint of its own.
+    let covered = nano_server_storage::basecopy::latest_snapshot_covered(&pair.standby_dir());
+    assert!(covered.unwrap() > copied, "the standby wrote no snapshot");
+    stop.store(true, Ordering::Relaxed);
+    let mut acked = BTreeSet::from([first]);
+    for w in writers {
+        acked.extend(w.join().unwrap());
+    }
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(ports.recv_timeout(BUDGET).unwrap(), port);
+
+    // The source reports its own pause when it writes the fence.
+    let (fenced, line) = seen(&source.log, "paused_ms=").expect("the source logs its pause");
+    let paused = line.split("paused_ms=").nth(1).unwrap();
+    let paused = paused.split_whitespace().next().unwrap();
+    // It is cut to whole milliseconds: count the started one too.
+    let paused = Duration::from_millis(paused.parse::<u64>().unwrap() + 1);
+    let began = fenced.checked_sub(paused).unwrap();
+    let at = |text: &str| seen(&log, text).unwrap_or_else(|| panic!("no {text}")).0;
+    let (drained, leading) = (at("STANDBY_DRAINED"), at("STANDBY_LEADING"));
+    let listening = at("LISTENING_PORT=");
+    let restarted = seen(&source.log, "STANDBY_FENCED").unwrap().0;
+    let total = accepted - began;
+    // Lines of one process only: two pipes are not read in a fixed order, so a
+    // part that spans both can be off by a scheduling delay (it is never < 0).
+    assert!(drained <= leading && leading <= listening);
+    println!("data directory:                    {size} bytes (attached in {attached:.1?})");
+    println!("source: drain and digest           {:.3?}", drained - began);
+    println!(
+        "standby: last round and digest     {:.3?}",
+        fenced - drained
+    );
+    println!(
+        "standby: fence proof and lead      {:.3?}",
+        leading - fenced
+    );
+    println!(
+        "new leader: start                  {:.3?}",
+        listening - leading
+    );
+    println!(
+        "new leader: first accepted write   {:.3?}",
+        accepted - listening
+    );
+    println!(
+        "source: restart as a fenced node   {:.3?}",
+        restarted - fenced
+    );
+    println!("TOTAL source's own pause           {paused:.3?}");
+    println!("TOTAL pause to the first write     {total:.3?}");
+    if measured {
+        for (_, line) in log.lock().unwrap().iter() {
+            if !line.starts_with("STANDBY_LAG") {
+                println!("  | {line}");
+            }
+        }
+    }
+
+    // Nothing acknowledged was lost on the way.
+    for key in &acked {
+        let path = format!("/v2/process-instances/{key}");
+        until("the new leader finds every acknowledged instance", || {
+            request(port, "GET", &path, "").is_some_and(|(status, _)| status == 200)
+        });
+    }
+    if measured {
+        assert!(total < TARGET, "the write pause is {total:.3?}");
+    }
+}

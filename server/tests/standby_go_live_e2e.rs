@@ -17,6 +17,7 @@ non-#[test] helper fns in tests/*.rs"
 
 mod common;
 mod server_guard;
+mod standby_write_pause;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -182,6 +183,31 @@ struct Node {
     child: Option<ServerGuard>,
     ports: std::sync::mpsc::Receiver<u16>,
     port: u16,
+    log: Log,
+}
+
+/// What a process printed so far, line by line, with the time it was read.
+type Log = Arc<std::sync::Mutex<Vec<(Instant, String)>>>;
+
+/// Collects what `child` prints; the ports it reports are also sent.
+fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
+    let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
+    let (tx, ports) = std::sync::mpsc::channel();
+    let log = Log::default();
+    let lines = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while out.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let at = Instant::now();
+            let text = line.trim().to_string();
+            if let Some(p) = text.strip_prefix("LISTENING_PORT=") {
+                let _ = tx.send(p.parse().unwrap());
+            }
+            lines.lock().unwrap().push((at, text));
+            line.clear();
+        }
+    });
+    (log, ports)
 }
 
 impl Node {
@@ -193,28 +219,20 @@ impl Node {
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
+            .env("NO_COLOR", "1")
             .envs(env.iter().copied());
         ServerGuard::new(command.spawn().expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Self::spawn(data, env);
-        let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
-        let (tx, ports) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            while out.read_line(&mut line).is_ok_and(|n| n > 0) {
-                if let Some(p) = line.trim().strip_prefix("LISTENING_PORT=") {
-                    let _ = tx.send(p.parse().unwrap());
-                }
-                line.clear();
-            }
-        });
+        let (log, ports) = watch(&mut child);
         let port = ports.recv_timeout(BUDGET).expect("the server listens");
         let node = Self {
             child: Some(child),
             ports,
             port,
+            log,
         };
         until("the server answers", || {
             request(node.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s != 404)
