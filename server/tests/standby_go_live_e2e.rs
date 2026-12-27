@@ -450,16 +450,8 @@ impl Drop for Writers {
     }
 }
 
-/// Activates up to `max` jobs and returns their keys.
-fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
-    activate_jobs(port, max, lock_ms)
-        .into_iter()
-        .map(|(job, _)| job)
-        .collect()
-}
-
 /// Activates up to `max` jobs and returns each one's key and instance.
-fn activate_jobs(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
+fn activate(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
     let body = format!(
         r#"{{"type":"demo-work","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
@@ -476,18 +468,27 @@ fn activate_jobs(port: u16, max: usize, lock_ms: u64) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every acknowledged instance has a job among `jobs` (key and instance), and
-/// no job or instance is there twice. An instance that is not in `acked` is
-/// fine: its create was committed, but the reply was lost with the source.
-fn one_job_each(jobs: &[(String, String)], acked: &BTreeSet<String>) {
+/// Every acknowledged instance has one of `found` (the key of a `what`, and its
+/// instance), and no key or instance is there twice. An instance that is not
+/// in `acked` is fine: its create was committed, but the reply was lost with
+/// the source. Totals alone would let such an instance hide a lost one.
+fn one_each(what: &str, found: &[(String, String)], acked: &BTreeSet<String>) {
     let (mut keys, mut instances) = (BTreeSet::new(), BTreeSet::new());
-    for (job, instance) in jobs {
-        assert!(keys.insert(job), "job {job} was handed out twice");
-        assert!(instances.insert(instance), "{instance} has two jobs");
+    for (key, instance) in found {
+        assert!(keys.insert(key), "{what} {key} is there twice");
+        assert!(instances.insert(instance), "{instance} has two {what}s");
     }
     for instance in acked {
-        assert!(instances.contains(instance), "{instance} has no job");
+        assert!(instances.contains(instance), "{instance} has no {what}");
     }
+}
+
+/// Without load every create was acknowledged: the node on `port` hands out
+/// one job for each instance in `acked`, and no other.
+fn hands_out_one_job_each(port: u16, acked: &BTreeSet<String>) {
+    let jobs = activate(port, 5000, 600_000);
+    one_each("job", &jobs, acked);
+    assert_eq!(jobs.len(), acked.len(), "a job of an unknown instance");
 }
 
 fn complete(port: u16, job: &str) -> u16 {
@@ -497,7 +498,10 @@ fn complete(port: u16, job: &str) -> u16 {
 
 /// The instances the search API lists, one entry per listed item.
 fn searched(port: u16) -> Vec<String> {
-    let body = r#"{"page":{"limit":5000}}"#;
+    search(port, r#"{"page":{"limit":5000}}"#)
+}
+
+fn search(port: u16, body: &str) -> Vec<String> {
     let (status, raw) = request(port, "POST", "/v2/process-instances/search", body).unwrap();
     assert_eq!(status, 200, "{raw}");
     json(&raw)["items"]
@@ -669,7 +673,7 @@ fn only_acknowledged_creates_must_have_a_job() {
         let own = |(job, instance): &(&str, &str)| (job.to_string(), instance.to_string());
         let jobs: Vec<_> = jobs.iter().map(own).collect();
         let acked = BTreeSet::from(["a".to_string(), "b".to_string()]);
-        std::panic::catch_unwind(|| one_job_each(&jobs, &acked))
+        std::panic::catch_unwind(|| one_each("job", &jobs, &acked))
             .map_err(|e| *e.downcast::<String>().unwrap())
     };
     assert_eq!(check(&[("1", "a"), ("2", "b")]), Ok(()));
@@ -678,7 +682,7 @@ fn only_acknowledged_creates_must_have_a_job() {
     for (jobs, why) in [
         ([("1", "a"), ("2", "unacked")], "b has no job"),
         ([("1", "a"), ("2", "a")], "a has two jobs"),
-        ([("1", "a"), ("1", "b")], "job 1 was handed out twice"),
+        ([("1", "a"), ("1", "b")], "job 1 is there twice"),
     ] {
         assert_eq!(check(&jobs), Err(why.to_string()));
     }
@@ -733,7 +737,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let mut source = pair.source(&[]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
-    let mut jobs = activate_jobs(source.port, 10, 600_000);
+    let mut jobs = activate(source.port, 10, 600_000);
     assert_eq!(jobs.len(), 10);
     let locked: Vec<String> = jobs.iter().map(|(job, _)| job.clone()).collect();
 
@@ -772,8 +776,8 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    jobs.extend(activate_jobs(leader.port, 5000, 600_000));
-    one_job_each(&jobs, &acked);
+    jobs.extend(activate(leader.port, 5000, 600_000));
+    one_each("job", &jobs, &acked);
     for job in &locked {
         assert_eq!(complete(leader.port, job), 204);
         assert_ne!(complete(leader.port, job), 204, "completed twice");
@@ -881,16 +885,18 @@ fn timers_around_a_go_live_fire_once() {
     // Long enough for the first timers to fire on the source.
     std::thread::sleep(Duration::from_millis(3000));
     let (code, _, err) = pair.go_live(&[]);
-    let acked = writers.stop().len();
+    let acked = writers.stop();
     assert_eq!(code, 0, "{err}");
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
-    until("every instance completes on the new leader", || {
-        let body = r#"{"filter":{"state":"COMPLETED"},"page":{"limit":5000}}"#;
-        let (status, raw) =
-            request(leader.port, "POST", "/v2/process-instances/search", body).unwrap();
-        status == 200 && json(&raw)["items"].as_array().unwrap().len() >= acked
-    });
+    until(
+        "every acknowledged instance completes on the new leader",
+        || {
+            let body = r#"{"filter":{"state":"COMPLETED"},"page":{"limit":5000}}"#;
+            let completed = BTreeSet::from_iter(search(leader.port, body));
+            acked.is_subset(&completed)
+        },
+    );
     drop(leader);
     let fence = match pair.record(&pair.standby_dir()) {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
@@ -902,16 +908,21 @@ fn timers_around_a_go_live_fire_once() {
         end.total_events,
         "the whole journal"
     );
-    let mut fired = BTreeSet::new();
+    let mut fired = Vec::new();
     let mut before = 0;
     for (i, e) in end.events.iter().enumerate() {
-        if let Event::TimerTriggered { timer_key, .. } = e {
-            assert!(fired.insert(*timer_key), "a timer fired twice");
+        if let Event::TimerTriggered {
+            timer_key,
+            instance_key,
+            ..
+        } = e
+        {
+            fired.push((timer_key.to_string(), instance_key.to_string()));
             before += usize::from(i < fence);
         }
     }
     assert!(before > 0 && before < fired.len(), "timers on both sides");
-    assert!(fired.len() >= acked);
+    one_each("fired timer", &fired, &acked);
 }
 
 /// Two single nodes never write one history archive directory.
@@ -936,7 +947,10 @@ fn two_nodes_never_share_an_archive() {
 /// Runs one crash and its documented recovery. `on_source` picks the side
 /// that dies at `point`; `fenced` is whether the fence was on disk by then.
 fn crash(point: &str, on_source: bool, fenced: bool) {
-    let pair = Pair::new(point);
+    crash_on(&Pair::new(point), point, on_source, fenced);
+}
+
+fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
     let env = [
         (CRASH, point),
         ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000"),
@@ -963,7 +977,15 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         // The documented recovery: start the source again.
         source = pair.source(&[]);
         until("the go-live ends", || go_live.exited().is_some());
-        go_live.exited().unwrap().code()
+        let code = go_live.exited().unwrap().code();
+        if point == "source-before-fence" {
+            // The standby has applied everything and only lacks the fence, so
+            // below it must refuse to serve, never lead by now.
+            assert_eq!(code, Some(5), "{point}");
+            let record = pair.record(&pair.standby_dir());
+            assert!(matches!(record, Some(Record::Applied { .. })), "{record:?}");
+        }
+        code
     } else {
         let (code, _, err) = pair.go_live(&env[..1]);
         assert_eq!(code, -1, "{point}: killed, {err}");
@@ -981,7 +1003,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         holds_all_and_serves(source.port, &mut acked);
     }
 
-    finish_go_live(&pair, &mut source, acked, point, on_source && on_a);
+    finish_go_live(pair, &mut source, acked, point, on_source && on_a);
 }
 
 /// The documented recovery of an interrupted go-live, with the source running:
@@ -1415,7 +1437,7 @@ fn a_new_leader_starts_only_on_the_stores_it_took_over() {
     refused();
     let leader = Node::boot(&dir, &[]);
     holds_all(leader.port, &acked);
-    assert_eq!(activate(leader.port, 5000, 600_000).len(), acked.len());
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// A new leader that hands over again and gets the lead back still holds only
@@ -1457,7 +1479,7 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     }
     let b = Node::boot(&b_dir, &[]);
     holds_all(b.port, &acked);
-    assert_eq!(activate(b.port, 5000, 600_000).len(), acked.len());
+    hands_out_one_job_each(b.port, &acked);
 }
 
 /// The no-write rollback: the new node gives the lead up for good, then the
@@ -1670,6 +1692,17 @@ fn cross_release_go_live_under_load_moves_everything_once() {
     go_live_under_load(&Pair::with_source("cross-load", Some(old_bin())), false);
 }
 
+/// The older source dies right before its fence is on disk, and right after.
+/// This build does not serve until the older one has proven the fence.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN (scripts/upgrade-harness.sh go-live-run)"]
+fn cross_release_standby_waits_for_the_older_sources_fence() {
+    for (point, fenced) in [("source-before-fence", false), ("source-fenced", true)] {
+        let pair = Pair::with_source(&format!("cross-{point}"), Some(old_bin()));
+        crash_on(&pair, point, true, fenced);
+    }
+}
+
 /// The way back from an upgrade: this build gives the lead up, the older
 /// source reads its proof, starts again and leads with every write.
 #[test]
@@ -1715,7 +1748,7 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     holds_all(source.port, &acked);
     add_new(&mut acked, create_n(source.port, 1));
     holds_all(source.port, &acked);
-    assert_eq!(activate(source.port, 5000, 600_000).len(), acked.len());
+    hands_out_one_job_each(source.port, &acked);
     source.kill();
 
     // This build reads the older one's `resumed` record, also without the
