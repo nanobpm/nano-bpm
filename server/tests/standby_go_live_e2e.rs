@@ -7,6 +7,9 @@
 //! again, run `standby go-live` again) and check that exactly one node leads
 //! and every acknowledged instance is there once, with every document as the
 //! client left it.
+//!
+//! A killed process loses nothing it wrote. What a power loss would leave is
+//! tested in [`power_loss`].
 
 #![cfg(unix)]
 #![allow(
@@ -17,6 +20,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[cfg(target_os = "linux")]
+mod power_loss;
 mod server_guard;
 
 use std::collections::BTreeSet;
@@ -43,6 +48,8 @@ struct Pair {
     root: PathBuf,
     /// The source's internal listener, fixed so a restart is found again.
     internal: u16,
+    /// Set for every server and command of this pair.
+    env: Vec<(String, String)>,
 }
 
 impl Pair {
@@ -56,7 +63,11 @@ impl Pair {
         std::fs::create_dir_all(root.join("source")).unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let internal = free.local_addr().unwrap().port();
-        Self { root, internal }
+        Self {
+            root,
+            internal,
+            env: Vec::new(),
+        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -73,6 +84,15 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
+        self.with_source_env(env, |all| Node::boot(dir, all))
+    }
+
+    /// Calls `run` with the settings of a source, and `env`.
+    fn with_source_env<T>(
+        &self,
+        env: &[(&str, &str)],
+        run: impl FnOnce(&[(&str, &str)]) -> T,
+    ) -> T {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -80,8 +100,13 @@ impl Pair {
             ("NANOBPMN_STANDBY_OUTBOX", outbox.to_str().unwrap()),
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
+        all.extend(self.shared_env());
         all.extend_from_slice(env);
-        Node::boot(dir, &all)
+        run(&all)
+    }
+
+    fn shared_env(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -94,6 +119,7 @@ impl Pair {
             .args(extra)
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied())
             .stdin(Stdio::null());
         command
@@ -122,6 +148,7 @@ impl Pair {
             .arg("--proof")
             .arg(self.proof())
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(self.shared_env())
             .envs(env.iter().copied());
         run(command)
     }
@@ -332,6 +359,28 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     let found = searched(port);
     let distinct: BTreeSet<&String> = found.iter().collect();
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
+}
+
+/// Those of `acked` that the journal in `dir` does not recover.
+fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
+    let (engine, _) = seglog::recover(dir).unwrap();
+    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
+    acked.iter().filter(lost).cloned().collect()
+}
+
+/// The node on `port` holds every write in `acked`, then takes a new one. In
+/// this order: a node that lost writes may give their keys out again, and
+/// would then seem to hold them.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+    holds_all(port, acked);
+    until("it takes a new write", || {
+        let Some(key) = create(port) else {
+            return false;
+        };
+        assert!(acked.insert(key), "a key was given out twice");
+        true
+    });
+    holds_all(port, acked);
 }
 
 /// The fenced source answers 503 and names the new leader.
@@ -651,20 +700,34 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     }
     if on_a {
         // Before the fence the source returns to service by itself.
-        until("the source serves again", || {
-            create(source.port).is_some_and(|k| acked.insert(k))
-        });
+        holds_all_and_serves(source.port, &mut acked);
         until("the source takes documents again", || {
             upload(source.port, "later", "after the crash").is_some_and(|(s, _)| s == 201)
         });
         known.insert("later".into(), Some("after the crash".into()));
     }
 
+    finish_go_live(&pair, &mut source, &theirs, acked, &known, point, on_source && on_a);
+}
+
+/// The documented recovery of an interrupted go-live, with the source running:
+/// run the command again until exactly one node leads, with every write in
+/// `acked`. `may_reattach` is whether the source restarted without a fence, so
+/// that the answer may also be a new copy.
+fn finish_go_live(
+    pair: &Pair,
+    source: &mut Node,
+    theirs: &[(&str, &str)],
+    mut acked: BTreeSet<String>,
+    known: &Known,
+    point: &str,
+    may_reattach: bool,
+) {
     // Run the command again: exactly one node leads.
     let mut all = String::new();
     let mut code = -1;
     for _ in 0..3 {
-        let (c, _, err) = pair.go_live(&theirs);
+        let (c, _, err) = pair.go_live(theirs);
         code = c;
         all += &err;
         match c {
@@ -675,7 +738,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             // the old copy, and cannot prove that it is not a backup of a
             // fenced one: the documented answer is a new copy.
             3 | 5 => {
-                assert!(on_source && on_a, "{point}: {err}");
+                assert!(may_reattach, "{point}: {err}");
                 std::fs::remove_dir_all(pair.standby_dir()).unwrap();
                 pair.attach();
             }
@@ -692,11 +755,11 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         request(source.port, "GET", "/v2/topology", "").is_some_and(|(s, _)| s == 503)
     });
     is_fenced(source.port);
-    let leader = Node::boot(&pair.standby_dir(), &theirs);
-    holds_all(leader.port, &acked);
-    serves_documents(leader.port, &known);
-    acked.extend(create_n(leader.port, 1));
-    holds_all(leader.port, &acked);
+    let mut env: Vec<_> = pair.shared_env().collect();
+    env.extend_from_slice(theirs);
+    let leader = Node::boot(&pair.standby_dir(), &env);
+    serves_documents(leader.port, known);
+    holds_all_and_serves(leader.port, &mut acked);
 }
 
 #[test]

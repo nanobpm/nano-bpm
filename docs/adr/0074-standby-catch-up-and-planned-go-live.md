@@ -150,7 +150,7 @@ catch-up by the event tail. "Not moved" means documented as staying behind.
 | Events after the base position | source journal | Replicated | The tail stream. |
 | Cold archive `journal.cold.*.jsonl.z` | data dir (`seglog.rs:2425-2431`) | Copied | `migrate_by_replay` needs it to rebuild on a format break. Without it, the standby's first breaking upgrade fails closed. |
 | Journal sidecars: `journal.head`, `journal.pphead`, `.ppmeta`, `journal.incarnation`, rebase and backfill floors, reseed markers (`seglog.rs:54-62`, `:1084`, `:1129`, `:1198`, `:4366`, `:4577`) | data dir | **Not copied, regenerated** | They describe the source's own files. The standby writes its own when it lays down the copy. **(open)** Whether the rebase floor must carry over. Issue I2 decides, with a test that recovery accepts the copy. |
-| Read model `read-model.sqlite` and shards `read-model.p<N>.sqlite` | data dir (`main.rs:45470`, `:5173-5186`) | Copied, then replicated | It holds history the journal no longer has. The standby projects the tail through its own exporter from the copy's `exported_position`. |
+| Read model `read-model.sqlite` and shards `read-model.p<N>.sqlite` | data dir (`main.rs:45470`, `:5173-5186`) | Copied, then replicated | It holds history the journal no longer has. The standby projects the tail through its own exporter from the copy's `exported_position`. If ADR 0075's split is adopted, the hot and history files must be copied by one coordinated procedure (ADR 0075, invariant L3). |
 | `<shard>.archive-epoch` | data dir (`main.rs:6838-6844`) | Copied | It belongs to the shard it sits next to. |
 | Terminal archive | **(open)**: the path was not located (named in a comment at `seglog.rs:2399`) | Copied | `replay_terminal_archive` needs it to rebuild history. |
 | Variable spill `var-spill.sqlite` | data dir (`main.rs:3490`, `:9689`) | Copied | Snapshots refer into it. **(open)** Whether the event tail keeps it current, or the spill writes are side-effects outside events. Issue I3 must test it. |
@@ -254,6 +254,11 @@ state, the handover id, the other side's node identity and the fence position. A
 a record it finds writes it again first: its writer may have died before the directory fsync, and a
 fence, or a release, that a power loss can take back proves nothing. Windows has no directory fsync,
 so go-live and rollback refuse to run there.
+
+Evidence: `server/tests/power_loss/` (Linux) cuts the power around the syncs of each handover record
+and of the standby's journal append and seal, in the real server and commands. It simulates the loss
+above the file system: it keeps only the file contents and names that were synced, the least that
+POSIX promises. It does not test a kernel, a file system or a disk that breaks that promise.
 
 A journal can already be fenced in memory: a fenced journal's partition is out of service and the
 tick skips it (`server/src/main.rs:32229-32232`, #2447). The handover fence should reuse that flag at

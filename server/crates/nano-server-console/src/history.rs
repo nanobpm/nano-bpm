@@ -23,7 +23,8 @@ use nano_server_storage::readstore::ProcessInstanceRow;
 use serde::Serialize;
 
 use super::{
-    ConsoleServer, IncidentDto, InstanceDetailDto, InstanceDto, InstancePage, VariableDto,
+    ConsoleServer, ElementInstancesDto, IncidentDto, InstanceDetailDto, InstanceDto, InstancePage,
+    MAX_ELEMENT_INSTANCES, VariableDto, build_element_instances,
 };
 
 /// Renders epoch milliseconds as an ISO-8601 datetime. An out-of-range value
@@ -340,7 +341,7 @@ pub(crate) async fn archived_instance_detail(
     if instance_history_deleted(server.store(), key, &at).map_err(ArchiveLookupIncomplete)? {
         return Ok(None);
     }
-    let (row, variables, incidents) = decoded?;
+    let (row, variables, incidents, element_instances) = decoded?;
     let mut instance = InstanceDto::from(&row);
     instance.archived = Some(ArchiveLocationDto::from(&at));
     Ok(Some(InstanceDetailDto {
@@ -351,12 +352,20 @@ pub(crate) async fn archived_instance_detail(
         incidents,
         active_elements: Vec::new(),
         called_instances: Vec::new(),
+        element_instances,
     }))
 }
 
 /// An archived record decoded for the detail view: its instance row,
-/// variables and incidents. Runs inside the admitted cold read.
-type DecodedArchived = (ProcessInstanceRow, Vec<VariableDto>, Vec<IncidentDto>);
+/// variables, incidents and element instances. Runs inside the admitted cold
+/// read. Element instances only label variable scopes, so rows that do not
+/// decode leave them out (`None`) instead of failing the lookup.
+type DecodedArchived = (
+    ProcessInstanceRow,
+    Vec<VariableDto>,
+    Vec<IncidentDto>,
+    Option<ElementInstancesDto>,
+);
 
 fn decode_archived(
     key: u64,
@@ -375,7 +384,7 @@ fn decode_archived(
             at.segment, e.skipped, e.table
         ))
     };
-    let variables = rec
+    let variables: Vec<VariableDto> = rec
         .variable_rows()
         .map_err(undecodable)?
         .into_iter()
@@ -391,7 +400,25 @@ fn decode_archived(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Ok((row, variables, incidents))
+    // A record without the table predates it or never had runs; either way
+    // there is no map to offer, which is not the same as "no element ran".
+    let element_instances = match rec.element_instance_rows() {
+        Ok(rows) if rows.is_empty() => None,
+        Ok(rows) => Some(build_element_instances(
+            rows,
+            &variables,
+            MAX_ELEMENT_INSTANCES,
+        )),
+        Err(e) => {
+            tracing::warn!(
+                key,
+                skipped = e.skipped,
+                "archived element instances unreadable"
+            );
+            None
+        }
+    };
+    Ok((row, variables, incidents, element_instances))
 }
 
 /// Whether the archived record of `key`, archived `at`, is explicitly

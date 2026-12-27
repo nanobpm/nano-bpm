@@ -282,6 +282,36 @@ export type InstanceDetail = {
      * The child process instances this instance spawned via call activities (parent -> child navigation). Mirrors Operate's Details-tab "Called Process Instance" row — and "View all" for a multi-instance call activity, which yields one entry per spawned child, all sharing the same `calling_element_id`. Each entry names the call-activity cell (`calling_element_id`) that spawned the child, resolved from the child's `parent_element_instance_key`, so the Explorer can jump from a call-activity cell to its called instance. Empty when this instance has no call activities or none have spawned a child yet.
      */
     called_instances: Array<CalledInstance>;
+    /**
+     * The instance's element instances (runs), active and ended, in start order. Maps a variable's `scope_key` to its element and run. Bounded: every run that owns a variable is listed, then active and the newest other runs up to 1000 in all. Compare with `element_instances_total` to detect a partial list. Absent when the mapping is unavailable (an older server, or an archived instance whose record does not carry it).
+     */
+    element_instances?: Array<ElementInstance>;
+    /**
+     * How many element instances the instance has, listed or not. Present whenever `element_instances` is.
+     */
+    element_instances_total?: number;
+};
+
+export type ElementInstance = {
+    /**
+     * Element instance key; the `scope_key` of the run's local variables.
+     */
+    key: string;
+    element_id: string;
+    element_name: string | null;
+    /**
+     * Camunda element type spelling (e.g. SERVICE_TASK).
+     */
+    element_type: string;
+    /**
+     * `Active` | `Completed` | `Terminated`.
+     */
+    state: string;
+    start_date_ms: number;
+    /**
+     * The enclosing element instance (sub-process or multi-instance body); `null` at process level.
+     */
+    parent_scope_key: string | null;
 };
 
 export type CalledInstance = {

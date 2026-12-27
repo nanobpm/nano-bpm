@@ -2012,6 +2012,45 @@ components:
             a child yet.
           type: array
           items: { $ref: '#/components/schemas/CalledInstance' }
+        element_instances:
+          description: >-
+            The instance's element instances (runs), active and ended, in start
+            order. Maps a variable's `scope_key` to its element and run. Bounded:
+            every run that owns a variable is listed, then active and the newest
+            other runs up to 1000 in all. Compare with `element_instances_total`
+            to detect a partial list. Absent when the mapping is unavailable (an
+            older server, or an archived instance whose record does not carry it).
+          type: array
+          items: { $ref: '#/components/schemas/ElementInstance' }
+        element_instances_total:
+          description: >-
+            How many element instances the instance has, listed or not. Present
+            whenever `element_instances` is.
+          type: integer
+          format: int64
+
+    ElementInstance:
+      type: object
+      required: [key, element_id, element_name, element_type, state, start_date_ms, parent_scope_key]
+      properties:
+        key:
+          type: string
+          description: Element instance key; the `scope_key` of the run's local variables.
+        element_id: { type: string }
+        element_name: { type: string, nullable: true }
+        element_type:
+          type: string
+          description: Camunda element type spelling (e.g. SERVICE_TASK).
+        state:
+          type: string
+          description: '`Active` | `Completed` | `Terminated`.'
+        start_date_ms: { type: integer, format: int64 }
+        parent_scope_key:
+          type: string
+          nullable: true
+          description: >-
+            The enclosing element instance (sub-process or multi-instance body);
+            `null` at process level.
 
     CalledInstance:
       type: object

@@ -581,6 +581,11 @@ clone fresh do not, and hit these traps:
   and removes it afterwards. A binary built against the placeholder serves a
   placeholder page instead of the console.
 
+- **PTY tests skip in sandboxes.** `nano-server-console` tests that need a
+  pseudo-terminal print `SKIPPED: cannot open a PTY …` and pass where the
+  sandbox denies one (#4576); with `CI` set they fail instead. Tests must not
+  read the real `$HOME` either: point it at a temp dir.
+
 ### Checking a server crate in a fresh clone
 
 To `cargo check` / `test` / `clippy` one `server/` member without running
