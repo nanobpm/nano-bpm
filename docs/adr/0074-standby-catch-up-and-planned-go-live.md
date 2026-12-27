@@ -541,6 +541,21 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   started on the standby's directory needs
   `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
+- **Documents at go-live.** (https://github.com/nanobpm/nano-bpm/issues/4548)
+  The drain also stops uploads, deletions and the expiry sweep (503;
+  downloads go on). It waits for the change under way before it reads `F`,
+  so no document change is later than `F`, and the ticket names the last one
+  (`documents`). The standby applies every change up to it, syncs the
+  directory, and sends an inventory digest (each document's id, metadata,
+  which holds the content hash, and content size) with its engine digest;
+  the source fences only when both match its own. Content is hashed before
+  the drain, not during the pause: the standby checks every document once
+  while it tails, and each later change as it applies it. An aborted drain
+  lifts the pause. `go-live`, and every start of a node that took over,
+  refuse a document store other than `<data-dir>/external/documents` when
+  that directory exists. The new leader notes its first stored, deleted or
+  expired document in `handover.json` (`documents_changed`) before it makes
+  the change, and a rollback is then refused.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's

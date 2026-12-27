@@ -1651,13 +1651,36 @@ pub fn check_store_paths(
     if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
         return Ok(());
     }
-    check_layout(dir, journal, read_model, layout)
+    check_stores(dir, journal, read_model, layout)
 }
 
-/// The checks of [`check_store_paths`], whether or not the copy in `dir` was
-/// adopted already. An attach adopts its copy, so a directory that takes over
-/// from its source (#4333) has no manifest left.
+/// The checks of [`check_store_paths`] for a directory that takes over from
+/// its source (#4333), whether or not its copy was adopted already: an attach
+/// adopts it, so there is no manifest left. When the source handed over a
+/// local document store, the node must also serve that one (#4548), so
+/// `documents` is its configured document directory.
 pub fn check_layout(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+    documents: Option<&Path>,
+) -> Result<(), BaseCopyError> {
+    check_stores(dir, journal, read_model, layout)?;
+    let own = documents_dir(dir);
+    if own.try_exists().map_err(BaseCopyError::Io)? && !documents.is_some_and(|d| same_dir(d, &own))
+    {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured document store is {}; it must be the handed-over one: set \
+             NANOBPM_DOCUMENT_STORE=local and NANOBPM_DOCUMENT_STORE_PATH={}",
+            documents.map_or_else(|| "in memory".to_string(), |p| p.display().to_string()),
+            own.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_stores(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,

@@ -24,6 +24,7 @@
 //! can forge or extend one without the link secret.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use axum::body::Body;
@@ -210,9 +211,9 @@ fn random_secret() -> Vec<u8> {
 
 /// The problem for an endpoint that only knows 400 (create/link).
 fn bad_request(e: &DocumentError) -> models::ProblemDetail {
-    match e {
-        DocumentError::Io(_) => problem("Internal Server Error", 500, e.detail()),
-        _ => rejection(ProblemKind::InvalidArgument, e.detail()),
+    match e.server_failure() {
+        Some((status, title)) => problem(title, status, e.detail()),
+        None => rejection(ProblemKind::InvalidArgument, e.detail()),
     }
 }
 
@@ -222,6 +223,12 @@ pub struct DocumentStore {
     memory: Mutex<MemoryDocuments>,
     /// The `local` store's changes, recorded while a standby is held (#4454).
     tail: DocumentTail,
+    /// Set while this node hands over (#4548): the `local` store refuses every
+    /// change. Writers read it under the store's exclusive lock.
+    paused: AtomicBool,
+    /// The data directories whose handover record must name a document change
+    /// before the first one is made; emptied by it.
+    unnoted: Mutex<Vec<PathBuf>>,
 }
 
 /// The documents linked for a base copy ([`DocumentStore::pin_for_copy`]).
@@ -246,11 +253,69 @@ impl DocumentStore {
                 )
             })?;
         }
-        Ok(Self {
+        Ok(Self::with_config(config))
+    }
+
+    fn with_config(config: DocumentConfig) -> Self {
+        Self {
             config,
             memory: Mutex::new(MemoryDocuments::default()),
             tail: DocumentTail::default(),
-        })
+            paused: AtomicBool::new(false),
+            unnoted: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Refuses every change of the `local` store from now on, until
+    /// [`Self::resume`]. One already under way ends before
+    /// [`Self::settle`] returns.
+    pub(crate) fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Lifts [`Self::pause`].
+    pub(crate) fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// While paused: waits for the changes under way, then returns the last
+    /// one's number and the store's [`document_tail::inventory`]. `None` for
+    /// the in-memory store, which is not handed over.
+    pub(crate) fn settle(&self) -> Result<Option<(u64, String)>, DocumentError> {
+        let Some(dir) = self.local_dir() else {
+            return Ok(None);
+        };
+        let _lock = Self::lock_local(dir, true)?;
+        let digest = document_tail::inventory(dir).map_err(Self::io)?;
+        Ok(Some((self.tail.head(), digest)))
+    }
+
+    /// Has the first document change noted in the handover record of the data
+    /// directory `dir`, which this node serves.
+    pub(crate) fn note_changes_in(&self, dir: &Path) {
+        let mut unnoted = self.unnoted.lock().unwrap_or_else(|e| e.into_inner());
+        unnoted.push(dir.to_path_buf());
+    }
+
+    /// Durably notes that this node changes a document, before it does: after a
+    /// go-live that rules out the rollback (#4548). The change must not be made
+    /// when this fails.
+    fn note_change(&self) -> Result<(), DocumentError> {
+        let mut unnoted = self.unnoted.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(dir) = unnoted.last() {
+            nano_server_storage::handover::note_document_change(dir).map_err(Self::io)?;
+            unnoted.pop();
+        }
+        Ok(())
+    }
+
+    /// The exclusive lock for a change, refused while the store is paused.
+    fn lock_for_change(&self, dir: &Path) -> Result<std::fs::File, DocumentError> {
+        let lock = Self::lock_local(dir, true)?;
+        if self.paused.load(Ordering::SeqCst) {
+            return Err(DocumentError::Paused);
+        }
+        Ok(lock)
     }
 
     /// The directory of the `local` store.
@@ -301,15 +366,9 @@ impl DocumentStore {
         let files = held.files();
         for entry in std::fs::read_dir(dir).map_err(Self::io)? {
             let path = entry.map_err(Self::io)?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(id) = document_tail::metadata_id(&path) else {
                 continue;
             };
-            if validate_document_id(id).is_err() {
-                continue;
-            }
             Self::pin_document(dir, &files, id)?;
         }
         Ok(Some(PinnedDocuments {
@@ -395,7 +454,7 @@ impl DocumentStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(doc, now),
             Backend::Local(dir) => {
-                let lock = Self::lock_local(dir, true)?;
+                let lock = self.lock_for_change(dir)?;
                 let (bin, json) = document_files(dir, &doc.id);
                 match self.read_local_meta(&json) {
                     Ok(Some(existing)) if !existing.expired(now) => {
@@ -407,6 +466,7 @@ impl DocumentStore {
                 // Content first, metadata last: a document is visible only once
                 // its metadata exists, so a torn write never serves partial data.
                 let encoded = serde_json::to_vec(&doc.meta).map_err(Self::io)?;
+                self.note_change()?;
                 publish_local(&bin, &json, &doc.content, &encoded, write_atomic)
                     .map_err(Self::io)?;
                 let recorded = self.record(&doc.id, Some((&encoded, &bin)));
@@ -502,9 +562,12 @@ impl DocumentStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .delete(id, now),
             Backend::Local(dir) => {
-                let lock = Self::lock_local(dir, true)?;
+                let lock = self.lock_for_change(dir)?;
                 let (bin, json) = document_files(dir, id);
                 let meta = self.read_local_meta(&json)?;
+                if meta.is_some() {
+                    self.note_change()?;
+                }
                 // Removing the metadata is what deletes the document (it is
                 // the visibility marker), so its failure is the request's.
                 // The content is cleanup: a failure there is logged and the
@@ -586,8 +649,10 @@ impl DocumentStore {
                     // One short exclusive lock per entry, never across the
                     // whole sweep, so the store stays responsive. Re-read under
                     // the lock: another node may have replaced the document.
-                    let lock = match Self::lock_local(dir, true) {
+                    let lock = match self.lock_for_change(dir) {
                         Ok(lock) => lock,
+                        // Documents expire on the node that leads next.
+                        Err(DocumentError::Paused) => return removed,
                         Err(e) => {
                             tracing::warn!(id, error = %e.detail(), "document store: sweep could not lock the store; retrying next sweep");
                             continue;
@@ -606,6 +671,10 @@ impl DocumentStore {
                         match self.read_local_meta(&json) {
                             Ok(Some(m)) if m.expired(now) => {}
                             _ => continue,
+                        }
+                        if let Err(e) = self.note_change() {
+                            tracing::warn!(id, error = %e.detail(), "document store: could not note an expiry; retrying next sweep");
+                            continue;
                         }
                         if let Err(e) = remove_if_present(&json) {
                             tracing::warn!(id, error = %e, "document store: could not remove expired metadata; retrying next sweep");
@@ -730,10 +799,14 @@ static LINK_SCHEME: OnceLock<&'static str> = OnceLock::new();
 /// ([`install_from_env`]); anything earlier (unit tests) gets the default
 /// in-memory store.
 pub fn store() -> &'static DocumentStore {
-    STORE.get_or_init(|| DocumentStore {
-        config: DocumentConfig::in_memory(),
-        memory: Mutex::new(MemoryDocuments::default()),
-        tail: DocumentTail::default(),
+    STORE.get_or_init(|| DocumentStore::with_config(DocumentConfig::in_memory()))
+}
+
+/// The directory of the `local` store the environment configures.
+pub(crate) fn configured_dir() -> Result<Option<PathBuf>, String> {
+    Ok(match DocumentConfig::from_env()?.backend {
+        Backend::InMemory => None,
+        Backend::Local(dir) => Some(dir),
     })
 }
 
@@ -805,7 +878,9 @@ pub async fn body_limit_layer(
     if let Some(limit) = upload_body_limit(req.method(), req.uri().path()) {
         axum::extract::DefaultBodyLimit::max(limit).apply(&mut req);
     }
-    let remap = has_no_5xx_variant(req.method(), req.uri().path());
+    let remap = has_no_5xx_variant(req.method(), req.uri().path())
+        || (req.method() == axum::http::Method::DELETE
+            && req.uri().path().starts_with("/v2/documents/"));
     let resp = next.run(req).await;
     if remap {
         server_errors_as_5xx(resp).await
@@ -831,11 +906,14 @@ fn has_no_5xx_variant(method: &axum::http::Method, path: &str) -> bool {
             .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
-/// Re-statuses a `400` whose problem body says `status: 500` (a store I/O
-/// failure on an endpoint whose generated enum only knows 400) to a real 500,
-/// so clients classify and retry a server failure correctly.
+/// Re-statuses a `400` or `500` whose problem body names another 5xx status (a
+/// store failure on an endpoint whose generated enum lacks that status) to that
+/// one, so clients classify and retry a server failure correctly.
 async fn server_errors_as_5xx(resp: axum::response::Response) -> axum::response::Response {
-    if resp.status() != StatusCode::BAD_REQUEST {
+    if !matches!(
+        resp.status(),
+        StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR
+    ) {
         return resp;
     }
     let (mut parts, body) = resp.into_parts();
@@ -843,12 +921,13 @@ async fn server_errors_as_5xx(resp: axum::response::Response) -> axum::response:
         parts.status = StatusCode::INTERNAL_SERVER_ERROR;
         return Response::from_parts(parts, Body::empty());
     };
-    let is_server_error = serde_json::from_slice::<serde_json::Value>(&bytes)
+    let server_error = serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
         .and_then(|v| v.get("status").and_then(serde_json::Value::as_u64))
-        .is_some_and(|s| (500..600).contains(&s));
-    if is_server_error {
-        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        .and_then(|s| StatusCode::from_u16(u16::try_from(s).ok()?).ok())
+        .filter(StatusCode::is_server_error);
+    if let Some(status) = server_error {
+        parts.status = status;
     }
     Response::from_parts(parts, Body::from(bytes))
 }
@@ -1101,6 +1180,8 @@ impl ServerImpl {
             .await;
             match outcome {
                 Ok((id, meta)) => created.push(reference(store.store_id(), id, meta)),
+                // The rest would be refused too.
+                Err(e @ DocumentError::Paused) if created.is_empty() => return bad(e),
                 Err(e) => {
                     let p = bad_request(&e);
                     failed.push(batch_failure(display_name, p.status, p.title, p.detail));
@@ -1161,12 +1242,9 @@ impl ServerImpl {
         };
         Ok(match result {
             Ok(()) => Resp::Status204_TheDocumentWasDeletedSuccessfully,
-            Err(DocumentError::Io(e)) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal Server Error",
-                    500,
-                    DocumentError::Io(e).detail(),
-                ))
+            // `body_limit_layer` answers the status the problem names.
+            Err(e) if e.server_failure().is_some() => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(bad_request(&e))
             }
             Err(e) => Resp::Status404_TheDocumentWithTheGivenIDWasNotFound(rejection(
                 ProblemKind::NotFound,

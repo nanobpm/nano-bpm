@@ -82,12 +82,6 @@ pub(crate) struct Query {
     dest: String,
 }
 
-/// Whether this node keeps documents in a local directory, which go-live
-/// does not hand over yet.
-pub(crate) fn local_document_store() -> bool {
-    crate::documents::store().local_dir().is_some()
-}
-
 /// The copy's sources: the paths the running node uses (#4329 review), but
 /// for the documents, which [`take`] pins (#4454).
 fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
@@ -450,9 +444,12 @@ pub(crate) fn lock_for_serving(
     journal: Option<&Path>,
     db: Option<&Path>,
 ) -> std::io::Result<std::fs::File> {
-    nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir, || {
-        basecopy::check_layout(dir, journal, db, configured_layout())
-    })
+    let documents = crate::documents::store();
+    let lock = nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir, || {
+        basecopy::check_layout(dir, journal, db, configured_layout(), documents.local_dir())
+    })?;
+    documents.note_changes_in(dir);
+    Ok(lock)
 }
 
 /// Checks every directory a base copy may have been restored into, before any

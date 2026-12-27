@@ -1716,3 +1716,133 @@ fn a_document_listed_twice_is_pinned_at_its_current_version() {
     let first = tail.open_content(from + 1).unwrap();
     assert_eq!(std::io::read_to_string(first).unwrap(), "first");
 }
+
+/// #4548: a paused store refuses every change and serves reads, and the
+/// expiry sweep waits too.
+#[test]
+fn a_paused_store_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let now = Utc::now();
+    put(&store, "kept", b"kept");
+    let mut short = doc(Some("short"), b"short");
+    short.expires_at = Some(now + TimeDelta::seconds(5));
+    store.create(short, now).unwrap();
+    store.pause();
+    let settled = store.settle().unwrap();
+    assert!(settled.is_some());
+    let later = now + TimeDelta::seconds(60);
+    assert_eq!(
+        store.create(doc(Some("new"), b"x"), now).unwrap_err(),
+        DocumentError::Paused
+    );
+    assert_eq!(store.delete("kept", now), Err(DocumentError::Paused));
+    assert_eq!(store.sweep(later), 0);
+    assert_eq!(store.get("kept", None, now).unwrap().1, b"kept");
+    assert_eq!(store.settle().unwrap(), settled);
+    store.resume();
+    assert_eq!(store.sweep(later), 1);
+    put(&store, "new", b"x");
+    assert_ne!(store.settle().unwrap(), settled);
+    assert_eq!(mem_store().settle().unwrap(), None);
+}
+
+/// A change holds the store's lock, so one that began before the pause is in
+/// what [`DocumentStore::settle`] returns.
+#[test]
+fn settling_waits_for_a_change_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let lock = store.lock_for_change(dir.path()).unwrap();
+    store.pause();
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = &store;
+        s.spawn(move || tx.send(store.settle().unwrap()).unwrap());
+        let early = rx.recv_timeout(std::time::Duration::from_millis(100));
+        assert!(early.is_err(), "settled during a change");
+        drop(lock);
+        assert!(rx.recv().unwrap().is_some());
+    });
+}
+
+/// #4548: a new leader notes its first upload, deletion or expiry before it
+/// makes it, and makes none it cannot note.
+#[test]
+fn a_new_leader_notes_its_first_document_change() {
+    use nano_server_storage::handover::{HANDOVER_NAME, Record, Ticket, load, store as save};
+    let leading = |documents_changed| Record::Leading {
+        ticket: Ticket {
+            attempt: "a".into(),
+            position: 1,
+            standby_id: "s".into(),
+            documents: Some(1),
+        },
+        source_unreachable: false,
+        activated: false,
+        documents_changed,
+    };
+    let now = Utc::now();
+    let later = now + TimeDelta::seconds(60);
+    type Change<'a> = &'a dyn Fn(&DocumentStore) -> bool;
+    let changes: [Change; 3] = [
+        &|s| s.create(doc(Some("new"), b"x"), now).is_ok(),
+        &|s| s.delete("short", now).is_ok(),
+        &|s| s.sweep(later) == 1,
+    ];
+    for change in changes {
+        let (data, docs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = local_store(docs.path());
+        let mut short = doc(Some("short"), b"short");
+        short.expires_at = Some(now + TimeDelta::seconds(5));
+        store.create(short, now).unwrap();
+        let before = document_dir(docs.path());
+        save(data.path(), &leading(false)).unwrap();
+        store.note_changes_in(data.path());
+        assert!(store.delete("unknown", now).is_err());
+        assert_eq!(store.sweep(now), 0);
+        assert_eq!(load(data.path()).unwrap(), Some(leading(false)));
+        std::fs::write(data.path().join(HANDOVER_NAME), b"torn").unwrap();
+        assert!(!change(&store), "not noted, so not made");
+        assert!(document_dir(docs.path()) == before);
+        save(data.path(), &leading(false)).unwrap();
+        assert!(change(&store));
+        assert_eq!(load(data.path()).unwrap(), Some(leading(true)));
+    }
+}
+
+/// The inventory names what a client can tell apart, and no leftovers.
+#[test]
+fn an_inventory_tells_documents_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let digest = || document_tail::inventory(dir.path()).unwrap();
+    let empty = digest();
+    put(&store, "a", b"one");
+    let one = digest();
+    assert_ne!(one, empty);
+    std::fs::write(dir.path().join("orphan.bin"), b"x").unwrap();
+    assert_eq!(digest(), one);
+    store.delete("a", Utc::now()).unwrap();
+    assert_eq!(digest(), empty);
+    put(&store, "a", b"two");
+    assert_ne!(digest(), one);
+    document_tail::check_contents(dir.path()).unwrap();
+    std::fs::write(dir.path().join("a.bin"), b"owt").unwrap();
+    assert!(document_tail::check_contents(dir.path()).is_err());
+    std::fs::remove_file(dir.path().join("a.bin")).unwrap();
+    assert!(document_tail::check_contents(dir.path()).is_err());
+}
+
+/// The generated answers know no 503; the problem's status reaches the client.
+#[tokio::test]
+async fn a_paused_store_answers_503() {
+    let p = bad_request(&DocumentError::Paused);
+    assert_eq!(p.status, 503);
+    for generated in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+        let mut resp = Response::new(Body::from(serde_json::to_vec(&p).unwrap()));
+        *resp.status_mut() = generated;
+        let resp = server_errors_as_5xx(resp).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}

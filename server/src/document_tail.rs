@@ -265,6 +265,11 @@ impl DocumentTail {
         true
     }
 
+    /// The newest change's number.
+    pub(crate) fn head(&self) -> u64 {
+        self.inner().head
+    }
+
     /// The bytes held for the standby; more than any budget once broken.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.inner()
@@ -400,6 +405,75 @@ pub(crate) fn document_files(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
         dir.join(format!("{id}.bin")),
         dir.join(format!("{id}.json")),
     )
+}
+
+/// The id of the document whose metadata file `path` is.
+pub(crate) fn metadata_id(path: &Path) -> Option<&str> {
+    let is_metadata = path.extension().and_then(|e| e.to_str()) == Some("json");
+    let id = path.file_stem()?.to_str()?;
+    (is_metadata && validate_document_id(id).is_ok()).then_some(id)
+}
+
+/// The ids of every document in a store directory, sorted.
+fn document_ids(dir: &Path) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        ids.extend(metadata_id(&entry?.path()).map(str::to_string));
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// `None` when there is no such file.
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// One digest over every document in a store directory: its id, its metadata
+/// (which names the content hash) and its content's size. The source and the
+/// standby compare it at the fence (ADR 0074 section 2, #4548). It reads no
+/// content, since writes are paused meanwhile; [`check_contents`] does, before.
+/// The caller excludes changes.
+pub(crate) fn inventory(dir: &Path) -> io::Result<String> {
+    use std::fmt::Write as _;
+    let mut all = String::new();
+    for id in document_ids(dir)? {
+        let (bin, json) = document_files(dir, &id);
+        // Neither alone is a document.
+        if let (Some(meta), Some(content)) =
+            (if_present(fs::read(json))?, if_present(fs::metadata(bin))?)
+        {
+            let _ = writeln!(all, "{id} {} {}", content_hash(&meta), content.len());
+        }
+    }
+    Ok(content_hash(all.as_bytes()))
+}
+
+/// Checks the content of every document in the standby's directory `dir`
+/// against its content hash. [`apply`] may run meanwhile: it checks what it
+/// writes, so a document that changed since its metadata was read is skipped.
+pub(crate) fn check_contents(dir: &Path) -> io::Result<()> {
+    for id in document_ids(dir)? {
+        let (bin, json) = document_files(dir, &id);
+        let Some(meta) = if_present(fs::read(&json))? else {
+            continue;
+        };
+        let content = if_present(fs::read(&bin))?;
+        let intact = serde_json::from_slice::<StoredMetadata>(&meta).is_ok_and(|m| {
+            content.is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
+        });
+        // `apply` removes the metadata before it touches the content.
+        if !intact && if_present(fs::read(&json))?.as_ref() == Some(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("document {id} does not match its content hash"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {

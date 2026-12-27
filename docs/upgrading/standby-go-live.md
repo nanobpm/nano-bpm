@@ -4,16 +4,19 @@ A standby copies a running single node, follows it, and takes over with a short 
 design is [ADR 0074](../adr/0074-standby-catch-up-and-planned-go-live.md).
 
 **Before an upgrade, know the way back.** Going back is free until the new node writes its first
-event or hands out its first job. After that, a newer release cannot hand over to an older one: the only way back is a restore
+event, hands out its first job, or stores, deletes or expires its first document. After that, a newer release cannot hand over to an older one: the only way back is a restore
 from backup, which loses the writes since the switch.
 
 ## Before you start
 
 - The source is a single node with `NANOBPMN_STANDBY_SOURCE=1`, `NANOBPMN_INTERNAL_ADDR`,
   `NANOBPMN_STANDBY_OUTBOX` and a cluster secret. The standby uses the same secret.
-- Go-live refuses a source with a local document store (`NANOBPM_DOCUMENT_STORE=local`): a standby can
-  follow one, but the switch does not hand its documents over yet. This holds for
-  `--source-unreachable` too.
+- When the source has a local document store (`NANOBPM_DOCUMENT_STORE=local`), its documents move to
+  `<dir>/external/documents`. Set `NANOBPM_DOCUMENT_STORE=local` and
+  `NANOBPM_DOCUMENT_STORE_PATH=<dir>/external/documents` for `go-live` and for every later start on
+  `<dir>`. With any other document store both exit 2 without changing anything on the source. The
+  source must be the only process that writes to its document directory. In-memory documents do not
+  move.
 - Go-live and rollback do not run on Windows, on either side: a power loss there could undo a recorded
   fence, and both nodes would lead.
 - **Never start a fenced source, a standby that has not gone live, or a rolled-back new node with a
@@ -36,8 +39,10 @@ nanobpm-gateway-rest-server standby go-live --source <source URL> --data-dir <di
 ```
 
 `<source URL>` is the source's internal listener. `go-live` follows the source until its lag has been
-under 1,000 events for 2 seconds (`--max-lag-events`, `--ready-ms`). Then the source stops writes, the
-standby applies the rest and compares the engine state, the source fences itself durably, and the
+under 1,000 events and document changes for 2 seconds (`--max-lag-events`, `--ready-ms`). Before that it reads
+every document once and checks its content hash. Then the source stops writes, uploads and deletions
+(they answer 503; downloads go on), the standby applies the rest, both compare the engine state and
+the documents, the source fences itself durably, and the
 standby leads. Without `--serve`, start the server on `<dir>` yourself. Then move the client address.
 
 The old source answers every request with 503 and an `x-nano-new-leader` header, also after a restart.
@@ -64,17 +69,18 @@ Start the source again if it stopped, then run the same `go-live` command again.
 
 If the source is gone for good, power it off or detach its volume, then add
 `--source-unreachable --confirm-source-stopped`. **Nothing can check that statement: a source that
-comes back would lead too.** Events the standby had not received are lost.
+comes back would lead too.** Events and document changes the standby had not
+received are lost.
 
 ## Go back before the first write
 
-The new node counts any event as a write, including a timer, and any job it handed out. Stop it and run on its host:
+The new node counts any event as a write, including a timer, any job it handed out, and any document it stored, deleted or expired. Stop it and run on its host:
 
 ```bash
 nanobpm-gateway-rest-server standby rollback-release --data-dir <dir> --proof release.json
 ```
 
-It refuses if the node has written anything or handed out a job. Stop the old source, copy `release.json` to its host, run
+It refuses if the node has written anything, handed out a job or changed a document. Stop the old source, copy `release.json` to its host, run
 the next command there, and start it:
 
 ```bash

@@ -1396,6 +1396,9 @@ struct Round<'a> {
     position: u64,
     lag_events: u64,
     lag_documents: u64,
+    /// The source's last document change applied, durably; `None` when the
+    /// source keeps no local document store.
+    documents: Option<u64>,
     /// This round received neither records nor document changes.
     idle: bool,
     engine: &'a nanobpmn_engine_core::Engine,
@@ -1517,6 +1520,7 @@ fn follow_blocking(
             position,
             lag_events,
             lag_documents,
+            documents: docs_seq,
             idle: records.is_empty() && !new_documents,
             engine: &engine,
             store: &store,

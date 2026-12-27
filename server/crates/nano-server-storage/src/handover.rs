@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::basecopy_transfer::{write_atomic, write_atomic_with};
 
@@ -48,6 +49,10 @@ pub struct Ticket {
     pub position: u64,
     /// The standby the fence is for; no other node may lead on it.
     pub standby_id: String,
+    /// The source's last document change at the fence, when it keeps a local
+    /// document store (#4548); the standby holds every change up to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<u64>,
 }
 
 /// A data directory's place in a handover.
@@ -76,6 +81,10 @@ pub enum Record {
         /// show: a rollback would let the source hand it out again.
         #[serde(default)]
         activated: bool,
+        /// It stored, deleted or expired a document (#4548), which the journal
+        /// does not show either: a rollback would undo that.
+        #[serde(default)]
+        documents_changed: bool,
     },
     /// Former standby: gave the lead back before it wrote anything.
     RolledBack { ticket: Ticket },
@@ -197,9 +206,18 @@ pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
     })
 }
 
+/// Held while a serving node replaces its record: a job activation, a document
+/// change and a fence come from different threads, and none may undo another.
+static REPLACING: Mutex<()> = Mutex::new(());
+
+fn replacing() -> MutexGuard<'static, ()> {
+    REPLACING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Durably fences the source in `dir` for `ticket`, and returns the record.
 /// After an error the fence may be on disk (see [`store`]).
 pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Record> {
+    let _one = replacing();
     let record = Record::Fenced {
         ticket,
         new_leader,
@@ -212,20 +230,30 @@ pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Recor
 /// Durably notes on a leader after a go-live that it hands out jobs under
 /// soft locks, which are not journaled. A no-op on any other directory.
 pub fn note_activation(dir: &Path) -> io::Result<()> {
-    if let Some(Record::Leading {
-        ticket,
-        source_unreachable,
-        activated: false,
-    }) = load_settled(dir)?
+    note_on_leader(dir, |record| match record {
+        Record::Leading { activated, .. } => !std::mem::replace(activated, true),
+        _ => false,
+    })
+}
+
+/// Durably notes on a leader after a go-live that it changes a document, which
+/// is not journaled (#4548). A no-op on any other directory.
+pub fn note_document_change(dir: &Path) -> io::Result<()> {
+    note_on_leader(dir, |record| match record {
+        Record::Leading {
+            documents_changed, ..
+        } => !std::mem::replace(documents_changed, true),
+        _ => false,
+    })
+}
+
+/// Stores the record in `dir` again when `mark` changed it.
+fn note_on_leader(dir: &Path, mark: impl FnOnce(&mut Record) -> bool) -> io::Result<()> {
+    let _one = replacing();
+    if let Some(mut record) = load_settled(dir)?
+        && mark(&mut record)
     {
-        store(
-            dir,
-            &Record::Leading {
-                ticket,
-                source_unreachable,
-                activated: true,
-            },
-        )?;
+        store(dir, &record)?;
     }
     Ok(())
 }
@@ -325,6 +353,7 @@ mod tests {
             attempt: "a".into(),
             position: 7,
             standby_id: "s".into(),
+            documents: None,
         };
         let t = || ticket.clone();
         let new_leader = String::from("http://new.example.com");
@@ -350,6 +379,7 @@ mod tests {
                     ticket: t(),
                     source_unreachable: false,
                     activated: false,
+                    documents_changed: false,
                 },
                 true,
             ),
@@ -394,6 +424,7 @@ mod tests {
             attempt: "a".into(),
             position: 7,
             standby_id: "s".into(),
+            documents: None,
         };
         let fenced = || fence(&dir, ticket.clone(), "http://new.example.com".into()).unwrap();
         let resumed = |took_over| Record::Resumed {
@@ -407,6 +438,7 @@ mod tests {
             ticket: ticket.clone(),
             source_unreachable: false,
             activated: false,
+            documents_changed: false,
         };
         store(&dir, &leading).unwrap();
         assert!(fenced().took_over());
@@ -414,6 +446,54 @@ mod tests {
         store(&dir, &resumed(true)).unwrap();
         assert!(fenced().took_over());
         assert_eq!(load(&dir).unwrap(), Some(fenced()));
+    }
+
+    /// Neither note undoes the other, and only a leader takes one.
+    #[test]
+    fn a_leader_notes_what_its_journal_does_not_show() {
+        let dir = temp_dir("notes");
+        fs::create_dir_all(&dir).unwrap();
+        note_document_change(&dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), None);
+        for (record, _) in records() {
+            store(&dir, &record).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| note_document_change(&dir).unwrap());
+                s.spawn(|| note_activation(&dir).unwrap());
+            });
+            let back = load(&dir).unwrap().unwrap();
+            if let Record::Leading {
+                activated,
+                documents_changed,
+                ..
+            } = back
+            {
+                assert!(activated && documents_changed);
+            } else {
+                assert_eq!(back, record);
+            }
+        }
+    }
+
+    /// Records of a release that did not hand documents over still load.
+    #[test]
+    fn a_record_without_documents_loads() {
+        let raw = r#"{"state":"leading","ticket":{"attempt":"a","position":7,"standby_id":"s"},
+            "source_unreachable":false,"activated":true}"#;
+        let Record::Leading {
+            ticket,
+            documents_changed,
+            ..
+        } = serde_json::from_str(raw).unwrap()
+        else {
+            panic!("a leader");
+        };
+        assert_eq!((ticket.documents, documents_changed), (None, false));
+        assert!(
+            !serde_json::to_string(&ticket)
+                .unwrap()
+                .contains("documents")
+        );
     }
 
     #[test]

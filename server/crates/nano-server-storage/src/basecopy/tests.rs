@@ -1624,6 +1624,31 @@ fn a_copy_is_refused_unless_the_node_opens_its_stores() {
     assert!(check_store_paths(&dest, Some(&journal), Some(&renamed), other).is_err());
 }
 
+/// #4548: a node that took documents over serves exactly those.
+#[test]
+fn handed_over_documents_must_be_the_configured_store() {
+    let layout = StoreLayout {
+        segmented: true,
+        partitions: 1,
+        single_node: true,
+    };
+    let dir = temp_dir("layout-documents");
+    fs::create_dir_all(&dir).unwrap();
+    let (journal, db) = (dir.join("journal.jsonl"), dir.join("read-model.sqlite"));
+    let check =
+        |documents: Option<&Path>| check_layout(&dir, Some(&journal), Some(&db), layout, documents);
+    check(None).unwrap();
+    check(Some(&dir.join("elsewhere"))).unwrap();
+    let own = documents_dir(&dir);
+    fs::create_dir_all(&own).unwrap();
+    for other in [None, Some(dir.as_path())] {
+        let err = check(other).unwrap_err().to_string();
+        assert!(err.contains("NANOBPM_DOCUMENT_STORE_PATH"), "{err}");
+    }
+    check(Some(&own)).unwrap();
+    check(Some(&dir.join("./external/documents"))).unwrap();
+}
+
 #[test]
 fn sync_dirs_under_parent_of_a_bare_relative_root_is_dot() {
     assert_eq!(parent_dir_of(Path::new("standby")), Path::new("."));

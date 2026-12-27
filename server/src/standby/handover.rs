@@ -75,6 +75,18 @@ struct FenceRequest {
     ticket: Ticket,
     /// The standby's engine digest at `ticket.position`.
     digest: String,
+    /// The standby's [`document_tail::inventory`] at `ticket.documents`.
+    #[serde(default)]
+    documents: Option<String>,
+}
+
+/// What both sides hold at the fence position: the engine digest, and the
+/// documents' when the source keeps a local document store. Empty when a
+/// standby that restarted no longer knows it.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct State {
+    digest: String,
+    documents: Option<String>,
 }
 
 /// The source's answer to a [`FenceRequest`]. An HTTP error, whatever its
@@ -112,8 +124,8 @@ struct Drain {
     /// The current attempt; the fence is only for its ticket.
     attempt: String,
     /// Set once the source is drained: the ticket, where clients go next, and
-    /// the engine digest at the fence position.
-    ready: Option<(Ticket, String, String)>,
+    /// the state at the fence position.
+    ready: Option<(Ticket, String, State)>,
     /// The fence write failed: whether it is on disk is unknown, so the
     /// source neither resumes nor drains again until a retry or a restart.
     in_doubt: bool,
@@ -201,16 +213,10 @@ fn drain_timeout() -> Duration {
         .map_or(DRAIN_TIMEOUT, Duration::from_millis)
 }
 
-/// S1: pauses writes and ticks, and names the fence position. A new drain
-/// replaces an unfinished one, whose ticket can then never be fenced.
+/// S1: pauses writes, document changes and ticks, and names the fence position.
+/// A new drain replaces an unfinished one, whose ticket can then never be fenced.
 async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
     handover::check_platform().map_err(conflict)?;
-    if crate::base_copy_trigger::local_document_store() {
-        return Err(conflict(
-            "go-live refused: this source keeps documents in a local store \
-             (NANOBPM_DOCUMENT_STORE=local), which go-live does not hand over yet",
-        ));
-    }
     check_journal(Some(&req.journal)).map_err(conflict)?;
     let new_leader = leader_url(&req.new_leader).map_err(conflict)?;
     let (source, shard) = crate::base_copy_trigger::registered()?;
@@ -250,6 +256,7 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
         state.ready = None;
         state.since = Some(Instant::now());
         // Under the lock, so an older attempt's abort cannot lift this hold.
+        documents::store().pause();
         let held = source.engine.try_with(|j| j.hold_for_handover()).await;
         let commit = match held {
             Some(Ok(commit)) => commit,
@@ -286,6 +293,24 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
         abort(&attempt).await;
         return Err(unavailable("the journal could not be made durable"));
     }
+    // Before `F` is read: a change under way may name a later position. Within
+    // the timeout too, as another process may hold the store's lock.
+    let settled = tokio::task::spawn_blocking(|| documents::store().settle());
+    let documents = match tokio::time::timeout(drain_timeout(), settled).await {
+        Ok(Ok(Ok(documents))) => documents,
+        failure => {
+            abort(&attempt).await;
+            let why = match failure {
+                Ok(Ok(Err(e))) => e.detail(),
+                Ok(Err(e)) => e.to_string(),
+                _ => "a document change does not end".to_string(),
+            };
+            return Err(unavailable(format!(
+                "the documents could not be read: {why}"
+            )));
+        }
+    };
+    let (documents, inventory) = documents.unzip();
     crash_point("source-draining");
     // Nothing is written from here on, so this is the end of the journal.
     let position = events();
@@ -308,12 +333,17 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
         attempt: attempt.clone(),
         position,
         standby_id: req.standby_id,
+        documents,
     };
     let mut state = DRAIN.lock().await;
     if state.phase != SourcePhase::Draining || state.attempt != attempt {
         return Err(conflict("this go-live was aborted"));
     }
-    state.ready = Some((ticket.clone(), new_leader, format!("{digest:032x}")));
+    let at_fence = State {
+        digest: format!("{digest:032x}"),
+        documents: inventory,
+    };
+    state.ready = Some((ticket.clone(), new_leader, at_fence));
     tracing::info!(position, "drained for a go-live; writes are paused");
     Ok(ticket)
 }
@@ -338,6 +368,7 @@ async fn resume(state: &mut Drain) {
         && let Ok((source, _)) = crate::base_copy_trigger::registered()
     {
         let _ = source.engine.try_with(|j| j.release_handover_hold()).await;
+        documents::store().resume();
         let (dir, attempt) = (source.shared.dir.clone(), state.attempt.clone());
         let noted = tokio::task::spawn_blocking(move || handover::note_abort(&dir, &attempt)).await;
         if let Err(e) = noted.unwrap_or_else(|e| Err(io::Error::other(e))) {
@@ -353,7 +384,7 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
     let dir = source.shared.dir.clone();
     let aborted = "the source serves on: this go-live was aborted";
     let ready = state.ready.clone();
-    let Some((ticket, new_leader, digest)) = ready.filter(|(t, ..)| *t == req.ticket) else {
+    let Some((ticket, new_leader, at_fence)) = ready.filter(|(t, ..)| *t == req.ticket) else {
         return not_fenced(&dir, req.ticket, aborted);
     };
     if state.phase == SourcePhase::Fenced {
@@ -362,11 +393,18 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
     // In doubt, this ticket's digest already matched and its fence may be on
     // disk: only the fence can follow, also for a standby that restarted and
     // no longer knows its digest.
-    if !state.in_doubt && digest != req.digest {
+    let standby = State {
+        digest: req.digest,
+        documents: req.documents,
+    };
+    if !state.in_doubt && at_fence != standby {
         resume(&mut state).await;
-        let why = if req.digest.is_empty() {
+        let why = if standby.digest.is_empty() {
             "the standby restarted before the fence; the source serves on, run \
              `standby go-live` again"
+        } else if at_fence.documents != standby.documents {
+            "the consistency check failed: the standby's documents differ at the fence \
+             position; the source serves on, take a new base copy"
         } else {
             "the consistency check failed: the standby's engine state differs at the fence \
              position; the source serves on, take a new base copy"
@@ -567,8 +605,10 @@ const GO_LIVE_USAGE: &str = "usage: standby go-live --source <source internal li
 --data-dir <attached directory> --new-leader <client URL of this node> [--max-lag-events <n>] \
 [--ready-ms <n>] [--serve]\n\n\
 Makes this standby the leader (ADR 0074). It follows the source until its lag stays under the \
-bound (1000 events for 2000 ms by default), has the source stop writes, applies the rest, \
+bound (1000 events and document changes for 2000 ms by default), has the source stop writes, applies the rest, \
 compares both engines, has the source fence itself durably, and records the lead in <data-dir>. \
+When the source keeps a local document store, set NANOBPM_DOCUMENT_STORE=local and \
+NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents, here and for the server. \
 Then start the server on <data-dir>; --serve does so in this process. Run the same command \
 again after any interruption. A failure before the fence returns the source to service; after \
 it the source answers 503 and names <client URL>, also after a restart.\n\n\
@@ -576,7 +616,7 @@ When the source is gone for good: add --source-unreachable --confirm-source-stop
 flag is your statement that the source's host is off or its data directory can never be served \
 again. Nothing checks it: a source that comes back would lead too. Events the standby had not \
 received are lost.\n\n\
-To go back while the new leader has written nothing, stop it and run on its host:\n\
+To go back while the new leader has written nothing (no event, job or document), stop it and run on its host:\n\
   standby rollback-release --data-dir <new leader's directory> --proof <file to write>\n\
 then stop the fenced source, copy the file to its host, and run there:\n\
   standby rollback-resume --data-dir <source's directory> --proof <file>\n\
@@ -773,14 +813,19 @@ fn standby_phase(record: Option<&Record>) -> Option<StandbyPhase> {
 /// Whether the standby in `dir` may take over from `source`, with or without
 /// its help. Returns the source's journal identity.
 fn check_takeover(dir: &Path, source: &str) -> Result<String, Stop> {
-    let (journal, documents) = basecopy_transfer::check_attached(dir, source).map_err(failed)?;
-    if documents.is_some() {
-        return Err(failed(
-            "go-live refused: the source keeps documents in a local store \
-             (NANOBPM_DOCUMENT_STORE=local), which go-live does not hand over yet",
-        ));
-    }
+    let (journal, _) = basecopy_transfer::check_attached(dir, source).map_err(failed)?;
     Ok(journal)
+}
+
+/// Whether the standby in `dir` follows a source with a local document store.
+/// Its document directory then exists, also before the first document.
+fn takes_documents(dir: &Path, source: &str) -> io::Result<bool> {
+    let attached = basecopy_transfer::check_attached(dir, source);
+    let takes = matches!(attached, Ok((_, Some(_))));
+    if takes {
+        std::fs::create_dir_all(basecopy::documents_dir(dir))?;
+    }
+    Ok(takes)
 }
 
 fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Result<(), Stop> {
@@ -796,11 +841,14 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
     // The server that will lead, before the source is asked for anything: under
     // these settings it must open the stores this go-live hands over. One
     // started later is checked again when it locks the directory.
-    nano_server_storage::basecopy::check_layout(
+    takes_documents(dir, &go.source).map_err(failed)?;
+    let documents = documents::configured_dir().map_err(|e| (2, e))?;
+    basecopy::check_layout(
         dir,
         Some(&dir.join("journal.jsonl")),
         Some(&dir.join("read-model.sqlite")),
         crate::base_copy_trigger::configured_layout(),
+        documents.as_deref(),
     )
     .map_err(|e| (2, format!("go-live refused: {e}")))?;
     handover::check_platform().map_err(failed)?;
@@ -830,10 +878,10 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
             check_takeover(dir, &go.source)?;
             // The digest matched before this record was written, but only the
             // source knows whether it fenced; a fenced one does not compare.
-            prove_fence(remote, handle, dir, ticket, String::new())?
+            prove_fence(remote, handle, dir, ticket, State::default())?
         }
         _ => {
-            let (ticket, digest) = apply_through_fence(remote, handle, go)?;
+            let (ticket, at_fence) = apply_through_fence(remote, handle, go)?;
             handover::store(
                 dir,
                 &Record::Applied {
@@ -843,7 +891,7 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
             )
             .map_err(failed)?;
             crash_point("standby-applied");
-            prove_fence(remote, handle, dir, ticket, digest)?
+            prove_fence(remote, handle, dir, ticket, at_fence)?
         }
     };
     decide_takeover(TakeoverTrigger::Planned {
@@ -862,6 +910,7 @@ fn lead(dir: &Path, ticket: Ticket, source_unreachable: bool) -> Result<(), Stop
             ticket: ticket.clone(),
             source_unreachable,
             activated: false,
+            documents_changed: false,
         },
     )
     .map_err(failed)?;
@@ -890,27 +939,44 @@ fn post(
 }
 
 /// S0 to S2: follows until ready, drains the source and applies through `F`.
-/// Returns the ticket and this standby's engine digest at `F`.
+/// Returns the ticket and this standby's state at `F`.
 fn apply_through_fence(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
     go: &GoLive,
-) -> Result<(Ticket, String), Stop> {
+) -> Result<(Ticket, State), Stop> {
     let dir = go.data_dir.as_path();
     let journal = check_takeover(dir, &go.source)?;
     let standby_id = uuid::Uuid::new_v4().simple().to_string();
     let mut ready_since: Option<Instant> = None;
     let mut ticket: Option<Ticket> = None;
-    let mut digest = String::new();
+    let mut at_fence = State::default();
+    let documents_dir = basecopy::documents_dir(dir);
+    // While the tail goes on and the source still serves. What is applied
+    // meanwhile is checked as it arrives.
+    let mut contents = takes_documents(dir, &go.source).map_err(failed)?.then(|| {
+        let dir = documents_dir.clone();
+        std::thread::spawn(move || document_tail::check_contents(&dir))
+    });
     let followed = follow_blocking(remote, handle, dir, &go.source, &mut |round| {
         let other = |e: String| FollowError::Other(e);
         let Some(t) = &ticket else {
-            if round.lag_events > go.max_lag_events {
+            // The drain waits for both, with writes paused.
+            if round.lag_events.saturating_add(round.lag_documents) > go.max_lag_events {
                 ready_since = None;
                 return Ok(false);
             }
             if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
                 return Ok(false);
+            }
+            if contents.as_ref().is_some_and(|c| !c.is_finished()) {
+                return Ok(false);
+            }
+            if let Some(checked) = contents.take() {
+                checked
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("the document check failed")))
+                    .map_err(|e| other(e.to_string()))?;
             }
             let drained = post(
                 remote,
@@ -948,13 +1014,28 @@ fn apply_through_fence(
         if round.position < t.position || (round.store.exported_position() as u64) < t.position {
             return Ok(false);
         }
-        digest = nanobpmn_engine_core::digest::handover_digest(round.engine.state())
+        match (round.documents, t.documents) {
+            (None, None) => {}
+            (Some(applied), Some(last)) if applied < last => return Ok(false),
+            (Some(applied), Some(last)) if applied == last => {
+                document_tail::sync_dirs(&documents_dir, dir).map_err(|e| other(e.to_string()))?;
+                let inventory = document_tail::inventory(&documents_dir);
+                at_fence.documents = Some(inventory.map_err(|e| other(e.to_string()))?);
+            }
+            (applied, last) => {
+                return Err(other(format!(
+                    "the source's last document change at the fence is {last:?}, this standby's \
+                     is {applied:?}; this go-live is over"
+                )));
+            }
+        }
+        at_fence.digest = nanobpmn_engine_core::digest::handover_digest(round.engine.state())
             .map(|d| format!("{d:032x}"))
             .map_err(|e| other(e.to_string()))?;
         Ok(true)
     });
     match (followed, ticket) {
-        (Ok(()), Some(ticket)) => Ok((ticket, digest)),
+        (Ok(()), Some(ticket)) => Ok((ticket, at_fence)),
         (Ok(()), None) => Err(failed("the source was not drained")),
         (Err(e), ticket) => {
             // The source resumes now rather than at its timeout.
@@ -977,9 +1058,13 @@ fn prove_fence(
     handle: &tokio::runtime::Handle,
     dir: &Path,
     ticket: Ticket,
-    digest: String,
+    at_fence: State,
 ) -> Result<Ticket, Stop> {
-    let request = FenceRequest { ticket, digest };
+    let request = FenceRequest {
+        ticket,
+        digest: at_fence.digest,
+        documents: at_fence.documents,
+    };
     let started = Instant::now();
     loop {
         let why = match post(remote, handle, FENCE_PATH, &request) {
@@ -1039,11 +1124,18 @@ fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
     .map_err(|_| {
         failed("the source still accepts connections; stop it, or go live without --source-unreachable")
     })?;
+    // A killed follower may have left these unsynced too.
+    if takes_documents(dir, &go.source).map_err(failed)? {
+        let documents = basecopy::documents_dir(dir);
+        document_tail::check_contents(&documents).map_err(failed)?;
+        document_tail::sync_dirs(&documents, dir).map_err(failed)?;
+    }
     let (_, recovery) = seglog::recover(dir).map_err(failed)?;
     let ticket = Ticket {
         attempt: "source-unreachable".into(),
         position: recovery.total_events,
         standby_id: String::new(),
+        documents: None,
     };
     // A killed follower may have left the end of the journal unsynced.
     standby_tail::open_durable(recovery.shared).map_err(failed)?;
@@ -1084,14 +1176,19 @@ fn release(dir: &Path, proof: &Path) -> Result<(), Stop> {
             ticket,
             source_unreachable: false,
             activated,
+            documents_changed,
         }) => {
             let (_, recovery) = seglog::recover(dir).map_err(failed)?;
             let written = recovery.total_events.saturating_sub(ticket.position);
-            let no_writes = recovery.total_events == ticket.position && !activated;
+            let no_writes =
+                recovery.total_events == ticket.position && !activated && !documents_changed;
             let next = standby_phase(record.as_ref())
                 .map(|p| standby_step(p, StandbyAction::Release { no_writes }, 1));
             if next != Some(StandbyPhase::RolledBack) {
-                return Err(failed(if written == 0 && *activated {
+                return Err(failed(if written == 0 && *documents_changed {
+                    "this node changed documents since it took over; going back would lose that"
+                        .to_string()
+                } else if written == 0 && *activated {
                     "this node handed out jobs since it took over; after going back the source \
                      would hand them out again"
                         .to_string()
@@ -1197,6 +1294,7 @@ mod tests {
             attempt: "a".into(),
             position: 7,
             standby_id: "s".into(),
+            documents: None,
         };
         let fenced = Record::Fenced {
             ticket: ticket.clone(),
