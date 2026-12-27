@@ -8628,14 +8628,19 @@ impl ReadStore {
     /// catch-up replays only events at or after this offset.
     pub fn exported_position(&self) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let v: i64 = conn
-            .query_row(
-                "SELECT v FROM meta WHERE k = 'exported_position'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        v.max(0) as usize
+        exported_position_on(&conn)
+    }
+
+    /// [`Self::exported_position`] that never queues behind whoever holds
+    /// `conn` (#4575): `None` while the shard is busy, for diagnostics.
+    pub fn exported_position_nonblocking(&self) -> Option<usize> {
+        match self.conn.try_lock() {
+            Ok(conn) => Some(exported_position_on(&conn)),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                Some(exported_position_on(&e.into_inner()))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -47770,5 +47775,34 @@ mod terminal_capture_tests {
         });
         assert!(hooked > 0);
         assert_eq!(evicted.count, 1);
+    }
+}
+
+/// The projected journal position recorded in `meta` (0 when absent).
+fn exported_position_on(conn: &Connection) -> usize {
+    let v: i64 = conn
+        .query_row(
+            "SELECT v FROM meta WHERE k = 'exported_position'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    v.max(0) as usize
+}
+
+#[cfg(test)]
+mod exported_position_nonblocking_tests {
+    use super::*;
+
+    /// Diagnostics never wait for a busy shard (#4575).
+    #[test]
+    fn busy_shard_reports_none_without_waiting() {
+        let store = ReadStore::open(None).unwrap();
+        assert_eq!(
+            store.exported_position_nonblocking(),
+            Some(store.exported_position())
+        );
+        let _held = store.conn.lock().unwrap();
+        assert_eq!(store.exported_position_nonblocking(), None);
     }
 }

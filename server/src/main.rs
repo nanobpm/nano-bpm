@@ -1789,9 +1789,27 @@ impl LateApply {
     /// Waits for the proposal's outcome, however long the commit takes.
     async fn outcome(self) -> RoutedApply {
         match self.0.await {
+            // Admission refused it, so it never entered the log: owed again.
+            Ok(Err(crate::raft::ProposeError::Overloaded)) => RoutedApply::NotHere,
             Ok(result) => ServerImpl::classify_proposal(result),
             Err(_) => RoutedApply::Failed(500, "raft proposal task ended".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod late_apply_tests {
+    use super::*;
+
+    /// A late admission rejection was never proposed, so it is retryable (#4575).
+    #[tokio::test]
+    async fn late_overload_is_owed_again() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Err(crate::raft::ProposeError::Overloaded));
+        assert!(matches!(
+            LateApply(rx).outcome().await,
+            RoutedApply::NotHere
+        ));
     }
 }
 
@@ -39975,7 +39993,9 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
 
     let mut body = String::new();
     let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
-    let projected = server.store.exported_watermarks(num_parts as usize);
+    let projected = server
+        .store
+        .projected_positions_nonblocking(num_parts as usize);
 
     for p in 0..num_parts {
         let owned = server.engine.local_for_partition(p).is_some();
@@ -39998,7 +40018,9 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
-            // -1: this journal keeps no per-partition event count.
+            // -1: this journal keeps no per-partition event count, or the
+            // shard was busy (#4575).
+            let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
                 body,
