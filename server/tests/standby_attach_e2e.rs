@@ -585,14 +585,28 @@ fn bad_attaches_are_refused_with_a_clear_error() {
     assert!(!dest.exists());
 }
 
-/// When the newest snapshot of a data directory was written, if any.
+/// When the newest finished snapshot of a data directory was written, if any.
+/// `snapshot.<position>.tmp` is one still being written, so it does not count.
 fn newest_snapshot(dir: &Path) -> Option<SystemTime> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot."))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("snapshot.") && n.ends_with(".bin")
+        })
         .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
         .max()
+}
+
+#[test]
+fn an_unfinished_snapshot_is_not_the_newest_snapshot() {
+    let scratch = Scratch::new("newest-snapshot");
+    std::fs::create_dir_all(&scratch.0).unwrap();
+    std::fs::write(scratch.0.join("snapshot.7.tmp"), b"partial").unwrap();
+    assert_eq!(newest_snapshot(&scratch.0), None);
+    std::fs::write(scratch.0.join("snapshot.7.bin"), b"whole").unwrap();
+    assert!(newest_snapshot(&scratch.0).is_some());
 }
 
 /// Every sealed and active journal segment of a data directory, in bytes.
