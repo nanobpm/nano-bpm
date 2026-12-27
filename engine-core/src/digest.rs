@@ -190,9 +190,11 @@ pub struct HandoverDigests {
     /// The live entities with their states. `Created` and `Activated` jobs
     /// count as one state here; `locks` tells them apart.
     pub engine: String,
-    /// What the engine goes on from: the key allocator, when each timer is
-    /// due, the buffered messages, and the pending fan-outs and start
-    /// dispatches. An allocator that is behind issues keys twice.
+    /// What the engine goes on from: the key allocator, when each timer is due
+    /// and how often it still fires, the buffered messages with their sequence
+    /// counter, the message starts waiting for a correlation lock with those
+    /// locks, and the pending fan-outs and start dispatches. An allocator that
+    /// is behind issues keys twice.
     pub continuation: String,
     /// The job locks still held at the instant both sides name, with their
     /// deadlines. A lock the standby lacks is a job handed out twice.
@@ -262,7 +264,7 @@ impl HandoverDigest {
         let rest = &mut self.continuation;
         rest.record(1, 0, &engine.last_local_key())?;
         for t in state.start_timers.values() {
-            rest.record(3, t.timer_key, &t.due_at)?;
+            rest.record(3, t.timer_key, &(t.due_at, t.repetitions))?;
         }
         for m in state.buffered_messages.values() {
             // The message itself, not only its key: two buffers holding
@@ -284,6 +286,52 @@ impl HandoverDigest {
                 ),
             )?;
         }
+        // The next message's place in the correlation order: a counter that is
+        // behind lets a new message overtake the ones already held.
+        rest.record(7, 0, &state.next_buffered_seq)?;
+        // A message start waiting for its correlation lock is a held message
+        // too, released in queue order once the lock's holder ends.
+        for (process_id, queues) in state.message_start_deferred.iter() {
+            for (correlation_key, queue) in queues.iter() {
+                for (place, m) in queue.iter().enumerate() {
+                    rest.record(
+                        8,
+                        m.message_key,
+                        &(
+                            process_id,
+                            correlation_key,
+                            place,
+                            &m.message_name,
+                            &m.start_element_id,
+                            m.process_definition_key,
+                            &m.variables,
+                            &m.business_id,
+                            m.deadline,
+                        ),
+                    )?;
+                }
+            }
+        }
+        for (process_id, locks) in state.message_start_locks.iter() {
+            for (correlation_key, message_key) in locks.iter() {
+                rest.record(9, *message_key, &(process_id, correlation_key))?;
+            }
+        }
+        for (instance_key, h) in state.message_start_lock_holders.iter() {
+            rest.record(
+                10,
+                *instance_key,
+                &(
+                    h.lock_partition,
+                    &h.process_id,
+                    &h.correlation_key,
+                    h.message_key,
+                ),
+            )?;
+        }
+        // `start_dispatch_rr` is left out: only a Raft entry journals it, and
+        // it does not move on the single partition a standby follows.
+        //
         // Fan-outs and start dispatches carry release-specific enum payloads
         // (an event, a continuation), so only their keys count: hashing the
         // payload would refuse every cross-release go-live. Their payloads are
@@ -352,7 +400,8 @@ impl HandoverDigest {
         for t in timers {
             if t.state == TimerState::Created && live(t.instance_key) {
                 self.engine.record(3, t.key, &t.state)?;
-                self.continuation.record(2, t.key, &t.due_at)?;
+                self.continuation
+                    .record(2, t.key, &(t.due_at, t.repetitions))?;
             }
         }
         for i in incidents {
@@ -648,6 +697,116 @@ mod tests {
             .variables
             .insert("amount".into(), crate::model::Value::Int(1));
         assert_eq!(base.difference(&with(&other)), Some(what));
+    }
+
+    /// #4339 review: the counters the engine goes on from are differences on
+    /// their own, with every key, state and due time equal.
+    #[test]
+    fn handover_digests_cover_counters_the_engine_goes_on_from() {
+        let what = "continuation metadata (key allocator, timers, buffered messages, fan-outs)";
+        let engine = engine_with(1);
+        let mut state = engine.state().clone();
+        let instance_key = *state.instances.keys().next().unwrap();
+        state.next_buffered_seq = 11;
+        state.timers.insert(
+            9_001,
+            Timer {
+                key: 9_001,
+                instance_key,
+                element_instance_key: 1,
+                element_id: "t".into(),
+                due_at: T0 + 60_000,
+                state: TimerState::Created,
+                kind: crate::state::TimerKind::IntermediateCatch,
+                repetitions: Some(2),
+            },
+        );
+        state.start_timers.insert(
+            9_002,
+            crate::state::StartTimer {
+                timer_key: 9_002,
+                process_definition_key: 1,
+                process_id: "p".into(),
+                start_element_id: "s".into(),
+                due_at: Some(T0 + 60_000),
+                interval_millis: 60_000,
+                repeating: true,
+                repetitions: Some(2),
+            },
+        );
+        let base = of_state(&engine, &state);
+        assert_eq!(base.difference(&of_state(&engine, &state)), None);
+
+        let mut other = state.clone();
+        other.next_buffered_seq = 0;
+        let sequence = base.difference(&of_state(&engine, &other));
+        let mut other = state.clone();
+        other.timers.get_mut(&9_001).unwrap().repetitions = Some(1);
+        let timer = base.difference(&of_state(&engine, &other));
+        let mut other = state.clone();
+        other.start_timers.get_mut(&9_002).unwrap().repetitions = Some(1);
+        let start_timer = base.difference(&of_state(&engine, &other));
+        assert_eq!(
+            [sequence, timer, start_timer],
+            [Some(what); 3],
+            "buffer sequence, instance timer, start timer"
+        );
+    }
+
+    /// #4339 review: a message start that waits for a correlation lock is a
+    /// held message too. Its payload and place in the queue count, and so do
+    /// the lock and the instance that holds it.
+    #[test]
+    fn handover_digests_cover_deferred_message_starts_and_their_locks() {
+        let what = "continuation metadata (key allocator, timers, buffered messages, fan-outs)";
+        let engine = engine_with(1);
+        let start = |message_key, amount| crate::state::DeferredMessageStart {
+            message_key,
+            message_name: "paid".into(),
+            start_element_id: "s".into(),
+            process_definition_key: 1,
+            variables: [("amount".to_string(), crate::model::Value::Int(amount))].into(),
+            business_id: None,
+            deadline: T0 + 60_000,
+        };
+        let with = |starts: Vec<crate::state::DeferredMessageStart>, lock: u64, holder: u64| {
+            let mut state = engine.state().clone();
+            let queues = [("order-1".to_string(), starts.into_iter().collect())];
+            state
+                .message_start_deferred
+                .insert("p".into(), queues.into_iter().collect());
+            let locks = [("order-1".to_string(), lock)];
+            state
+                .message_start_locks
+                .insert("p".into(), locks.into_iter().collect());
+            state.message_start_lock_holders.insert(
+                holder,
+                crate::state::MessageStartLockHolder {
+                    lock_partition: 0,
+                    process_id: "p".into(),
+                    correlation_key: "order-1".into(),
+                    message_key: 7,
+                },
+            );
+            of_state(&engine, &state)
+        };
+        let base = with(vec![start(1, 1), start(2, 1)], 7, 50);
+        assert_eq!(
+            base.difference(&with(vec![start(1, 1), start(2, 1)], 7, 50)),
+            None
+        );
+        let others = [
+            with(vec![start(1, 1)], 7, 50),
+            with(vec![start(1, 1), start(2, 5)], 7, 50),
+            with(vec![start(2, 1), start(1, 1)], 7, 50),
+            with(vec![start(1, 1), start(2, 1)], 8, 50),
+            with(vec![start(1, 1), start(2, 1)], 7, 51),
+        ];
+        assert_eq!(
+            others.map(|other| base.difference(&other)),
+            [Some(what); 5],
+            "missing start, payload, order, lock, holder"
+        );
     }
 
     /// Completion keeps an active incident and eviction drops it, and each side

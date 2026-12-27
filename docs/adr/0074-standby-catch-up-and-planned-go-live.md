@@ -567,7 +567,9 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   A go-live compares it again at `F`
   (https://github.com/nanobpm/nano-bpm/issues/4339): equal positions do not
   prove an equal allocator. The digest covers the allocator, when each timer
-  is due, the buffered messages, and pending fan-outs and start dispatches. A
+  is due and how often it still fires, the buffered messages and their sequence
+  counter, message starts waiting for a correlation lock and those locks, and
+  pending fan-outs and start dispatches. A
   rejected command leaves no gap in the allocator, so the two sides must be
   equal.
 - **Job locks at go-live.** A lock is granted in memory, so the drain journals
