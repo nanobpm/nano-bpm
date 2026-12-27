@@ -63,8 +63,7 @@ impl ReadStore {
                 _ => self.incomplete_records()?,
             };
             if record_bytes > 0
-                && ((config.mode == RetentionMode::Drop
-                    && bytes + record_bytes > config.max_bytes)
+                && ((config.mode == RetentionMode::Drop && bytes + record_bytes > config.max_bytes)
                     || (config.max_instances > 0 && instances + records > config.max_instances))
             {
                 out.incomplete += self.expire_incomplete(split)?;

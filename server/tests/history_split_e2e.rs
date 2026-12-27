@@ -340,23 +340,38 @@ fn correlations_of_instances_on_another_node_move_with_their_definition() {
     );
     wait("the process is deployed", || {
         matches!(
-            request(p0, "POST", "/v2/deployments", "multipart/form-data; boundary=b", &form),
+            request(
+                p0,
+                "POST",
+                "/v2/deployments",
+                "multipart/form-data; boundary=b",
+                &form
+            ),
             Some((200, _))
         )
     });
     let count = 16;
     let mut keys = BTreeSet::new();
     for i in 0..count {
-        let body =
-            format!(r#"{{"processDefinitionId":"wait","variables":{{"order":"o{i}"}}}}"#);
+        let body = format!(r#"{{"processDefinitionId":"wait","variables":{{"order":"o{i}"}}}}"#);
         wait("an instance is created", || {
-            let Some((200, answer)) =
-                request(p0, "POST", "/v2/process-instances", "application/json", &body)
-            else {
+            let Some((200, answer)) = request(
+                p0,
+                "POST",
+                "/v2/process-instances",
+                "application/json",
+                &body,
+            ) else {
                 return false;
             };
             let answer: Value = serde_json::from_str(&answer).unwrap();
-            keys.insert(answer["processInstanceKey"].as_str().unwrap().parse().unwrap())
+            keys.insert(
+                answer["processInstanceKey"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
         });
     }
     for i in 0..count {
@@ -413,6 +428,9 @@ fn correlations_of_instances_on_another_node_move_with_their_definition() {
     );
     for (_, instance, definition) in &remote {
         assert!(keys.contains(instance));
-        assert!(definition.is_some(), "moved without a definition: {remote:?}");
+        assert!(
+            definition.is_some(),
+            "moved without a definition: {remote:?}"
+        );
     }
 }

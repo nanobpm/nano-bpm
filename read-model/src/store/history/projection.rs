@@ -204,7 +204,7 @@ impl<'a> SplitBatch<'a> {
             conn.prepare_cached("INSERT OR IGNORE INTO split_ancestors VALUES (?1, ?2)")?
                 .execute(params![h.instance_key as i64, *a as i64])?;
         }
-        conn.prepare_cached("INSERT OR REPLACE INTO split_instances VALUES (?1, ?2, ?3, ?3)")?
+        conn.prepare_cached("INSERT OR REPLACE INTO split_instances VALUES (?1, ?2, ?3, ?3, 1)")?
             .execute(params![
                 h.instance_key as i64,
                 h.created as i64,
@@ -238,12 +238,13 @@ impl<'a> SplitBatch<'a> {
     ) -> Result<(), HistoryError> {
         for (key, t) in std::mem::take(&mut self.hot) {
             // Rows from before the split have no creation position and no pin.
-            conn.prepare_cached(
-                "INSERT INTO split_instances (key, created, revision, pin) \
-                 SELECT ?1, COALESCE(?2, 0), ?3, ?2 - 1 \
-                 WHERE EXISTS (SELECT 1 FROM process_instances WHERE key = ?1) \
-                 ON CONFLICT(key) DO UPDATE SET revision = excluded.revision",
-            )?
+            conn.prepare_cached(&format!(
+                "INSERT INTO split_instances (key, created, revision, pin, done) \
+                 SELECT ?1, COALESCE(?2, 0), ?3, ?2 - 1, {} \
+                 FROM process_instances WHERE key = ?1 \
+                 ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, done = excluded.done",
+                crate::store::terminal_state_predicate("state")
+            ))?
             .execute(params![
                 key as i64,
                 t.created.map(|c| c as i64),

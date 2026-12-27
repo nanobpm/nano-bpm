@@ -17,7 +17,7 @@ P). How a guarantee is implemented belongs to the slice that owns it, where code
 | Question | Decision |
 |---|---|
 | 1. Hand-off point | On terminal state, in paced batches, with no grace timer. A sequence number committed in the hot store decides which store owns an instance. |
-| 2. Local format | SQLite files per partition, rotated into buckets. Retention drops whole files. One history format replaces the terminal archive. NDJSON is only the export record. |
+| 2. Local store | One history interface with two implementations: embedded SQLite (the default, per node) and Postgres (shared, later). SQLite files per partition, rotated into buckets. Retention drops whole files. One history format replaces the terminal archive. NDJSON is only the export record. |
 | 3. Queries | Always local by default. Both stores run the same compiled query, and the pages are merged. |
 | 4. External sink | nano-exporter. Versioned records, sent by the leader in log order from a durable outbox, with cumulative acknowledgement. |
 | 5. Database replication | Rejected for our SQLite files. Supported for the sink's target: the acknowledgement can wait for N replicas. |
@@ -87,7 +87,22 @@ dated indices with lifecycle retention. Nano keeps its queries local because it 
 
 ### 2. Local history store: bucketed SQLite
 
-Each partition has its own history files, `history.p<N>.<bucket>.sqlite`, with the read model's schema, row mappers and
+**One interface, two implementations** (maintainer decision of 27 December 2026,
+https://github.com/nanobpm/nano-bpm/issues/4593). History sits behind the `HistoryStore` interface. The mover,
+retention, deletion and queries use only that interface, so Postgres can replace SQLite without changing them.
+
+| | Embedded SQLite (default) | Postgres (not built yet) |
+|---|---|---|
+| Placement | **Per node**: next to the partition's hot store, reached in process | **Shared**: one database that several nodes use |
+| Dependencies | None: one binary, no network hop, no nano-exporter | A Postgres server |
+| Availability | That of the node's disk. History returns with the node | That of the database |
+
+The interface states the guarantee of a hand-off, not its mechanism: a reader sees every instance exactly once, whatever
+crashes (H1, H2). For SQLite this is the committed sequence number of section 1. Another implementation may reach it
+differently. Postgres as a history store is separate from Postgres as an export target (section 5): the store owns the
+only copy, the target receives a second one.
+
+The rest of this section describes the embedded implementation. Each partition has its own history files, `<read model>.history.<bucket>.sqlite`, with the read model's schema, row mappers and
 index declarations. Instances are written to the newest bucket in hand-off order. A bucket is sealed by size or age. A
 catalogue in the hot store lists the buckets and the ranges they cover.
 

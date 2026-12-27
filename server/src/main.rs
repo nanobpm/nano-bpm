@@ -180,11 +180,11 @@ pub(crate) use nano_server_runtime::{
 pub(crate) use nano_server_storage::journal;
 pub(crate) use nano_server_storage::memory;
 pub(crate) use nano_server_storage::metrics;
-pub(crate) use nano_server_storage::split_history;
 pub(crate) use nano_server_storage::readstore;
 pub(crate) use nano_server_storage::remote_sink;
 pub(crate) use nano_server_storage::seglog;
 pub(crate) use nano_server_storage::snapshot_health;
+pub(crate) use nano_server_storage::split_history;
 pub(crate) use nano_server_storage::varspill;
 pub(crate) use nano_server_storage::varstore;
 use nanobpm_gateway_rest::{apis, models, types};
@@ -5308,7 +5308,8 @@ fn open_sharded_read_model(
     single: bool,
     log: impl Fn(u64) -> Option<split_history::LogRange>,
 ) -> (Arc<ReadModel>, Vec<(u64, Arc<ReadStore>)>) {
-    if split_history::enabled() && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
+    if split_history::enabled()
+        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
     {
         refuse_to_start(&format!(
             "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
@@ -5850,9 +5851,9 @@ fn build_server(
             let me = server.engine.topology().node_id as u64;
             let owner_check: nano_server_storage::history_archive::OwnerCheck =
                 Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
-            let archive = archive_target.as_ref().and_then(|target| {
-                open_history_archive(&shard, pid, target, owner_check)
-            });
+            let archive = archive_target
+                .as_ref()
+                .and_then(|target| open_history_archive(&shard, pid, target, owner_check));
             if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
                 refuse_to_start(&format!("cannot start the history thread: {e}"));
             }
@@ -7003,48 +7004,48 @@ fn open_history_archive(
         BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
     };
     let opened = match target {
-            ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-                .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
-                cfg.clone(),
-                partition,
-                history_archive_timeout(),
-            )
-            .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
-                .and_then(|p| GenerationSource::open(&p))
-                .and_then(|generations| {
-                    ExporterArchive::new(
-                        endpoint.clone(),
-                        ReadExporterCfg::transport_secret(
-                            endpoint,
-                            "history archive",
-                            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                        ),
-                        partition,
-                        history_archive_timeout(),
-                        generations,
-                    )
-                })
-                .map(|a| {
-                    a.with_max_body(history_archive_max_body())
-                        .with_owner_check(owner_check)
-                        .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
-                })
-                .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
+        ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
+        ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
+            cfg.clone(),
+            partition,
+            history_archive_timeout(),
+        )
+        .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
+        ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
+            .and_then(|p| GenerationSource::open(&p))
+            .and_then(|generations| {
+                ExporterArchive::new(
+                    endpoint.clone(),
+                    ReadExporterCfg::transport_secret(
+                        endpoint,
+                        "history archive",
+                        "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                    ),
+                    partition,
+                    history_archive_timeout(),
+                    generations,
+                )
+            })
+            .map(|a| {
+                a.with_max_body(history_archive_max_body())
+                    .with_owner_check(owner_check)
+                    .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
+            })
+            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
     };
     match opened {
-            Ok(a) => Some(a),
-            Err(e) => {
-                tracing::error!(
-                    partition,
-                    target = %target,
-                    "history archive unavailable ({e}); retention disabled for this shard — \
-                     nothing will be deleted"
-                );
-                None
-            }
+        Ok(a) => Some(a),
+        Err(e) => {
+            tracing::error!(
+                partition,
+                target = %target,
+                "history archive unavailable ({e}); retention disabled for this shard — \
+                 nothing will be deleted"
+            );
+            None
         }
+    }
 }
 
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
@@ -43646,7 +43647,8 @@ async fn main() {
             };
             let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
             let single = owned.len() == 1 && owned[0] == 0;
-            let (store, _shards) = open_sharded_read_model(db_path.as_deref(), &owned, single, |_| None);
+            let (store, _shards) =
+                open_sharded_read_model(db_path.as_deref(), &owned, single, |_| None);
             build_server(journals, store, topology)
         }
     };

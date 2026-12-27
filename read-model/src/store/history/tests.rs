@@ -1153,7 +1153,9 @@ fn an_adopted_snapshot_does_not_bring_back_what_the_history_or_a_deletion_owns()
             .cloned(),
     );
     assert!(engine.instance(2).is_some());
-    rig.store().reconcile_from_engine_state(engine.state()).unwrap();
+    rig.store()
+        .reconcile_from_engine_state(engine.state())
+        .unwrap();
     assert_eq!(
         rig.places(),
         BTreeMap::from([(1, Place::History), (3, Place::Hot)])
@@ -1188,4 +1190,79 @@ fn recovery_stops_when_the_log_lost_the_start_of_a_completed_instance() {
         .check_split_replay([1, 2].into_iter())
         .unwrap_err();
     assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+}
+
+/// A batch must not pay for the backlog that waits behind it.
+#[test]
+fn choosing_a_batch_walks_an_index() {
+    let rig = Rig::new();
+    let conn = rig.store().conn.lock().unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::mover::completed_sql()
+        ))
+        .unwrap()
+        .query_map([200], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("idx_split_completed")),
+        "{plan:?}"
+    );
+    for l in &plan {
+        assert!(
+            !l.contains("TEMP B-TREE") && (!l.starts_with("SCAN") || l.contains("USING")),
+            "{plan:?}"
+        );
+    }
+}
+
+/// The hot store holds what runs, so neither its size nor the pages one
+/// completion writes to it may depend on how many instances completed before.
+#[test]
+fn the_cost_of_a_completion_does_not_grow_with_the_history() {
+    const ROUNDS: u64 = 40;
+    const PER_ROUND: u64 = 50;
+    let mut rig = Rig::new();
+    let wal = {
+        let mut p = rig.path().into_os_string();
+        p.push("-wal");
+        PathBuf::from(p)
+    };
+    let query = |rig: &Rig, sql: &str| -> i64 {
+        let conn = rig.store().conn.lock().unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    rig.store()
+        .conn
+        .lock()
+        .unwrap()
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    let mut used = Vec::new();
+    let mut written = Vec::new();
+    for round in 0..ROUNDS {
+        query(&rig, "PRAGMA wal_checkpoint(TRUNCATE)");
+        let keys = (1..=PER_ROUND).map(|i| round * PER_ROUND + i);
+        let events: Vec<Event> = keys
+            .flat_map(|k| [created(k, None), completed(k)])
+            .collect();
+        rig.push(events);
+        while rig.store().move_completed().unwrap().moved > 0 {}
+        assert_eq!(query(&rig, "SELECT COUNT(*) FROM process_instances"), 0);
+        written.push(std::fs::metadata(&wal).unwrap().len());
+        used.push(query(&rig, "PRAGMA page_count") - query(&rig, "PRAGMA freelist_count"));
+    }
+    // The first rounds fill the empty tables.
+    let (early, late) = (5, ROUNDS as usize - 1);
+    assert!(
+        used[late] <= used[early] + used[early] / 20,
+        "hot pages in use grew: {used:?}"
+    );
+    assert!(
+        written[late] <= written[early] + written[early] / 5,
+        "bytes written to the hot store per round grew: {written:?}"
+    );
 }

@@ -5,9 +5,10 @@ history of process instances: the instance, its variables, jobs, incidents,
 user tasks and element instances. It grows with every instance that
 completes. This page says how the node bounds that growth. The design comes
 from https://github.com/nanobpm/nano-bpm/issues/1781.
-[ADR 0075](adr/0075-hot-and-history-read-stores.md) (proposed) would split this
-database into a hot store and a history store. This page describes the current
-behaviour.
+[ADR 0075](adr/0075-hot-and-history-read-stores.md) splits this database into a
+hot store and a history store. That split is
+[switched off by default](#separate-history-files-switched-off). The rest of
+this page describes the behaviour without it.
 
 **Principle:** the node never deletes history that the operator has neither
 archived nor agreed to lose. Under disk pressure it rejects new work first. It
@@ -108,6 +109,32 @@ keeps no readable copy (`501`), refuses the secret or cannot be reached, the
 archive is reported unavailable in the completeness notice and a hot miss on
 get-by-key answers `503`, never a definitive `404`. An S3 archive is not
 readable yet and is reported the same way.
+
+## Separate history files (switched off)
+
+`NANOBPMN_HISTORY_SPLIT=1` moves each completed instance out of the read model
+into history files next to it (`<read model>.history.<n>.sqlite`). Retention
+then deletes whole files instead of rows. **Do not turn it on in production
+yet:** searches do not read the history files until
+https://github.com/nanobpm/nano-bpm/issues/4594 lands, so a completed instance
+leaves the search results once it has moved.
+
+| Variable | Meaning |
+|---|---|
+| `NANOBPMN_HISTORY_SPLIT` | `1`, `true`, `on` or `yes` turns it on. It needs a read model on disk and the segmented journal; otherwise the node refuses to start. |
+| `NANOBPMN_HISTORY_SPLIT_FILE_INSTANCES` | A history file is sealed at this many instances. |
+| `NANOBPMN_HISTORY_SPLIT_FILE_MB` | A history file is sealed at this many MiB. |
+| `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` | Lets a node start although it cannot prove which history it owns. Set it only after you accept that loss. |
+
+- The modes above keep their meaning, but retention is less precise: it drops
+  one whole sealed file at a time.
+- Existing completed instances move in the background. This needs disk space
+  for a second copy of the retained history, because deleting rows does not
+  shrink the read model's file. The move never uses the reserve.
+- A missing or unreadable history file is an error, never an expiry. The node
+  does not replace it with an empty one.
+- There is no way back in place. A build or a configuration without the split
+  refuses a read model that has been split. Take a backup first.
 
 ## Archive format (local or mounted directory)
 

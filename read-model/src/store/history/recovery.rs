@@ -121,6 +121,7 @@ impl ReadStore {
                 hot::ensure(tx, split.config.partition)?;
                 if known == 0 {
                     install(tx, split, recovered.as_ref())?;
+                    hot::adopt_instances(tx)?;
                 }
                 let partition = hot::control(tx, "partition")?;
                 if partition as u64 != split.config.partition {

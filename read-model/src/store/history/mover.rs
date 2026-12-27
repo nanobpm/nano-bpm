@@ -19,18 +19,24 @@ pub struct MoveSummary {
     pub refused: bool,
 }
 
+/// The completed instances to move, oldest first. Must stay an index walk: a
+/// scan or a sort would make every batch pay for the whole backlog.
+pub(super) fn completed_sql() -> String {
+    format!(
+        "SELECT key FROM process_instances INDEXED BY idx_split_completed WHERE {} \
+         AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = process_instances.key) \
+         AND NOT EXISTS (SELECT 1 FROM split_answers_out o \
+                         WHERE o.instance_key = process_instances.key) \
+         ORDER BY end_date_ms, key LIMIT ?1",
+        evictable_terminal_predicate("state")
+    )
+}
+
 /// The next units to move, oldest first.
 fn candidates(conn: &Connection, split: &Split) -> rusqlite::Result<Vec<UnitId>> {
     let limit = split.config.batch_units as i64;
     let mut out: Vec<UnitId> = conn
-        .prepare_cached(&format!(
-            "SELECT key FROM process_instances WHERE {} \
-             AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = process_instances.key) \
-             AND NOT EXISTS (SELECT 1 FROM split_answers_out o \
-                             WHERE o.instance_key = process_instances.key) \
-             ORDER BY end_date_ms, key LIMIT ?1",
-            evictable_terminal_predicate("state")
-        ))?
+        .prepare_cached(&completed_sql())?
         .query_map([limit], |r| {
             Ok(UnitId::Instance(r.get::<_, i64>(0)? as Key))
         })?

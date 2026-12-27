@@ -1306,12 +1306,11 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             basecopy_transfer::recover_pulled_copy(&dest, archive.as_ref()).map_err(|e| {
                 PullError::Io(io::Error::other(format!("recovering the copy: {e}")))
             })?;
-        let store = open_read_model(&dest, &recovery)
-            .map_err(|e| {
-                PullError::Io(io::Error::other(format!(
-                    "opening the copied read model: {e}"
-                )))
-            })?;
+        let store = open_read_model(&dest, &recovery).map_err(|e| {
+            PullError::Io(io::Error::other(format!(
+                "opening the copied read model: {e}"
+            )))
+        })?;
         // The engine-dependent backfills a read-model upgrade leaves pending
         // (the same ones normal recovery runs; both are idempotent).
         let backfill = |e: nanobpmn_read_model::query::rusqlite::Error| {

@@ -16,9 +16,13 @@ CREATE TABLE IF NOT EXISTS split_segments (
 );
 -- Per held instance: where the log created it, its last event, and the log
 -- position after which the log must be intact to rebuild it (NULL: unknown).
+-- `done`: its state is terminal. The index keeps a batch's cost independent of
+-- how many completed instances wait.
 CREATE TABLE IF NOT EXISTS split_instances (
-    key INTEGER PRIMARY KEY, created INTEGER NOT NULL, revision INTEGER NOT NULL, pin INTEGER
+    key INTEGER PRIMARY KEY, created INTEGER NOT NULL, revision INTEGER NOT NULL, pin INTEGER,
+    done INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_split_instances_done ON split_instances(pin) WHERE done = 1;
 CREATE TABLE IF NOT EXISTS split_ancestors (
     key INTEGER NOT NULL, ancestor INTEGER NOT NULL, PRIMARY KEY (key, ancestor)
 );
@@ -42,6 +46,7 @@ CREATE TABLE IF NOT EXISTS split_answers_out (
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
     PRIMARY KEY (message_key, subscription_key)
 );
+CREATE INDEX IF NOT EXISTS idx_split_answers_out ON split_answers_out(instance_key);
 CREATE TABLE IF NOT EXISTS split_answers_in (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
@@ -56,10 +61,21 @@ CREATE TABLE IF NOT EXISTS split_correlation_pins (
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
 
-/// The triggers live on read-model tables, so every rebuild drops them.
+/// What lives on read-model tables, which every rebuild drops.
 fn triggers(partition: u64) -> String {
+    let terminal = crate::store::terminal_state_predicate("NEW.state");
+    let evictable = crate::store::evictable_terminal_predicate("state");
     format!(
         "
+CREATE INDEX IF NOT EXISTS idx_split_completed ON process_instances(end_date_ms, key)
+    WHERE {evictable};
+-- The orphan sweep changes a state outside an export.
+DROP TRIGGER IF EXISTS split_done;
+CREATE TRIGGER split_done AFTER UPDATE OF state ON process_instances
+WHEN NEW.state <> OLD.state
+BEGIN
+    UPDATE split_instances SET done = {terminal} WHERE key = NEW.key;
+END;
 DROP TRIGGER IF EXISTS split_lineage;
 CREATE TRIGGER split_lineage AFTER INSERT ON process_instances
 WHEN NEW.parent_process_instance_key IS NOT NULL
@@ -104,6 +120,21 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
 pub(super) fn ensure(conn: &Connection, partition: u64) -> rusqlite::Result<()> {
     conn.execute_batch(DDL)?;
     conn.execute_batch(&triggers(partition))
+}
+
+/// Records the instances no event brought: those from before the split, and
+/// those seeded from the engine's state. The log position that brings them
+/// again is unknown.
+pub(in crate::store) fn adopt_instances(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO split_instances (key, created, revision, pin, done) \
+             SELECT key, 0, 0, NULL, {} FROM process_instances",
+            crate::store::terminal_state_predicate("state")
+        ),
+        [],
+    )?;
+    Ok(())
 }
 
 /// Whether the split owns part of this store.
@@ -208,19 +239,41 @@ pub(super) fn durably<T>(
     result
 }
 
+/// Compares the indexed answer in [`ownership`] with the rows themselves.
+#[cfg(debug_assertions)]
+fn check_first_pin(conn: &Connection, first: Option<Option<i64>>) -> rusqlite::Result<()> {
+    let scanned: Option<Option<i64>> = conn
+        .query_row(
+            &format!(
+                "SELECT i.pin FROM process_instances p \
+                 LEFT JOIN split_instances i ON i.key = p.key WHERE {} ORDER BY i.pin LIMIT 1",
+                crate::store::terminal_state_predicate("p.state")
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    debug_assert_eq!(first, scanned, "split_instances.done is out of date");
+    Ok(())
+}
+
 /// The ownership record, with the tombstones newer than `since`; `None` for no
 /// tombstones at all.
 pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
     let n = |k: &str| control(conn, k).map(|v| v as u64);
     let cursor = exported(conn)?;
     // Terminal rows only this store has. Unknown pins cannot hold the log.
-    let terminal = crate::store::terminal_state_predicate("p.state");
-    let (unknown, pinned): (bool, Option<i64>) = conn
-        .prepare_cached(&format!(
-            "SELECT COALESCE(MAX(i.pin IS NULL), 0), MIN(i.pin) FROM process_instances p \
-             LEFT JOIN split_instances i ON i.key = p.key WHERE {terminal}"
-        ))?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // NULL sorts first, so the first entry of the index answers both.
+    let first: Option<Option<i64>> = conn
+        .prepare_cached(
+            "SELECT pin FROM split_instances INDEXED BY idx_split_instances_done \
+             WHERE done = 1 ORDER BY pin LIMIT 1",
+        )?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    let (unknown, pinned) = (first == Some(None), first.flatten());
+    #[cfg(debug_assertions)]
+    check_first_pin(conn, first)?;
     let queued: Option<i64> =
         conn.query_row("SELECT MIN(position) - 1 FROM split_changes", [], |r| {
             r.get(0)

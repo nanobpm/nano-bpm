@@ -351,7 +351,9 @@ impl HistoryStore for SqliteHistory {
         let tmp = path.with_extension("new");
         self.remove_files(&tmp)?;
         let conn = Connection::open(&tmp)?;
-        conn.pragma_update(None, "synchronous", DURABLE)?;
+        // Each of the hundreds of schema statements commits. The finished file
+        // is synced as a whole below, before it gets its name.
+        conn.pragma_update(None, "synchronous", "OFF")?;
         create_fresh_schema(&conn)?;
         conn.execute_batch(UNITS_DDL)?;
         put(&conn, "split_meta", "segment", id as i64)?;
