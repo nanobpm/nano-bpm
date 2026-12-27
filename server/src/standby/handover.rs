@@ -11,8 +11,8 @@
 //!
 //! **Standby.** `standby go-live` follows the tail until it is ready, drains
 //! the source, applies through `F`, compares the engine digest and the history
-//! ([`super::history_check`]) at `F`, has the source fenced, records the proof and then the lead. Run again after any
-//! interruption, it continues from its own `handover.json`. The rollback
+//! ([`super::history_check`]) at `F`, has the source fenced, records the proof
+//! and then the lead. Run again after any interruption, it continues from its own `handover.json`. The rollback
 //! commands give the lead back while nothing was written.
 //!
 //! Every transition goes through the kernel in
@@ -621,7 +621,8 @@ const GO_LIVE_USAGE: &str = "usage: standby go-live --source <source internal li
 [--ready-ms <n>] [--serve]\n\n\
 Makes this standby the leader (ADR 0074). It follows the source until its lag stays under the \
 bound (1000 events for 2000 ms by default), has the source stop writes, applies the rest, \
-compares both engines and histories, has the source fence itself durably, and records the lead in <data-dir>. \
+compares both engines and histories, has the source fence itself durably, and records the lead in \
+<data-dir>. \
 Then start the server on <data-dir>; --serve does so in this process. Run the same command \
 again after any interruption. A failure before the fence returns the source to service; after \
 it the source answers 503 and names <client URL>, also after a restart.\n\n\

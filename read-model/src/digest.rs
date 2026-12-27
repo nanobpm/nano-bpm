@@ -513,17 +513,21 @@ impl RowSum {
         self.merge(Self { count: 1, sum: row })
     }
 
-    pub(crate) fn remove(self, row: u128) -> Self {
-        Self {
-            count: self.count.wrapping_sub(1),
-            sum: self.sum.wrapping_sub(row),
-        }
-    }
-
     pub(crate) fn merge(self, other: Self) -> Self {
         Self {
             count: self.count.wrapping_add(other.count),
             sum: self.sum.wrapping_add(other.sum),
+        }
+    }
+}
+
+/// What only the history tracker needs.
+#[cfg(feature = "native")]
+impl RowSum {
+    pub(crate) fn remove(self, row: u128) -> Self {
+        Self {
+            count: self.count.wrapping_sub(1),
+            sum: self.sum.wrapping_sub(row),
         }
     }
 
