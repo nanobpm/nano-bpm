@@ -2135,6 +2135,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         crate::raft_enabled()
     }
 
+    fn active_backlog(&self) -> i64 {
+        ServerImpl::active_backlog(self)
+    }
+
     fn recovery_counts(&self) -> crate::cluster::RecoveryCounts {
         crate::recovery_counts(self)
     }
