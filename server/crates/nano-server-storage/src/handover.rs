@@ -46,8 +46,13 @@ pub fn crash_point(at: &str) {
         eprintln!("nanobpm: {CRASH_ENV}={at}");
         #[cfg(unix)]
         // SAFETY: signals this process only; no memory is involved.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
+        if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } == 0 {
+            // `kill` can return before the signal stops this thread. Wait for
+            // it: running on would let the `abort` below win, and the process
+            // would die of SIGABRT instead (#4231).
+            loop {
+                std::thread::park();
+            }
         }
         std::process::abort();
     }
