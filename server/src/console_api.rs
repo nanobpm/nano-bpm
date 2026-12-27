@@ -2135,6 +2135,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         crate::raft_enabled()
     }
 
+    fn active_backlog(&self) -> i64 {
+        ServerImpl::active_backlog(self)
+    }
+
     fn recovery_counts(&self) -> crate::cluster::RecoveryCounts {
         crate::recovery_counts(self)
     }
@@ -2376,6 +2380,15 @@ mod tests {
                     "key": key + 1, "instance_key": key, "scope_key": key, "name": "orderId",
                     "value": "\"o-1\"", "process_definition_id": "order",
                     "process_definition_key": "4"
+                }],
+                "element_instances": [{
+                    "element_instance_key": key + 2, "instance_key": key,
+                    "process_definition_id": "order", "process_definition_key": "4",
+                    "element_id": "review", "element_name": "Review PR",
+                    "element_type": "SERVICE_TASK", "state": 1,
+                    "start_date_ms": 1_700_000_000_500u64, "end_date_ms": 1_700_000_000_900u64,
+                    "scope_key": key, "incident_key": null, "has_incident": 0,
+                    "tenant_id": "<default>"
                 }]
             }
         })
@@ -2424,6 +2437,12 @@ mod tests {
                 assert!(a.segment.starts_with("history-p1-"));
                 assert_eq!(a.archived_at.timestamp_millis(), 1_700_000_100_000);
                 assert_eq!(d.variables[0].name, "orderId");
+                // Archived runs still map variable scopes to elements (#4583).
+                assert_eq!(d.element_instances_total, Some(1));
+                let runs = d.element_instances.unwrap();
+                assert_eq!(runs[0].key, (key + 2).to_string());
+                assert_eq!(runs[0].element_id, "review");
+                assert_eq!(runs[0].state, "Completed");
             }
             other => panic!("expected 200, got {other:?}"),
         }

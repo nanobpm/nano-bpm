@@ -438,7 +438,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
 /// Off Unix std cannot open a directory handle, so there is nothing to sync.
-fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(sync_dir_of(path))?.sync_all()?;
     #[cfg(not(unix))]
@@ -1174,10 +1174,33 @@ pub fn write_multi_streaming_snapshot(
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     base_ids: &std::collections::BTreeMap<u64, u64>,
 ) -> std::io::Result<()> {
+    write_multi_streaming_snapshot_with(path, header_line, entries, base_ids, sync_rename_dir)
+}
+
+/// [`write_multi_streaming_snapshot`] with an injectable post-rename directory
+/// barrier (production passes [`sync_rename_dir`]; tests inject a failure to
+/// pin the crash-recovery guarantee of #4066).
+///
+/// **Guarantee when the barrier fails (#4066).** The rename has already
+/// happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// propagates. After a crash the directory entry may hold either the OLD or
+/// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
+/// write returned an error, the maintenance tick skips `compact_multi` and
+/// prune for that round, so the journal prefix the new checkpoint covers is
+/// still retained (hot, or in the cold archive the old checkpoint's
+/// compaction produced). Replay from EITHER checkpoint therefore rebuilds the
+/// full history.
+pub(crate) fn write_multi_streaming_snapshot_with(
+    path: &Path,
+    header_line: &str,
+    entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
+    base_ids: &std::collections::BTreeMap<u64, u64>,
+    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
+        Ok(f) => promote_snapshot_with(f, &tmp, path, dir_barrier).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)

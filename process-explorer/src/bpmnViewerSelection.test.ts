@@ -33,12 +33,32 @@ test("selectedElementId returns null for a missing element or missing id", () =>
 test("selectedElementId resolves a label click to the labelled element", () => {
   assert.equal(
     selectedElementId({
-      id: "Flow_1_label",
+      id: "Event_1_label",
       type: "label",
-      labelTarget: { id: "Flow_1", type: "bpmn:SequenceFlow" },
+      labelTarget: { id: "Event_1", type: "bpmn:StartEvent" },
     }),
-    "Flow_1",
+    "Event_1",
   );
+});
+
+test("selectedElementId ignores elements that never run, and their labels", () => {
+  for (const type of [
+    "bpmn:SequenceFlow",
+    "bpmn:TextAnnotation",
+    "bpmn:DataObjectReference",
+    "bpmn:Participant",
+    "bpmn:Lane",
+  ]) {
+    assert.equal(selectedElementId({ id: "X", type }), null);
+    assert.equal(
+      selectedElementId({
+        id: "X_label",
+        type: "label",
+        labelTarget: { id: "X", type },
+      }),
+      null,
+    );
+  }
 });
 
 test("selectedElementId ignores a label whose target is the root", () => {
