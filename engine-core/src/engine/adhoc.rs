@@ -455,6 +455,7 @@ impl Engine {
                 container_key,
                 element_id: instr.element_id,
                 variables: instr.variables,
+                path_root: None,
             });
         }
         // With no tool active and none requested, the agent has nothing more to
@@ -671,6 +672,21 @@ impl Engine {
             return carried;
         };
         let io = self.adhoc_tool_io(instance_key, container_element_id, tool_element_id);
+        // A compensation throw produces nothing: the path carries on with what
+        // its handlers left on the inner instance (#633).
+        if outputs.is_none()
+            && self
+                .adhoc_def_ref(instance_key, container_element_id)
+                .and_then(|d| d.tools.iter().find(|t| t.element_id == tool_element_id))
+                .is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        crate::model::AdHocToolKind::CompensationThrow { .. }
+                    )
+                })
+        {
+            return carried;
+        }
         if let Some(outputs) = outputs {
             Self::overlay_mapped_output_paths(&mut carried, &io.outputs, outputs);
             return carried;
@@ -812,6 +828,7 @@ impl Engine {
         container_element_id: Option<String>,
         element_id: String,
         redrive_seed: BTreeMap<String, Value>,
+        path_root: Option<Key>,
         failure: expression::Failure,
         key_mark: u64,
     ) -> (Vec<Event>, Vec<Step>) {
@@ -824,6 +841,7 @@ impl Engine {
             Some(state::IoMappingRedrive::AdHocToolJobType {
                 element_id,
                 variables: redrive_seed,
+                path_root,
             }),
         );
         (vec![event], Vec::new())
@@ -1043,6 +1061,8 @@ impl Engine {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+        // The execution path this tool continues (#633); `None` starts one.
+        path_root: Option<Key>,
         // Events an enclosing inline fan-out has buffered but not yet applied
         // (earlier siblings' writes): propagation must see them, or a later
         // sibling's restoring write is wrongly suppressed against the stale
@@ -1112,6 +1132,7 @@ impl Engine {
                         state::IoMappingRedrive::AdHocToolActivation {
                             element_id: element_id.clone(),
                             variables: local_variables.clone(),
+                            path_root,
                         },
                     );
                     return (vec![event], Vec::new());
@@ -1246,6 +1267,7 @@ impl Engine {
                     container_element_id,
                     element_id,
                     redrive_seed,
+                    path_root,
                     failure,
                     key_mark,
                 );
@@ -1323,6 +1345,12 @@ impl Engine {
             }
         }
 
+        // The path whose compensation subscriptions this tool shares (#633).
+        let compensation_root = container_element_id
+            .as_deref()
+            .and_then(|cid| self.adhoc_def_ref(instance_key, cid))
+            .is_some_and(|d| d.compensation)
+            .then(|| path_root.unwrap_or(inner_key));
         let mut events = vec![
             Event::ElementActivating {
                 instance_key,
@@ -1362,6 +1390,7 @@ impl Engine {
                 } else {
                     BTreeMap::new()
                 },
+                path_root: compensation_root,
             },
         ];
         if let Some(variables) = script_local_write {
@@ -1430,6 +1459,7 @@ impl Engine {
                         container_key: child_key,
                         element_id: id.clone(),
                         variables: BTreeMap::new(),
+                        path_root: None,
                     });
                 }
                 if ids.is_empty() {
@@ -1509,6 +1539,7 @@ impl Engine {
                         container_element_id,
                         element_id,
                         redrive_seed,
+                        path_root,
                         failure,
                         key_mark,
                     );
@@ -1604,6 +1635,7 @@ impl Engine {
                             container_element_id,
                             element_id,
                             redrive_seed,
+                            path_root,
                             failure,
                             key_mark,
                         );
@@ -1628,6 +1660,7 @@ impl Engine {
                             container_element_id,
                             element_id,
                             redrive_seed,
+                            path_root,
                             failure,
                             key_mark,
                         );
@@ -1698,6 +1731,39 @@ impl Engine {
                 );
                 events.extend(spawn_events);
                 followups.extend(spawn_followups);
+            }
+            // A compensation throw (#633): its handlers run in this tool's
+            // `#innerInstance`, which becomes a variable scope holding the
+            // path's seed so they read what the path sees. Registered ahead of
+            // `AdHocToolActivated`, which starts folding writes into the seed.
+            Some(crate::model::AdHocToolKind::CompensationThrow { activity_ref })
+                if compensation_root.is_some() =>
+            {
+                let at = events
+                    .iter()
+                    .position(|e| matches!(e, Event::AdHocToolActivated { .. }))
+                    .unwrap_or(events.len());
+                let mut scope_events = vec![Event::VariableScopeCreated {
+                    instance_key,
+                    scope_key: inner_key,
+                    parent_scope_key: container_key,
+                }];
+                if !redrive_seed.is_empty() {
+                    scope_events.push(Event::ScopedVariablesUpdated {
+                        instance_key,
+                        scope_key: inner_key,
+                        variables: redrive_seed,
+                    });
+                }
+                events.splice(at..at, scope_events);
+                followups.push(Step::AdHocCompensationThrow {
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id,
+                    activity_ref,
+                    inner_key,
+                    path_root: compensation_root.unwrap_or(inner_key),
+                });
             }
             // Other / an unlisted id (including an UNBOUND `callActivity` tool with
             // no `calledElement`): no job, task, or callee to run, so the child
@@ -2019,6 +2085,7 @@ impl Engine {
             payload_scope,
             None,
         );
+        let path_root = self.adhoc_path_root(instance_key, container_key, inner_key);
         let mut followups = Vec::new();
         for (target, flow_id) in targets {
             events.push(Event::SequenceFlowTaken {
@@ -2032,6 +2099,7 @@ impl Engine {
                 container_key,
                 target,
                 path_locals.clone(),
+                path_root,
                 &events,
             );
             events.extend(more);
@@ -2485,6 +2553,13 @@ impl Engine {
                 element_id: tool_element_id.clone(),
             },
         ];
+        events.extend(self.adhoc_tool_compensation_subscriptions(
+            instance_key,
+            child_eik,
+            &tool_element_id,
+            container_key,
+            inner_key,
+        ));
         // An embedded-subProcess tool's scope opened on activation (arming its
         // event sub-processes, #1555); completing the tool disarms them, exactly
         // like a drained sub-process's sweep does. Emitted before the scope's
@@ -2706,6 +2781,13 @@ impl Engine {
                 element_id: tool_element_id.clone(),
             },
         ];
+        events.extend(self.adhoc_tool_compensation_subscriptions(
+            instance_key,
+            child_eik,
+            &tool_element_id,
+            container_key,
+            inner_key,
+        ));
         // An embedded-subProcess tool's event sub-processes (#1555) disarm as
         // its scope completes, exactly like the leaf path in
         // `complete_adhoc_tool`.
@@ -2884,6 +2966,7 @@ impl Engine {
         );
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
+        let path_root = self.adhoc_path_root(instance_key, container_key, inner_key);
         let mut followups = Vec::new();
         for (target, flow_id) in targets {
             events.push(Event::SequenceFlowTaken {
@@ -2897,6 +2980,7 @@ impl Engine {
                 container_key,
                 element_id: target,
                 variables: path_locals.clone(),
+                path_root,
             });
         }
         (events, followups)
@@ -3342,7 +3426,10 @@ impl Engine {
                 // is gone. No-op when the container carries no incident.
                 events.extend(self.cancel_failed_container_job(instance_key, container_key));
                 events.extend(self.resolve_incidents_on(instance_key, container_key));
+                events
+                    .extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
             }
+            events.extend(self.adhoc_path_seal_events(instance_key, container_key));
             // Drop the container's ad-hoc runtime record; its `outputCollection`
             // stays resident in the child scope for the MI `output_element` below.
             events.push(Event::AdHocCompleted {
@@ -3383,7 +3470,9 @@ impl Engine {
             // No-op when the container carries no incident.
             events.extend(self.cancel_failed_container_job(instance_key, container_key));
             events.extend(self.resolve_incidents_on(instance_key, container_key));
+            events.extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
         }
+        events.extend(self.adhoc_path_seal_events(instance_key, container_key));
         // The output collection propagates OUT of the container to its enclosing
         // (flow) scope — for a top-level container that is the root, collapsing to
         // the flat `VariablesUpdated`. Its value is read from the container-scope
@@ -3557,12 +3646,208 @@ impl Engine {
             container_key,
             cancelled: cancel,
         });
+        let (more, followups) =
+            self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
+        events.extend(more);
+        (events, followups)
+    }
+
+    /// What follows a container's `ElementCompleted`: its compensation
+    /// subscriptions (#633) and its outgoing flows, or, for a container that is
+    /// itself a compensation handler, the throw waiting on it.
+    fn leave_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: &str,
+        scope: Key,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let mut events = Vec::new();
+        if self
+            .adhoc_def_ref(instance_key, element_id)
+            .is_some_and(|d| d.compensation)
+        {
+            if let Some(throw_eik) =
+                self.sub_process_handler_throw(instance_key, container_key, element_id, scope)
+            {
+                return self.resume_compensation_throw(
+                    instance_key,
+                    element_id,
+                    throw_eik,
+                    container_key,
+                );
+            }
+            events.extend(self.completion_compensation_subscriptions(
+                instance_key,
+                container_key,
+                element_id,
+                scope,
+            ));
+        }
         let mut followups = Vec::new();
-        for (taken, step) in self.take_all_flows(instance_key, &element_id, scope) {
+        for (taken, step) in self.take_all_flows(instance_key, element_id, scope) {
             events.extend(taken);
             followups.push(step);
         }
         (events, followups)
+    }
+
+    /// The execution path the tool in `inner_key` belongs to (#633), or `None`
+    /// when the container takes no part in compensation.
+    fn adhoc_path_root(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        inner_key: Key,
+    ) -> Option<Key> {
+        self.state
+            .instances
+            .get(&instance_key)?
+            .adhoc_instances
+            .get(&container_key)?
+            .path_roots
+            .get(&inner_key)
+            .copied()
+    }
+
+    /// The compensation subscriptions a completing tool records (#633), in the
+    /// scope of its execution path (Zeebe: its `#innerInstance`).
+    fn adhoc_tool_compensation_subscriptions(
+        &self,
+        instance_key: Key,
+        child_eik: Key,
+        tool_element_id: &str,
+        container_key: Key,
+        inner_key: Key,
+    ) -> Vec<Event> {
+        self.adhoc_path_root(instance_key, container_key, inner_key)
+            .map(|root| {
+                self.completion_compensation_subscriptions(
+                    instance_key,
+                    child_eik,
+                    tool_element_id,
+                    root,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// The paths of `container_key` that still run: `(inner instance, root)`.
+    fn adhoc_live_paths<'a>(
+        instance: &'a state::ProcessInstance,
+        adhoc: &'a state::AdHocState,
+    ) -> impl Iterator<Item = (Key, Key)> + 'a {
+        adhoc
+            .path_roots
+            .iter()
+            .filter(|(inner, _)| instance.active.contains_key(inner))
+            .map(|(inner, root)| (*inner, *root))
+    }
+
+    /// The scope subscriptions of a completing container's finished execution
+    /// paths (#633, Zeebe `AdHocSubProcessInnerInstanceProcessor`
+    /// `createCompensationSubscription`): one per path that completed a
+    /// compensable activity, oldest completion first. Nothing can trigger them
+    /// before the container completes, so they are recorded only then. A path
+    /// still running is being cancelled and records none.
+    pub(super) fn adhoc_path_seal_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> Vec<Event> {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return Vec::new();
+        };
+        let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
+            return Vec::new();
+        };
+        if adhoc.path_roots.is_empty() {
+            return Vec::new();
+        }
+        let live: BTreeSet<Key> = Self::adhoc_live_paths(instance, adhoc)
+            .map(|(_, root)| root)
+            .collect();
+        let roots: BTreeSet<Key> = adhoc.path_roots.values().copied().collect();
+        // Path -> position of its newest subscription (a path completes with
+        // its last activity).
+        let mut newest: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut sealed: BTreeSet<Key> = BTreeSet::new();
+        for (i, sub) in instance.compensable.iter().enumerate() {
+            if roots.contains(&sub.scope) && !live.contains(&sub.scope) {
+                newest.insert(sub.scope, i);
+            }
+            if sub.scope_subscription {
+                sealed.insert(sub.element_instance_key);
+            }
+        }
+        let mut order: Vec<(usize, Key)> = newest
+            .into_iter()
+            .filter(|(root, _)| !sealed.contains(root))
+            .map(|(root, i)| (i, root))
+            .collect();
+        order.sort_unstable();
+        order
+            .into_iter()
+            .map(|(_, root)| Event::CompensationSubscriptionCreated {
+                instance_key,
+                element_instance_key: root,
+                element_id: adhoc_inner_instance_id(&adhoc.element_id),
+                handler: String::new(),
+                scope: container_key,
+                scope_subscription: true,
+                boundary_id: String::new(),
+                multi_instance_body: Some(false),
+            })
+            .collect()
+    }
+
+    /// Extends `scopes` with every compensation scope that dies with them
+    /// (#633): the execution paths of the ad-hoc containers among them, and the
+    /// scopes nested in their scope subscriptions.
+    pub(super) fn close_compensation_scopes(
+        instance: &state::ProcessInstance,
+        scopes: &mut BTreeSet<Key>,
+    ) {
+        for (container, adhoc) in &instance.adhoc_instances {
+            if scopes.contains(container) {
+                scopes.extend(adhoc.path_roots.values().copied());
+            }
+        }
+        // A scope subscription is recorded after everything nested in it, so
+        // one newest-first pass reaches the closure.
+        for sub in instance.compensable.iter().rev() {
+            if sub.scope_subscription && scopes.contains(&sub.scope) {
+                scopes.insert(sub.element_instance_key);
+            }
+        }
+    }
+
+    /// Drops the compensation state of the paths a cancelling container cuts
+    /// short (#633, Zeebe `deleteSubscriptionsOfSubprocess` on the terminated
+    /// inner instances). Finished paths keep theirs.
+    fn adhoc_live_path_compensation_cleared(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> Option<Event> {
+        let instance = self.state.instances.get(&instance_key)?;
+        let adhoc = instance.adhoc_instances.get(&container_key)?;
+        let mut scopes: BTreeSet<Key> = BTreeSet::new();
+        for (inner, root) in Self::adhoc_live_paths(instance, adhoc) {
+            scopes.insert(inner);
+            scopes.insert(root);
+            scopes.extend(self.scope_descendants(instance_key, inner));
+        }
+        Self::close_compensation_scopes(instance, &mut scopes);
+        let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
+            || instance
+                .compensation_waits
+                .values()
+                .any(|w| scopes.contains(&w.scope));
+        clears_any.then(|| Event::ScopedCompensationCleared {
+            instance_key,
+            scopes: scopes.into_iter().collect(),
+        })
     }
 
     /// Deferred completion of an ad-hoc sub-process container whose `end`
@@ -3597,11 +3882,9 @@ impl Engine {
                 cancelled,
             },
         ];
-        let mut followups = Vec::new();
-        for (taken, step) in self.take_all_flows(instance_key, &element_id, scope) {
-            events.extend(taken);
-            followups.push(step);
-        }
+        let (more, followups) =
+            self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
+        events.extend(more);
         (events, followups)
     }
 

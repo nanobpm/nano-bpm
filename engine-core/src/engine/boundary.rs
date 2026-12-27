@@ -558,7 +558,10 @@ impl Engine {
         element_id: &str,
         scope: Key,
     ) -> Option<Event> {
-        if !self.is_subprocess(instance_key, element_id) {
+        let adhoc = self
+            .adhoc_def_ref(instance_key, element_id)
+            .is_some_and(|d| d.compensation);
+        if !adhoc && !self.is_subprocess(instance_key, element_id) {
             return None;
         }
         // A sub-process with its OWN compensation handler (an explicit
@@ -576,7 +579,14 @@ impl Engine {
         let instance = self.state.instances.get(&instance_key)?;
         // O(1) via the derived per-scope index: every completing sub-process
         // and multi-instance child asks this, so a scan would be quadratic.
-        if instance.compensable.has_scope(element_instance_key) {
+        // An ad-hoc container's paths record their scope subscriptions in the
+        // same batch as its completion (#633), so they may still be pending.
+        if instance.compensable.has_scope(element_instance_key)
+            || (adhoc
+                && !self
+                    .adhoc_path_seal_events(instance_key, element_instance_key)
+                    .is_empty())
+        {
             Some(Event::CompensationSubscriptionCreated {
                 instance_key,
                 element_instance_key,
@@ -1210,7 +1220,18 @@ impl Engine {
         if let Some(instance) = self.state.instances.get(&instance_key) {
             let mut scopes: Vec<Key> = self.scope_descendants(instance_key, scope_eik);
             scopes.push(scope_eik);
-            let scope_set: std::collections::BTreeSet<Key> = scopes.iter().copied().collect();
+            let mut scope_set: std::collections::BTreeSet<Key> = scopes.iter().copied().collect();
+            // An ad-hoc container's execution paths outlive their inner
+            // instances, so the live scope tree does not reach them (#633).
+            if scopes.iter().any(|s| {
+                instance
+                    .adhoc_instances
+                    .get(s)
+                    .is_some_and(|a| !a.path_roots.is_empty())
+            }) {
+                Self::close_compensation_scopes(instance, &mut scope_set);
+                scopes = scope_set.iter().copied().collect();
+            }
             let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
                 || instance
                     .compensation_waits

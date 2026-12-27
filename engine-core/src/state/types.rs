@@ -1829,6 +1829,15 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
+    /// The execution path of each tool activated so far, as `#innerInstance` ->
+    /// the inner instance that started the path (#633). Compensation
+    /// subscriptions are recorded in the latter. Kept until the container ends;
+    /// empty unless the container takes part in compensation.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub path_roots: BTreeMap<Key, Key>,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST
@@ -1971,6 +1980,13 @@ pub enum IoMappingRedrive {
     AdHocToolActivation {
         element_id: ElementId,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633), see
+        /// [`crate::Event::AdHocToolActivated`]'s `path_root`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// A call-activity **input**-mapping failure: re-attempt spawning the child
     /// process for the already-activated call activity (its boundary events were
@@ -2073,6 +2089,13 @@ pub enum IoMappingRedrive {
     AdHocToolJobType {
         element_id: ElementId,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633), see
+        /// [`crate::Event::AdHocToolActivated`]'s `path_root`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// A task-listener job's `type` / `retries` expression failed (#1398): the
     /// user task rests with its deferred transition and no listener job; the

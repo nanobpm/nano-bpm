@@ -1,0 +1,391 @@
+//! #633: compensation inside an ad-hoc sub-process. Zeebe wires its
+//! compensation subscriptions into both the ad-hoc container and each
+//! activated tool's `#innerInstance`: a completed tool's handler can be
+//! compensated by a throw on its own execution path, or, once the container
+//! completed, by a throw in the enclosing scope.
+use super::*;
+
+/// `s -> host (ad-hoc) -> next -> undo (compensation throw) -> e`. `adhoc` is
+/// the container's extension elements, `inner` its content, `outer` is added at
+/// process level.
+fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="{process}">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="host">
+            {adhoc}
+            {inner}
+          </bpmn:adHocSubProcess>
+          {next}
+          <bpmn:intermediateThrowEvent id="undo"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+          <bpmn:endEvent id="e" />
+          {outer}
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="host" />
+          <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="next" />
+          <bpmn:sequenceFlow id="f3" sourceRef="next" targetRef="undo" />
+          <bpmn:sequenceFlow id="f4" sourceRef="undo" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#,
+        next = task("next", ""),
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// A service task whose job type is its id.
+fn task(id: &str, attrs: &str) -> String {
+    format!(
+        r#"<bpmn:serviceTask id="{id}" {attrs}><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
+    )
+}
+
+/// Task `id` with compensation handler `undo-{id}`.
+fn compensable_task(id: &str) -> String {
+    format!(
+        r#"{}<bpmn:boundaryEvent id="{id}-comp" attachedToRef="{id}"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+           {}<bpmn:association id="{id}-assoc" sourceRef="{id}-comp" targetRef="undo-{id}" />"#,
+        task(id, ""),
+        task(&format!("undo-{id}"), r#"isForCompensation="true""#),
+    )
+}
+
+fn activating(tools: &str) -> String {
+    format!(
+        r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='={tools}' /></bpmn:extensionElements>"#
+    )
+}
+
+/// An engine that journals everything, to check replay against.
+struct Run {
+    engine: Engine,
+    log: Vec<Event>,
+    inst: Key,
+}
+
+impl Run {
+    fn start(def: ProcessDefinition) -> Self {
+        let mut run = Run {
+            engine: Engine::new(),
+            log: Vec::new(),
+            inst: 0,
+        };
+        let process = def.id.clone();
+        run.apply(Command::DeployProcess(def));
+        run.inst = run
+            .apply(Command::create_instance(process))
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        run
+    }
+
+    fn apply(&mut self, command: Command) -> Vec<Event> {
+        let events = self.engine.apply_command(command).unwrap();
+        self.log.extend(events.clone());
+        assert_eq!(
+            Engine::replay(self.log.clone()).instance(self.inst),
+            self.engine.instance(self.inst),
+            "live and replayed state agree"
+        );
+        events
+    }
+
+    /// Completes the one open job of `job_type`.
+    fn complete(&mut self, job_type: &str) -> Vec<Event> {
+        let jobs = self.open(job_type);
+        assert_eq!(jobs.len(), 1, "exactly one open {job_type} job");
+        let activated = self.engine.activate_jobs(job_type, "w", 1, 60_000, 0);
+        assert_eq!(activated.len(), 1);
+        self.apply(Command::complete_job(jobs[0]))
+    }
+
+    fn open(&self, job_type: &str) -> Vec<Key> {
+        self.engine
+            .state()
+            .jobs
+            .values()
+            .filter(|j| {
+                j.job_type.as_str() == job_type && j.state == crate::state::JobState::Created
+            })
+            .map(|j| j.key)
+            .collect()
+    }
+
+    fn compensable(&self) -> usize {
+        self.engine.instance(self.inst).unwrap().compensable.len()
+    }
+
+    fn done(&self) -> bool {
+        self.engine.is_completed(self.inst)
+    }
+}
+
+/// The issue's case: tools completed inside the container are compensated by a
+/// throw reached after it.
+#[test]
+fn a_throw_after_the_container_compensates_its_completed_tools() {
+    let mut run = Run::start(model(
+        "p",
+        &activating(r#"["A","B"]"#),
+        &(compensable_task("A") + &compensable_task("B")),
+        "",
+    ));
+    run.complete("B");
+    run.complete("A");
+    assert!(run.open("undo-A").is_empty(), "nothing compensates yet");
+    // Two tools, one scope subscription per inner instance, one for the host.
+    assert_eq!(run.compensable(), 5);
+
+    let events = run.complete("next");
+    let handlers = events.iter().find_map(|e| match e {
+        Event::CompensationTriggered { handlers, .. } => Some(handlers.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        handlers,
+        Some(vec!["undo-B".to_string(), "undo-A".to_string()]),
+        "in completion order"
+    );
+    run.complete("undo-A");
+    assert!(!run.done(), "the throw waits for every handler");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
+/// A job-worker (agent) container completes through its agent job, and its tools
+/// are compensated like an expression-activated container's.
+#[test]
+fn a_job_worker_container_compensates_its_completed_tools() {
+    let agent =
+        r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>"#;
+    let mut run = Run::start(model("p", agent, &compensable_task("A"), ""));
+    let turn = |run: &mut Run, tools: &[&str]| {
+        let jobs = run.engine.activate_jobs("agent", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1);
+        run.apply(Command::complete_job_with_result(
+            jobs[0].key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: tools.iter().map(|t| activate_element(t)).collect(),
+                completion_condition_fulfilled: tools.is_empty(),
+                ..Default::default()
+            },
+        ));
+    };
+    turn(&mut run, &["A"]);
+    run.complete("A");
+    turn(&mut run, &[]);
+    run.complete("next");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// Only a tool that completed has something to compensate.
+#[test]
+fn a_tool_that_was_never_activated_is_not_compensated() {
+    let mut run = Run::start(model(
+        "p",
+        &activating(r#"["A"]"#),
+        &(compensable_task("A") + &compensable_task("B")),
+        "",
+    ));
+    run.complete("A");
+    run.complete("next");
+    assert!(run.open("undo-B").is_empty());
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// A throw run as a tool compensates its own execution path only, and the
+/// container waits for the handlers.
+#[test]
+fn a_throw_inside_the_container_compensates_only_its_own_path() {
+    let inner = compensable_task("A")
+        + &compensable_task("B")
+        + r#"<bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+             <bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="T" />"#;
+    let mut run = Run::start(model("p", &activating(r#"["A","B"]"#), &inner, ""));
+    run.complete("B");
+    run.complete("A");
+    assert!(run.open("undo-B").is_empty(), "B is on another path");
+    assert!(
+        run.open("next").is_empty(),
+        "the host waits for the handler"
+    );
+    run.complete("undo-A");
+    run.complete("next");
+    assert!(run.open("undo-A").is_empty(), "A is compensated only once");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
+/// `activityRef` resolves to a sibling tool, and to the container itself.
+#[test]
+fn a_targeted_throw_compensates_the_referenced_tool_or_container() {
+    let inner = compensable_task("A")
+        + &compensable_task("B")
+        + r#"<bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition activityRef="A" /></bpmn:intermediateThrowEvent>
+             <bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="B" />
+             <bpmn:sequenceFlow id="i2" sourceRef="B" targetRef="T" />"#;
+    let mut def = model("p", &activating(r#"["A"]"#), &inner, "");
+    def.elements.get_mut("undo").unwrap().kind = ElementKind::CompensationActivityThrowEvent {
+        activity_ref: "host".into(),
+    };
+    let mut run = Run::start(def);
+    run.complete("A");
+    run.complete("B");
+    assert!(run.open("undo-B").is_empty(), "only A is referenced");
+    run.complete("undo-A");
+    run.complete("next");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
+/// A throw with nothing to compensate passes through.
+#[test]
+fn a_throw_tool_with_nothing_to_compensate_completes() {
+    let inner = compensable_task("A")
+        + r#"<bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>"#;
+    let mut run = Run::start(model("p", &activating(r#"["T"]"#), &inner, ""));
+    run.complete("next");
+    assert!(run.done());
+}
+
+/// Activities inside an embedded sub-process tool are reached through it.
+#[test]
+fn a_throw_after_the_container_reaches_into_a_subprocess_tool() {
+    let inner = format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:endEvent id="se" />
+             <bpmn:sequenceFlow id="i1" sourceRef="ss" targetRef="A" />
+             <bpmn:sequenceFlow id="i2" sourceRef="A" targetRef="se" /></bpmn:subProcess>"#,
+        compensable_task("A")
+    );
+    let mut run = Run::start(model("p", &activating(r#"["sub"]"#), &inner, ""));
+    run.complete("A");
+    run.complete("next");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// A path cut short by `cancelRemainingInstances` drops its subscriptions
+/// (Zeebe `deleteSubscriptionsOfSubprocess`); a finished path keeps them.
+#[test]
+fn cancelling_the_remaining_tools_drops_only_their_subscriptions() {
+    let inner = format!(
+        r#"{}{}{}<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />
+           <bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#,
+        compensable_task("A"),
+        compensable_task("B"),
+        task("C", ""),
+    );
+    let mut run = Run::start(model("p", &activating(r#"["A","B"]"#), &inner, ""));
+    // A -> C keeps A's path running until B's completion fulfils the condition.
+    run.complete("A");
+    run.apply(Command::SetVariables {
+        scope_key: run.inst,
+        variables: vars(&[("stop", Value::Bool(true))]),
+        local: false,
+    });
+    run.complete("B");
+    assert!(run.open("C").is_empty(), "C was cancelled");
+    run.complete("next");
+    assert!(run.open("undo-A").is_empty(), "A's path was cancelled");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
+/// Interrupting the container drops the subscriptions of every path,
+/// including those that already finished.
+#[test]
+fn interrupting_the_container_drops_every_path() {
+    let outer = r#"<bpmn:boundaryEvent id="stop" attachedToRef="host"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+                   <bpmn:sequenceFlow id="o1" sourceRef="stop" targetRef="next" />"#;
+    let mut run = Run::start(model(
+        "p",
+        &activating(r#"["A","B"]"#),
+        &(compensable_task("A") + &compensable_task("B")),
+        outer,
+    ));
+    run.complete("A");
+    assert_eq!(run.compensable(), 1);
+    run.apply(Command::TriggerTimers { now: 10_000_000 });
+    assert_eq!(run.compensable(), 0);
+    run.complete("next");
+    assert!(run.done(), "nothing is left to compensate");
+}
+
+/// A compensation boundary on the container itself runs its own handler
+/// instead of the tools' (as for any sub-process).
+#[test]
+fn an_explicit_handler_on_the_container_wins_over_its_tools() {
+    let outer = format!(
+        r#"<bpmn:boundaryEvent id="hc" attachedToRef="host"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+           {}<bpmn:association id="ha" sourceRef="hc" targetRef="undo-host" />"#,
+        task("undo-host", r#"isForCompensation="true""#)
+    );
+    let mut run = Run::start(model(
+        "p",
+        &activating(r#"["A"]"#),
+        &compensable_task("A"),
+        &outer,
+    ));
+    run.complete("A");
+    run.complete("next");
+    assert!(run.open("undo-A").is_empty());
+    run.complete("undo-host");
+    assert!(run.done());
+}
+
+/// Subscriptions of a completed container follow its migration.
+#[test]
+fn completed_tools_stay_compensable_across_a_migration() {
+    let def = |process: &str| model(process, &activating(r#"["A"]"#), &compensable_task("A"), "");
+    let mut run = Run::start(def("p"));
+    run.complete("A");
+    let before = run.compensable();
+    let target = run
+        .apply(Command::DeployProcess(def("p2")))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    run.apply(Command::migrate_instance(
+        run.inst,
+        target,
+        vec![
+            ("next".to_string(), "next".to_string()),
+            ("A-comp".to_string(), "A-comp".to_string()),
+        ],
+    ));
+    assert_eq!(run.compensable(), before);
+    run.complete("next");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// An older peer cannot replay the new shapes, so only a definition using them
+/// demands the capability; a plain container's journal stays unchanged.
+#[test]
+fn only_a_compensating_container_requires_the_capability() {
+    let cap = crate::model_capability::ADHOC_COMPENSATION_CAPABILITY;
+    let requires = |def: &ProcessDefinition| def.required_model_capabilities().contains(&cap);
+    let with = model("p", &activating(r#"["A"]"#), &compensable_task("A"), "");
+    assert!(requires(&with));
+    let without = model("p", &activating(r#"["A"]"#), &task("A", ""), "");
+    assert!(!requires(&without));
+    let run = Run::start(without);
+    assert!(run.log.iter().all(|e| !matches!(
+        e,
+        Event::AdHocToolActivated {
+            path_root: Some(_),
+            ..
+        }
+    )));
+}

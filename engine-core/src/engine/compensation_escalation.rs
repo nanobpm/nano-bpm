@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{boundary, completion_step, Engine, Step};
 use crate::event::Event;
-use crate::model::ElementKind;
+use crate::model::{ElementId, ElementKind};
 use crate::state::{self, Key};
 
 impl Engine {
@@ -428,6 +428,114 @@ impl Engine {
         (events, followups)
     }
 
+    /// Triggers the compensation of an activated throw event: consumes the
+    /// subscriptions it targets, activates their handlers and rests the throw
+    /// on them, or completes it at once when nothing is left to compensate.
+    /// Shared by a throw in the executable graph and one run as an ad-hoc tool
+    /// (#633), so the two cannot drift.
+    pub(super) fn trigger_compensation(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: ElementId,
+        activity_ref: Option<ElementId>,
+        scopes: CompensationScopes,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let mut events: Vec<Event> = Vec::new();
+        let mut followups: Vec<Step> = Vec::new();
+        // The whole fan-out, computed up front: `(handler element id,
+        // minted handler key)` for every handler to activate and
+        // `scope_subs` for the triggered scope subscriptions, in
+        // trigger order. `consumed` is every subscription the trigger
+        // removes (boundary AND scope subscriptions).
+        let mut handlers: Vec<ElementId> = Vec::new();
+        let mut handler_keys: Vec<Key> = Vec::new();
+        let mut handler_scopes: Vec<Key> = Vec::new();
+        let mut boundaries: Vec<(ElementId, Key)> = Vec::new();
+        let mut scope_subs: Vec<Key> = Vec::new();
+        let mut scope_sub_parents: Vec<Key> = Vec::new();
+        let mut consumed: Vec<Key> = Vec::new();
+        self.plan_compensation_fanout(
+            instance_key,
+            scopes.plan,
+            activity_ref.as_deref(),
+            &mut handlers,
+            &mut handler_keys,
+            &mut handler_scopes,
+            &mut boundaries,
+            &mut scope_subs,
+            &mut scope_sub_parents,
+            &mut consumed,
+        );
+        if consumed.is_empty() {
+            followups.push(Step::Complete {
+                instance_key,
+                element_instance_key,
+                element_id,
+            });
+        } else {
+            // Compensate in subscription-creation order (oldest first,
+            // depth-first into scope subscriptions — Zeebe parity,
+            // #2711); every handler activates in this one batch and
+            // they run concurrently. Each
+            // handler's element-instance key was minted NOW and is
+            // journaled with the trigger (#897): the wait binds the
+            // throw to the exact handler instances it activated, so a
+            // handler completion later routes back to THIS throw even
+            // when another throw in the same scope waits on the same
+            // handler element id.
+            events.push(Event::CompensationTriggered {
+                instance_key,
+                throw_element_instance_key: element_instance_key,
+                throw_element_id: element_id.clone(),
+                scope: scopes.wait,
+                handlers: handlers.clone(),
+                consumed,
+                handler_instance_keys: handler_keys.clone(),
+                scope_subscriptions: scope_subs,
+                handler_scopes,
+                scope_subscription_parents: scope_sub_parents,
+            });
+            // #1424 (Zeebe parity): every triggered compensation
+            // boundary event runs its full element lifecycle — in the
+            // throw's scope, in trigger order — before any handler
+            // activates. Boundaries and handlers run in `scopes.run`
+            // (the referenced activity's scope, which differs from the
+            // throw's for an event-sub-process throw targeting its
+            // enclosing scope), so they see that scope's variables
+            // (#2720 review). A boundary is a pass-through here: it opens
+            // no scope and carries no state beyond the live token the
+            // lifecycle registers and retires.
+            for (boundary, boundary_key) in boundaries {
+                events.extend(Self::pass_through_lifecycle(
+                    instance_key,
+                    boundary_key,
+                    boundary,
+                    scopes.run,
+                ));
+            }
+            // Subscriptions consumed but no handler to run (a
+            // targeted multi-instance body that completed zero
+            // instances): nothing will route back to this throw, so
+            // it completes now instead of waiting forever (#2720).
+            let no_handlers = handlers.is_empty();
+            for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
+                let (handler_events, handler_followups) =
+                    self.activate_with_key(instance_key, handler, scopes.run, handler_key);
+                events.extend(handler_events);
+                followups.extend(handler_followups);
+            }
+            if no_handlers {
+                followups.push(Step::Complete {
+                    instance_key,
+                    element_instance_key,
+                    element_id,
+                });
+            }
+        }
+        (events, followups)
+    }
+
     /// Records that a compensation handler (already emitted its own
     /// `ElementCompleted` by the caller) finished, and — when it was the throw
     /// event's last outstanding handler — completes the compensation throw event
@@ -496,6 +604,19 @@ impl Engine {
         }
         (events, followups)
     }
+}
+
+/// The scopes a compensation throw works in. They coincide for an ordinary
+/// throw; a throw targeting its event sub-process's enclosing scope, and one
+/// run as an ad-hoc tool (#633), differ.
+#[derive(Clone, Copy)]
+pub(super) struct CompensationScopes {
+    /// The throw's own scope, whose teardown drops its wait.
+    pub(super) wait: Key,
+    /// The scope whose subscriptions are triggered.
+    pub(super) plan: Key,
+    /// The live scope the boundaries and handlers run in.
+    pub(super) run: Key,
 }
 
 /// Bottom-to-top scope-subscription drain (#901, Zeebe

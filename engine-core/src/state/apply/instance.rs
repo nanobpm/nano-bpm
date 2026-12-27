@@ -215,6 +215,13 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     for (k, v) in variables {
                         seed.insert(k.clone(), v.clone());
                     }
+                    // A compensation throw's inner instance is also a
+                    // registered variable scope its handlers read (#633).
+                    if let Some(map) = instance.scope_variables.get_mut(scope_key) {
+                        for (k, v) in variables {
+                            map.insert(k.clone(), v.clone());
+                        }
+                    }
                 } else {
                     let map = instance.scope_variables.entry(*scope_key).or_default();
                     for (k, v) in variables {

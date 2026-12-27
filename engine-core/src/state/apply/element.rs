@@ -656,6 +656,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         iterations: 0,
                         completion_condition_fulfilled: false,
                         path_seeds: std::collections::BTreeMap::new(),
+                        path_roots: std::collections::BTreeMap::new(),
                     },
                 );
             }
@@ -670,6 +671,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             child_key,
             local_variables,
             path_seed,
+            path_root,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // The tool's flow scope is its `#innerInstance` (set by its
@@ -680,6 +682,13 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                             adhoc.path_seeds.insert(inner, path_seed.clone());
                         }
+                    }
+                }
+                if let (Some(root), Some(inner)) =
+                    (path_root, instance.scopes.get(child_key).copied())
+                {
+                    if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                        adhoc.path_roots.insert(inner, *root);
                     }
                 }
                 instance.scope_parents.insert(*child_key, *container_key);

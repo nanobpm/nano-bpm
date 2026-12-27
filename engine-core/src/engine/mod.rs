@@ -913,6 +913,19 @@ enum Step {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633); `None` starts one.
+        path_root: Option<Key>,
+    },
+    /// Trigger the compensation of an activated ad-hoc compensation throw tool
+    /// (#633). Queued behind its activation, so its `#innerInstance` (where
+    /// the handlers run) is live and holds the path's variables.
+    AdHocCompensationThrow {
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+        activity_ref: Option<String>,
+        inner_key: Key,
+        path_root: Key,
     },
     /// Drop an interrupted ad-hoc tool from its container's active set (#632).
     /// Queued by an interrupting tool boundary whose inner flows continue the

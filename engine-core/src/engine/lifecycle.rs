@@ -1278,6 +1278,7 @@ impl Engine {
                             container_key: element_instance_key,
                             element_id: id.clone(),
                             variables: BTreeMap::new(),
+                            path_root: None,
                         });
                     }
                     // An empty collection has nothing to run: the container
@@ -1618,100 +1619,19 @@ impl Engine {
                     Some(true) => self.scope_of(instance_key, scope),
                     _ => scope,
                 };
-                // The whole fan-out, computed up front: `(handler element id,
-                // minted handler key)` for every handler to activate and
-                // `scope_subs` for the triggered scope subscriptions, in
-                // trigger order. `consumed` is every subscription the trigger
-                // removes (boundary AND scope subscriptions).
-                let mut handlers: Vec<ElementId> = Vec::new();
-                let mut handler_keys: Vec<Key> = Vec::new();
-                let mut handler_scopes: Vec<Key> = Vec::new();
-                let mut boundaries: Vec<(ElementId, Key)> = Vec::new();
-                let mut scope_subs: Vec<Key> = Vec::new();
-                let mut scope_sub_parents: Vec<Key> = Vec::new();
-                let mut consumed: Vec<Key> = Vec::new();
-                self.plan_compensation_fanout(
+                let (more, steps) = self.trigger_compensation(
                     instance_key,
-                    fanout_scope,
-                    activity_ref.as_deref(),
-                    &mut handlers,
-                    &mut handler_keys,
-                    &mut handler_scopes,
-                    &mut boundaries,
-                    &mut scope_subs,
-                    &mut scope_sub_parents,
-                    &mut consumed,
+                    element_instance_key,
+                    element_id,
+                    activity_ref,
+                    super::compensation_escalation::CompensationScopes {
+                        wait: scope,
+                        plan: fanout_scope,
+                        run: fanout_scope,
+                    },
                 );
-                if consumed.is_empty() {
-                    followups.push(Step::Complete {
-                        instance_key,
-                        element_instance_key,
-                        element_id,
-                    });
-                } else {
-                    // Compensate in subscription-creation order (oldest first,
-                    // depth-first into scope subscriptions — Zeebe parity,
-                    // #2711); every handler activates in this one batch and
-                    // they run concurrently. Each
-                    // handler's element-instance key was minted NOW and is
-                    // journaled with the trigger (#897): the wait binds the
-                    // throw to the exact handler instances it activated, so a
-                    // handler completion later routes back to THIS throw even
-                    // when another throw in the same scope waits on the same
-                    // handler element id.
-                    events.push(Event::CompensationTriggered {
-                        instance_key,
-                        throw_element_instance_key: element_instance_key,
-                        throw_element_id: element_id.clone(),
-                        scope,
-                        handlers: handlers.clone(),
-                        consumed,
-                        handler_instance_keys: handler_keys.clone(),
-                        scope_subscriptions: scope_subs,
-                        handler_scopes,
-                        scope_subscription_parents: scope_sub_parents,
-                    });
-                    // #1424 (Zeebe parity): every triggered compensation
-                    // boundary event runs its full element lifecycle — in the
-                    // throw's scope, in trigger order — before any handler
-                    // activates. Boundaries and handlers run in `fanout_scope`
-                    // (the referenced activity's scope, which differs from the
-                    // throw's for an event-sub-process throw targeting its
-                    // enclosing scope), so they see that scope's variables
-                    // (#2720 review). A boundary is a pass-through here: it opens
-                    // no scope and carries no state beyond the live token the
-                    // lifecycle registers and retires.
-                    for (boundary, boundary_key) in boundaries {
-                        events.extend(Self::pass_through_lifecycle(
-                            instance_key,
-                            boundary_key,
-                            boundary,
-                            fanout_scope,
-                        ));
-                    }
-                    // Subscriptions consumed but no handler to run (a
-                    // targeted multi-instance body that completed zero
-                    // instances): nothing will route back to this throw, so
-                    // it completes now instead of waiting forever (#2720).
-                    let no_handlers = handlers.is_empty();
-                    for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
-                        let (handler_events, handler_followups) = self.activate_with_key(
-                            instance_key,
-                            handler,
-                            fanout_scope,
-                            handler_key,
-                        );
-                        events.extend(handler_events);
-                        followups.extend(handler_followups);
-                    }
-                    if no_handlers {
-                        followups.push(Step::Complete {
-                            instance_key,
-                            element_instance_key,
-                            element_id,
-                        });
-                    }
-                }
+                events.extend(more);
+                followups.extend(steps);
             }
             // An inline-FEEL script task is a synchronous activity: it activates
             // and immediately completes (no job). Its FEEL expression is
