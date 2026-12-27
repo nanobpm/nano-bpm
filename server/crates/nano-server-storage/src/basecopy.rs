@@ -135,7 +135,9 @@ pub enum Disposition {
 /// journal directory, or `None` for a name the inventory does not know.
 pub fn classify(name: &str) -> Option<Disposition> {
     use Disposition::*;
-    if name.contains(UNIQUE_TMP_INFIX) || name.ends_with(".tmp") {
+    // A `.prev` is the checkpoint a promotion preserved while its replacement's
+    // directory barrier was pending (#4065): the copy carries the replacement.
+    if name.contains(UNIQUE_TMP_INFIX) || name.ends_with(".tmp") || name.ends_with(".bin.prev") {
         return Some(Transient);
     }
     if name == MANIFEST_NAME {
