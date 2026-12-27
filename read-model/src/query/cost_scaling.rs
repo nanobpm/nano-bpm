@@ -364,9 +364,43 @@ fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> 
     Some((m, seen))
 }
 
-/// How many fixture variants `shape` is measured over: two per history code
-/// of a guarded filter (see [`guard_codes`]; each code is measured as the
-/// history and, swapped, as the matching side), two for a sort (distinct
+/// Every `(matching, history)` orientation of a guarded field's codes: each
+/// history code of [`guard_codes`] against the guard's code, then the same
+/// pairs swapped, so a query matching the uncovered side (`= 0` of an
+/// `IN (1)` guard, which cannot use the guard's partial indexes) is measured
+/// too. The one definition every guarded fixture picks its codes from. Empty
+/// for an unguarded field.
+pub(crate) fn guard_sides(resource: &ResourceDecl, field: &str) -> Vec<(i64, i64)> {
+    let Some((m, history)) = guard_codes(resource, field) else {
+        return Vec::new();
+    };
+    let forward = history.iter().map(|x| (m, *x));
+    forward.chain(history.iter().map(|x| (*x, m))).collect()
+}
+
+/// The presence floor `field op 0` the gateway writes for `$exists: true`,
+/// when `op` is the one it uses: `> 0` over an absent value stored as `0`,
+/// `>= 0` over a NULL the column reads as a negative sentinel
+/// (`IFNULL(.., -1)`, #4577). Returns the stored absent cell. The compiler
+/// plans bounds `<= 0` without the range hint (#3983), so this plan gets its
+/// own fixture: fixed present rows over growing absent history.
+fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> {
+    if !zero_floor_field(resource, field) {
+        return None;
+    }
+    let sentinel = resource
+        .field(field)
+        .is_some_and(|f| f.column.starts_with("IFNULL("));
+    match op {
+        Op::Gt => Some(Cell::Int(0)),
+        Op::Gte if sentinel => Some(Cell::Null),
+        _ => None,
+    }
+}
+
+/// How many fixture variants `shape` is measured over: one per orientation
+/// of a guarded `$eq` side ([`guard_sides`]; a pair crosses both sides'),
+/// two for a presence floor ([`presence_floor`]), two for a sort (distinct
 /// values, then two growing tie groups), one otherwise. A shape is flat only
 /// when every variant is.
 pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
@@ -377,21 +411,18 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
         CostShape::Filter {
             field,
             op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
-        } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().saturating_mul(2).max(1)),
-        // A lower bound is also measured as a presence floor (`> 0`): the
-        // compiler plans bounds `<= 0` without the range hint (#3983), so
-        // that plan gets its own fixture of zero-valued history.
-        CostShape::Filter { field, op: Op::Gt } if zero_floor_field(resource, field) => 2,
+        } => guard_sides(resource, field).len().max(1),
+        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => 2,
         CostShape::Filter { .. } => 1,
         // A seeded side is measured with each of `1` and `0` as its
         // matching value, crossed with every guard variant.
         CostShape::Pair { a, b } => {
-            let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
+            let n = |f| guard_sides(resource, f).len().max(1);
             let sides = if pair_seeded(resource, a, b) { 2 } else { 1 };
-            n(a).max(n(b)).saturating_mul(sides)
+            n(a).saturating_mul(n(b)).saturating_mul(sides)
         }
         CostShape::EqRange { eq, .. } => {
-            let n = guard_codes(resource, eq).map_or(1, |(_, h)| h.len().max(1));
+            let n = guard_sides(resource, eq).len().max(1);
             let sides = if resource.seed(eq).is_some() { 2 } else { 1 };
             n.saturating_mul(sides)
         }
@@ -438,16 +469,16 @@ fn pair_fixture(
     } else {
         (variant, false)
     };
+    // Every orientation of `a` crossed with every orientation of `b`.
+    let a_sides = guard_sides(resource, a.name).len().max(1);
+    let (va, vb) = (variant % a_sides, variant / a_sides);
     // (matching cell, non-matching cell of row i) for one field.
-    let side = |f: &FieldDecl, t: &Column| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
+    let side = |f: &FieldDecl, t: &Column, variant: usize| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
         if t.seed.is_some() {
             let (m, x) = if false_side { (0, 1) } else { (1, 0) };
             return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
-        if let Some((m, h)) = guard_codes(resource, f.name)
-            && let Some(x) = h.get(variant.min(h.len().saturating_sub(1)))
-        {
-            let x = *x;
+        if let Some(&(m, x)) = guard_sides(resource, f.name).get(variant) {
             return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
         let ty = f.ty;
@@ -457,8 +488,8 @@ fn pair_fixture(
             (band(ty, false, 0), Box::new(move |_| band(ty, true, 0)))
         }
     };
-    let (ma, xa) = side(a, &ta);
-    let (mb, xb) = side(b, &tb);
+    let (ma, xa) = side(a, &ta, va);
+    let (mb, xb) = side(b, &tb, vb);
     let matching = if ta.unique || tb.unique || joint_unique {
         1
     } else {
@@ -552,10 +583,7 @@ fn eq_range_fixture(
     let (me, xe): (Cell, Box<dyn Fn(usize) -> Cell>) = if te.seed.is_some() {
         let (m, x) = if false_side { (0, 1) } else { (1, 0) };
         (Cell::Int(m), Box::new(move |_| Cell::Int(x)))
-    } else if let Some((m, h)) = guard_codes(resource, eq.name)
-        && let Some(x) = h.get(variant.min(h.len().saturating_sub(1)))
-    {
-        let x = *x;
+    } else if let Some(&(m, x)) = guard_sides(resource, eq.name).get(variant) {
         (Cell::Int(m), Box::new(move |_| Cell::Int(x)))
     } else {
         let ty = eq.ty;
@@ -654,17 +682,10 @@ fn shape_plan(
         });
     }
     // A field with literal guards (#3978) is only ever filtered on the
-    // stored codes the guards partition: match the first guard's first code
-    // against one history code per variant (see [`guard_codes`]).
-    if let Some((m, h)) = guard_codes(resource, f.name)
-        && matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
-        && let Some(x) = h.get(variant % h.len().max(1))
+    // stored codes the guards partition, one orientation per variant.
+    if matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
+        && let Some(&(m, x)) = guard_sides(resource, f.name).get(variant)
     {
-        // Variants past `h.len()` swap the roles: a fixed set of rows holds
-        // the history code and the growing history holds the guard's code,
-        // so a query matching the uncovered side (`= 0` of an `IN (1)`
-        // guard) is measured too.
-        let (m, x) = if variant >= h.len() { (*x, m) } else { (m, *x) };
         // `=`/`IN` name the matching code, `!=`/`NOT IN` the history's.
         let pick = if matches!(op, Op::Eq | Op::In) { m } else { x };
         return Ok(Plan {
@@ -673,13 +694,14 @@ fn shape_plan(
             predicate: Some(Predicate::new(field, op, vec![Value::Int(pick)])),
         });
     }
-    // The zero-floor variant: fixed positive matches over growing
-    // zero-valued history (an absent value stored as `0`), queried as the
-    // presence floor `> 0` (`$exists: true`).
-    if variant == 1 && op == Op::Gt && zero_floor_field(resource, field) {
+    // The presence-floor variant: fixed present matches over growing absent
+    // history (`$exists: true`).
+    if variant == 1
+        && let Some(absent) = presence_floor(resource, field, op)
+    {
         return Ok(Plan {
             matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
-            non_matching: (0..n).map(|_| Cell::Int(0)).collect(),
+            non_matching: (0..n).map(|_| absent.clone()).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
         });
     }
@@ -1356,6 +1378,104 @@ mod tests {
                 "{:?}",
                 Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)])
             )
+        );
+    }
+
+    /// #4664 review: a guarded `$eq` side is measured in every orientation in
+    /// the range and pair fixtures too, so `hasFailedWithRetriesLeft = 0`
+    /// (outside the partial composite indexes) is covered, not only `= 1`,
+    /// and a pair of guarded fields crosses both sides' orientations.
+    #[test]
+    fn combined_shapes_measure_every_guard_orientation() {
+        use std::collections::BTreeSet;
+
+        use crate::query::resources::jobs::JOBS;
+        let column = |name: &str| Column {
+            name: name.into(),
+            integer: true,
+            not_null: true,
+            has_default: false,
+            unique: false,
+            seed: None,
+        };
+        let field = |name: &str| JOBS.field(name).unwrap();
+        let (retries, state) = ("hasFailedWithRetriesLeft", "state");
+        let first = |f: &Fixture, k: usize| f.rows[0][k].clone();
+
+        let shape = CostShape::EqRange {
+            eq: retries,
+            range: "creationTime",
+            op: Op::Gte,
+        };
+        let matched: Vec<Cell> = (0..variant_count(&JOBS, &shape))
+            .map(|v| {
+                let f = eq_range_fixture(
+                    &JOBS,
+                    field(retries),
+                    column("r"),
+                    column("t"),
+                    "creationTime",
+                    Op::Gte,
+                    4,
+                    v,
+                )
+                .unwrap();
+                first(&f, 0)
+            })
+            .collect();
+        assert_eq!(matched, [Cell::Int(1), Cell::Int(0)]);
+
+        let shape = CostShape::Pair {
+            a: state,
+            b: retries,
+        };
+        let crossed: BTreeSet<String> = (0..variant_count(&JOBS, &shape))
+            .map(|v| {
+                let f = pair_fixture(
+                    &JOBS,
+                    false,
+                    field(state),
+                    field(retries),
+                    column("s"),
+                    column("r"),
+                    4,
+                    v,
+                )
+                .unwrap();
+                format!("{:?}", (first(&f, 0), first(&f, 1)))
+            })
+            .collect();
+        let want: BTreeSet<String> = guard_sides(&JOBS, state)
+            .iter()
+            .flat_map(|(s, _)| [0, 1].map(|r| format!("{:?}", (Cell::Int(*s), Cell::Int(r)))))
+            .collect();
+        assert_eq!(crossed, want);
+    }
+
+    /// #4664 review: `endTime >= 0` (its `$exists: true`) is measured over
+    /// growing NULL-end history with a fixed set of present ends.
+    #[test]
+    fn a_sentinel_field_is_measured_as_a_presence_floor() {
+        use crate::query::resources::jobs::JOBS;
+        let shape = CostShape::Filter {
+            field: "endTime",
+            op: Op::Gte,
+        };
+        assert_eq!(variant_count(&JOBS, &shape), 2);
+        let target = Column {
+            name: "end_ms".into(),
+            integer: true,
+            not_null: false,
+            has_default: false,
+            unique: false,
+            seed: None,
+        };
+        let p = shape_plan(&JOBS, &shape, &target, 4, 1).unwrap();
+        assert_eq!(p.non_matching, vec![Cell::Null; 4]);
+        assert!(!p.matching.contains(&Cell::Null));
+        assert_eq!(
+            p.predicate,
+            Some(Predicate::new("endTime", Op::Gte, vec![Value::Int(0)]))
         );
     }
 

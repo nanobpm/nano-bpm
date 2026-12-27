@@ -1075,9 +1075,13 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4577 raised it from 87 to 88: the guard now also measures a guarded
+/// field's other side, and `hasFailedWithRetriesLeft = 0` with `creationTime`
+/// cannot use the retries-left partial index (it grew before, unmeasured).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    87,
+    88,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
@@ -1085,7 +1089,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
 /// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
 pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    296,
+    300,
     "https://github.com/nanobpm/nano-bpm/issues/4657",
 )];
 

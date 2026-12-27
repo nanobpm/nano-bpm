@@ -1041,6 +1041,30 @@ fn presence_floor_alone_does_not_scale_with_history() {
     assert_eq!(small, large, "a presence floor sorts the whole history");
 }
 
+/// #4664 review: `endTime` presence (`$exists: true`, spelled `>= 0` over the
+/// absent sentinel) reads only the present ends, page (both directions) and
+/// count, on `jobs` and `jobs_cold`, however many jobs have no end: the
+/// #4194 gap the old `IsNotNull` shape listed.
+#[test]
+fn end_time_presence_does_not_scale_with_absent_history() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure_variant, variant_count};
+    let shape = CostShape::Filter {
+        field: "endTime",
+        op: Op::Gte,
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for table in [&JOBS, &JOBS_COLD] {
+                assert_eq!(variant_count(table, &shape), 2, "the presence floor");
+                let v = measure_variant(c, table, &shape, HISTORY, 1).unwrap();
+                assert!(v.is_flat(), "{}: {v:?}", table.name);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// An existing store opened by a build without the #3994 admitted-shape
 /// indexes gains them on reopen (indexes apply at every open, so no schema
 /// version bump), and the reopened store serves every admitted shape, hot
@@ -1133,7 +1157,7 @@ fn created_job_aggregates_ungrouped_read_does_not_sort() {
 /// states' jobs inside it are walked.
 #[test]
 fn closed_state_with_a_time_range_does_not_scale_with_history() {
-    use crate::query::cost_scaling::{CostShape, HISTORY, RANGE_OPS, measure};
+    use crate::query::cost_scaling::{CostShape, HISTORY, RANGE_OPS, guard_sides, measure_variant};
     // The guard fixture matches the first guard's first code: lead with the
     // closed guard, so the matching side is a closed state and the history
     // is open jobs, another closed state and an unguarded code.
@@ -1153,10 +1177,25 @@ fn closed_state_with_a_time_range_does_not_scale_with_history() {
                             range,
                             op: *op,
                         };
-                        let v = measure(c, &table, &shape, HISTORY).unwrap();
-                        if !v.is_flat() {
-                            grows.push(format!("{} {}: {v:?}", table.name, shape.id()));
+                        // Only the orientations matching a closed state.
+                        let mut closed = 0;
+                        for (i, (code, history)) in
+                            guard_sides(&table, "state").into_iter().enumerate()
+                        {
+                            if !CLOSED_STATES.contains(&code) {
+                                continue;
+                            }
+                            closed += 1;
+                            let v = measure_variant(c, &table, &shape, HISTORY, i).unwrap();
+                            if !v.is_flat() {
+                                grows.push(format!(
+                                    "{} {} ({code} over {history}): {v:?}",
+                                    table.name,
+                                    shape.id()
+                                ));
+                            }
                         }
+                        assert!(closed >= 3, "{closed} closed orientations");
                     }
                 }
             }
