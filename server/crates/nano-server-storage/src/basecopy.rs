@@ -189,6 +189,8 @@ pub fn classify(name: &str) -> Option<Disposition> {
     if name == "raft"
         || name == "external"
         || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
+        || name == crate::handover::HANDOVER_NAME
+        || name == crate::handover::ABORTS_NAME
         || name.ends_with(".promotion-formed-epoch")
     {
         return Some(NotMoved);
@@ -1638,7 +1640,8 @@ pub struct StoreLayout {
 /// copied projection to match. Several partitions, or a multi-node cluster,
 /// open other read-model files than the copied one. Run before
 /// [`startup_check`], which retires the manifest; a directory holding no copy
-/// awaiting adoption passes.
+/// awaiting adoption passes (one that took over is checked with
+/// [`check_layout`] when it is locked).
 pub fn check_store_paths(
     dir: &Path,
     journal: Option<&Path>,
@@ -1648,6 +1651,18 @@ pub fn check_store_paths(
     if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
         return Ok(());
     }
+    check_layout(dir, journal, read_model, layout)
+}
+
+/// The checks of [`check_store_paths`], whether or not the copy in `dir` was
+/// adopted already. An attach adopts its copy, so a directory that takes over
+/// from its source (#4333) has no manifest left.
+pub fn check_layout(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+) -> Result<(), BaseCopyError> {
     if !layout.segmented {
         return Err(BaseCopyError::Adoption(
             "NANOBPMN_JOURNAL_SEGMENTED=0 selects the legacy journal, which cannot read the \

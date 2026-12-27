@@ -457,8 +457,33 @@ test('mod children of tests/examples/benches roots resolve beside the root and i
       [`c/${kind}/tool.rs`, '#[cfg(feature = "rm")]\nmod child;\n'],
       [`c/${kind}/child/mod.rs`, 'pub fn f() {}\n'],
     ]);
-    assert.ok(g.get(`c/${kind}/child/mod.rs`), `${kind}: child inherits the rm gate`);
+    assert.equal(g.get(`c/${kind}/child/mod.rs`).routes[0].gate, 'feature = "rm"', `${kind}: child inherits the rm gate`);
   }
+});
+
+test('RED→GREEN: a module shared by several test targets is covered through ANY of them', () => {
+  const shared = '#[cfg(not(unix))]\npub fn f() {}\n';
+  const portable = 'mod shared;\n';
+  const unixOnly = '#![cfg(unix)]\nmod shared;\n';
+  const mk = (a, z, cargo = '') => {
+    const root = fixture({ cargo, lib: '', entries: [{}, { target: 'x86_64-pc-windows-msvc' }] });
+    mkdirSync(join(root, 'demo/tests/shared'), { recursive: true });
+    writeFileSync(join(root, 'demo/tests/shared/mod.rs'), shared);
+    writeFileSync(join(root, 'demo/tests/a.rs'), a);
+    writeFileSync(join(root, 'demo/tests/z.rs'), z);
+    return gaps(root).join('\n');
+  };
+  // Order-independent: one portable includer compiles the not(unix) arm.
+  assert.equal(mk(portable, unixOnly), '');
+  assert.equal(mk(unixOnly, portable), '');
+  // No includer is compiled off unix: still a gap.
+  assert.match(mk(unixOnly, unixOnly), /shared\/mod\.rs: #\[cfg\(not\(unix\)\)\]/);
+  // Gate and target must hold on the SAME route: the portable includer is
+  // skipped by every entry (required-features), so it cannot lend coverage.
+  const cargo = '[features]\nx = []\n\n[[test]]\nname = "a"\npath = "tests/a.rs"\nrequired-features = ["x"]\n';
+  const out = mk(portable, unixOnly, cargo);
+  assert.match(out, /shared\/mod\.rs: #\[cfg\(not\(unix\)\)\]/);
+  assert.match(out, /tests\/a\.rs: target is compiled by no/);
 });
 
 test('tests/examples/benches dirs nested under src/ are ordinary modules, not target roots', () => {
@@ -468,8 +493,8 @@ test('tests/examples/benches dirs nested under src/ are ordinary modules, not ta
       [`c/src/engine/${kind}/foo/x.rs`, 'pub fn f() {}\n'],
       [`c/src/engine/${kind}/x.rs`, 'pub fn f() {}\n'],
     ]);
-    assert.ok(g.get(`c/src/engine/${kind}/foo/x.rs`).gate, `${kind}: nested child inherits the rm gate`);
-    assert.ok(!g.get(`c/src/engine/${kind}/x.rs`).gate, `${kind}: sibling file is not mistaken for the child`);
+    assert.ok(g.get(`c/src/engine/${kind}/foo/x.rs`).routes[0].gate, `${kind}: nested child inherits the rm gate`);
+    assert.ok(!g.get(`c/src/engine/${kind}/x.rs`).routes[0].gate, `${kind}: sibling file is not mistaken for the child`);
   }
 });
 
