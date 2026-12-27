@@ -2317,6 +2317,20 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
     },
+    /// **Intra-cluster only.** What partition `from` tells partition
+    /// `partition` about history they share (ADR 0075, H7): the definitions of
+    /// remote correlations, and deleted instances. `update` is the read
+    /// model's `PeerUpdate`. Repeating it is harmless. Sent only to a peer
+    /// that advertises [`cluster_join::FEATURE_HISTORY_EXCHANGE`]. Answered by
+    /// a `CommandResult`: 204 once the update is durable, else an error, and
+    /// the sender tries again.
+    #[serde(rename_all = "camelCase")]
+    HistoryExchange {
+        corr: u64,
+        partition: u64,
+        from: u64,
+        update: Value,
+    },
     /// **Intra-cluster only.** An observer about to be promoted manually
     /// (#3782) asks another configured observer which nodes lead or vote in
     /// the partitions' CURRENT lineages, as that observer knows them, so a
@@ -2464,6 +2478,7 @@ impl ClientFrame {
             Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,
+            Self::HistoryExchange { corr, .. } => *corr,
             Self::Subscribe { .. }
             | Self::JobCredits { .. }
             | Self::Heartbeat

@@ -1306,7 +1306,7 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
             basecopy_transfer::recover_pulled_copy(&dest, archive.as_ref()).map_err(|e| {
                 PullError::Io(io::Error::other(format!("recovering the copy: {e}")))
             })?;
-        let store = nanobpmn_read_model::ReadStore::open(Some(&dest.join("read-model.sqlite")))
+        let store = open_read_model(&dest, &recovery)
             .map_err(|e| {
                 PullError::Io(io::Error::other(format!(
                     "opening the copied read model: {e}"
@@ -1402,6 +1402,26 @@ struct Round<'a> {
     store: &'a nanobpmn_read_model::ReadStore,
 }
 
+/// The copied read model, with its history files when the split is on. A copy of
+/// a split read model is refused when it is off.
+fn open_read_model(
+    dir: &Path,
+    recovery: &nano_server_storage::seglog::SegRecovery,
+) -> Result<nanobpmn_read_model::ReadStore, nanobpmn_read_model::history::HistoryError> {
+    use crate::split_history;
+    let volume = dir.to_path_buf();
+    split_history::open_store(
+        Some(&dir.join("read-model.sqlite")),
+        0,
+        Some(split_history::LogRange {
+            floor: recovery.first_index,
+            end: recovery.total_events,
+        }),
+        0,
+        Box::new(move || Some(crate::disk_space_bytes(&volume)?.0)),
+    )
+}
+
 /// Follows until `stop` says so. The caller holds the data-directory lock.
 fn follow_blocking(
     remote: &Remote,
@@ -1419,10 +1439,10 @@ fn follow_blocking(
         basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
+    let read_model = open_read_model(dir, &recovery);
     drop(recovery);
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
-    let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
-        .map_err(|e| other(&e))?;
+    let store = read_model.map_err(|e| other(&e))?;
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest

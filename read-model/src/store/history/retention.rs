@@ -37,7 +37,7 @@ impl ReadStore {
         let (split, path) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = RetentionSummary::default();
-        let config = &split.config;
+        let config = split.limits();
         loop {
             let (segments, busy) = {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,20 +57,20 @@ impl ReadStore {
             // Where history may be deleted without an archive, the incomplete
             // records count and go first. In the other modes nothing but a
             // user deletion removes them (L4).
-            let (records, record_bytes) = match config.retention {
+            let (records, record_bytes) = match config.mode {
                 RetentionMode::Archive => (0, 0),
                 RetentionMode::Off if config.max_instances == 0 => (0, 0),
                 _ => self.incomplete_records()?,
             };
             if record_bytes > 0
-                && ((config.retention == RetentionMode::Drop
+                && ((config.mode == RetentionMode::Drop
                     && bytes + record_bytes > config.max_bytes)
                     || (config.max_instances > 0 && instances + records > config.max_instances))
             {
                 out.incomplete += self.expire_incomplete(split)?;
                 continue;
             }
-            let over_bytes = config.retention != RetentionMode::Off && bytes > config.max_bytes;
+            let over_bytes = config.mode != RetentionMode::Off && bytes > config.max_bytes;
             let over_count = config.max_instances > 0 && instances > config.max_instances;
             let Some(oldest) = segments.first().filter(|_| over_bytes || over_count) else {
                 return Ok(out);
@@ -83,7 +83,7 @@ impl ReadStore {
             if !oldest.sealed {
                 self.start_segment(split)?;
             }
-            if config.retention == RetentionMode::Archive {
+            if config.mode == RetentionMode::Archive {
                 let Some(sink) = sink.as_mut() else {
                     return Ok(out);
                 };

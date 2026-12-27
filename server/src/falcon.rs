@@ -1705,6 +1705,7 @@ async fn handle_client_frame_body(
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::PromotionLineages { .. } => "promotion_lineages",
+        ClientFrame::HistoryExchange { .. } => "history_exchange",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -3299,6 +3300,21 @@ async fn handle_client_frame_body(
                     Err((status, message)) => (status, Some(Value::String(message))),
                 }
             });
+        }
+        ClientFrame::HistoryExchange {
+            corr,
+            partition,
+            from: _,
+            update,
+        } => {
+            let (status, body) =
+                match crate::split_history_tasks::receive(server.store.clone(), partition, update)
+                    .await
+                {
+                    Ok(()) => (204, None),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
         }
         ClientFrame::PromotionLineages { corr } => {
             // #3782: what this node knows of the partitions' current

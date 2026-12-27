@@ -21,12 +21,12 @@
 
 pub(crate) mod codec;
 pub mod copy;
-mod exchange;
+pub mod exchange;
 pub(super) mod hot;
 mod incomplete;
 mod mover;
 pub(super) mod projection;
-mod recovery;
+pub(super) mod recovery;
 mod retention;
 pub mod split;
 pub mod sqlite;
@@ -226,7 +226,7 @@ pub struct Ownership {
 
 /// What the instance's partition tells the message's partition about a
 /// correlation, so that the correlation outlives the instance (H7).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CorrelationAnswer {
     /// The message.
     pub message_key: Key,

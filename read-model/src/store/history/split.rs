@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -71,6 +71,18 @@ impl Default for SplitConfig {
     }
 }
 
+/// What retention may do and up to where. Known only once the server has
+/// resolved its budgets, which is after the stores are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionLimits {
+    /// See [`SplitConfig::retention`].
+    pub mode: RetentionMode,
+    /// See [`SplitConfig::max_bytes`].
+    pub max_bytes: u64,
+    /// See [`SplitConfig::max_instances`].
+    pub max_instances: u64,
+}
+
 /// The split of one shard. Lock order: `mover`, the history's own lock, the
 /// store's write lock, its connection.
 pub struct Split {
@@ -81,6 +93,9 @@ pub struct Split {
     /// The removal version the ledger has.
     pub(super) confirmed: AtomicU64,
     pub(super) log: Mutex<LogRange>,
+    limits: Mutex<RetentionLimits>,
+    /// This process began the rebuild that is under way.
+    pub(super) replaying: AtomicBool,
     /// Test-only: called at every step of a move or removal.
     #[cfg(test)]
     pub(super) on_step: Mutex<Option<StepHook>>,
@@ -92,9 +107,16 @@ pub(super) type StepHook = Box<dyn FnMut(&'static str) -> Result<(), HistoryErro
 
 impl Split {
     pub(super) fn new(store: Box<dyn HistoryStore>, config: SplitConfig, log: LogRange) -> Self {
+        let limits = RetentionLimits {
+            mode: config.retention,
+            max_bytes: config.max_bytes,
+            max_instances: config.max_instances,
+        };
         Self {
             store,
             config,
+            limits: Mutex::new(limits),
+            replaying: AtomicBool::new(false),
             mover: Mutex::new(()),
             confirmed: AtomicU64::new(0),
             log: Mutex::new(log),
@@ -105,6 +127,10 @@ impl Split {
 
     pub(super) fn log_range(&self) -> LogRange {
         *self.log.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn limits(&self) -> RetentionLimits {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Names a step, so that tests can stop or look there. An error stands for
@@ -393,6 +419,21 @@ impl ReadStore {
         if let Some(split) = &self.split {
             *split.log.lock().unwrap_or_else(|e| e.into_inner()) = range;
         }
+    }
+
+    /// Replaces the retention limits the split was opened with.
+    pub fn set_split_limits(&self, limits: RetentionLimits) {
+        if let Some(split) = &self.split {
+            *split.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
+        }
+    }
+
+    /// Mirrors the ownership record, so that [`Self::split_log_bound`] follows
+    /// the log while nothing completes.
+    pub fn refresh_split_log_bound(&self) -> Result<(), HistoryError> {
+        let (split, _) = self.split_on()?;
+        let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        self.confirm_split(split).map(drop)
     }
 
     /// The log may be compacted up to here; `None` when the split is off.

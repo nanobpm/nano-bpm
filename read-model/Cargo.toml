@@ -17,6 +17,8 @@ nanobpmn-engine-core = { path = "../engine-core", features = ["serde"] }
 # inputs/outputs and user-task group/user lists are stored as JSON strings and
 # reserialised on read, byte-for-byte as the server did before extraction.
 serde_json = { version = "1.0.157", features = ["raw_value"] }
+# What partitions send each other about remote correlations (ADR 0075).
+serde = { version = "1", features = ["derive"] }
 # The SQL driver. It is the shared query surface both backends speak and is used
 # unconditionally by `src/store.rs`, so it is a NON-optional hard dependency of
 # every build (unlike the backend-specific deps); only *how it is backed* differs

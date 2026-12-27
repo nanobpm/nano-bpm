@@ -1137,3 +1137,55 @@ fn a_store_that_is_being_rebuilt_is_not_copied() {
         Err(HistoryError::Rebuilding)
     ));
 }
+
+#[test]
+fn an_adopted_snapshot_does_not_bring_back_what_the_history_or_a_deletion_owns() {
+    use nanobpmn_engine_core::Engine;
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.push([deleted(2), created(3, None)]);
+    rig.drain();
+    // The snapshot is older: it still holds both, one of them as terminal.
+    let engine = Engine::replay(
+        rig.log
+            .iter()
+            .filter(|e| !matches!(e, Event::ProcessInstanceHistoryDeleted { .. }))
+            .cloned(),
+    );
+    assert!(engine.instance(2).is_some());
+    rig.store().reconcile_from_engine_state(engine.state()).unwrap();
+    assert_eq!(
+        rig.places(),
+        BTreeMap::from([(1, Place::History), (3, Place::Hot)])
+    );
+}
+
+#[test]
+fn recovery_stops_when_the_log_lost_the_start_of_a_completed_instance() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.push([created(2, None)]);
+    rig.drain();
+    // Confirmed while instance 2 ran, compacted, then 2 completes.
+    rig.store().refresh_split_log_bound().unwrap();
+    rig.floor = rig.log.len() as u64;
+    assert_eq!(rig.store().split_log_bound().unwrap(), Some(rig.floor));
+    rig.push([completed(2)]);
+    rig.lose_hot();
+    let store = ReadStore::open_split(
+        &rig.path(),
+        rig.config.clone(),
+        rig.range(),
+        0,
+        Box::new(|| None),
+    )
+    .unwrap();
+    rig.store = Some(Arc::new(store));
+    assert!(rig.store().split_rebuilding().unwrap());
+    rig.catch_up();
+    let err = rig
+        .store()
+        .check_split_replay([1, 2].into_iter())
+        .unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+}

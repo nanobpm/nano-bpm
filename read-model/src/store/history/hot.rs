@@ -159,7 +159,7 @@ pub(super) fn mark_format(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn control(conn: &Connection, k: &str) -> rusqlite::Result<i64> {
+pub(in crate::store) fn control(conn: &Connection, k: &str) -> rusqlite::Result<i64> {
     Ok(conn
         .prepare_cached("SELECT v FROM split_control WHERE k = ?1")?
         .query_row([k], |r| r.get(0))

@@ -4606,6 +4606,11 @@ pub fn catch_up_shard(
     reseed_state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
+    prepare_split_catch_up(shard, floor, floor.saturating_add(surviving.len() as u64))?;
+    if shard.split_rebuilding()? {
+        rebuild_split_shard(shard, floor, surviving, reseed_state)?;
+        return Ok(Vec::new());
+    }
     let mut redeliver = Vec::new();
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
@@ -5093,6 +5098,7 @@ pub fn restore_pending_reseeds_before_tail(
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
+    prepare_split_catch_up(shard, floor, end).map_err(io::Error::other)?;
     let pending = pending_reseed_entries(dir, partition)?;
     // #4534 review: a shard that was reset replays the events after the first
     // fence at or above the floor (all of them when it needs no such fence),
@@ -5405,6 +5411,77 @@ fn reseed_from_engine_state(
     // replay floor (#1347) is the planted cursor: a later re-delivery of any
     // event at or below it is held, exactly as for rows built by projection.
     shard.stamp_job_positions_to_cursor()?;
+    Ok(())
+}
+
+/// Readies a shard whose completed instances live in history files (ADR 0075)
+/// for catch-up. One that must be rebuilt is wiped, which first hands over
+/// what the log cannot bring back, and starts at the journal floor.
+/// Idempotent: an interrupted rebuild starts over, and one that this boot
+/// already started goes on. A no-op without the split.
+fn prepare_split_catch_up(
+    shard: &crate::readstore::ReadStore,
+    floor: u64,
+    end: u64,
+) -> rusqlite::Result<()> {
+    if !shard.is_split() {
+        return Ok(());
+    }
+    shard.set_split_log_range(crate::split_history::LogRange { floor, end });
+    let exported = shard.exported_position() as u64;
+    let rebuilding = shard.split_rebuilding()?;
+    if (floor..=end).contains(&exported) && (!rebuilding || shard.split_replaying()) {
+        return Ok(());
+    }
+    tracing::warn!(
+        exported,
+        floor,
+        end,
+        "rebuilding the read model from the journal; its history files are kept"
+    );
+    if exported > 0 || !rebuilding {
+        shard.reset()?;
+    }
+    shard.begin_split_rebuild()?;
+    if floor > 0 {
+        shard.disable_correlation_gc()?;
+        shard.advance_exported(floor as usize)?;
+    }
+    Ok(())
+}
+
+/// Ends the rebuild [`prepare_split_catch_up`] started: replays the journal,
+/// then takes from the engine `state` what started before the floor.
+fn rebuild_split_shard(
+    shard: &crate::readstore::ReadStore,
+    floor: u64,
+    surviving: &[&Event],
+    state: Option<&nanobpmn_engine_core::State>,
+) -> rusqlite::Result<()> {
+    if floor > 0 && state.is_none() && !read_model_lossy_rebuild_enabled() {
+        return Err(nanobpmn_read_model::history::HistoryError::Blocked(format!(
+            "the journal starts at event {floor} and there is no engine snapshot to rebuild \
+             the read model from"
+        ))
+        .into());
+    }
+    let done = (shard.exported_position() as u64).saturating_sub(floor) as usize;
+    if let Some(rest) = surviving.get(done..).filter(|r| !r.is_empty()) {
+        shard.export(rest)?;
+    }
+    if let Some(state) = state {
+        shard.reconcile_from_engine_state(state)?;
+        shard.stamp_job_positions_to_cursor()?;
+        // As in `reseed_from_engine_state`: the wipe took the recorded phase.
+        let phase = state.exporting_phase;
+        shard.record_exporting_state(
+            phase,
+            nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+            state.exporting_revision,
+        )?;
+    }
+    shard.check_split_replay(surviving.iter().filter_map(|e| e.terminal_instance_key()))?;
+    shard.finish_split_rebuild()?;
     Ok(())
 }
 

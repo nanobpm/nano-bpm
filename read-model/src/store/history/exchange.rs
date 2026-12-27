@@ -13,7 +13,7 @@ use super::{CorrelationAnswer, HistoryError, UnitId, codec, hot};
 use crate::store::{ReadStore, partition_of};
 
 /// What one partition sends another.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct PeerUpdate {
     /// Definitions for correlations of the receiver's messages.
     pub answers: Vec<CorrelationAnswer>,

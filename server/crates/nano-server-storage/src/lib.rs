@@ -37,6 +37,7 @@ pub mod remote_sink;
 pub mod seglog;
 pub mod snapshot_health;
 pub mod snapstream;
+pub mod split_history;
 pub mod sqlite_space;
 pub mod standby_attach;
 pub mod standby_tail;

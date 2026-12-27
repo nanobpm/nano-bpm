@@ -14,7 +14,7 @@ use super::{
     HistoryError, HistoryStore, Ownership, Purge, PurgeReason, Scope, UnitId, codec, hot,
     incomplete, sqlite,
 };
-use crate::store::{ReadStore, now_ms, terminal_state_predicate};
+use crate::store::{ReadStore, now_ms, partition_of, terminal_state_predicate};
 
 fn unproven(why: impl Into<String>) -> HistoryError {
     HistoryError::OwnershipUnproven(why.into())
@@ -256,7 +256,16 @@ impl ReadStore {
             })?;
         }
         self.confirm_split(split)?;
+        split.replaying.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether this process began the rebuild under way. One that a crash
+    /// interrupted must begin again.
+    pub fn split_replaying(&self) -> bool {
+        self.split
+            .as_ref()
+            .is_some_and(|s| s.replaying.load(Ordering::Acquire))
     }
 
     /// Ends a rebuild: the read model holds everything up to its cursor.
@@ -276,6 +285,51 @@ impl ReadStore {
             })?;
         }
         self.confirm_split(split)?;
+        split.replaying.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Checks, before a rebuild ends, that every instance the replayed log
+    /// completed is somewhere. One that started before the log's floor cannot
+    /// be replayed; if the engine evicted it as well, it is lost. After the
+    /// loss of the hot store that stops the recovery (H5).
+    pub fn check_split_replay(
+        &self,
+        completed: impl Iterator<Item = Key>,
+    ) -> Result<(), HistoryError> {
+        let (split, _) = self.split_on()?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let own = hot::ownership(&conn, None)?;
+        let view = split.store.view(&own, Scope::All)?;
+        let mut lost = 0u64;
+        for key in completed {
+            // Another partition's, expired, or deleted.
+            if partition_of(key) != split.config.partition
+                || key as i64 <= own.expired_key
+                || hot::tombstoned(&conn, key, &hot::ancestors(&conn, key)?)?
+            {
+                continue;
+            }
+            let held = conn
+                .prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?
+                .exists([key as i64])?;
+            if !held && view.find(UnitId::Instance(key))?.is_empty() {
+                lost += 1;
+            }
+        }
+        if lost == 0 {
+            return Ok(());
+        }
+        if hot::control(&conn, "recovering")? != 0 && !split.config.accept_loss {
+            return Err(unproven(format!(
+                "{lost} instances completed after the last hand-off, and the log no longer \
+                 has their start"
+            )));
+        }
+        tracing::error!(
+            lost,
+            "completed instances could not be rebuilt: the log no longer has their start"
+        );
         Ok(())
     }
 
@@ -503,7 +557,7 @@ fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), His
 
 /// Resolves instances a seed from the engine's state brought back although the
 /// history owns them, or although they were deleted.
-fn settle_seeded(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
+pub(in crate::store) fn settle_seeded(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
     let own = hot::ownership(tx, None)?;
     let view = split.store.view(&own, Scope::All)?;
     let hot_keys: Vec<(i64, bool)> = tx

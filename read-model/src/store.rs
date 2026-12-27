@@ -10421,6 +10421,13 @@ impl ReadStore {
         if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // What the history or a deletion already owns does not come back. A
+        // rebuild settles once, when it ends.
+        if let Some(split) = &self.split
+            && history::hot::control(&tx, "rebuilding")? == 0
+        {
+            history::recovery::settle_seeded(&tx, split)?;
+        }
         let after = count_active(&tx)?;
         tx.commit()?;
         // #2836: republish the scrape snapshot after the Active rows moved.

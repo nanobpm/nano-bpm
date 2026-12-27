@@ -3001,10 +3001,7 @@ impl ReadModel {
         for (&pid, &idx) in &self.topo().slot_by_partition {
             if (pid as usize) < num_partitions {
                 let shard = &self.topo().shards[idx];
-                v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
-                    shard.exported_position() as u64,
-                    shard.exporting_state().1,
-                );
+                v[pid as usize] = shard_compaction_watermark(shard);
             }
         }
         v
@@ -3017,13 +3014,28 @@ impl ReadModel {
         self.topo()
             .shards
             .iter()
-            .map(|s| {
-                nanobpmn_engine_core::exporting_compaction_watermark(
-                    s.exported_position() as u64,
-                    s.exporting_state().1,
-                )
-            })
+            .map(|s| shard_compaction_watermark(s))
             .sum()
+    }
+}
+
+/// Up to where the journal may be compacted for one shard: its cursor, capped
+/// by its exporting-pause hold and, when its history is in separate files, by
+/// what those files need after the loss of the read model (ADR 0075, H5).
+fn shard_compaction_watermark(shard: &ReadStore) -> u64 {
+    let exported = nanobpmn_engine_core::exporting_compaction_watermark(
+        shard.exported_position() as u64,
+        shard.exporting_state().1,
+    );
+    if !shard.is_split() {
+        return exported;
+    }
+    match shard.split_log_bound() {
+        Ok(bound) => exported.min(bound.unwrap_or(exported)),
+        Err(e) => {
+            tracing::warn!("journal compaction waits: the history cannot be read: {e}");
+            0
+        }
     }
 }
 
