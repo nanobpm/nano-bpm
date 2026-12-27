@@ -848,7 +848,7 @@ workload.
 | If you want… | Set | Effect |
 |---|---|---|
 | **Zero-data-loss durability** (the default) | leave `NANOBPMN_DURABILITY=sync`, `NANOBPMN_REPLICATION=quorum` | A `2xx` means fsync'd locally **and** majority-committed. Strongest guarantee, highest write latency. |
-| **Lowest write latency** | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append — no fsync-before-ack wait, no follower round-trip. A just-acked tail can be lost on ungraceful leader loss (bounded, never divergent). |
+| **Lowest write latency** | `NANOBPMN_DURABILITY=async` + `NANOBPMN_REPLICATION=leader-durable` | Ack on the leader's local durable append — no fsync-before-ack wait, no follower round-trip. A just-acked tail can be lost on ungraceful leader loss, and more after some restarts or a network split ([what it costs](#what-an-acknowledgement-means--and-what-a-node-crash-costs)). |
 | **High throughput with many workers** | Automatic (default `NANOBPMN_REPLICATE_ACTIVATION=auto`); force with `=0` or `=digest` | `auto` (zero-config) keeps the activation lease off the replication log and broadcasts a soft digest — identical to `=digest`, validated healthy at both extremes (2,400/s @ 50 KB, ~36k/s @ negligible payload). Force `=0` for plain leader-local (no digest). Avoid `=1`/`quorum` at scale: the strict replicated lease adds a per-activation quorum commit that collapses throughput. Still at-least-once. |
 | **Even job drain across nodes** | `NANOBPMN_ACTIVATION_FAIRNESS=1` or `=2` | Spread the activation budget across nodes; `2` also drains the deepest backlog fastest. |
 | **A producer that outpaces workers** | leave backpressure on (default), or pin `NANOBPMN_BACKPRESSURE_MAX_INFLIGHT=<n>` | The engine sizes the in-flight watermark from measured latency and sheds excess creates with `503`, so the producer converges to the drain rate. |
@@ -870,8 +870,10 @@ workload.
 ### What an acknowledgement means — and what a node crash costs
 
 In a cluster (`RF=3` recommended), the durability tier changes what a `2xx`
-promises when hardware fails. Both tiers preserve ordering and lose nothing they
-have already replicated; they differ only in *when* the ack is returned.
+promises when hardware fails. The tiers differ in *when* the ack is returned, and
+so in what a failure can cost: strict keeps everything it acknowledged
+as long as a majority of nodes survives; relaxed can lose acknowledged work, in some
+cases even work it had already replicated.
 
 - **Strict (default: `quorum` + `sync`).** A create/complete is acked only after
   a **majority** of nodes have replicated and applied it *and* the leader has
@@ -894,16 +896,16 @@ have already replicated; they differ only in *when* the ack is returned.
   split. The [cluster runbook](docs/runbook-cluster.md#if-the-cluster-runs-leader-durable)
   says how to avoid them.
 
-**Why relaxed is a latency trade, not a correctness hole.** Nano is at-least-once
+**What relaxed trades for latency.** Nano is at-least-once
 end to end. A dropped completion just means the job's lease expires and it is
 redelivered — and completion is keyed, so an idempotent worker already tolerates
-it. A dropped create means the instance was never durably admitted, and the (also
-at-least-once) producer retries. Relaxed never reorders and never loses anything
-already replicated: the leader's local log stays the single ordered source of
-truth per partition. So the trade is exact — a rare
-simultaneous-permanent-leader-loss turns from *no loss* into *a bounded tail of
-millisecond-scale redeliveries*, in exchange for taking the quorum round-trip off
-every ack.
+it. A dropped **create** is different: the client already has its ack, so nothing
+retries it, and the instance is gone unless the producer can detect that and send it
+again. When only the leader is lost, this affects a short tail of the most recent
+writes. In the known exceptions above it can affect everything a partition accepted
+during an outage or a network split, including replicated work. Choose relaxed only
+if you can accept or repair that loss, in exchange for taking the quorum round-trip
+off every ack.
 
 > ⚠️ **Two-node clusters are a trap.** An `RF=2` group has quorum 2, so losing
 > *either* node halts writes — durability without availability. Use **3+** nodes

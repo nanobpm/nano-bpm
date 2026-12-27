@@ -62,33 +62,47 @@ answers requests may still be behind. `/health` does not help: it still says
 Save this as `caught-up.sh`:
 
 ```bash
-# caught-up.sh <base URL of every node...>; needs NANOBPM_API_TOKEN
+# caught-up.sh <partitions> <base URL of each of the 3 nodes>; needs NANOBPM_API_TOKEN
+set -o pipefail   # a failed curl must count as DOWN
+bad_args=
+case "$1" in ''|0*|*[!0-9]*) bad_args=1 ;; esac
+if [ "$#" -ne 4 ] || [ -n "$bad_args" ]; then
+  echo "usage: caught-up.sh <partitions> <url> <url> <url>" >&2; exit 2
+fi
+partitions=$1; shift
 for u in "$@"; do
   curl -fsS -m 5 -H "Authorization: Bearer $NANOBPM_API_TOKEN" "$u/debug/raft" \
     | sed "s|^|url=$u |" || echo "$u DOWN"
-done | awk -v want="$#" '
+done | awk -v want="$#" -v parts="$partitions" '
   / DOWN$/ { print; bad = 1; next }
   { delete f; for (i = 1; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] }
-    n++; p = f["partition"]; parts[p] = 1; seen[p]++; key[n] = p; node[n] = f["url"]
+    n++; p = f["partition"]; key[n] = p; node[n] = f["url"]; state[n] = f["state"]
+    if (!((p, f["node"]) in had)) { had[p, f["node"]] = 1; seen[p]++ }
     app[n] = f["applied"] + 0; term[n] = f["term"]; lead[n] = f["leader"]
     if (f["state"] == "Leader") { leaders[p]++; lapp[p] = f["applied"] + 0; lterm[p] = f["term"]; lid[p] = f["leader"] } }
   END {
-    for (p in parts) { if (leaders[p] != 1) { print "partition " p ": " leaders[p] + 0 " leaders"; bad = 1 }
-      if (seen[p] != want) { print "partition " p ": reported by " seen[p] " of " want " nodes"; bad = 1 } }
-    for (i = 1; i <= n; i++) if (term[i] != lterm[key[i]] || lead[i] != lid[key[i]] || app[i] + 50 < lapp[key[i]]) {
-      print node[i] " partition " key[i] ": behind (applied " app[i] ", leader " lapp[key[i]] ")"; bad = 1 }
-    if (!n) bad = 1; print bad ? "NOT caught up" : "caught up"; exit bad }'
+    for (p = 0; p < parts; p++) { expected[p] = 1
+      if (leaders[p] != 1) { print "partition " p ": " leaders[p] + 0 " leaders"; bad = 1 }
+      if (seen[p] != want) { print "partition " p ": reported by " seen[p] + 0 " of " want " nodes"; bad = 1 } }
+    for (i = 1; i <= n; i++) {
+      if (!(key[i] in expected)) { print node[i] " partition " key[i] ": not expected"; bad = 1 }
+      if (state[i] !~ /^(Leader|Follower|Learner)$/) { print node[i] " partition " key[i] ": state " state[i]; bad = 1 }
+      if (term[i] != lterm[key[i]] || lead[i] != lid[key[i]] || app[i] + 50 < lapp[key[i]]) {
+        print node[i] " partition " key[i] ": behind (applied " app[i] ", leader " lapp[key[i]] ")"; bad = 1 } }
+    print bad ? "NOT caught up" : "caught up"; exit bad }'
 ```
 
-Run it with the address of every node:
+Run it with the number of partitions and the address of every node. The number is
+`partitions` in `<state home>/cluster-topology.json`, and is 3 unless you chose
+another with `--partitions`:
 
 ```bash
-bash caught-up.sh http://a.example.com:8080 http://b.example.com:8080 http://c.example.com:8080
+bash caught-up.sh 3 http://a.example.com:8080 http://b.example.com:8080 http://c.example.com:8080
 ```
 
-It prints `caught up` and exits 0 when each partition has exactly one leader, all
-nodes report every partition, and no node is more than 50 log entries behind.
-Otherwise it names the problem and exits 1. It reads `/debug/raft`, which needs
+It prints `caught up` and exits 0 when all three nodes answer and report every
+expected partition, each partition has exactly one leader, and no node is more
+than 50 log entries behind. Otherwise it names the problem and exits with an error. It reads `/debug/raft`, which needs
 the API token from another machine.
 
 Two other views are easy to misread:
@@ -136,14 +150,29 @@ its partition's leadership back, which is normal.
 
 Exit 11 alone is not permission. The release notes decide.
 
+### Choose the plugin version
+
+Each `c8ctl-plugin-nano` version contains one server release. Find a plugin version
+that contains the release you just checked, and write it down. Its
+[release tag](https://github.com/jwulf/c8ctl-plugin-nano/tags) has a file
+`nanobpmn-binary.json` that names the server version:
+
+```bash
+curl -fsS https://raw.githubusercontent.com/jwulf/c8ctl-plugin-nano/v1.147.0/nanobpmn-binary.json
+```
+
+Install that exact version on every machine. **Do not use `c8ctl nano update` for
+this:** it installs whatever is newest at that moment, which may be a release you
+have not checked.
+
 ### Upgrade one node at a time
 
 1. [Back up the cluster](#backup-and-restore). It is your only way back.
 2. Run `caught-up.sh`. Continue only if it passes.
-3. On one machine:
+3. On one machine, with the plugin version you chose in place of `1.147.0`:
 
    ```bash
-   c8ctl nano update     # installs the latest release
+   c8ctl load plugin c8ctl-plugin-nano@1.147.0
    c8ctl nano stop
    c8ctl nano start
    ```
@@ -152,19 +181,21 @@ Exit 11 alone is not permission. The release notes decide.
    you expect with `c8ctl nano status` on that machine.
 5. Repeat steps 2 to 4 on the next machine.
 
-`nano update` always installs the newest release. If one is published while you
-are upgrading, the machines end up on different versions, so compare them.
+To go up several releases, finish all three machines on one release before you start
+the next. Repeat the whole procedure, including the checks, for each release.
 
 Rolls from 0.30.0 and from 0.29.0 to 0.30.1 kept every confirmed instance, with no
 pause in writes over 0.7 seconds. The 0.29.0 roll skipped a release, so it is a
 test result and not a supported path. The drills switched server versions between
-`stop` and `start`; installing a newer release with `nano update` was not run,
-because 1.147.0 was the newest.
+`stop` and `start`. Installing a chosen plugin version with `c8ctl load plugin` was
+checked separately, without a running cluster: it replaced the server in both
+directions between 0.30.0 and 0.30.1.
 
 ### Full stop
 
-Back up, stop all three nodes, update all three, then start all three. Nothing
-runs in between.
+Back up, stop all three nodes, install the same
+[chosen plugin version](#choose-the-plugin-version) on all three, then start all
+three. Nothing runs in between.
 
 ### Going back
 
@@ -329,7 +360,9 @@ backup is lost, and workers may repeat jobs that they had completed since then.
    tar -xzpf /backup/node-0.tar.gz
    ```
 
-3. If you are going back after an upgrade, install the old server release.
+3. If you are going back after an upgrade, install the plugin version that
+   contains the old server release, as in
+   [Choose the plugin version](#choose-the-plugin-version).
 4. Start all three nodes.
 5. Run `caught-up.sh` until it passes.
 
