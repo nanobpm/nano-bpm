@@ -691,6 +691,12 @@ impl Registry {
         plan
     }
 
+    /// How many connections are registered.
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Snapshot of all live connections (for the submission-credit top-up pass).
     fn all_connections(&self) -> Vec<Arc<Connection>> {
         self.conns
@@ -1119,6 +1125,7 @@ async fn cluster_ws_handler(
 /// peer joined (e.g. once this node leaves engine-checked commands to the
 /// engine); the peer's socket must then end, as a new join would be refused,
 /// or it would go on carrying the frames the requirement exists to stop.
+#[derive(Clone)]
 struct PeerFence {
     /// What the peer advertised on its join handshake.
     advertised: Vec<String>,
@@ -1140,12 +1147,11 @@ impl PeerFence {
     }
 
     /// Resolves once the peer lacks a required feature; never, if it does not.
-    async fn wait_missing(&mut self) {
-        let Self {
-            advertised,
-            required,
-        } = self;
-        let missing = required.wait_for(|r| Self::first_missing(advertised, r).is_some());
+    async fn wait_missing(mut self) {
+        let advertised = &self.advertised;
+        let missing = self
+            .required
+            .wait_for(|r| Self::first_missing(advertised, r).is_some());
         if missing.await.is_err() {
             // The requirement set is gone: nothing more can become required.
             std::future::pending::<()>().await;
@@ -1215,6 +1221,13 @@ async fn handle_socket(
     // dispatched jobs) after logout or expiry.
     if let Some(s) = session.clone() {
         tokio::spawn(session_watchdog(s, registry.clone(), conn.clone()));
+    }
+
+    // A fenced peer (#4304) is cut off independently of the reader for the same
+    // reason: a requirement that appears while the reader awaits an inline
+    // command must not wait for that command.
+    if let Some(f) = fence.clone() {
+        tokio::spawn(fence_watchdog(f, registry.clone(), conn.clone()));
     }
 
     // Announce the connection parameters. `Welcome.submission_credits` IS the
@@ -1301,25 +1314,55 @@ async fn drain_outbound<S>(
     }
 }
 
-/// Ends a console-session connection when its session is revoked or expires
-/// (#2706), whatever the reader and writer are doing: unregisters it (no more
-/// dispatched jobs; the writer stops on the disconnect signal) and wakes the
-/// reader to stop after any in-flight command, so already-submitted command
-/// follow-up work is not abandoned mid-way. Exits when the connection goes.
-async fn session_watchdog(
-    session: nano_server_net::security::session::SessionHandle,
+/// Ends a connection when `ended` resolves, whatever its reader and writer are
+/// doing: unregisters it (no more dispatched jobs; the writer stops on the
+/// disconnect signal) and wakes the reader to stop after any in-flight command,
+/// so already-submitted command follow-up work is not abandoned mid-way.
+/// `on_end` runs first. Exits when the connection goes.
+async fn connection_watchdog(
+    ended: impl Future<Output = ()>,
+    on_end: impl FnOnce(),
     registry: Arc<Registry>,
     conn: Arc<Connection>,
 ) {
     let mut disconnected = conn.disconnected.subscribe();
     tokio::select! {
-        _ = disconnected.wait_for(|gone| *gone) => {}
-        () = nano_server_net::security::session::ended(Some(session)) => {
-            crate::metrics::record_stream_frame("session_ended");
+        // First, so the reason is recorded even if the reader noticed it too
+        // and has already disconnected.
+        biased;
+        () = ended => {
+            on_end();
             registry.unregister(conn.id);
             conn.shutdown.notify_one();
         }
+        _ = disconnected.wait_for(|gone| *gone) => {}
     }
+}
+
+/// Ends a console-session connection when its session is revoked or expires
+/// (#2706).
+async fn session_watchdog(
+    session: nano_server_net::security::session::SessionHandle,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+) {
+    let ended = nano_server_net::security::session::ended(Some(session));
+    let on_end = || crate::metrics::record_stream_frame("session_ended");
+    connection_watchdog(ended, on_end, registry, conn).await;
+}
+
+/// Ends an inbound `/cluster` connection when its peer lacks a feature that
+/// became required after it joined ([`PeerFence`], #4304), even if idle or with
+/// a command in flight, so the peer has to rejoin (and is refused).
+async fn fence_watchdog(fence: PeerFence, registry: Arc<Registry>, conn: Arc<Connection>) {
+    let ended = fence.clone().wait_missing();
+    let on_end = || {
+        if let Some(feature) = fence.missing() {
+            let rejection = cluster_join::JoinRejection::MissingFeature(feature);
+            tracing::warn!("closing /cluster link: {rejection}");
+        }
+    };
+    connection_watchdog(ended, on_end, registry, conn).await;
 }
 
 /// The 403 for a parsed frame refused before dispatch. Keeps the frame's
@@ -1346,17 +1389,6 @@ struct ClientAuth<'a> {
     session: Option<&'a nano_server_net::security::session::SessionHandle>,
 }
 
-/// Whether an inbound peer socket must end because the peer lacks a feature
-/// required since it joined ([`PeerFence`]); logs the reason.
-fn refuse_fenced_peer(fence: Option<&PeerFence>) -> bool {
-    let Some(feature) = fence.and_then(PeerFence::missing) else {
-        return false;
-    };
-    let rejection = cluster_join::JoinRejection::MissingFeature(feature);
-    tracing::warn!("closing /cluster link: {rejection}");
-    true
-}
-
 /// The read half of a connection, with the fence its peer is held to (an
 /// inbound `/cluster` socket only).
 struct Inbound {
@@ -1373,10 +1405,7 @@ async fn reader_loop(
     channel: Channel,
     auth: ClientAuth<'_>,
 ) {
-    let Inbound {
-        mut stream,
-        mut fence,
-    } = inbound;
+    let Inbound { mut stream, fence } = inbound;
     let ClientAuth { principal, session } = auth;
     // A console-session socket (#2706) re-checks its session periodically, so
     // an idle socket also ends after logout or expiry, not just at its next frame.
@@ -1384,19 +1413,9 @@ async fn reader_loop(
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
-            // Reaped as a phantom: stop reading so the connection tears down.
+            // Reaped as a phantom, or ended by a watchdog: stop reading so the
+            // connection tears down.
             _ = conn.shutdown.notified() => break,
-            // A feature this peer lacks became required: end the socket even if
-            // idle, so the peer has to rejoin (and is refused).
-            () = async {
-                match fence.as_mut() {
-                    Some(fence) => fence.wait_missing().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                refuse_fenced_peer(fence.as_ref());
-                break;
-            }
             _ = session_check.tick(), if session.is_some() => {
                 if session.is_some_and(|s| !s.is_live()) {
                     crate::metrics::record_stream_frame("session_ended");
@@ -1410,10 +1429,10 @@ async fn reader_loop(
                 Some(Err(_)) | None => break,
             },
         };
-        // The requirement may have appeared while the previous command ran, and
-        // the select above picks a ready frame as readily as the fence: check
-        // before every frame, so none is executed past it.
-        if refuse_fenced_peer(fence.as_ref()) {
+        // `fence_watchdog` ends the connection, but the select above picks a
+        // ready frame as readily as its wake-up, and it may not have run yet:
+        // check before every frame, so none is executed past the requirement.
+        if fence.as_ref().is_some_and(|f| f.missing().is_some()) {
             break;
         }
         // Any inbound frame — command or heartbeat — proves the client is alive.

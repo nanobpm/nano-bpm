@@ -5339,6 +5339,105 @@ async fn a_feature_required_after_the_join_ends_a_peer_socket_that_lacks_it() {
     assert_eq!(next_command_status(&mut current).await, 404);
 }
 
+/// #4304 review: the fence does not wait for the peer's in-flight command. A
+/// reader awaiting an inline handler cannot act on the requirement, so the
+/// connection must be unregistered (no more frames written to the peer)
+/// independently of it. The accepted command still runs to completion, and the
+/// next frame, already buffered behind it, is not executed.
+#[tokio::test]
+async fn a_feature_required_during_an_inline_command_unregisters_the_peer_at_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let wait = std::time::Duration::from_secs(5);
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let registry = falcon::Registry::new();
+    let (_, port) = serve_router(peer_facing_app(server.clone(), registry.clone())).await;
+    let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let legacy: Vec<_> = cj::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != LATE)
+        .collect();
+    request.headers_mut().insert(
+        cj::CLUSTER_FEATURES_HEADER,
+        legacy.join(",").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let command = |corr: u64| {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": corr, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    ws.send(command(1)).await.unwrap();
+    assert_eq!(next_command_status(&mut ws).await, 404, "joined");
+
+    // A definition this server lacks (it boots with the demo one).
+    let donor = ServerImpl::default();
+    donor
+        .deploy_resources_locally_with_forms(
+            vec![rf3_callee()],
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            "<default>",
+        )
+        .await
+        .expect("donor deploy");
+    let events = donor
+        .engine
+        .deploy_partition()
+        .with(|journal| deployment_replication_events(journal))
+        .await;
+
+    // Block the install handler, which the reader awaits inline, on the
+    // partition's lifecycle lock.
+    let engine = server.engine.all()[0].clone();
+    let before = engine.with(|j| j.state().processes.len()).await;
+    let exclusive = engine.lifecycle_exclusive().await;
+    let install = nano_falcon_protocol::ClientFrame::InstallDeployment {
+        corr: 2,
+        events,
+        operation_reference: None,
+    };
+    let install = serde_json::to_string(&install).unwrap();
+    ws.send(Message::Text(install.into())).await.unwrap();
+    ws.send(command(3)).await.unwrap();
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        next_command_status(&mut ws),
+    );
+    assert!(blocked.await.is_err(), "the reader awaits the install");
+    assert_eq!(registry.connection_count(), 1);
+
+    server.peers.require_feature(LATE).await;
+    tokio::time::timeout(wait, async {
+        while registry.connection_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fenced peer is unregistered while its command is still running");
+
+    drop(exclusive);
+    tokio::time::timeout(wait, async {
+        while let Some(Ok(message)) = ws.next().await {
+            assert!(
+                !message.to_string().contains("commandResult"),
+                "a reply crossed the link after the requirement: {message}"
+            );
+        }
+    })
+    .await
+    .expect("the socket ends once the in-flight command is done");
+    let installed = engine.with(|j| j.state().processes.len()).await;
+    assert_eq!(before, 1, "only the demo definition at boot");
+    assert_eq!(installed, 2, "the accepted install was abandoned");
+}
+
 /// ADR 0039: the public client `/falcon` channel must refuse intra-cluster
 /// control frames (a client cannot reach the cluster control plane) while
 /// still serving ordinary client commands.
