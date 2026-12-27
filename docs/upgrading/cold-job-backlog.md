@@ -16,7 +16,33 @@ jobs per shard, then the archiver waits 60 seconds
 (`NANOBPMN_COLD_JOB_INTERVAL_SECS`) before the next pass. With the time a
 pass takes, the sustained rate is lower, and it depends on the disk and the
 load on the host. Plan for the move to take somewhat longer than one minute
-per 100,000 jobs per shard. The measurement below drained the backlog in one
+per 100,000 jobs per shard.
+
+To estimate the drain time and the archiver's share of a shard's connection:
+
+- **Per-pass cap.** A pass moves at most 100 batches of 1000 jobs (100,000
+  jobs) per shard, then the archiver sleeps the full interval
+  (`NANOBPMN_COLD_JOB_INTERVAL_SECS`, default 60 s) before the next pass.
+  The sleep starts after the pass ends, so one pass cycle is the interval
+  plus the pass's own time. The worker also sleeps one full interval before
+  its first pass. A backlog of `N` jobs per shard needs `ceil(N / 100,000)`
+  passes, so, counted from startup, it drains in about
+  `ceil(N / 100,000) × interval` plus the time of every pass.
+- **Pass time.** Each batch except the last in a pass is followed by one
+  pause as long as the batch took, at least 5 ms and at most 2 s. A pass
+  therefore takes its batches' writing time plus those pauses, counted once:
+  100 one-second batches take 100 s of writing plus 99 s of pauses, 199 s.
+  When every batch takes between 5 ms and 2 s this is just under twice the
+  writing time.
+- **The 2 s pause cap.** While a batch takes up to 2 s, the archiver holds
+  the shard's connection about half the time. A batch slower than 2 s still
+  pauses only 2 s, so the archiver's share grows above half: a 6 s batch
+  holds the connection 6 s out of every 8 s (75%). A slow disk or a heavily
+  loaded host makes batches slower, so on such a host expect reads to get
+  less than half the connection during the move, and the pass time to be
+  dominated by the batches themselves.
+
+The measurement below drained the backlog in one
 uninterrupted run with no waits between passes (about 320,000 to 355,000
 jobs per minute), so it shows the latency effect of pacing, not the default
 schedule's throughput.
