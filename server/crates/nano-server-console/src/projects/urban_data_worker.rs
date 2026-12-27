@@ -967,8 +967,38 @@ impl Reaping {
 
 impl Drop for Reaping {
     fn drop(&mut self) {
+        #[cfg(test)]
+        release_hook::fire();
         self.0.count.fetch_sub(1, Ordering::AcqRel);
         self.0.notify.notify_waiters();
+    }
+}
+
+/// Test-only observer of the exact moment a teardown releases a hold (the
+/// budget ticket or the project hold), so a test checks process state *at*
+/// the release rather than sampling it afterwards (#2611). Thread-local: on a
+/// current-thread runtime the detached teardown drops its holds on the test's
+/// own thread, and parallel tests cannot see each other's hook.
+#[cfg(test)]
+pub(super) mod release_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Install `f`, run before each hold is released on this thread.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn set(f: Option<Box<dyn Fn()>>) {
+        HOOK.with(|h| *h.borrow_mut() = f);
+    }
+
+    pub(super) fn fire() {
+        HOOK.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f();
+            }
+        });
     }
 }
 
@@ -1316,6 +1346,8 @@ impl ReapHold {
 }
 impl Drop for ReapHold {
     fn drop(&mut self) {
+        #[cfg(test)]
+        release_hook::fire();
         self.0.unreaped.fetch_sub(1, Ordering::AcqRel);
         self.0.waiters.fetch_sub(1, Ordering::AcqRel);
     }
@@ -3111,6 +3143,27 @@ mod windows_tests {
         assert_eq!(lim.reaping.count.load(Ordering::Acquire), 0);
         assert_eq!(slot.waiters.load(Ordering::Acquire), 0);
 
+        // Check the tree synchronously at the moment each hold is released,
+        // so a release that precedes the kill fails even if the descendants
+        // die before the next sample.
+        let violations: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        {
+            let violations = violations.clone();
+            let pinned: Vec<(&'static str, usize)> =
+                handles.iter().map(|(n, h)| (*n, *h as usize)).collect();
+            super::release_hook::set(Some(Box::new(move || {
+                for (name, h) in &pinned {
+                    // SAFETY: zero-timeout wait on a handle the test owns and
+                    // closes only after the hook is removed.
+                    if unsafe { WaitForSingleObject(*h as HANDLE, 0) } != WAIT_OBJECT_0 {
+                        violations
+                            .borrow_mut()
+                            .push(format!("{name} still running at hold release"));
+                    }
+                }
+            })));
+        }
+
         // Cancel the op mid-exchange: its future drops its `InUse`.
         drop(InUse {
             limiter: &lim,
@@ -3150,6 +3203,12 @@ mod windows_tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        super::release_hook::set(None);
+        assert!(
+            violations.borrow().is_empty(),
+            "holds released before the tree died: {:?}",
+            violations.borrow()
+        );
         for (_, h) in handles {
             // SAFETY: each handle was opened above and is closed once.
             unsafe { CloseHandle(h) };
