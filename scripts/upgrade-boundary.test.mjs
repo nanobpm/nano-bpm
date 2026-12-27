@@ -126,12 +126,20 @@ function harnessFixture({ bigFeatureFile = false } = {}) {
   writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
   git("commit", "-qam", "new");
   git("tag", "v0.2.0");
+  // The published releases: the harness refreshes its tags from here.
+  const origin = mkdtempSync(resolve(tmpdir(), "ub-origin-"));
+  execFileSync("git", ["init", "-q", "--bare", origin]);
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "--tags", "origin");
   const sh = resolve(dir, "scripts/upgrade-harness.sh");
   const run = (args, newVersion) => spawnSync("bash", [sh, ...args], {
     env: { ...process.env, NANO_UPGRADE_NEW_VERSION: newVersion, NANO_UPGRADE_FEATURE: "feat-x" },
     encoding: "utf8",
   });
-  return { dir, run, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const cleanup = () => {
+    for (const d of [dir, origin]) rmSync(d, { recursive: true, force: true });
+  };
+  return { dir, origin, run, cleanup };
 }
 
 test("old-ref returns a compatible feature-lacking tag", () => {
@@ -242,9 +250,55 @@ test("standby-ref follows the published release, not HEAD's version (#4335)", ()
 
     // No release tags (a shallow clone) is an error, never a skip.
     git("tag", "-d", "v0.1.0", "v0.2.0", "v0.3.0");
+    git("push", "-q", "origin", ":v0.1.0", ":v0.2.0");
     const none = f.run(["standby-ref"], "0.3.0");
     assert.notEqual(none.status, 0);
     assert.match(none.stderr, /no release tag in HEAD's history/);
+  } finally { f.cleanup(); }
+});
+
+test("a failed tag refresh is an error, never a skip or a stale release", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    // Everything each command looks for in HEAD, and not in the newest tag.
+    const add = (path, text) => {
+      mkdirSync(dirname(resolve(f.dir, path)), { recursive: true });
+      writeFileSync(resolve(f.dir, path), text);
+    };
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n}\n");
+    git("add", "-A");
+    git("commit", "-qm", "events");
+    git("tag", "v0.2.1");
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n    EnforcementPolicyFenced,\n}\n");
+    add("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
+    git("add", "-A");
+    git("commit", "-qm", "the source side");
+    // Published, but this clone has not seen the tag yet.
+    git("tag", "v0.3.0");
+    git("push", "-q", "--tags", "origin");
+    git("tag", "-d", "v0.3.0");
+
+    const refs = [["old-ref", "feat-y"], ["tls-ref"], ["downgrade-ref"], ["standby-ref"]];
+    git("remote", "set-url", "origin", resolve(f.dir, "no-such-origin"));
+    for (const args of [...refs, ["standby-run", resolve(f.dir, "out")]]) {
+      const r = f.run(args, "0.3.0");
+      assert.notEqual(r.status, 0, `${args[0]} trusted stale tags: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stdout, "", args[0]);
+      assert.match(r.stderr, /could not refresh the release tags/, args[0]);
+      assert.doesNotMatch(r.stderr, /::notice::/, args[0]);
+    }
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+
+    // The same clone, once it can refresh, finds the published release.
+    git("remote", "set-url", "origin", f.origin);
+    const r = f.run(["standby-ref"], "0.3.0");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.3.0");
+    for (const args of refs) {
+      const ok = f.run(args, "0.3.0");
+      assert.equal(ok.status, 0, `${args[0]}: ${ok.stderr}`);
+    }
   } finally { f.cleanup(); }
 });
 

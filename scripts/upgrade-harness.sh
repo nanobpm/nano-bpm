@@ -128,9 +128,18 @@ ref_has_feature() {
   ref_file_contains "$1" "$FEATURES_SRC" "\"$2\""
 }
 
+# Refreshes the release tags. A failure is an error: from stale tags a command
+# could report a skip, or test an older release, although a newer one that
+# qualifies is published. To run offline, pass REF where the command takes one.
+fetch_release_tags() {
+  git -C "$ROOT" fetch --quiet --tags origin >&2 && return 0
+  echo "::error::could not refresh the release tags from origin; not choosing a release from stale tags" >&2
+  return 1
+}
+
 cmd_old_ref() {
   local feature="$1" tag
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  fetch_release_tags || return 1
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
     if ! ref_has_feature "$tag" "$feature"; then
@@ -295,7 +304,7 @@ cmd_run() {
 # (with a notice) when the newest release cannot roll onto HEAD.
 cmd_tls_ref() {
   local tag boundary rc
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  fetch_release_tags || return 1
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
     rc=0
@@ -354,7 +363,7 @@ event_has_variant() {
 }
 cmd_downgrade_ref() {
   local variant="${1:-$DOWNGRADE_VARIANT}" tag
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  fetch_release_tags || return 1
   local has
   has=$(event_has_variant HEAD "$variant") || return 1
   if [ "$has" != yes ]; then
@@ -393,7 +402,7 @@ STANDBY_SRC=server/src/standby/handover.rs
 STANDBY_MARK='"/standby/v1/handover/drain"'
 cmd_standby_ref() {
   local tag
-  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  fetch_release_tags || return 1
   if ! ref_file_contains HEAD "$STANDBY_SRC" "$STANDBY_MARK"; then
     echo "::error::HEAD's $STANDBY_SRC has no $STANDBY_MARK: update the standby source marker" >&2
     return 1

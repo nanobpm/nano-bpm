@@ -28,8 +28,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
@@ -40,6 +40,8 @@ use server_guard::ServerGuard;
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "go-live-e2e-secret-0123456789abcdef";
 const LEADER: &str = "http://new.example.com";
+/// How long a drained source waits for its fence before it serves again.
+const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 /// No periodic snapshot, so no compaction moves events out of the hot journal
 /// and a test can read the whole history from it, however slowly it ran.
@@ -70,6 +72,27 @@ impl Pair {
             internal,
             env: Vec::new(),
         }
+    }
+
+    /// A pair whose source is written to throughout the go-live. A busy source
+    /// can outrun the standby on a slow machine, so [`Pair::go_live_under_load`]
+    /// lets no lag delay the drain. The paused source then waits for the whole
+    /// backlog, and may not give up after its default 30 s.
+    fn under_load(tag: &str) -> Self {
+        let mut pair = Self::new(tag);
+        pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
+        pair
+    }
+
+    /// The go-live of a pair [`Pair::under_load`].
+    fn go_live_under_load(&self) -> Command {
+        assert!(
+            self.shared_env().any(|(k, _)| k == DRAIN_TIMEOUT),
+            "an unbounded lag needs a source that waits for it: use Pair::under_load"
+        );
+        let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
+        args.extend(["--max-lag-events", "100000000"]);
+        self.command("go-live", &args, &[])
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -566,6 +589,13 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
 }
 
+/// Those of `acked` that the journal in `dir` does not recover.
+fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
+    let (engine, _) = seglog::recover(dir).unwrap();
+    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
+    acked.iter().filter(lost).cloned().collect()
+}
+
 /// The node on `port` holds every write in `acked`, then takes a new one. In
 /// this order: a node that lost writes may give their keys out again, and
 /// would then seem to hold them.
@@ -603,7 +633,7 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
 /// collide, search results match, and the old source stays fenced.
 #[test]
 fn a_go_live_under_load_moves_everything_once() {
-    let pair = Pair::new("load");
+    let pair = Pair::under_load("load");
     let mut source = pair.source(&[WHOLE_JOURNAL]);
     let mut acked = create_n(source.port, 30);
     pair.attach();
@@ -626,17 +656,7 @@ fn a_go_live_under_load_moves_everything_once() {
             })
         })
         .collect();
-    // The writers never let up, and on a slow machine they outrun the standby.
-    // So the lag may not decide when the drain starts, only how long it takes.
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "50",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let (code, out, err) = run(pair.command("go-live", &args, &[]));
+    let (code, out, err) = run(pair.go_live_under_load());
     for w in writers {
         acked.extend(w.finish());
     }
@@ -841,10 +861,7 @@ fn two_nodes_never_share_an_archive() {
 /// that dies at `point`; `fenced` is whether the fence was on disk by then.
 fn crash(point: &str, on_source: bool, fenced: bool) {
     let pair = Pair::new(point);
-    let env = [
-        (CRASH, point),
-        ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000"),
-    ];
+    let env = [(CRASH, point), (DRAIN_TIMEOUT, "3000")];
     let mut source = pair.source(if on_source { &env } else { &env[1..] });
     let mut acked = create_n(source.port, 5);
     pair.attach();
@@ -1096,7 +1113,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
 #[test]
 fn an_abort_outlives_the_source_process() {
     let pair = Pair::new("aborted");
-    let mut source = pair.source(&[("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000")]);
+    let mut source = pair.source(&[(DRAIN_TIMEOUT, "3000")]);
     create_n(source.port, 5);
     pair.attach();
     pair.go_live(&[(CRASH, "standby-applied")]);
@@ -1494,10 +1511,7 @@ fn a_rollback_after_only_an_activation_is_refused() {
 #[test]
 fn a_stalled_journal_does_not_outlast_the_drain_timeout() {
     let pair = Pair::new("stalled");
-    let source = pair.source(&[
-        (CRASH, "source-journal-stalls"),
-        ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "1000"),
-    ]);
+    let source = pair.source(&[(CRASH, "source-journal-stalls"), (DRAIN_TIMEOUT, "1000")]);
     create_n(source.port, 1);
     pair.attach();
     let (code, _, err) = pair.go_live(&[]);
@@ -1685,8 +1699,8 @@ struct Acked {
 
 struct Load {
     target: Arc<std::sync::atomic::AtomicU16>,
-    /// How many creates were acknowledged so far.
-    created: Arc<AtomicU64>,
+    /// How many creates the node on each port acknowledged so far.
+    created: Arc<Mutex<BTreeMap<u16, u64>>>,
     writer: Option<Background<Acked>>,
     workers: Vec<Background<Acked>>,
 }
@@ -1696,7 +1710,7 @@ impl Load {
     /// worker. Each asserts it never had one key acknowledged twice.
     fn start(port: u16) -> Self {
         let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
-        let created = Arc::new(AtomicU64::new(0));
+        let created = Arc::new(Mutex::new(BTreeMap::new()));
         let began = Instant::now();
         let writer = {
             let (target, created) = (Arc::clone(&target), Arc::clone(&created));
@@ -1715,7 +1729,9 @@ impl Load {
                             "a create was acknowledged twice"
                         );
                         acked.writes.push(began.elapsed());
-                        created.fetch_add(1, Ordering::Relaxed);
+                        // Counted for the node that answered: the target can
+                        // have changed since the request was sent.
+                        *created.lock().unwrap().entry(port).or_insert(0) += 1;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1779,13 +1795,14 @@ impl Load {
         }
     }
 
-    /// Points the load at the node on `port` and waits until it acknowledged
-    /// more than `creates` instances there: the old node is fenced by now.
+    /// Points the load at the node on `port` and waits until that node
+    /// acknowledged more than `creates` instances: the old node is fenced by
+    /// now, but an answer it gave before can still arrive.
     fn moves_to(&self, port: u16, creates: u64, budget: Duration) {
-        let before = self.created.load(Ordering::Relaxed);
         self.target.store(port, Ordering::Relaxed);
         until_within(budget, "the new node acknowledges creates", || {
-            self.created.load(Ordering::Relaxed) > before + creates
+            let created = self.created.lock().unwrap();
+            created.get(&port).is_some_and(|n| *n > creates)
         });
     }
 
@@ -1811,9 +1828,109 @@ impl Load {
     }
 }
 
+/// Answers each request with what `answer` returns for its path (nothing for
+/// `None`), one thread per connection, until dropped.
+fn stub_node(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> StubNode {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let accepting = Background::start(move |stop| {
+        std::thread::scope(|scope| {
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let answer = &answer;
+                scope.spawn(move || {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut got = Vec::new();
+                    let mut buf = [0; 1024];
+                    // Every request of the load has a JSON body.
+                    while !got.ends_with(b"}") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let got = String::from_utf8_lossy(&got);
+                    let path = got.split_whitespace().nth(1).unwrap_or_default();
+                    if let Some(body) = answer(path) {
+                        let len = body.len();
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                        let _ = stream.write_all((head + &body).as_bytes());
+                    }
+                });
+            }
+        });
+    });
+    StubNode {
+        port,
+        _accepting: accepting,
+    }
+}
+
+struct StubNode {
+    port: u16,
+    _accepting: Background<()>,
+}
+
+/// A create the old node answers only after the switch says nothing about the
+/// new node: `moves_to` waits for an answer from the new one.
+#[test]
+fn a_late_answer_of_the_old_node_is_not_progress_on_the_new_one() {
+    const CREATE: &str = "/v2/process-instances";
+    let (asked, switched) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let old = {
+        let (asked, switched) = (Arc::clone(&asked), Arc::clone(&switched));
+        stub_node(move |path| {
+            if path != CREATE {
+                return None;
+            }
+            asked.store(true, Ordering::Relaxed);
+            until("the load moves on", || switched.load(Ordering::Relaxed));
+            Some(r#"{"processInstanceKey":"1"}"#.to_string())
+        })
+    };
+    let answered = Arc::new(AtomicBool::new(false));
+    let new = {
+        let (answered, switched) = (Arc::clone(&answered), Arc::clone(&switched));
+        let next = AtomicU64::new(2);
+        stub_node(move |path| {
+            // Any request here means the load has switched.
+            switched.store(true, Ordering::Relaxed);
+            if path != CREATE {
+                return None;
+            }
+            // Long enough for a wait satisfied by the old answer to return.
+            std::thread::sleep(Duration::from_millis(500));
+            answered.store(true, Ordering::Relaxed);
+            let key = next.fetch_add(1, Ordering::Relaxed);
+            Some(format!(r#"{{"processInstanceKey":"{key}"}}"#))
+        })
+    };
+    let load = Load::start(old.port);
+    until("a create is under way on the old node", || {
+        asked.load(Ordering::Relaxed)
+    });
+    load.moves_to(new.port, 0, BUDGET);
+    assert!(
+        answered.load(Ordering::Relaxed),
+        "the old node's answer counted for the new node"
+    );
+    let acked = load.finish();
+    assert!(
+        acked.instances.contains("1"),
+        "the late answer still counts"
+    );
+}
+
 /// Moves a loaded node, served by `source_bin`, to a standby on this build.
 fn move_a_loaded_node(tag: &str, source_bin: &Path) {
-    let pair = Pair::new(tag);
+    let pair = Pair::under_load(tag);
     let mut source = pair.source_with(source_bin, &pair.source_dir(), &[WHOLE_JOURNAL]);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     // History: instances that ran to the end before the standby exists.
@@ -1824,15 +1941,7 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
 
     pair.attach();
     // The load keeps running through the catch-up and the go-live.
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "50",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let (code, out, err) = run(pair.command("go-live", &args, &[]));
+    let (code, out, err) = run(pair.go_live_under_load());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -1883,11 +1992,16 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     let leader = Node::boot(&pair.standby_dir(), &[WHOLE_JOURNAL]);
     load.moves_to(leader.port, 5, BUDGET);
     let written = load.stop_writes();
-    until("every instance completes on the new node", || {
-        let all = moves_searched(leader.port, None);
-        written.instances.is_subset(&all)
-            && moves_searched(leader.port, Some("COMPLETED")).len() >= all.len()
-    });
+    // The load's whole backlog, not one step: a slow machine works it off slowly.
+    until_within(
+        BUDGET * 5,
+        "every instance completes on the new node",
+        || {
+            let all = moves_searched(leader.port, None);
+            written.instances.is_subset(&all)
+                && moves_searched(leader.port, Some("COMPLETED")).len() >= all.len()
+        },
+    );
     let mut acked = load.finish();
     acked.instances.extend(written.instances);
 
@@ -2057,7 +2171,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     );
     let budget = rehearsal_budget(std::env::var(REHEARSAL_START_SECS).ok().as_deref());
     let bin = common::server_bin();
-    let pair = Pair::new("rehearsal");
+    let pair = Pair::under_load("rehearsal");
     copy_dir(&from, &pair.source_dir());
     let mut source = pair.source_within(&bin, &pair.source_dir(), &[], budget);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
@@ -2086,17 +2200,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     latency.sort();
 
     // Catch-up until the drain, then the paused handover.
-    // A busy source can outrun the standby: the lag bound does not decide
-    // when the drain starts, it only sets how long the drain takes.
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--ready-ms",
-        "50",
-        "--max-lag-events",
-        "100000000",
-    ];
-    let mut go = pair.command("go-live", &args, &[]);
+    let mut go = pair.go_live_under_load();
     go.stdout(Stdio::piped());
     let began = Instant::now();
     let mut child = go.spawn().unwrap();
