@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Upper bound a single-voter durable bootstrap waits for its own election
+/// before returning (#4590): ten times the maximum election timeout.
+const SINGLE_VOTER_ELECTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How a member bootstrap treats the partition's divergence marker (#1691).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BootGate {
@@ -301,7 +305,7 @@ impl RaftPartition {
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
-        Ok(Self {
+        let part = Self {
             raft,
             node_id,
             partition_id,
@@ -323,7 +327,14 @@ impl RaftPartition {
             outbound_open,
             published_builds,
             sm_halt,
-        })
+        };
+        // The durable log append runs on the blocking pool (#4590), so the
+        // sole voter's self-election may still be in flight here. Wait for it
+        // (bounded, best effort) so the caller's first proposal is not refused
+        // as leaderless; a group that is still electing stays retryable.
+        part.wait_for_self_leadership(SINGLE_VOTER_ELECTION_WAIT)
+            .await;
+        Ok(part)
     }
 
     /// Boots one **voter** of a multi-node Raft group (RF>1, milestone C) over a

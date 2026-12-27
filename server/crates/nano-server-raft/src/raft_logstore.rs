@@ -970,6 +970,8 @@ impl RaftLogStore {
     where
         I: IntoIterator<Item = Entry<RaftConfig>>,
     {
+        #[cfg(test)]
+        append_thread_probe::note_append_on_this_thread();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = 0i64;
         let mut new_bytes = 0usize;
@@ -1064,6 +1066,21 @@ impl RaftLogStore {
         inner.enforce_ram_budget();
         self.bytes.store(inner.log_bytes as i64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Runs [`Self::append_entries`] on the blocking pool (#4590). The durable
+    /// write serializes, maybe compresses and fsyncs every entry: for a very large
+    /// command that is CPU and disk work counted in seconds. Run inline, it
+    /// blocks the RaftCore task and the tokio worker it shares with every other
+    /// partition's Raft core and RPC handlers, so a healthy follower misses the
+    /// leader's 1 s AppendEntries deadline on unrelated partitions, and a leader
+    /// stalled the same way misses its heartbeats and loses leadership. openraft
+    /// awaits each append before the next log I/O, so ordering is unchanged.
+    async fn append_offloaded(&self, entries: Vec<Entry<RaftConfig>>) -> io::Result<()> {
+        let mut store = self.clone();
+        tokio::task::spawn_blocking(move || store.append_entries(entries))
+            .await
+            .map_err(|e| io::Error::other(format!("raft log append task: {e}")))?
     }
 
     /// Test-only: populate a store through the exact production durable mutation
@@ -1698,7 +1715,8 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // method and the `#[cfg(test)]` adapter drive. The `LogFlushed`
         // acknowledgement is the raft core's and stays here, so `append_entries`
         // is callback-free.
-        self.append_entries(entries).map_err(io_err)?;
+        let entries: Vec<Entry<RaftConfig>> = entries.into_iter().collect();
+        self.append_offloaded(entries).await.map_err(io_err)?;
         callback.log_io_completed(Ok(()));
         Ok(())
     }
@@ -1801,6 +1819,30 @@ mod tests {
             bytes.push(b'\n');
         }
         std::fs::write(seg_path(dir, start), bytes).unwrap();
+    }
+
+    /// #4590 regression guard: the durable append of a replicated entry
+    /// (serialize, compress, write, fsync) must run OFF the async worker, so a
+    /// very large command never stalls the RaftCore and RPC tasks of the other
+    /// partitions sharing that worker past the AppendEntries deadline. Asserted
+    /// structurally on a current-thread runtime, and the entries still land.
+    #[tokio::test(flavor = "current_thread")]
+    async fn durable_append_runs_off_the_async_worker() {
+        let dir = tmp_dir("append-off-worker");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        let before = super::append_thread_probe::appends_on_this_thread();
+        store
+            .append_offloaded(vec![entry(0), entry(1), entry(2)])
+            .await
+            .unwrap();
+        assert_eq!(
+            super::append_thread_probe::appends_on_this_thread(),
+            before,
+            "the durable append ran on the async worker thread"
+        );
+        let got = store.try_get_log_entries(0..3).await.unwrap();
+        assert_eq!(got.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #2302 review: a restart with a reduced RPC cap must see the exact
@@ -2930,5 +2972,23 @@ mod format_compat_tests {
     #[test]
     fn stored_membership_json_is_stable() {
         assert_round_trip::<StoredMembership<NodeId, openraft::BasicNode>>(STORED_MEMBERSHIP);
+    }
+}
+
+/// Records which thread ran the durable append (#4590 regression guard).
+#[cfg(test)]
+mod append_thread_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static APPENDS_ON_THREAD: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_append_on_this_thread() {
+        APPENDS_ON_THREAD.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn appends_on_this_thread() -> u64 {
+        APPENDS_ON_THREAD.with(Cell::get)
     }
 }
