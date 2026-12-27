@@ -272,7 +272,9 @@ impl AuditFacts {
                 f.incident_key = nz(*incident_key);
                 f.job_key = job_key.and_then(nz);
             }
-            Event::JobRetriesUpdated { job_key, .. } | Event::JobTimeoutUpdated { job_key, .. } => {
+            Event::JobRetriesUpdated { job_key, .. }
+            | Event::JobTimeoutUpdated { job_key, .. }
+            | Event::JobPriorityUpdated { job_key, .. } => {
                 f.job_key = nz(*job_key);
             }
             Event::UserTaskAssigned { user_task_key, .. }

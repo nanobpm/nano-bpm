@@ -27060,6 +27060,7 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
             job_type: "worker".to_string(),
             state: nanobpmn_engine_core::JobState::Created,
             retries: 3,
+            priority: Some(0),
             worker: None,
             deadline_ms: None,
             process_definition_id: "proc".to_string(),

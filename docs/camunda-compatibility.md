@@ -102,6 +102,35 @@ Other event definitions — `cancelEventDefinition` and any definition on an eve
 type that does not model it (for example a compensation or escalation **catch**
 event) — are rejected at deploy.
 
+### Job priority
+
+`zeebe:jobPriorityDefinition` on a job-based element or on the process is
+**executed** as in Camunda 8.10 (#4663; `engine-core/src/engine/resolve.rs`):
+
+- **Resolution.** The element's own priority wins, then the process default, then
+  `0`. A value is a literal or a FEEL expression evaluated when the job is
+  created. Any 32-bit integer is valid: another literal is rejected at deploy,
+  another expression result raises an incident. Listener jobs, message throw and
+  end event jobs, and an ad-hoc sub-process's own jobs have priority 0.
+- **Order.** Jobs of a type are served highest priority first, then oldest first.
+  This holds for polls, long polls, the push stream and jobs moved out of memory.
+- **Update and search.** `updateJob` and `updateJobsBatchOperation` set `priority`;
+  a waiting job is re-ordered at once, an activated one at its next activation.
+  `activateJobs` and `searchJobs` return it, and `searchJobs` filters and sorts by it.
+
+**Deviations:**
+
+- `zeebe:priorityDefinition` on a job-based element still sets its job priority
+  (Camunda reads it on user tasks only). It is deprecated: deploying it logs a
+  warning, and `zeebe:jobPriorityDefinition` wins when both are present.
+- A job created before the upgrade without a declared priority keeps the old
+  default, 50, so it is served before new jobs that declare none.
+- A job that ended before the upgrade has no stored priority. `searchJobs` returns
+  0 for it, and a `priority` filter does not match it.
+
+The same scenario runs on the Nano server (`server/tests/job_priority_e2e.rs`) and
+on live Camunda (`formal/parity/runtime/job-priority.live.test.mjs`).
+
 ### Sub-processes and markers
 
 | Element | Status | Evidence |
@@ -393,7 +422,7 @@ the same. This is intrinsic to Nano's self-optimizing design, not a fault.
   by memory-safety rails).
 
 It is switchable at runtime, cluster-wide. [ADR 0021](adr/0021-process-sla-as-a-first-class-abstraction.md)
-tracks unifying this with `zeebe:priorityDefinition` job priority into a declared
+tracks unifying this with `zeebe:jobPriorityDefinition` job priority into a declared
 per-process SLA.
 
 ### Per-definition admission (Tier-2) is observe-only by default

@@ -112,8 +112,10 @@ fn an_empty_or_absent_value_is_an_own_zero() {
 #[test]
 fn an_invalid_priority_is_rejected_at_deployment() {
     for bad in ["high", "1.5", "2147483648", "-2147483649", " 5"] {
-        for (process, own) in [(definition(bad), String::new()), (String::new(), definition(bad))]
-        {
+        for (process, own) in [
+            (definition(bad), String::new()),
+            (String::new(), definition(bad)),
+        ] {
             assert!(
                 matches!(
                     parse_bpmn(&model("serviceTask", &process, &own)),
@@ -150,7 +152,11 @@ fn the_legacy_tag_still_applies_with_a_warning_but_the_camunda_tag_wins() {
     // On a user task the tag is Camunda's own: no warning.
     let mut warnings = Vec::new();
     parse_bpmn_with_warnings(
-        &model("userTask", "", r#"<zeebe:priorityDefinition priority="60" />"#),
+        &model(
+            "userTask",
+            "",
+            r#"<zeebe:priorityDefinition priority="60" />"#,
+        ),
         &mut warnings,
     )
     .unwrap();
@@ -162,13 +168,16 @@ fn a_priority_that_is_no_32_bit_integer_raises_an_incident() {
     for value in [
         Value::Str("x".into()),
         Value::Null,
-        Value::Float(1.5),
+        Value::Double(1.5),
         Value::Int(2_147_483_648),
         Value::Int(-2_147_483_649),
     ] {
         let mut engine = engine_with(&model("serviceTask", "", &definition("=p")));
         let events = start(&mut engine, &[("p", value.clone())]);
-        assert!(incident(&events).contains("priority"), "{value:?}: {events:?}");
+        assert!(
+            incident(&events).contains("priority"),
+            "{value:?}: {events:?}"
+        );
         assert!(engine.pending_jobs().is_empty());
     }
 }
@@ -213,7 +222,8 @@ fn ad_hoc_tools_take_a_priority_but_the_container_does_not() {
         definition("70"),
     );
     let defs = parse_bpmn(&xml).unwrap();
-    assert!(crate::model_capability::required_model_capabilities(&defs[0])
+    assert!(defs[0]
+        .required_model_capabilities()
         .contains(&JOB_PRIORITY_CAPABILITY));
     let mut engine = engine_with(&xml);
     assert_eq!(job_priority(&start(&mut engine, &[])), 0, "the agent job");

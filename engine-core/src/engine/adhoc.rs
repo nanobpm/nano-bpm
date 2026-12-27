@@ -1247,20 +1247,21 @@ impl Engine {
             };
             Ok((job_type, priority, user_task, nested_ids, script_result))
         })();
-        let (resolved_tool_job_type, tool_priority, resolved_user_task, nested_ids, script_result) = match prep {
-            Ok(prep) => prep,
-            Err(failure) => {
-                return self.adhoc_tool_incident(
-                    instance_key,
-                    container_key,
-                    container_element_id,
-                    element_id,
-                    redrive_seed,
-                    failure,
-                    key_mark,
-                );
-            }
-        };
+        let (resolved_tool_job_type, tool_priority, resolved_user_task, nested_ids, script_result) =
+            match prep {
+                Ok(prep) => prep,
+                Err(failure) => {
+                    return self.adhoc_tool_incident(
+                        instance_key,
+                        container_key,
+                        container_element_id,
+                        element_id,
+                        redrive_seed,
+                        failure,
+                        key_mark,
+                    );
+                }
+            };
 
         // The script result (#2906) is written like a job result of the tool:
         // into the tool's own scope (which stands in for its

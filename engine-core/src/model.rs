@@ -744,7 +744,7 @@ pub enum ElementKind {
     },
     /// A service task. On activation it creates a job of `job_type` and the token
     /// rests until the job is completed. `priority` is the *raw* (un-evaluated)
-    /// job-priority expression declared via `zeebe:priorityDefinition` (a literal
+    /// job-priority expression declared via `zeebe:jobPriorityDefinition` (a literal
     /// or a FEEL expression); it is resolved against the instance variables when
     /// the job is created and controls activation order (higher first). `None`
     /// means no declaration, which resolves to the default priority.

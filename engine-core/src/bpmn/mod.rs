@@ -105,6 +105,11 @@
 //!   evaluated against the instance variables at job-creation time via
 //!   [`crate::feel`]; an expression that cannot be evaluated falls back to the
 //!   literal text (no incident is raised).
+//! * A service, send, script or business-rule task's job priority comes from a
+//!   nested `zeebe:jobPriorityDefinition priority="…"` (a 32-bit integer or a
+//!   FEEL expression), else from the one on the process, else it is 0. The
+//!   deprecated `zeebe:priorityDefinition` still works on such a task and logs
+//!   a warning.
 //! * A user task's assignment/scheduling/priority attributes come from nested
 //!   `zeebe:assignmentDefinition` (`assignee`, `candidateGroups`,
 //!   `candidateUsers`), `zeebe:taskSchedule` (`dueDate`, `followUpDate`) and

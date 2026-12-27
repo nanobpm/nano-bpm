@@ -1951,11 +1951,16 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a job update to the peer that owns the job's partition. A
+    /// `priority` needs a link that supports
+    /// [`FEATURE_JOB_PRIORITY`](nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY)
+    /// (the caller checks: an older peer would drop it).
     pub async fn update_job(
         &self,
         job_key: String,
         retries: Option<i32>,
         timeout: Option<i64>,
+        priority: Option<i32>,
         operation_reference: Option<i64>,
         lease_token: Option<String>,
     ) -> Result<PeerResult, PeerError> {
@@ -1964,6 +1969,7 @@ impl PeerLink {
             job_key,
             retries,
             timeout,
+            priority,
             operation_reference,
             lease_token,
             job_lease_token: None,

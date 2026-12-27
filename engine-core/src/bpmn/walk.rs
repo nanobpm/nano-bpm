@@ -1150,17 +1150,18 @@ pub(crate) fn parse_with_captures(
                                 if let [.., (owner_tag, owner_id), _] = attr_owner_stack.as_slice()
                                 {
                                     let applies = super::build::takes_job_priority(owner_tag);
-                                    acc.job_priorities.push(crate::validate::JobPriorityCapture {
-                                        owner_tag: std::sync::Arc::clone(owner_tag),
-                                        owner_id: std::sync::Arc::clone(owner_id),
-                                        node: ext_owner.filter(|_| applies),
-                                        // Absent and empty both mean the model
-                                        // default, a literal "0".
-                                        priority: attr(attrs, "priority")
-                                            .filter(|p| !p.is_empty())
-                                            .unwrap_or("0")
-                                            .to_string(),
-                                    });
+                                    acc.job_priorities
+                                        .push(crate::validate::JobPriorityCapture {
+                                            owner_tag: std::sync::Arc::clone(owner_tag),
+                                            owner_id: std::sync::Arc::clone(owner_id),
+                                            node: ext_owner.filter(|_| applies),
+                                            // Absent and empty both mean the model
+                                            // default, a literal "0".
+                                            priority: attr(attrs, "priority")
+                                                .filter(|p| !p.is_empty())
+                                                .unwrap_or("0")
+                                                .to_string(),
+                                        });
                                 }
                             }
                             "formDefinition" => {

@@ -14,6 +14,7 @@
 //! a direct command by key) is matched here first and the owning instance
 //! rehydrated on demand before the engine processes it.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
@@ -27,6 +28,18 @@ fn is_scope_trigger(kind: &MessageSubscriptionKind) -> bool {
     matches!(kind, MessageSubscriptionKind::EventSubProcess { .. })
 }
 
+/// A cold instance's place in the line for one job type (#4663): readable rows
+/// before unreadable ones, then the highest job priority. Ties break on the
+/// instance key, so the oldest instance comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ActivationRank {
+    /// `0` for a row not known to be unreadable. An activation that cannot read
+    /// a row moves it to the back of the line (#1388) with the next number of
+    /// [`ColdIndex::demotions`], so such rows are retried in turn.
+    demoted: u64,
+    priority: Reverse<i32>,
+}
+
 /// The routing facets of one cold instance, retained so its reverse-index
 /// entries can be removed wholesale when it is rehydrated.
 #[derive(Default)]
@@ -38,8 +51,9 @@ struct ColdFacets {
     /// key-targeted commands (`CompleteJob`, `FailJob`, `UpdateJobRetries`,
     /// ...), the state for the same histogram as `state`.
     jobs: Vec<(Key, JobState)>,
-    /// Job type of each *activatable* (`Created`) job, for worker activation.
-    activatable_job_types: Vec<String>,
+    /// Job type of each *activatable* (`Created`) job, with the instance's
+    /// place in that type's line, for worker activation.
+    activatable_job_types: BTreeMap<String, ActivationRank>,
     /// (message name, correlation key) of each *open* subscription, for
     /// `CorrelateMessage`.
     messages: Vec<(String, String)>,
@@ -85,7 +99,10 @@ pub struct ColdIndex {
     /// Ordered by key for deterministic iteration.
     instances: BTreeMap<Key, ColdFacets>,
     by_job: BTreeMap<Key, Key>,
-    by_job_type: BTreeMap<String, BTreeSet<Key>>,
+    by_job_type: BTreeMap<String, BTreeSet<(ActivationRank, Key)>>,
+    /// Number of [`ColdIndex::demote`] calls, the source of
+    /// [`ActivationRank::demoted`].
+    demotions: u64,
     by_message: BTreeMap<(String, String), BTreeSet<Key>>,
     /// Signal name -> instance key -> its open subscription keys. The
     /// subscription keys let a `ContinueFanout` chunk page in only the
@@ -119,12 +136,22 @@ impl ColdIndex {
                 facets.pending_work = true;
             }
             if matches!(job.state, JobState::Created | JobState::Activated) {
-                self.by_job_type
+                let rank = ActivationRank {
+                    demoted: 0,
+                    priority: Reverse(job.priority),
+                };
+                facets
+                    .activatable_job_types
                     .entry(job.job_type.clone())
-                    .or_default()
-                    .insert(key);
-                facets.activatable_job_types.push(job.job_type.clone());
+                    .and_modify(|best| *best = rank.min(*best))
+                    .or_insert(rank);
             }
+        }
+        for (job_type, rank) in &facets.activatable_job_types {
+            self.by_job_type
+                .entry(job_type.clone())
+                .or_default()
+                .insert((*rank, key));
         }
         // #2178 review: an event sub-process start (message / signal /
         // conditional / timer) is a scope *trigger*, armed for the scope's
@@ -223,9 +250,9 @@ impl ColdIndex {
         for (job, _) in facets.jobs {
             self.by_job.remove(&job);
         }
-        for job_type in facets.activatable_job_types {
+        for (job_type, rank) in facets.activatable_job_types {
             if let Some(set) = self.by_job_type.get_mut(&job_type) {
-                set.remove(&key);
+                set.remove(&(rank, key));
                 if set.is_empty() {
                     self.by_job_type.remove(&job_type);
                 }
@@ -560,36 +587,34 @@ impl ColdIndex {
         self.by_scope.get(&scope_key).copied()
     }
 
-    /// Up to `limit` cold instances with an activatable job of `job_type`, oldest
-    /// (lowest key) first — the ones a worker poll for that type must rehydrate.
+    /// Up to `limit` cold instances with an activatable job of `job_type`, in
+    /// the order an activation serves them: the ones a worker poll for that
+    /// type must rehydrate. Highest job priority first (#4663), then oldest
+    /// (lowest key), rows last found unreadable at the end.
     pub fn instances_for_job_type(&self, job_type: &str, limit: usize) -> Vec<Key> {
-        match self.by_job_type.get(job_type) {
-            Some(set) => set.iter().take(limit).copied().collect(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Up to `limit` cold instances with an activatable job of `job_type`,
-    /// starting strictly after `after` and wrapping around (#1388), so a caller
-    /// can rotate past a row it could not read.
-    pub fn instances_for_job_type_rotated(
-        &self,
-        job_type: &str,
-        after: Option<Key>,
-        limit: usize,
-    ) -> Vec<Key> {
         let Some(set) = self.by_job_type.get(job_type) else {
             return Vec::new();
         };
-        match after {
-            None => set.iter().take(limit).copied().collect(),
-            Some(after) => set
-                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-                .chain(set.range(..=after))
-                .take(limit)
-                .copied()
-                .collect(),
-        }
+        set.iter().take(limit).map(|(_, key)| *key).collect()
+    }
+
+    /// Moves the still-cold instance `key` to the back of the line for
+    /// `job_type` because its row could not be read, so it cannot starve the
+    /// healthy ones (#1388).
+    pub fn demote(&mut self, job_type: &str, key: Key) {
+        let Some(rank) = self
+            .instances
+            .get_mut(&key)
+            .and_then(|facets| facets.activatable_job_types.get_mut(job_type))
+        else {
+            return;
+        };
+        self.demotions = self.demotions.saturating_add(1);
+        let old = *rank;
+        rank.demoted = self.demotions;
+        let set = self.by_job_type.entry(job_type.to_string()).or_default();
+        set.remove(&(old, key));
+        set.insert((*rank, key));
     }
 
     /// Cold instances with an open subscription matching `(message_name,
@@ -1037,6 +1062,38 @@ mod tests {
         }
     }
 
+    /// #4663: the cold line follows the job priority, highest first, then the
+    /// oldest instance. An instance with several jobs of the type stands where
+    /// its best one does.
+    #[test]
+    fn job_type_line_follows_the_job_priority() {
+        let with = |key: Key, priorities: &[i32]| {
+            let mut snapshot = snapshot_with_job(key, key + 1, "payment");
+            snapshot.jobs = priorities
+                .iter()
+                .zip(key + 1..)
+                .map(|(&priority, job_key)| Job {
+                    priority,
+                    ..job(job_key, key, "payment")
+                })
+                .collect();
+            snapshot
+        };
+        let mut idx = ColdIndex::default();
+        idx.insert(&with(100, &[0]));
+        idx.insert(&with(200, &[-5, 80]));
+        idx.insert(&with(300, &[80]));
+        idx.insert(&with(400, &[i32::MAX]));
+        idx.insert(&with(500, &[i32::MIN]));
+        let line = [400, 200, 300, 100, 500];
+        assert_eq!(idx.instances_for_job_type("payment", 10), line);
+        assert_eq!(idx.instances_for_job_type("payment", 2), line[..2]);
+        for key in line {
+            idx.remove(key);
+        }
+        assert!(idx.by_job_type.is_empty());
+    }
+
     #[test]
     fn routes_jobs_and_job_types_then_clears_on_remove() {
         let mut idx = ColdIndex::default();
@@ -1049,28 +1106,16 @@ mod tests {
         assert_eq!(idx.instances_for_job_type("payment", 1), vec![100]);
         assert_eq!(idx.instances_for_job_type("payment", 10), vec![100, 200]);
         assert!(idx.instances_for_job_type("other", 10).is_empty());
-        // Rotation (#1388): start strictly after the cursor, wrapping around,
-        // so an unreadable oldest row cannot starve later instances.
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(100), 1),
-            vec![200]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(100), 10),
-            vec![200, 100]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", Some(200), 1),
-            vec![100]
-        );
-        assert_eq!(
-            idx.instances_for_job_type_rotated("payment", None, 1),
-            vec![100]
-        );
-        assert!(
-            idx.instances_for_job_type_rotated("other", Some(1), 10)
-                .is_empty()
-        );
+        // An unreadable row goes to the back (#1388), so an unreadable oldest
+        // row cannot starve later instances; several are retried in turn.
+        idx.demote("payment", 100);
+        assert_eq!(idx.instances_for_job_type("payment", 10), vec![200, 100]);
+        idx.demote("payment", 200);
+        assert_eq!(idx.instances_for_job_type("payment", 1), vec![100]);
+        idx.demote("other", 100);
+        idx.demote("payment", 999);
+        assert_eq!(idx.instances_for_job_type("payment", 10), vec![100, 200]);
+        assert!(idx.instances_for_job_type("other", 10).is_empty());
 
         idx.remove(100);
         assert_eq!(idx.instance_for_job(101), None);

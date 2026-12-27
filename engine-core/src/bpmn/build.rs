@@ -1382,7 +1382,10 @@ impl ProcessAcc {
                         }
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
-                            priority: n.takes_job_priority.then(|| n.job_priority.clone()).flatten(),
+                            priority: n
+                                .takes_job_priority
+                                .then(|| n.job_priority.clone())
+                                .flatten(),
                         },
                         NodeKind::User => {
                             crate::model::AdHocToolKind::UserTask(n.user_task.clone())

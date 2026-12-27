@@ -153,6 +153,15 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             ops: &[Op::Eq],
             sortable: false,
         },
+        // Nullable (#4663): a job that ended before the column existed has no
+        // stored priority, and Camunda excludes it from a priority filter.
+        FieldDecl {
+            name: "priority",
+            column: "priority",
+            ty: ColumnType::Integer,
+            ops: NULLABLE_RANGE,
+            sortable: false,
+        },
     ],
     prefix_guards: &[],
     seeds: &[],
@@ -370,6 +379,12 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_jobs_deadline",
         table: "jobs",
         columns: &["deadline_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_priority",
+        table: "jobs",
+        columns: &["priority", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -792,10 +807,11 @@ pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 /// #3983 raised it from 81 to 168: the error, time and retries-left fields
 /// it pushed into SQL add `$eq` shapes that walk a sort index and filter
 /// (each was a full residual scan before, so none is a regression).
-/// #3994 lowered it to 157 with [`ADMITTED_SHAPES`].
+/// #3994 lowered it to 157 with [`ADMITTED_SHAPES`]. #4663 raised it to 169:
+/// `priority` $eq under each of the other sorts, a full residual scan before.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    157,
+    169,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
@@ -948,6 +964,18 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
+        shape: "filter priority Neq",
+        reason: "SQLite cannot seek a negated operator: it walks every index entry",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
+        shape: "filter priority IsNotNull",
+        reason: "no index seeks the predicate: the page and the count walk every job",
+        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
+    },
+    crate::query::cost_scaling::CostGap {
+        resource: "jobs",
         shape: "filter errorCode Neq",
         reason: "SQLite cannot seek a negated operator: it walks every index entry",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
@@ -1009,10 +1037,11 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 ];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
-/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+/// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet). #4663
+/// added 14 with the `priority` filter, a full residual scan before.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    87,
+    101,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 

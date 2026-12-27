@@ -39,6 +39,8 @@ mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
 mod export_window;
+#[cfg(test)]
+mod job_priority_tests;
 mod open_waits;
 #[cfg(test)]
 mod statement_cache_tests;
@@ -56,7 +58,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 56;
+const SCHEMA_VERSION: i64 = 57;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -148,6 +150,14 @@ const DECISION_INSTANCE_KEY_SCHEMA_VERSION: i64 = 53;
 /// The schema version that adds the projected `process_definitions.is_latest`
 /// column (#4236); its migration backfills every existing row.
 const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
+/// The schema version that added `jobs.priority` (#4663). A store migrated
+/// across it holds jobs whose priority was never projected (`NULL`); the live
+/// ones are filled from the engine state at boot
+/// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the ended ones stay `NULL`.
+const JOB_PRIORITY_SCHEMA_VERSION: i64 = 57;
+/// `meta` key flagging that the live jobs' `priority` awaits an engine-state
+/// backfill (see [`ReadStore::backfill_pending_event_waits`]).
+const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
 /// v39 added `sequence_flows_taken` (#3206). A store migrated across it
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
@@ -289,7 +299,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6088030316736198431;
+const SCHEMA_FINGERPRINT: i64 = -5735188187058896755;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -423,7 +433,10 @@ macro_rules! jobs_columns {
     -- retries > 0.
     error_message          TEXT,
     error_code             TEXT,
-    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0"
+    has_failed_with_retries_left INTEGER NOT NULL DEFAULT 0,
+    -- Activation priority (#4663). NULL for a job that ended before the
+    -- column existed: no priority was stored for it.
+    priority               INTEGER"
     };
 }
 
@@ -6499,6 +6512,9 @@ pub struct JobRow {
     /// Whether the last fail / thrown error left the job with retries > 0
     /// (Zeebe exporter `jobFailedWithRetriesLeft`).
     pub has_failed_with_retries_left: bool,
+    /// The activation priority (#4663). `None` for a job that ended before
+    /// the read model stored it.
+    pub priority: Option<i32>,
 }
 
 pub struct UserTaskRow {
@@ -8473,6 +8489,12 @@ impl ReadStore {
             )?;
             rekey_legacy_start_correlations(conn)?;
         }
+        if stored_version.is_none_or(|v| v < JOB_PRIORITY_SCHEMA_VERSION) {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![JOB_PRIORITY_BACKFILL_KEY],
+            )?;
+        }
         if stored_version.is_none_or(|v| v < JOB_REPLAY_FLOOR_SCHEMA_VERSION) {
             conn.execute(
                 "UPDATE jobs SET last_event_identity_ms = \
@@ -10142,7 +10164,8 @@ impl ReadStore {
         Ok(true)
     }
 
-    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
+    /// Backfills `event_waits` (and, independently, `message_start_subscriptions`
+    /// and the live jobs' `priority`)
     /// from the boot engine `state` if this store was migrated from a schema
     /// predating it (see [`Self::ensure_schema_on`]), then clears the pending
     /// flag(s). Call it BEFORE replaying the journal tail
@@ -10197,8 +10220,20 @@ impl ReadStore {
                 params![MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY],
             )?;
         }
+        let priority_pending = tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![JOB_PRIORITY_BACKFILL_KEY],
+        )? > 0;
+        if priority_pending {
+            for job in state.jobs.values() {
+                tx.cexecute(
+                    "UPDATE jobs SET priority = ?2 WHERE key = ?1 AND priority IS NULL",
+                    params![job.key as i64, job.priority],
+                )?;
+            }
+        }
         tx.commit()?;
-        Ok(pending || start_pending)
+        Ok(pending || start_pending || priority_pending)
     }
 
     /// Restores the process definitions an adopted snapshot retains (#2589
@@ -13233,7 +13268,8 @@ pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, elem
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
-     last_update_ms, end_ms, last_event_identity_ms, last_event_position";
+     last_update_ms, end_ms, last_event_identity_ms, last_event_position, \
+     priority";
 /// Column list for `incidents` selects, in the order `map_incident` reads.
 const INCIDENT_COLS: &str = "key, instance_key, element_instance_key, element_id, kind, state, \
      reason, job_key, created_at_ms, process_definition_id, process_definition_key";
@@ -13365,6 +13401,7 @@ pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
         end_ms: r.get::<_, Option<i64>>(21)?.map(|v| v.max(0) as u64),
         last_event_identity_ms: r.get::<_, i64>(22)?.max(0) as u64,
         last_event_position: r.get::<_, i64>(23)?.max(0) as u64,
+        priority: r.get(24)?,
     })
 }
 
@@ -16000,10 +16037,11 @@ fn project_engine_state_rows(
              state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
              job_kind, listener_event_type, lease_token, error_message, error_code, \
              has_failed_with_retries_left, created_at_ms, last_update_ms, business_id, \
-             last_event_identity_ms, end_ms) \
+             last_event_identity_ms, end_ms, priority) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21) \
+             ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21, ?23) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
+             priority = excluded.priority, \
              worker = CASE WHEN excluded.state = ?22 \
                  THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
              deadline_ms = excluded.deadline_ms, \
@@ -16068,6 +16106,7 @@ fn project_engine_state_rows(
                 // while any other state takes the snapshot's (possibly NULL)
                 // owner so a canceled/released job sheds stale ownership.
                 job_state_code(JobState::Completed),
+                job.priority,
             ],
         )?;
     }
@@ -16543,7 +16582,8 @@ fn job_lifecycle_event_key(event: &Event) -> Option<Key> {
         | Event::JobCompleted { job_key, .. }
         | Event::JobCanceled { job_key, .. }
         | Event::JobRetriesUpdated { job_key, .. }
-        | Event::JobTimeoutUpdated { job_key, .. } => Some(*job_key),
+        | Event::JobTimeoutUpdated { job_key, .. }
+        | Event::JobPriorityUpdated { job_key, .. } => Some(*job_key),
         _ => None,
     }
 }
@@ -18309,6 +18349,7 @@ fn project_event(
             job_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -18373,12 +18414,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?12, ?13) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
                  worker = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?12 <> 0 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -18403,6 +18445,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -18416,6 +18459,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -18441,12 +18485,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -18473,6 +18518,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -18486,6 +18532,7 @@ fn project_event(
             event_type,
             retries,
             created_at,
+            priority,
             ..
         } => {
             let (def_id, def_key) = instance_def(tx, *instance_key);
@@ -18511,12 +18558,13 @@ fn project_event(
                 &format!(
                     "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
                  state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms) \
+                 job_kind, listener_event_type, created_at_ms, last_update_ms, business_id, last_event_identity_ms, priority) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, \
-                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14) \
+                 (SELECT business_id FROM process_instances WHERE key = ?2), ?14, ?15) \
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
+                 priority = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -18543,6 +18591,7 @@ fn project_event(
                     creation_ms as i64,
                     last_update as i64,
                     *created_at as i64,
+                    *priority,
                 ],
             )?;
         }
@@ -18941,6 +18990,20 @@ fn project_event(
                     job_state_code(JobState::Failed),
                     job_state_code(JobState::Errored),
                 ],
+            )?;
+        }
+
+        Event::JobPriorityUpdated {
+            job_key, priority, ..
+        } => {
+            // PRIORITY_UPDATED is a projected job event (#4663). Like a retries
+            // update it is allowed on a parked job, so only `end_ms` freezes
+            // `lastUpdateTime`.
+            tx.cexecute(
+                "UPDATE jobs SET priority = ?2, \
+                 last_update_ms = CASE WHEN end_ms IS NOT NULL THEN end_ms ELSE ?3 END \
+                 WHERE key = ?1",
+                params![*job_key as i64, *priority, now_ms as i64],
             )?;
         }
 
@@ -36795,6 +36858,7 @@ mod element_instance_tests {
         use nanobpmn_engine_core::TaskListenerEventType;
         let store = ReadStore::open(None).unwrap();
         let created = || Event::TaskListenerJobCreated {
+            priority: 0,
             job_key: 8151,
             instance_key: INST,
             element_instance_key: TASK_EI,

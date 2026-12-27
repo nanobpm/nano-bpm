@@ -1776,6 +1776,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // partition's one-way latch. Applied as
                                 // written; never re-derived from peer state.
                                 journal.set_capability_activation_envelope(activate_capabilities);
+                                // #4663: job priority as Camunda decides it
+                                // only once the partition activated
+                                // `job-priority-v1` (read from its state);
+                                // until then as the previous release did.
+                                journal.set_camunda_job_priority(false);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.

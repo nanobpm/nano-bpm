@@ -1,0 +1,17 @@
+{
+  "$comment": "Job priority scenario (#4663), run on live Camunda by job-priority.live.test.mjs and on the real Nano server by server/tests/job_priority_e2e.rs. Each process is live/job-priority.bpmn with its own process default and task priority; null declares none.",
+  "variables": { "base": 7 },
+  "processes": [
+    { "id": "negative", "process": null, "task": "-5", "priority": -5 },
+    { "id": "unset", "process": null, "task": null, "priority": 0 },
+    { "id": "own-zero", "process": "40", "task": "0", "priority": 0 },
+    { "id": "expression", "process": "=base + 1", "task": null, "priority": 8 },
+    { "id": "default", "process": "40", "task": null, "priority": 40 },
+    { "id": "own", "process": "40", "task": "70", "priority": 70 },
+    { "id": "above-100", "process": null, "task": "2147483647", "priority": 2147483647 }
+  ],
+  "createOrder": ["negative", "unset", "own-zero", "expression", "default", "own", "default", "above-100", "unset"],
+  "$activationOrder": "Indexes into createOrder: highest priority first, then oldest first.",
+  "activationOrder": [7, 5, 4, 6, 3, 1, 2, 8, 0],
+  "rejected": ["high", "1.5", "2147483648"]
+}

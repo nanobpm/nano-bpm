@@ -34752,6 +34752,7 @@ const JOB_FILTER_EVALUATED_DIMENSIONS: &[&str] = &[
     "lastUpdateTime",
     "endTime",
     "deadline",
+    "priority",
 ];
 
 /// Fail-closed gate for a job filter that selects jobs to MUTATE (#1863):
@@ -34829,6 +34830,8 @@ fn job_matches_filter(f: &models::JobFilter, job: &readstore::JobRow) -> bool {
                     job.deadline_ms.map(|v| v as i64),
                 ),
             }
+            // A job stored without a priority never matches (spec).
+            && query::match_integer(&f.priority, job.priority.map(i64::from))
 }
 
 /// v2 REST batch-operations surface (epic #903, sub-issue #905).
@@ -38044,10 +38047,13 @@ fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
         }
         "kind" => query::SortVal::Str(job_kind_enums(&job.kind).0.to_string()),
         "listenerEventType" => query::SortVal::Str(job_kind_enums(&job.kind).1.to_string()),
-        // Constant in Nano: `job_search_result` always projects `priority: 0`
-        // and null `isDenied` / `deniedReason`, so every row ties and the
+        // The projected response value: a job that ended before priorities
+        // were stored (#4663) reads, and sorts, as 0.
+        "priority" => query::SortVal::Num(i128::from(job.priority.unwrap_or(0))),
+        // Constant in Nano: `job_search_result` always projects null
+        // `isDenied` / `deniedReason`, so every row ties and the
         // job-key tiebreak orders them.
-        "priority" | "isDenied" | "deniedReason" => query::SortVal::Num(0),
+        "isDenied" | "deniedReason" => query::SortVal::Num(0),
         "jobKey" => query::SortVal::Num(job.key as i128),
         "tenantId" => query::SortVal::Str("<default>".to_string()),
         _ => query::SortVal::Num(job.key as i128),
@@ -38131,7 +38137,7 @@ fn job_search_result(
         worker: job_worker(job),
         creation_time,
         last_update_time,
-        priority: 0,
+        priority: job.priority.unwrap_or(0),
         fetched_variables: None,
     };
     // nano extension (#986): surface the declared read-set recorded on the durable

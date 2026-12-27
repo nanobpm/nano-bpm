@@ -877,10 +877,6 @@ pub struct Journal {
     /// no record, so the exported projection never sees it. `None` until
     /// [`set_audit_store`](Self::set_audit_store) wires it.
     audit_store: Option<Arc<nanobpmn_read_model::ReadStore>>,
-    /// Per-job-type rotation cursor for cold activation candidates (#1388): the
-    /// last key whose cold row was unreadable, so the next poll starts after it
-    /// and an unreadable oldest row cannot starve healthy later instances.
-    activation_cursor: BTreeMap<String, Key>,
     /// The Raft entry currently being applied (#1405): `Some(buffer)` between
     /// [`begin_raft_entry`](Self::begin_raft_entry) and
     /// [`commit_raft_entry`](Self::commit_raft_entry) /
@@ -2113,7 +2109,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2170,7 +2165,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2644,7 +2638,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2710,7 +2703,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2784,7 +2776,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -2852,7 +2843,6 @@ impl Journal {
             orphans: OrphanReporting::default(),
             offheap_validated: OffheapValidated::default(),
             audit_store: None,
-            activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
             held: false,
@@ -6384,9 +6374,8 @@ impl Journal {
         // ordering across ALL candidates, and residency differs per replica.
         // Stopping early could leave a later cold-and-unreadable candidate
         // unread on one replica while a resident copy is selected on another.
-        let candidates = cold
-            .index
-            .instances_for_job_type_rotated(job_type, None, usize::MAX);
+        let mut candidates = cold.index.instances_for_job_type(job_type, usize::MAX);
+        candidates.sort_unstable();
         for key in candidates {
             match self.rehydrate_cold(key) {
                 ColdRehydration::Restored => {}
@@ -6404,14 +6393,15 @@ impl Journal {
         // this type, so a worker poll can reach a parked-then-cold backlog. Only
         // pays a SQLite read when something of this type is actually cold.
         //
-        // Selection rotates past the last unreadable row (#1388) under a bounded
-        // read budget, so a permanently unreadable oldest row (kept cold and
-        // routable) cannot starve healthy later instances of the same type.
+        // Rows come highest job priority first (#4663), so the jobs restored
+        // here and the resident ones contain the best `max_jobs` of the type.
+        // An unreadable row (kept cold and routable) goes to the back of the
+        // line (#1388) under a bounded read budget, so a permanently unreadable
+        // one cannot starve healthy instances of the same type.
         if self.cold.is_none() {
             return;
         }
         let budget = max_jobs.saturating_add(ACTIVATION_EXTRA_READS);
-        let mut after = self.activation_cursor.get(job_type).copied();
         let now = self.engine.now();
         let mut restored = 0usize;
         // Bounded passes (#933): instances whose jobs of this type are all still
@@ -6430,7 +6420,7 @@ impl Journal {
             };
             let candidates: Vec<Key> = cold
                 .index
-                .instances_for_job_type_rotated(job_type, after, budget)
+                .instances_for_job_type(job_type, budget)
                 .into_iter()
                 .filter(|key| !seen.contains(key))
                 .collect();
@@ -6442,7 +6432,6 @@ impl Journal {
                     break 'passes;
                 }
                 seen.insert(key);
-                after = Some(key);
                 match self.rehydrate_cold(key) {
                     ColdRehydration::Restored => {
                         // A restored instance whose every job of this type is
@@ -6453,11 +6442,14 @@ impl Journal {
                         }
                     }
                     // Unreadable rows stay cold; their jobs are simply not
-                    // offered this poll, and the next poll starts after them.
-                    ColdRehydration::Unreadable => {
-                        self.activation_cursor.insert(job_type.to_string(), key);
+                    // offered this poll, and later polls try them last.
+                    ColdRehydration::Unreadable
+                    | ColdRehydration::NotCold
+                    | ColdRehydration::Absent => {
+                        if let Some(cold) = self.cold.as_mut() {
+                            cold.index.demote(job_type, key);
+                        }
                     }
-                    ColdRehydration::NotCold | ColdRehydration::Absent => {}
                 }
             }
         }
@@ -6996,6 +6988,12 @@ impl Journal {
         self.engine.set_deployment_reused_definition(enabled);
     }
 
+    /// Allows Camunda job-priority resolution (#4663) without the partition's
+    /// activation latch (see `Engine::set_camunda_job_priority`).
+    pub fn set_camunda_job_priority(&mut self, enabled: bool) {
+        self.engine.set_camunda_job_priority(enabled);
+    }
+
     /// Sets whether the next commands apply an ad-hoc sub-process's own
     /// output mappings on completion (#4222, see
     /// [`Engine::set_adhoc_container_outputs`](nanobpmn_engine_core::Engine::set_adhoc_container_outputs)):
@@ -7196,6 +7194,7 @@ impl Journal {
             self.engine.set_adhoc_container_outputs(true);
             self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
+            self.engine.set_camunda_job_priority(true);
             // #4237 review: the activation list too, so an entry whose
             // command was rejected or deferred never lends it to a later
             // local command.
@@ -12156,6 +12155,47 @@ mod tests {
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
             "{result:?}"
         );
+    }
+
+    /// #4663 — a poll serves the highest priority first even when the jobs were
+    /// moved out of memory: a cold high-priority job of a newer instance beats
+    /// an older cold one and a resident one.
+    #[test]
+    fn cold_jobs_are_activated_in_priority_order() {
+        let mut journal = cold_journal();
+        let instances: Vec<Key> = (0..4).map(|_| deploy_and_create(&mut journal)).collect();
+        let priorities = [0, 70, -3, 90];
+        for (instance, priority) in instances.iter().zip(priorities) {
+            let job_key = *journal.engine().state().jobs_by_instance[instance]
+                .iter()
+                .next()
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::UpdateJob {
+                    job_key,
+                    retries: None,
+                    timeout: None,
+                    priority: Some(priority),
+                    lease_token: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(journal.force_cold_spill_all(), 4);
+        // A resident job of a middling priority joins the cold ones.
+        let resident = deploy_and_create(&mut journal);
+
+        let mut served = Vec::new();
+        for _ in 0..5 {
+            let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, 0);
+            assert_eq!(jobs.len(), 1);
+            served.push((jobs[0].instance_key, jobs[0].priority));
+            journal.force_cold_spill_all();
+        }
+        assert_eq!(served[0], (instances[3], 90));
+        assert_eq!(served[1], (instances[1], 70));
+        assert_eq!(served[2], (instances[0], 0));
+        assert_eq!(served[3], (resident, 0));
+        assert_eq!(served[4], (instances[2], -3));
     }
 
     /// #933 (review) — cold candidate selection must not let a deferred

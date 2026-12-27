@@ -37,8 +37,8 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
             "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
              job_type, state, retries, process_definition_id, process_definition_key, \
              created_at_ms, last_update_ms, end_ms, deadline_ms, error_code, \
-             error_message, has_failed_with_retries_left) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             error_message, has_failed_with_retries_left, priority) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 key,
                 (next() % 5) as i64 + 100,
@@ -62,6 +62,7 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
                 [None, Some("a"), Some("B"), Some(""), Some("a*b")][next() % 5],
                 [None, Some("ab"), Some("ä"), Some("a\0b")][next() % 4],
                 (next() % 2) as i64,
+                [None, Some(-3), Some(0), Some(4), Some(1000)][next() % 5],
             ],
         )?;
     }
@@ -88,6 +89,7 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
         "errorMessage" => j.error_message.as_deref().map_or(Value::Null, t),
         "hasFailedWithRetriesLeft" => Value::Int(i64::from(j.has_failed_with_retries_left)),
+        "priority" => j.priority.map_or(Value::Null, |v| Value::Int(v.into())),
         other => panic!("undeclared field {other}"),
     }
 }

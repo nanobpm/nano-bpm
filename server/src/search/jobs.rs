@@ -365,6 +365,9 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
         false,
     );
     push_time(&mut out, "endTime", f.end_time.as_ref(), false);
+    if !push_integer(&mut out, "priority", f.priority.as_ref()) {
+        return None;
+    }
     match &f.deadline {
         None => {}
         // An explicit `null` selects the jobs with no deadline.
@@ -429,6 +432,58 @@ fn push_opt_text(
         out.exact = false;
         // The matcher fails a `$like` on an absent value; so does a range.
         push_like_prefix(out, field, a.dollar_like.as_deref());
+    }
+    true
+}
+
+/// Pushes a nullable integer filter exactly as `match_integer` decides it: a
+/// value operator never matches an absent (NULL) value. Returns `false` when
+/// no row can match (an empty `$in`).
+fn push_integer(
+    out: &mut JobPushdown,
+    field: &str,
+    prop: Option<&models::IntegerFilterProperty>,
+) -> bool {
+    let int = |v: i32| Value::Int(i64::from(v));
+    let a = match prop {
+        None => return true,
+        Some(models::IntegerFilterProperty::I32(v)) => {
+            out.predicates
+                .push(Predicate::new(field, Op::Eq, vec![int(*v)]));
+            return true;
+        }
+        Some(models::IntegerFilterProperty::AdvancedIntegerFilter(a)) => a,
+    };
+    match a.dollar_exists {
+        Some(true) => out
+            .predicates
+            .push(Predicate::new(field, Op::IsNotNull, Vec::new())),
+        Some(false) => out
+            .predicates
+            .push(Predicate::new(field, Op::IsNull, Vec::new())),
+        None => {}
+    }
+    for (op, v) in [
+        (Op::Eq, a.dollar_eq),
+        (Op::Neq, a.dollar_neq),
+        (Op::Gt, a.dollar_gt),
+        (Op::Gte, a.dollar_gte),
+        (Op::Lt, a.dollar_lt),
+        (Op::Lte, a.dollar_lte),
+    ] {
+        if let Some(v) = v {
+            out.predicates.push(Predicate::new(field, op, vec![int(v)]));
+        }
+    }
+    if let Some(v) = &a.dollar_in {
+        if v.is_empty() {
+            return false;
+        }
+        out.predicates.push(Predicate::new(
+            field,
+            Op::In,
+            v.iter().copied().map(int).collect(),
+        ));
     }
     true
 }
