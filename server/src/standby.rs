@@ -51,6 +51,9 @@ use nano_server_storage::standby_tail;
 
 use crate::{document_tail, documents};
 
+mod handover;
+pub(crate) use handover::serve_if_fenced;
+
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
 pub(crate) const OUTBOX_ENV: &str = "NANOBPMN_STANDBY_OUTBOX";
 /// Test hook: the release this source reports (honoured only with
@@ -80,7 +83,7 @@ pub(crate) fn source_enabled() -> bool {
 /// cluster secret and copied durable data cross the link, so the TLS mode
 /// decision counts it as having a peer (auto mTLS, never silent plaintext).
 pub(crate) fn has_standby_peer(args: &[String]) -> bool {
-    source_enabled() || matches!(parse_args(args), Ok(Some(_)))
+    source_enabled() || handover::is_go_live(args) || matches!(parse_args(args), Ok(Some(_)))
 }
 
 /// This build and configuration, as exchanged at attach.
@@ -135,7 +138,7 @@ pub(crate) fn source_plan_or_exit(partitions: usize, journal: Option<&Path>) -> 
 }
 
 /// Reports why the boot is refused and exits with code 2.
-fn refuse_boot(reason: &str) -> ! {
+pub(crate) fn refuse_boot(reason: &str) -> ! {
     tracing::error!("{reason}");
     eprintln!("nanobpm: refusing to start: {reason}");
     std::process::exit(2);
@@ -192,6 +195,7 @@ pub(crate) fn router() -> axum::Router {
         .route(FILE_PATH, axum::routing::get(file))
         .route(TAIL_PATH, axum::routing::get(tail))
         .route(DOCUMENT_PATH, axum::routing::get(document))
+        .merge(handover::source_router())
 }
 
 /// [`serve_source`] at boot: a listener that cannot start refuses it (exit 2).
@@ -200,7 +204,8 @@ pub(crate) async fn serve_source_or_exit(
     tls: Option<Arc<nano_server_net::cluster_tls::rustls::ServerConfig>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    match serve_source(plan, tls, shutdown).await {
+    tracing::info!(outbox = %plan.outbox.display(), "standby source outbox");
+    match serve_source(plan.addr, router(), tls, shutdown).await {
         Ok(task) => task,
         Err(e) => refuse_boot(&e),
     }
@@ -209,43 +214,38 @@ pub(crate) async fn serve_source_or_exit(
 /// Binds the source's internal listener and serves the standby routes, and only
 /// them, until `shutdown`. An error refuses the boot.
 async fn serve_source(
-    plan: SourcePlan,
+    addr: SocketAddr,
+    routes: axum::Router,
     tls: Option<Arc<nano_server_net::cluster_tls::rustls::ServerConfig>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let cannot_bind = |e: io::Error| {
-        format!(
-            "cannot bind the standby source listener {} ({e})",
-            plan.addr
-        )
-    };
-    let listener = tokio::net::TcpListener::bind(plan.addr)
+    let cannot_bind =
+        |e: io::Error| format!("cannot bind the standby source listener {addr} ({e})");
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(cannot_bind)?;
-    let bound = listener.local_addr().unwrap_or(plan.addr);
+    let bound = listener.local_addr().unwrap_or(addr);
+    handover::note_internal_addr(bound);
     let task = match tls {
         Some(tls) => {
             let listener = nano_server_net::cluster_tls::TlsListener::new(listener, tls)
                 .map_err(|e| format!("standby source TLS listener: {e}"))?;
-            tokio::spawn(serve(listener, shutdown))
+            tokio::spawn(serve(listener, routes, shutdown))
         }
-        None => tokio::spawn(serve(crate::NoDelayListener(listener), shutdown)),
+        None => tokio::spawn(serve(crate::NoDelayListener(listener), routes, shutdown)),
     };
     println!("STANDBY_SOURCE_ADDR={bound}");
     let _ = io::Write::flush(&mut io::stdout());
-    tracing::info!(
-        outbox = %plan.outbox.display(),
-        "standby source on the internal listener {bound}"
-    );
+    tracing::info!("standby source on the internal listener {bound}");
     Ok(task)
 }
 
-async fn serve<L>(listener: L, shutdown: tokio::sync::watch::Receiver<bool>)
+async fn serve<L>(listener: L, routes: axum::Router, shutdown: tokio::sync::watch::Receiver<bool>)
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
-    if let Err(e) = axum::serve(listener, router())
+    if let Err(e) = axum::serve(listener, routes)
         .with_graceful_shutdown(crate::shutdown_wait(shutdown))
         .await
     {
@@ -1024,7 +1024,8 @@ applies it and projects it into the read model with the source's projection time
 its lag (STANDBY_LAG lines). A source with a local document store also sends its document \
 changes, kept in <data-dir>/external/documents. It stops on an event variant this release cannot decode, and exits \
 3 when the source tells it to take a new base copy. With --until-caught-up it exits once it has \
-no lag.";
+no lag.\n\n\
+usage: standby go-live | rollback-release | rollback-resume ... (each prints its own usage)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AttachArgs {
@@ -1083,6 +1084,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
 /// Runs `standby attach`, returning the exit code, or `None` for another
 /// command (the server starts).
 pub(crate) async fn run_cli(args: &[String]) -> Option<i32> {
+    if let Some(code) = handover::run_cli(args).await {
+        return Some(code);
+    }
     let parsed = match parse_args(args) {
         Ok(None) => return None,
         Ok(Some(a)) => a,
@@ -1373,31 +1377,50 @@ async fn follow(args: AttachArgs) -> Result<(), FollowError> {
     let dir = args.data_dir.clone();
     let until = args.until_caught_up;
     let source = args.source.clone();
-    tokio::task::spawn_blocking(move || follow_blocking(&remote, &handle, &dir, &source, until))
-        .await
-        .map_err(|e| FollowError::Other(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        // Held for the whole follow, before recovery: a second follower is
+        // refused (#4455 review).
+        let _lock = basecopy_transfer::lock_data_dir(&dir)
+            .map_err(|e| FollowError::Other(e.to_string()))?;
+        follow_blocking(&remote, &handle, &dir, &source, &mut |round| {
+            Ok(until && round.idle && round.lag_events == 0 && round.lag_documents == 0)
+        })
+    })
+    .await
+    .map_err(|e| FollowError::Other(e.to_string()))?
 }
 
+/// What one tail round left behind, for the caller to decide whether to stop.
+struct Round<'a> {
+    /// The standby's durable, applied position.
+    position: u64,
+    lag_events: u64,
+    lag_documents: u64,
+    /// This round received neither records nor document changes.
+    idle: bool,
+    engine: &'a nanobpmn_engine_core::Engine,
+    store: &'a nanobpmn_read_model::ReadStore,
+}
+
+/// Follows until `stop` says so. The caller holds the data-directory lock.
 fn follow_blocking(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
     dir: &Path,
     source: &str,
-    until_caught_up: bool,
+    stop: &mut dyn FnMut(&Round<'_>) -> Result<bool, FollowError>,
 ) -> Result<(), FollowError> {
     use std::sync::atomic::Ordering;
 
     use nano_server_storage::seglog;
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
-    // Held for the whole follow, before recovery: a second follower is
-    // refused (#4455 review). Then only a completed attach from this source.
-    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(|e| other(&e))?;
+    // Only a completed attach from this source.
     let (journal, mut docs_seq) =
         basecopy_transfer::check_attached(dir, source).map_err(|e| other(&e))?;
     let (mut engine, recovery) = seglog::recover(dir).map_err(|e| other(&e))?;
     let shared = Arc::clone(&recovery.shared);
     drop(recovery);
-    let mut seg = seglog::ActiveSegment::open(Arc::clone(&shared)).map_err(|e| other(&e))?;
+    let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
         .map_err(|e| other(&e))?;
     // Recovery replays terminal instances back into memory. When the read
@@ -1490,10 +1513,17 @@ fn follow_blocking(
             lag_documents,
             "standby tail"
         );
+        if stop(&Round {
+            position,
+            lag_events,
+            lag_documents,
+            idle: records.is_empty() && !new_documents,
+            engine: &engine,
+            store: &store,
+        })? {
+            return Ok(());
+        }
         if records.is_empty() && !new_documents {
-            if until_caught_up && lag_events == 0 && lag_documents == 0 {
-                return Ok(());
-            }
             std::thread::sleep(FOLLOW_IDLE);
         }
     }
