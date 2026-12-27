@@ -2960,6 +2960,122 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4104 review: a hand-back whose final membership was appended but never
+/// committed is still owed. OpenRaft then no longer reports the observer as
+/// leader of p0, so a retry must not skip it: it fails naming p0, touches no
+/// other partition and keeps the completed-promotion record. Once the entry
+/// commits, a retry hands back the rest. Red before the fix: the retry
+/// skipped p0, reported success for p1 and p2 and cleared the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
+    use crate::observer_hand_back::ObserverHandBackError;
+    let nodes = start_cluster_with_observers(&[OBSERVER]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    lose_every_voter(&nodes).await;
+    let observer = &nodes[OBSERVER as usize];
+    let report = observer.promote_observer(1).await.expect("promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    set_link(&nodes, 0, OBSERVER, true).await;
+    assert!(
+        applies_every_log(&nodes[0], observer).await,
+        "voter 0 rejoins"
+    );
+    assert!(
+        eventually(|| (1..3u64).all(|p| {
+            observer.raft_registry().get(p).is_some_and(|part| {
+                let (voters, learners, last) = crate::observer_voting_view(&part);
+                crate::voters_without_observers(&voters, &learners, last, &[OBSERVER])
+                    == Some(vec![0])
+            })
+        }))
+        .await,
+        "the observer sees voter 0 caught up"
+    );
+
+    // Build the timed-out state deterministically: p0's joint configuration
+    // is committed, its final `[0]` entry only appended.
+    let part = p0_part(observer);
+    let (last, term, membership) = {
+        let m = part.raft.metrics();
+        let m = m.borrow();
+        assert_eq!(m.last_log_index, m.last_applied.map(|l| l.index));
+        (
+            m.last_applied.expect("applied"),
+            m.current_term,
+            m.membership_config.membership().clone(),
+        )
+    };
+    let nodes_map: std::collections::BTreeMap<u64, _> =
+        membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
+    let vote = openraft::Vote::new_committed(term + 1, 0);
+    let entry = |index: u64, voters: &[u64]| openraft::Entry::<crate::raft::RaftConfig> {
+        log_id: openraft::LogId::new(vote.leader_id, index),
+        payload: openraft::EntryPayload::Membership(openraft::Membership::new(
+            voters
+                .iter()
+                .map(|v| std::collections::BTreeSet::from([*v]))
+                .collect(),
+            nodes_map.clone(),
+        )),
+    };
+    let joint = entry(last.index + 1, &[u64::from(OBSERVER), 0]);
+    let fin = entry(last.index + 2, &[0]);
+    let (joint_id, fin_id) = (joint.log_id, fin.log_id);
+    let append = |prev, entries, commit| openraft::raft::AppendEntriesRequest {
+        vote,
+        prev_log_id: Some(prev),
+        entries,
+        leader_commit: Some(commit),
+    };
+    part.raft
+        .append_entries(append(last, vec![joint, fin], joint_id))
+        .await
+        .expect("append accepted");
+    assert!(
+        eventually(|| voters_of(observer, 0) == vec![0] && !observer.i_lead_raft(0)).await,
+        "the observer no longer leads p0"
+    );
+
+    let err = observer.hand_back_observer_promotion().await.err();
+    assert!(
+        matches!(
+            &err,
+            Some(ObserverHandBackError::Failed { partition: 0, handed_back, .. })
+                if handed_back.is_empty()
+        ),
+        "the unfinished transfer is reported: {err:?}"
+    );
+    assert!(
+        observer.observer_promotion.lock().await.is_some(),
+        "the promotion record stands while a transfer is unfinished"
+    );
+    for p in 1..3u64 {
+        assert!(observer.i_lead_raft(p), "p{p} is untouched");
+    }
+
+    part.raft
+        .append_entries(append(fin_id, Vec::new(), fin_id))
+        .await
+        .expect("commit accepted");
+    assert_eq!(
+        crate::promoted_lineage_server::voting_role_evidence(&part, u64::from(OBSERVER)).await,
+        Some(false)
+    );
+    let handed = observer
+        .hand_back_observer_promotion()
+        .await
+        .expect("the retry hands back the rest");
+    assert_eq!(
+        handed.iter().map(|h| h.partition).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(observer.observer_promotion.lock().await.is_none());
+    shutdown_cluster(&nodes, Vec::new()).await;
+}
+
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
 /// naming the recovery path, and no membership, promotion marker or
 /// completed-promotion record changes.

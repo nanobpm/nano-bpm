@@ -74,7 +74,8 @@ impl std::fmt::Display for ObserverHandBackError {
             Self::NotPromoted => write!(
                 f,
                 "hand-back refused: this node leads no partition through a manual observer \
-                 promotion; run it on the promoted observer"
+                 promotion (or has already handed all of them back); run it on the promoted \
+                 observer"
             ),
             Self::InProgress => write!(
                 f,
@@ -224,6 +225,38 @@ pub(crate) fn promoted_fence_step(holds_epoch: bool, leads: bool, votes: bool) -
     }
 }
 
+/// What a hand-back still has to do for one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferStep {
+    /// Not promoted here, or its vote provably moved already.
+    Nothing,
+    /// This node still votes: change the voters.
+    ChangeVoters,
+    /// The final membership, without this node, is in the log but not proven
+    /// committed (an earlier attempt timed out): only its commit is missing.
+    AwaitCommit,
+}
+
+/// Pure decision for [`TransferStep`]. `published`: the promotion register
+/// names this node leader of a published lineage. `committed_votes`: whether
+/// it votes in the COMMITTED membership (`None`: unknown, so still owed);
+/// `effective_votes`: whether it votes in the latest logged one. Raft
+/// leadership is deliberately no input: OpenRaft reports no leader as soon as
+/// the final membership is appended, long before the vote has moved.
+pub(crate) fn transfer_step(
+    published: bool,
+    committed_votes: Option<bool>,
+    effective_votes: bool,
+) -> TransferStep {
+    if !published || committed_votes == Some(false) {
+        TransferStep::Nothing
+    } else if effective_votes {
+        TransferStep::ChangeVoters
+    } else {
+        TransferStep::AwaitCommit
+    }
+}
+
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
 const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -349,13 +382,23 @@ impl ServerImpl {
         }
     }
 
+    /// Waits (unbounded: the caller sets the limit) until `part`'s committed
+    /// membership no longer has this node voting.
+    async fn vote_moved(&self, part: &crate::raft::RaftPartition) {
+        let me = u64::from(self.engine.topology().node_id);
+        while crate::promoted_lineage_server::voting_role_evidence(part, me).await != Some(false) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// Operator hand-back (#4104): run on a manually promoted observer, hands
-    /// every partition it leads through the published promotion back to the
+    /// every partition whose published promotion it still holds back to the
     /// most caught-up returning voter ([`voters_without_observers`]), the only
     /// path that bypasses the automatic-path guard. Preflights every promoted
     /// partition first (all-or-nothing refusal, including every disk-backed
     /// node: see the module docs); then changes the voters partition by
-    /// partition. Serialized with [`Self::promote_observer`]; on success the
+    /// partition. A transfer an earlier attempt left uncommitted is still owed
+    /// ([`transfer_step`]) and is waited for. Serialized with [`Self::promote_observer`]; on success the
     /// completed promotion record is dropped, so a later promotion starts
     /// afresh.
     pub(crate) async fn hand_back_observer_promotion(
@@ -368,48 +411,69 @@ impl ServerImpl {
         let n = topology.num_partitions;
         let me = u64::from(topology.node_id);
         let mut led = Vec::new();
-        let mut targets: Vec<Option<(Arc<crate::raft::RaftPartition>, Vec<u64>)>> = Vec::new();
+        let mut targets: Vec<Option<(Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep)>> =
+            Vec::new();
         for p in 0..n {
-            let is_led = self.leads_published_manual_promotion(p);
-            led.push(is_led);
-            let target = if is_led {
-                self.raft.get(p).and_then(|part| {
-                    let (voters, learners, last_log) = observer_voting_view(&part);
-                    voters_without_observers(&voters, &learners, last_log, &topology.observers)
-                        .map(|keep| (part, keep))
-                })
-            } else {
-                None
+            let part = self.raft.get(p);
+            let published = crate::published_manual_promotion(
+                topology.is_local_observer(),
+                self.current_app_epoch(p),
+                self.observer_lineage_staged(p)
+                    || part.as_ref().is_some_and(|part| part.proposals_held()),
+            );
+            let Some(part) = part.filter(|_| published) else {
+                // A published lineage without a hosted member has no target.
+                led.push(published);
+                targets.push(None);
+                continue;
             };
-            targets.push(target);
+            let committed_votes =
+                crate::promoted_lineage_server::voting_role_evidence(&part, me).await;
+            let (voters, learners, last_log) = observer_voting_view(&part);
+            let step = transfer_step(published, committed_votes, voters.contains(&me));
+            led.push(step != TransferStep::Nothing);
+            targets.push(match step {
+                TransferStep::Nothing => None,
+                TransferStep::ChangeVoters => {
+                    voters_without_observers(&voters, &learners, last_log, &topology.observers)
+                        .map(|keep| (part, keep, step))
+                }
+                TransferStep::AwaitCommit => Some((part, voters, step)),
+            });
         }
         let has_target: Vec<bool> = targets.iter().map(Option::is_some).collect();
         let disk_backed = self.observer_promotion_root().is_some();
         let plan = plan_hand_back(&led, (me, disk_backed), &has_target)?;
-        // Ask every selected returning voter before the first vote moves.
+        // Ask every selected returning voter before the first vote moves. One
+        // whose transfer only awaits its commit was admitted before that
+        // membership was proposed.
         let returning: std::collections::BTreeSet<u64> = targets
             .iter()
             .flatten()
-            .flat_map(|(_, keep)| keep.iter().copied())
+            .filter(|(_, _, step)| *step == TransferStep::ChangeVoters)
+            .flat_map(|(_, keep, _)| keep.iter().copied())
             .collect();
         for node in returning {
             admit_returning_voter(node, self.peer_raft_log_on_disk(node).await)?;
         }
         let mut out: Vec<ObserverHandBack> = Vec::new();
         for p in plan {
-            let Some((part, voters)) = usize::try_from(p)
+            let Some((part, voters, step)) = usize::try_from(p)
                 .ok()
                 .and_then(|i| targets.get_mut(i))
                 .and_then(Option::take)
             else {
                 continue;
             };
-            let changed =
-                tokio::time::timeout(HAND_BACK_TIMEOUT, part.change_voters_to(voters.clone()))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!("timed out after {HAND_BACK_TIMEOUT:?}"))
-                    });
+            let changed = tokio::time::timeout(HAND_BACK_TIMEOUT, async {
+                if step == TransferStep::AwaitCommit {
+                    self.vote_moved(&part).await;
+                    return Ok(());
+                }
+                part.change_voters_to(voters.clone()).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {HAND_BACK_TIMEOUT:?}")));
             if let Err(e) = changed {
                 // A timed-out or errored change may still have committed: only
                 // when the COMMITTED membership provably excludes this node
@@ -459,6 +523,34 @@ mod tests {
     }
 
     use super::*;
+
+    /// A transfer is owed until its final membership is committed, whatever
+    /// the raft leadership: an appended but uncommitted one is not done.
+    #[test]
+    fn a_transfer_is_owed_until_it_is_committed() {
+        for effective in [false, true] {
+            for committed in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    transfer_step(false, committed, effective),
+                    TransferStep::Nothing
+                );
+            }
+            assert_eq!(
+                transfer_step(true, Some(false), effective),
+                TransferStep::Nothing
+            );
+        }
+        for committed in [None, Some(true)] {
+            assert_eq!(
+                transfer_step(true, committed, true),
+                TransferStep::ChangeVoters
+            );
+            assert_eq!(
+                transfer_step(true, committed, false),
+                TransferStep::AwaitCommit
+            );
+        }
+    }
 
     const MEM: (u64, bool) = (3, false);
     const DISK: (u64, bool) = (3, true);

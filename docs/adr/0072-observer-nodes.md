@@ -171,7 +171,9 @@ never promotes itself.
   and on **disk-backed nodes** (see *Accepted limits*). A membership change that fails part-way
   returns 500 listing the partitions already handed back; a retry hands back the rest. A change
   that times out or errors after it committed (the committed membership excludes this node) counts
-  as moved.
+  as moved. One whose final membership is appended but not committed is still owed, although Raft
+  no longer reports this node as leader: a retry waits for that commit, and the command never
+  reports success, or drops the completed-promotion record, before every transfer is committed.
   The **promotion identity moves with the vote**: the partition's promotion register goes from the
   observer to the new voter at the next epoch. No message carries this. Every node derives it from
   the replicated membership (`moved_vote_register`), because nodes other than the two involved read
