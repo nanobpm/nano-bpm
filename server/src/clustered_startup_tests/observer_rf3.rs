@@ -44,13 +44,48 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
 /// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
 /// `3..`), in process.
 async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
+    start_served_cluster_with_observers(observers).await.0
+}
+
+/// Serves `server`'s peer-facing app (Falcon `/cluster` included) on
+/// `listener`, returning the serve task.
+fn serve_peer_facing(
+    server: &ServerImpl,
+    listener: tokio::net::TcpListener,
+) -> tokio::task::JoinHandle<()> {
+    let registry = falcon::Registry::new();
+    falcon::spawn_dispatcher(server.clone(), registry.clone());
+    let app = peer_facing_app(server.clone(), registry);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    })
+}
+
+/// A second handle to `listener`'s socket. While it lives the port stays
+/// bound, so a node can be stopped and served again on its address without a
+/// parallel test claiming the port in between.
+fn same_socket(listener: &std::net::TcpListener) -> tokio::net::TcpListener {
+    let clone = listener.try_clone().expect("clone listener");
+    clone.set_nonblocking(true).expect("nonblocking listener");
+    tokio::net::TcpListener::from_std(clone).expect("register listener")
+}
+
+/// [`start_cluster_with_observers`], also returning a second handle to each
+/// node's listening socket ([`same_socket`]) and its serve task, so a test can
+/// stop a node's process and serve a restarted one on the same address.
+async fn start_served_cluster_with_observers(
+    observers: &[u32],
+) -> (
+    Vec<ServerImpl>,
+    Vec<std::net::TcpListener>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
     for i in 0..count {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|_| panic!("bind node {i}"));
+        let l =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| panic!("bind node {i}"));
         ports.push(l.local_addr().expect("addr").port());
         listeners.push(l);
     }
@@ -74,18 +109,13 @@ async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
         build_server_in_memory(journals, topology)
     };
     let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
-    for server in &nodes {
-        let listener = listeners.remove(0);
-        let registry = falcon::Registry::new();
-        falcon::spawn_dispatcher(server.clone(), registry.clone());
-        let app = peer_facing_app(server.clone(), registry);
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
+    let mut handles = Vec::new();
+    for (server, listener) in nodes.iter().zip(&listeners) {
+        handles.push(serve_peer_facing(server, same_socket(listener)));
     }
     futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
-    nodes
+    (nodes, listeners, handles)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2298,42 +2328,9 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
 async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
     use nano_server_runtime::observer_promotion::PromotionRefusal;
     let nodes = start_cluster_with_observers(&[3, 4]).await;
-    assert!(
-        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
-        "every partition elects a leader"
-    );
     let (a, b) = (&nodes[3], &nodes[4]);
-    // B cannot reach A, so it misses A's promotion.
-    a.peers.fail_node(4).await;
-    b.peers.fail_node(3).await;
-    for i in 0..3u32 {
-        for (j, node) in nodes.iter().enumerate() {
-            if j as u32 != i {
-                node.peers.fail_node(i).await;
-            }
-        }
-        for o in [3u32, 4] {
-            nodes[i as usize].peers.fail_node(o).await;
-        }
-        for p in 0..3u64 {
-            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
-                part.raft.shutdown().await.ok();
-            }
-        }
-    }
-    let report = a
-        .promote_observer(1)
-        .await
-        .expect("observer A is promoted once every voter is lost");
-    assert!(report.iter().all(|r| r.promoted), "{report:?}");
-    // B reconnects but has not adopted A's lineage yet: it knows only the
-    // original voters.
-    {
-        let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
-        for p in 0..3u64 {
-            map.remove(&p);
-        }
-    }
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
     // While A's boot lineage recovery is not authoritative (bootstrap paused
     // before restoring its marker), it must not report an empty list: B
@@ -2357,6 +2354,7 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
         )),
         "B discovers A's lineage from A and refuses to replace it"
     );
+    assert_b_knows_a_only_by_discovery(b);
     for p in 0..3u64 {
         assert!(a.i_lead_raft(p), "A still leads p{p}");
         assert!(!b.i_lead_raft(p), "B leads nothing");
@@ -2368,6 +2366,249 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
             }
         }
     }
+}
+
+/// Observers A (node 3) and B (node 4) on a cluster from
+/// [`start_cluster_with_observers`]`(&[3, 4])`: cuts A and B apart, kills
+/// every voter, and promotes A. B misses the promotion; A stays unable to
+/// reach B, so it never announces its lineage to it.
+async fn observer_a_promotes_while_b_is_cut_off(nodes: &[ServerImpl]) {
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let (a, b) = (&nodes[3], &nodes[4]);
+    a.peers.fail_node(4).await;
+    b.peers.fail_node(3).await;
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let report = a
+        .promote_observer(1)
+        .await
+        .expect("observer A is promoted once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+}
+
+/// B has not adopted A's lineage: it knows only the original voters, so
+/// only discovery from A can tell it about A's promotion.
+async fn forget_a_promotion_on_b(b: &ServerImpl) {
+    let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+    for p in 0..3u64 {
+        map.remove(&p);
+    }
+}
+
+/// B's own state does not name A as an incumbent, so a refusal naming A can
+/// only have come from asking A. Checked after the refusal: an announcement
+/// from A that reached B at any point before it would still show here.
+fn assert_b_knows_a_only_by_discovery(b: &ServerImpl) {
+    let known = b.current_lineage_incumbents(3);
+    assert!(
+        !known.contains(&3),
+        "B learned A's lineage without discovery: {known:?}"
+    );
+}
+
+async fn shutdown_partitions(nodes: &[&ServerImpl]) {
+    for node in nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #4443: a REAL restart of the promoted observer A, not a toggled flag. The
+/// restarted process serves the cluster channel before its bootstrap has
+/// recovered the durable promoted lineage: B's promotion must refuse as
+/// inconclusive then, and must find A's recovered lineage (and refuse to
+/// replace it) once A has booted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recovers() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let (nodes, listeners, mut handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(a, root.path());
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    assert!(
+        crate::promoted_lineage::read_marker(root.path())
+            .expect("readable marker")
+            .is_some(),
+        "A's promotion is durable"
+    );
+
+    // Stop A's process: its Raft cores and its serve task. `listeners` keeps
+    // A's port bound until the restarted process serves it.
+    shutdown_partitions(&[a]).await;
+    handles[3].abort();
+    let _ = (&mut handles[3]).await;
+    // Restart it over the same data root and address, serving the cluster
+    // channel before its bootstrap runs (as a booting process does).
+    // Built in Raft mode, as production observers are: its lineage state then
+    // starts out non-authoritative.
+    let restarted = crate::build_in_raft_mode(|| {
+        build_server_in_memory(Vec::new(), a.engine.topology().clone())
+    });
+    set_promotion_root(&restarted, root.path());
+    // The voters are dead, and A still cannot dial B, so it never announces
+    // its resumed lineage to it; B can dial A.
+    for i in [0u32, 1, 2, 4] {
+        restarted.peers.fail_node(i).await;
+    }
+    handles[3] = serve_peer_facing(&restarted, same_socket(&listeners[3]));
+
+    forget_a_promotion_on_b(b).await;
+    b.peers.heal_node(3).await;
+    // The boot-readiness gate answers B, not the separate check for
+    // partitions that are not hosted yet.
+    let reply = b
+        .peers
+        .link(3)
+        .await
+        .expect("B dials the restarted A")
+        .promotion_lineages()
+        .await
+        .expect("A answers the lineage request");
+    assert_eq!(reply.status, 503);
+    assert_eq!(
+        reply.body,
+        Some(serde_json::json!({ "detail": "lineage recovery in progress" }))
+    );
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "B never trusts a restarting A before its lineage recovery"
+    );
+    for p in 0..3u64 {
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(3u32))).await,
+            "the restarted A leads p{p} again"
+        );
+    }
+    assert_eq!(restarted.promotion_lineages_report().0, 200);
+    forget_a_promotion_on_b(b).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+        "B discovers the restarted A's recovered lineage and refuses"
+    );
+    assert_b_knows_a_only_by_discovery(b);
+    for p in 0..3u64 {
+        assert!(restarted.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+    let mut all: Vec<&ServerImpl> = nodes.iter().collect();
+    all.push(&restarted);
+    shutdown_partitions(&all).await;
+    for h in handles {
+        h.abort();
+    }
+}
+
+/// The peer on `port` answers `promotionLineages` on the wire exactly as the
+/// real decode-failure path answers a frame type nobody knows: an uncorrelated
+/// (`corr: 0`) `malformed frame` 400. B's refusal alone cannot show this, as
+/// discovery treats a dropped request and any non-200 reply alike.
+async fn assert_answers_lineages_like_an_unknown_frame(port: u16) {
+    use futures_util::SinkExt;
+    let (mut ws, _) = tokio_tungstenite::connect_async(versioned_cluster_request(&format!(
+        "ws://127.0.0.1:{port}/cluster"
+    )))
+    .await
+    .expect("dial the peer's cluster channel");
+    for frame_type in ["frameTypeNobodyKnows", "promotionLineages"] {
+        let frame = serde_json::json!({ "type": frame_type, "corr": 7 });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            frame.to_string().into(),
+        ))
+        .await
+        .expect("send frame");
+        let reply = next_command_result(&mut ws).await;
+        assert_eq!(reply["corr"], 0, "{frame_type}: {reply}");
+        assert_eq!(reply["status"], 400, "{frame_type}: {reply}");
+        let expected = format!("malformed frame: unknown variant `{frame_type}`");
+        assert!(
+            reply["body"]
+                .as_str()
+                .is_some_and(|b| b.starts_with(&expected)),
+            "{frame_type}: {reply}"
+        );
+    }
+}
+
+/// #4443: a peer observer running a binary that predates the
+/// `PromotionLineages` frame answers the dial but cannot report its lineage.
+/// B must refuse as inconclusive, never read the missing report as "no
+/// incumbents" and promote beside A's lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let (nodes, listeners, _handles) = start_served_cluster_with_observers(&[3, 4]).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    observer_a_promotes_while_b_is_cut_off(&nodes).await;
+    a.rebuild_depth_probe
+        .pre_promotion_lineages_peer
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_answers_lineages_like_an_unknown_frame(
+        listeners[3].local_addr().expect("A's address").port(),
+    )
+    .await;
+    forget_a_promotion_on_b(b).await;
+    b.peers.heal_node(3).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::LineageDiscoveryInconclusive(3)
+        )),
+        "a peer that cannot report its lineage is inconclusive"
+    );
+    for p in 0..3u64 {
+        assert!(a.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
+    // Control: the same peer, upgraded, reports and B refuses on it.
+    a.rebuild_depth_probe
+        .pre_promotion_lineages_peer
+        .store(false, std::sync::atomic::Ordering::Release);
+    b.peers.drop_link(3).await;
+    assert_eq!(
+        b.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+    );
+    assert_b_knows_a_only_by_discovery(b);
+    let all: Vec<&ServerImpl> = nodes.iter().collect();
+    shutdown_partitions(&all).await;
 }
 
 #[test]
@@ -2756,6 +2997,253 @@ async fn promoted_observer_lineage_survives_a_restart() {
             part.raft.shutdown().await.ok();
         }
     }
+}
+
+/// #4229: a restarted promoted observer whose partition `p` holds the lenient
+/// completion requirement ONLY in its snapshot: the enabling entry is purged
+/// from the log. With `learner`, `p`'s persisted membership also names that
+/// node as a learner, so the resumed leader has a peer to replicate to. The
+/// returned node has not bootstrapped Raft yet.
+async fn restart_with_snapshot_only_requirement(
+    root: &std::path::Path,
+    p: u64,
+    learner: Option<u64>,
+) -> ServerImpl {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    set_promotion_root(observer, root);
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+    }
+    kill_every_voter(&nodes).await;
+    observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    // Enable the feature through the promoted log, then compact the log so
+    // the enabling entry survives only in the snapshot.
+    let part = observer.raft_registry().get(p).expect("promoted group");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        part.propose_result(
+            Command::SetLenientCompletion { lenient: true },
+            now_millis(),
+        ),
+    )
+    .await
+    .expect("the proposal does not hang")
+    .expect("the proposal commits");
+    let snapshot = part.compact_to_applied(30_000).await.expect("compaction");
+    let first_retained = part
+        .raft
+        .metrics()
+        .borrow()
+        .purged
+        .map_or(0, |l| l.index + 1);
+    assert!(
+        first_retained > snapshot,
+        "precondition: the enabling entry is purged, snapshot {snapshot}, \
+         first retained {first_retained}"
+    );
+    if let Some(learner) = learner {
+        part.add_learner(learner, openraft::BasicNode::new("learner"))
+            .await
+            .expect("the learner joins the promoted group");
+    }
+    shutdown_members(observer).await;
+
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root);
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    assert!(
+        !restarted.peers.requires_feature(LC),
+        "precondition: a fresh process latches nothing"
+    );
+    restarted
+}
+
+async fn shutdown_members(node: &ServerImpl) {
+    for p in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
+/// #4229: a promoted lineage whose feature-enabling entry was compacted
+/// into its snapshot holds that requirement ONLY in recovered state. A
+/// restart latches it and then releases replication. Red before the fix: the
+/// boot-time scan ran before the promoted snapshot was restored, so nothing
+/// was latched. The ordering of the two is covered by
+/// `resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latched`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_promoted_lineage_latches_snapshot_only_requirements() {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    let root = tempfile::tempdir().expect("tempdir");
+    let restarted = restart_with_snapshot_only_requirement(root.path(), 0, None).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    let part = restarted.raft_registry().get(0).expect("resumed group");
+    assert!(
+        restarted.peers.requires_feature(LC),
+        "the snapshot-only requirement is latched once the lineage is hosted"
+    );
+    assert!(
+        part.outbound_released(),
+        "replication is released after the scan"
+    );
+    shutdown_members(&restarted).await;
+}
+
+/// Records every RPC a member hands to its transport as `(is a snapshot,
+/// whether lenient completion was already required of peers)`, and answers like
+/// an empty learner: a log probe conflicts, so the leader falls back to its
+/// snapshot, which is never accepted.
+struct LatchRecorder {
+    peers: crate::peer::PeerSet,
+    sent: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+}
+
+impl crate::raft_net::RaftTransport for LatchRecorder {
+    fn send<'a>(
+        &'a self,
+        _target: u64,
+        _partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> crate::raft_net::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        let snapshot = matches!(req, crate::raft_net::RaftRpcRequest::InstallSnapshot(_));
+        let latched = self.peers.requires_feature(
+            nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION,
+        );
+        self.sent
+            .lock()
+            .expect("recorder lock")
+            .push((snapshot, latched));
+        let answer = match req {
+            crate::raft_net::RaftRpcRequest::AppendEntries(_) => {
+                Ok(crate::raft_net::RaftRpcResponse::AppendEntries(
+                    openraft::raft::AppendEntriesResponse::Conflict(None),
+                ))
+            }
+            _ => Err(crate::raft_net::TransportError("recorded only".into())),
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+/// #4229 review: the resumed member hands NO RPC to its transport while the
+/// requirement scan is outstanding, and ships its snapshot afterwards. The
+/// scan visits partitions in order, so a blocked p1 engine parks it before it
+/// reaches the resumed p2, whose persisted learner gives the leader a peer
+/// that needs the snapshot. Red when the member boots unheld: it replicates
+/// to the learner during the parked scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latched() {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    const P: u64 = 2;
+    let root = tempfile::tempdir().expect("tempdir");
+    let restarted = restart_with_snapshot_only_requirement(root.path(), P, Some(0)).await;
+    let epoch = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker")
+        .epoch_of(P)
+        .expect("marked partition");
+    let blocked = restarted.replica_engine_for(1).await.expect("p1 engine");
+    let engine = restarted.replica_engine_for(P).await.expect("p2 engine");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = Arc::new(LatchRecorder {
+        peers: restarted.peers.clone(),
+        sent: sent.clone(),
+    });
+
+    let (unblock, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let blocker = tokio::spawn(async move {
+        blocked
+            .with(move |_| {
+                entered_tx.send(()).ok();
+                parked.recv().ok();
+            })
+            .await;
+    });
+    entered.await.expect("p1's engine is blocked");
+    let hosting = tokio::spawn({
+        let (node, engine) = (restarted.clone(), engine.clone());
+        async move {
+            node.host_promoted_lineage(P, epoch, engine, transport)
+                .await
+        }
+    });
+    // Once the snapshot is restored the Raft core starts and, as the sole
+    // voter, elects itself at once.
+    let mut restored = false;
+    for _ in 0..1500 {
+        restored = engine
+            .with(|journal| journal.engine().replicated_lenient_completion())
+            .await;
+        if restored {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(restored, "the promoted snapshot is restored");
+    // Well inside the scan's per-engine probe bound, which starts later.
+    let window = crate::ENGINE_HEALTH_PROBE_BOUND / 2;
+    let opened = std::time::Instant::now();
+    while opened.elapsed() < window && sent.lock().expect("recorder lock").is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let early = sent.lock().expect("recorder lock").clone();
+    let latched_early = restarted.peers.requires_feature(LC);
+    unblock.send(()).ok();
+    blocker.await.expect("p1's engine resumes");
+    let hosted = hosting.await.expect("hosting does not panic");
+    assert!(
+        !latched_early,
+        "precondition: the scan was still outstanding"
+    );
+    assert_eq!(
+        early,
+        Vec::new(),
+        "an RPC (snapshot, latched) left the member before the scan finished"
+    );
+
+    let part = hosted.expect("the lineage is hosted");
+    assert!(restarted.peers.requires_feature(LC));
+    assert!(
+        eventually(|| sent
+            .lock()
+            .expect("recorder lock")
+            .iter()
+            .any(|(snapshot, _)| *snapshot))
+        .await,
+        "the released member ships its snapshot to the learner: {:?}",
+        sent.lock().expect("recorder lock")
+    );
+    part.raft.shutdown().await.ok();
+    let sent = sent.lock().expect("recorder lock").clone();
+    assert!(
+        sent.iter().all(|(_, latched)| *latched),
+        "every RPC follows the latch: {sent:?}"
+    );
 }
 
 /// #3703 review: a marker retirement whose persistence is uncertain (here the

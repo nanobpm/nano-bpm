@@ -15302,7 +15302,7 @@ mod tests {
             path,
             format!(
                 "#!/bin/sh
-case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;; esac\n\
+case \"$*\" in __warm__) exit 0;; *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;; esac\n\
                  echo \"$*\" >> '{log}'\n\
                  while IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); printf '{{\"id\":%s,\"ok\":true,\"pid\":%s}}\\n' \"$id\" \"$$\"; done\n",
                 log = log.display()
@@ -15310,6 +15310,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         )
         .unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // #4635: pay the stub's first-launch cost (a cold `sh`, or the OS
+        // scanning a freshly written executable can take seconds on a loaded
+        // host) here, untimed, so it never eats into the capability probe's
+        // timeout or a test's probe-start deadline. `__warm__` exits before
+        // touching the log or the help prelude.
+        let warm = std::process::Command::new(path)
+            .arg("__warm__")
+            .status()
+            .unwrap();
+        assert!(warm.success(), "stub warm-up failed: {warm:?}");
     }
 
     /// #1881: deleting one reference-only alias of a directory must not
@@ -15423,7 +15433,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "probe-race",
             serde_json::json!({ "op": "schema" }),
         ));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !probing.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

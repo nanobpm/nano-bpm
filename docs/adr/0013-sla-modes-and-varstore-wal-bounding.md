@@ -15,7 +15,8 @@ Two follow-ups were left open after ADR 0012:
 
 1. **The durable var-store WAL grows without bound.** The authoritative var-store
    (Fix 1b — the store that makes lean, control-only snapshots possible) runs in
-   `journal_mode=WAL` with `synchronous=NORMAL`, and is written continuously
+   `journal_mode=WAL` with `synchronous=NORMAL` (since #4561 each snapshot
+   checkpoint commits at `FULL`), and is written continuously
    (every snapshot checkpoint plus each spill eviction) while recovery/`load_all`
    may read concurrently. SQLite's automatic checkpoint moves committed pages into
    the main db file but **never shrinks** the `-wal` file, and a long-lived reader

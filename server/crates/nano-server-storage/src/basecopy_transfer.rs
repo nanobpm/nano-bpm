@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 
 use crate::basecopy::{
     ADOPTING_NAME, ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest,
-    ManifestFile, RECOVERING_NAME, recover_base_copy, startup_check, verify_base_copy,
+    ManifestFile, RECOVERING_NAME, persisted, read_own_file, recover_base_copy, startup_check,
+    verify_base_copy,
 };
 use crate::seglog::SegRecovery;
 
@@ -162,8 +163,13 @@ pub fn pull_base_copy(
         }
         None => {
             if dest.join(IN_PROGRESS_NAME).is_file() {
-                // Cut off between the marker and the pull state: still ours.
-                clear_payload(dest)?;
+                // Still ours: cut off between the marker and the pull state,
+                // or in `finish` after the pull state went (#4424). In the
+                // second case every file of the same copy is on disk: keep
+                // them, and the loop below checks each and moves no byte.
+                if read_recovering(dest)?.as_ref() != Some(&remote) {
+                    clear_payload(dest)?;
+                }
                 start(dest, &remote)?;
             } else if adoption_started(dest)
                 && let Some(recorded) = read_recovering(dest)?
@@ -395,8 +401,10 @@ fn read_state(dest: &Path) -> Result<Option<Manifest>, PullError> {
 fn start(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     File::create(dest.join(IN_PROGRESS_NAME))?.sync_all()?;
     sync_dir(dest)?;
+    persisted("pull marker")?;
     let raw = serde_json::to_vec(manifest).map_err(io::Error::other)?;
     write_atomic(dest, PULL_STATE_NAME, &raw)?;
+    persisted("pull state")?;
     Ok(())
 }
 
@@ -404,9 +412,13 @@ fn start(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
 fn finish(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     let raw = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     write_atomic(dest, MANIFEST_NAME, &raw)?;
+    persisted("pulled manifest")?;
     // Outlives the manifest (adoption retires it) until the attach is done.
     write_atomic(dest, RECOVERING_NAME, &raw)?;
+    persisted("recovery record")?;
     fs::remove_file(dest.join(PULL_STATE_NAME))?;
+    sync_dir(dest)?;
+    persisted("pull state removed")?;
     // Every directory the pull created (e.g. `external/history-archive/p0`)
     // and `dest`'s own entry in its parent must be durable before the marker
     // goes: adoption later retires the manifest, so a lost directory entry
@@ -414,6 +426,7 @@ fn finish(dest: &Path, manifest: &Manifest) -> Result<(), PullError> {
     crate::basecopy::sync_dirs_under(dest)?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
     sync_dir(dest)?;
+    persisted("pull marker removed")?;
     Ok(())
 }
 
@@ -425,12 +438,11 @@ fn adoption_started(dest: &Path) -> bool {
 }
 
 fn read_recovering(dest: &Path) -> Result<Option<Manifest>, PullError> {
-    match fs::read(dest.join(RECOVERING_NAME)) {
-        Ok(raw) => serde_json::from_slice(&raw)
+    match read_own_file(dest, RECOVERING_NAME).map_err(io::Error::from)? {
+        Some(raw) => serde_json::from_slice(&raw)
             .map(Some)
             .map_err(|e| PullError::Io(io::Error::other(format!("{RECOVERING_NAME}: {e}")))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        None => Ok(None),
     }
 }
 
@@ -630,10 +642,11 @@ pub fn lock_data_dir_for_serving(
 /// Ends an attach: the recovered copy needs no further resume.
 pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest.join(RECOVERING_NAME)) {
-        Ok(()) => sync_dir(dest),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Ok(()) => sync_dir(dest)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    persisted("recovery record removed")
 }
 
 pub(crate) fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
@@ -761,7 +774,7 @@ impl DirSource {
     }
 
     pub fn read_manifest(&self) -> io::Result<Manifest> {
-        let raw = fs::read(self.dir.join(MANIFEST_NAME))?;
+        let raw = read_own_file(&self.dir, MANIFEST_NAME)?.ok_or(io::ErrorKind::NotFound)?;
         serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }

@@ -305,6 +305,36 @@ pub const INDEXES: &[IndexDecl] = &[
             "element_instance_key",
         ],
     ),
+    // A `$eq` plus a `startDate` range (#4657): "this instance's / this
+    // definition's / this element's instances started since T" seeks its
+    // matches instead of walking every row of the `$eq` value.
+    by(
+        "qx_ei_instance_start",
+        &[
+            "instance_key",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_definition_key_start",
+        &[
+            "process_definition_key",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
+    by(
+        "qx_ei_element_id_start",
+        &[
+            "element_id",
+            "start_date_ms",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+        ],
+    ),
     // A low-cardinality `$eq` filter (`state`, `hasIncident`, `type`)
     // ordered by `startDate`, ascending and descending.
     by(
@@ -633,7 +663,7 @@ pub const ADMITTED_SHAPES: &[QueryShape] = &[
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    110,
+    107,
     "https://github.com/nanobpm/nano-bpm/issues/4001",
 )];
 
@@ -645,8 +675,21 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    42,
+    39,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+///
+/// #4657 serves `processInstanceKey`, `processDefinitionKey` and
+/// `elementId` with a `startDate` range and accepts the rest:
+/// `incidentKey` matches a handful of rows, and `processDefinitionId` /
+/// `tenantId` are coarse filters whose clients narrow by key first.
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "element_instances",
+    12,
+    "https://github.com/nanobpm/nano-bpm/issues/4657",
 )];
 
 #[cfg(test)]

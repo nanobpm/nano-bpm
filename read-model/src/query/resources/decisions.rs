@@ -725,6 +725,29 @@ pub const INDEXES: &[IndexDecl] = &[
     di_index!("qx_decision_instances_instance", "instance_key"),
     di_index!("qx_decision_instances_element", "element_instance_key"),
     di_index!("qx_decision_instances_business_id", "business_id"),
+    // A `$eq` plus an `evaluationDate` range (#4657): "this instance's /
+    // this decision's / this state's evaluations since T" seeks its
+    // matches instead of walking every evaluation of the `$eq` value.
+    di_index!(
+        "qx_decision_instances_instance_date",
+        "instance_key",
+        "evaluation_date_ms"
+    ),
+    di_index!(
+        "qx_decision_instances_decision_key_date",
+        "decision_key",
+        "evaluation_date_ms"
+    ),
+    di_index!(
+        "qx_decision_instances_decision_id_date",
+        "decision_id",
+        "evaluation_date_ms"
+    ),
+    di_index!(
+        "qx_decision_instances_state_date",
+        "state",
+        "evaluation_date_ms"
+    ),
 ];
 
 /// This family's resources with an explicitly declared admitted filter ×
@@ -1237,8 +1260,36 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "decision_instances",
-        136,
+        132,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
+    ),
+];
+
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+///
+/// #4657 serves `processInstanceKey`, `decisionDefinitionKey`,
+/// `decisionDefinitionId` and `state` with an `evaluationDate` range and
+/// accepts the rest: a `decisionDefinitionVersion` range is a definition
+/// question, the remaining `$eq` fields with a date are not requests
+/// clients make, and definitions and requirements are deployment-sized
+/// tables (their `version` x `decisionRequirementsVersion` pairs do not
+/// grow with runtime history).
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "decision_definitions",
+        40,
+        "https://github.com/nanobpm/nano-bpm/issues/4657",
+    ),
+    (
+        "decision_requirements",
+        4,
+        "https://github.com/nanobpm/nano-bpm/issues/4657",
+    ),
+    (
+        "decision_instances",
+        104,
+        "https://github.com/nanobpm/nano-bpm/issues/4657",
     ),
 ];
 
