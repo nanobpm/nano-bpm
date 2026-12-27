@@ -478,9 +478,13 @@ fn progress_diagnostics(c: &Cluster) -> String {
         }
         let data = &c.members[id].data;
         for p in 0..PARTITIONS {
-            let logged = raft_items(data, p)
+            // Raw batches, not `raft_items`: that reads the selected
+            // feature's latch field and panics for a feature without one,
+            // which would hide this report.
+            let logged = raft_batches(data, p)
                 .iter()
-                .filter(|i| i.payload.contains(SIGNAL_COMMAND))
+                .flat_map(|(_, normal)| normal["items"].as_array().cloned().unwrap_or_default())
+                .filter(|i| i.to_string().contains(SIGNAL_COMMAND))
                 .count();
             out.push_str(&format!(
                 "\n  node {id} Raft log p{p}: {SIGNAL_COMMAND} x{logged}"
