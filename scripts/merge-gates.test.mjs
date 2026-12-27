@@ -208,12 +208,9 @@ test("guard classifies jobs of every pull-request workflow, not only ci.yml (#33
 
 test("the classification guard runs on every PR, behind no path filter (#3307)", () => {
   // A guard behind a path filter skips on exactly the PRs that need it (#3281).
-  const name = "merge-gates (CI job classification)";
-  const entry = Object.entries(config.workflow.jobs).filter(
-    ([, job]) => job.name === name,
-  );
-  assert.equal(entry.length, 1, `ci.yml must have one ${name} job`);
-  const [, job] = entry[0];
+  const name = "workflow-guards";
+  const job = config.workflow.jobs[name];
+  assert.ok(job, `ci.yml must have a ${name} job`);
   assert.equal(job.needs, undefined, `${name} must not wait on a path filter`);
   assert.equal(job.if, undefined, `${name} must run on every event`);
   assert.ok(
@@ -222,10 +219,8 @@ test("the classification guard runs on every PR, behind no path filter (#3307)",
     ),
     `${name} must run scripts/merge-gates.test.mjs`,
   );
-  assert.ok(
-    protocol.requiredChecks.some((check) => check.name === name),
-    `${name} must be a required check`,
-  );
+  // It blocks through the required `merge-gates` job (ci-tiers.test.mjs).
+  assert.ok(config.workflow.jobs["merge-gates"].needs.includes(name));
 });
 
 /** The `scripts/*.test.mjs` files that ci.yml-shaped `workflow` runs on pull requests. */
