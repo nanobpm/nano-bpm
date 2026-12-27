@@ -81,6 +81,7 @@ jobs:
           # the engine. Not a capability `old-ref` can derive either: pin the
           # newest release that ships the enforcement setting but not
           # authz-caller-retention-v1. The test checks both on the binary.
+          # Also runs #4304: an observer that lags the roll, then is promoted.
           - feature: engine-authorization-delegation
             allow-unreleased: ''
             tag: v0.29.0
