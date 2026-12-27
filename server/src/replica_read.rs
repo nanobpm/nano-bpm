@@ -148,21 +148,6 @@ pub(crate) fn replica_answer_servable(
     !member_replaced && !member_awaiting_leader && !excused
 }
 
-/// Whether an owner-side instance read for a key this node does not own is
-/// answered from the fenced replica engine rather than the local read model
-/// (#4616, #4706 review): when the read model misses it, or when its row comes
-/// from a promoted shard of a partition this node no longer leads (the
-/// supervisor retires such a shard only later, and a resume committed by the
-/// new leader may already have made it stale). Pure and total.
-pub(crate) fn replica_serves_instance_read(
-    instance_read: bool,
-    remote_owner: bool,
-    local_miss: bool,
-    stale_promoted_shard: bool,
-) -> bool {
-    instance_read && remote_owner && (local_miss || stale_promoted_shard)
-}
-
 /// Whether a by-key forward to an instance's owner failed in transport (no
 /// link, or the request itself failed), as opposed to the owner answering a
 /// status for this one key (#4706 review). Only a transport failure marks
@@ -422,8 +407,9 @@ impl ServerImpl {
     /// except that an instance row reading ACTIVE the Raft member's engine
     /// does not confirm is answered `503` instead (#4502, see
     /// [`owner_active_row_servable`]). For a partition this node does not own
-    /// it answers an instance read from its replica engine: a peer asks that
-    /// while the owner is unreachable (#4616). A miss there is `503`, not
+    /// it answers an instance read from its replica engine, then from its
+    /// promoted history ([`promoted_history_body`](Self::promoted_history_body)):
+    /// a peer asks that while the owner is unreachable (#4616). A miss there is `503`, not
     /// `404`: only the owner can tell that the instance does not exist.
     pub(crate) async fn read_by_key_owner(
         &self,
@@ -431,21 +417,18 @@ impl ServerImpl {
         key: u64,
     ) -> (u16, Option<serde_json::Value>) {
         use crate::falcon::ReadKind;
-        let (status, body) = self.read_by_key_local(kind, key);
-        // #4706 review: a former promoted shard not retired yet may hold a
-        // stale row; the fenced replica answers instead.
-        if replica_serves_instance_read(
-            kind == ReadKind::ProcessInstance,
-            self.remote_owner_of(key).is_some(),
-            status == 404,
-            self.holds_promoted_shard(partition_of(key))
-                && !self.projects_promoted_partition(partition_of(key)),
-        ) {
-            return match self.replica_instance_body(key).await {
-                Some(found) => (200, Some(found)),
-                None => (503, None),
+        // #4706 review: a promoted shard's row is never served as it stands
+        // for a partition this node does not own: its exporter may lag the
+        // engine, or the shard may be a former leader's. The fenced engine
+        // answers, then proven promoted history for an evicted instance.
+        if kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some() {
+            let found = match self.replica_instance_body(key).await {
+                Some(found) => Some(found),
+                None => self.promoted_history_body(key).await,
             };
+            return found.map_or((503, None), |b| (200, Some(b)));
         }
+        let (status, body) = self.read_by_key_local(kind, key);
         let instance_read = matches!(
             kind,
             ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory

@@ -354,25 +354,6 @@ fn replica_answer_servable_requires_the_fenced_member_and_a_read_index() {
     }
 }
 
-/// #4706 review: the owner side answers from the replica on a read-model
-/// miss and when the row comes from a stale promoted shard, never for a
-/// partition it owns or for another read kind.
-#[test]
-fn replica_serves_instance_read_on_miss_or_stale_promoted_shard() {
-    for instance in [false, true] {
-        for remote in [false, true] {
-            for miss in [false, true] {
-                for stale in [false, true] {
-                    assert_eq!(
-                        replica_serves_instance_read(instance, remote, miss, stale),
-                        instance && remote && (miss || stale)
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// #4706 review: only a transport failure marks an owner down for the rest
 /// of a multi-read request; a status it answered for one key does not.
 #[test]

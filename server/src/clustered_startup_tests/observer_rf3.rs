@@ -5259,6 +5259,117 @@ async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
     }
 }
 
+/// #4706 review: a promoted observer answers a peer's instance read from its
+/// fenced engine, never from a projected row its exporter has not brought up
+/// to date; an ended, evicted instance is served from the promoted history
+/// only once the current shard has provably projected through the fence.
+/// Red before the fix: the stale SUSPENDED row was served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
+    use crate::falcon::ReadKind;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let leader = &nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize];
+    deploy_obs(leader).await;
+    assert!(await_observer_learner(leader, 0).await, "a learner of p0");
+    for _ in 0..2 {
+        create_obs_instance(&leader.raft_registry().get(0).expect("p0"), 0).await;
+    }
+    observer_catches_up(&nodes, leader, 0).await;
+    kill_every_voter(&nodes).await;
+    observer.promote_observer(1).await.expect("promoted");
+    let keys: Vec<u64> = await_searched_instances(observer, 2)
+        .await
+        .iter()
+        .map(|k| k.parse().expect("numeric key"))
+        .collect();
+    let (running, ended) = (keys[0], keys[1]);
+    let read = async |key| {
+        let (status, body) = observer
+            .read_by_key_owner(ReadKind::ProcessInstance, key)
+            .await;
+        let state = body.and_then(|b| Some(b.get("state")?.as_str()?.to_string()));
+        (status, state)
+    };
+    let shard = observer.store.shard_for_partition(0).expect("p0 shard");
+    let row = |key| shard.process_instance(key).map(|r| r.state);
+
+    // A lagging exporter: the shard still says SUSPENDED, the engine runs it.
+    shard
+        .export(&[&Event::ProcessInstanceSuspended {
+            instance_key: running,
+            at: 1,
+        }])
+        .expect("project the stale row");
+    assert_eq!(row(running), Some(ProcessInstanceState::Suspended));
+    assert_eq!(read(running).await, (200, Some("ACTIVE".to_string())));
+
+    // An ended instance the engine evicted is served from proven history.
+    let part = observer.raft_registry().get(0).expect("p0 member");
+    part.propose_result(Command::cancel_instance(ended), now_millis())
+        .await
+        .expect("the cancel commits");
+    let mut evicted = false;
+    for _ in 0..500 {
+        evicted = part
+            .sm_engine()
+            .with(move |j| matches!(j.instance_any(ended), Ok(None)))
+            .await;
+        if evicted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(evicted, "the promoted engine evicts the ended instance");
+    assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
+    assert!(
+        observer
+            .projected_history_row(0, &part, &shard, running)
+            .is_none(),
+        "a non-ended row is never history"
+    );
+
+    // An exporter that is gone proves nothing.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wired = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender();
+            j.set_exporter(tx, Arc::default());
+            wired
+        })
+        .await
+        .expect("an exporter is wired");
+    drop(rx);
+    assert_eq!(read(ended).await, (503, None));
+    part.sm_engine()
+        .with(move |j| j.set_exporter(wired.0, wired.1))
+        .await;
+    assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
+
+    // A shard replaced or retired after it was fenced serves nothing.
+    let fresh = Arc::new(ReadStore::open(None).expect("a fresh shard"));
+    observer.store.replace_shard(0, fresh).expect("replaced");
+    assert!(
+        observer
+            .projected_history_row(0, &part, &shard, ended)
+            .is_none(),
+        "a replaced shard"
+    );
+    observer.store.remove_shard(0).expect("retired");
+    assert!(
+        observer
+            .projected_history_row(0, &part, &shard, ended)
+            .is_none(),
+        "a retired shard"
+    );
+    assert_eq!(read(ended).await, (503, None));
+}
+
 /// Polls `f` exactly once and asserts it is still pending: it is queued on
 /// whatever it waits for, in FIFO order for a Tokio mutex.
 async fn assert_queued<F: std::future::Future>(f: std::pin::Pin<&mut F>, what: &str) {
