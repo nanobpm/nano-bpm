@@ -1348,6 +1348,24 @@ async fn reader_loop(
                         continue;
                     }
                 };
+                #[cfg(test)]
+                if matches!(frame, ClientFrame::PromotionLineages { .. })
+                    && server
+                        .rebuild_depth_probe
+                        .pre_promotion_lineages_peer
+                        .load(Ordering::Acquire)
+                {
+                    // #4443: what a pre-#3782 binary answers to a frame type it
+                    // does not know (the decode-failure arm above).
+                    conn.send(ServerFrame::CommandResult {
+                        corr: 0,
+                        status: 400,
+                        body: Some(Value::String(
+                            "malformed frame: unknown variant `promotionLineages`".into(),
+                        )),
+                    });
+                    continue;
+                }
                 // Trust boundary (ADR 0039): the public client channel may only
                 // carry the documented client protocol. Intra-cluster control/
                 // data-plane frames are refused here so a public socket cannot

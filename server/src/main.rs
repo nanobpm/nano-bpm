@@ -8033,6 +8033,10 @@ pub(crate) struct RebuildDepthProbe {
     /// Test override of the data root a manual observer promotion persists
     /// its lineage under (#3703); in-process test nodes have no data dir.
     pub(crate) promotion_data_root: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Emulates a peer binary that predates the `PromotionLineages` frame
+    /// (#4443): its dispatcher cannot decode the frame and answers the way an
+    /// older binary does, with an uncorrelated `malformed frame` 400.
+    pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
