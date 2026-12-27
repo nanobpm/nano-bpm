@@ -8014,6 +8014,10 @@ pub(crate) struct RebuildDepthProbe {
     /// Test override of the data root a manual observer promotion persists
     /// its lineage under (#3703); in-process test nodes have no data dir.
     pub(crate) promotion_data_root: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Emulates a peer binary that predates the `PromotionLineages` frame
+    /// (#4443): its dispatcher cannot decode the frame and answers the way an
+    /// older binary does, with an uncorrelated `malformed frame` 400.
+    pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -9392,12 +9396,17 @@ mod retention_policy_tests;
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
 fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    configured_history_mb()
+        .map(|mb| mb * 1024 * 1024)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
+}
+
+/// `NANOBPMN_HISTORY_RETENTION_MB` when set (`> 0`).
+fn configured_history_mb() -> Option<u64> {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see
@@ -26892,10 +26901,17 @@ impl ServerImpl {
         // is already established it never re-promotes `p` at a climbing epoch
         // while the metric merely lags. The budget comfortably exceeds the raft
         // election ceiling (`NANOBPMN_RAFT_ELECTION_MAX_MS`, default 1s).
-        part.wait_for_self_leadership(std::time::Duration::from_millis(
-            LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
-        ))
-        .await;
+        if let Err(e) = part
+            .wait_for_self_leadership(std::time::Duration::from_millis(
+                LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
+            ))
+            .await
+        {
+            tracing::warn!(
+                "leader-durable: node {me} could not promote itself leader of partition {p} (epoch {epoch}): {e}"
+            );
+            return None;
+        }
         tracing::info!(
             "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
         );
@@ -41969,7 +41985,31 @@ fn check_raft_journal_mode(raft: bool, segmented: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Constructs a test node as a process started with `NANOBPMN_RAFT=1` does,
+/// without touching the process-wide environment that parallel tests share:
+/// [`raft_enabled`] answers `true` on this thread while `build` runs.
+#[cfg(test)]
+fn build_in_raft_mode<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_RAFT_MODE.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_RAFT_MODE.replace(true));
+    build()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RAFT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn raft_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_RAFT_MODE.get() {
+        return true;
+    }
     std::env::var("NANOBPMN_RAFT")
         .map(|v| {
             matches!(
@@ -43445,6 +43485,12 @@ async fn main() {
                                             failure = Some(format!(
                                                 "var store checkpoint failed (partition {pid}): {e}"
                                             ));
+                                            drop(ups);
+                                            handle
+                                                .with(move |journal| {
+                                                    journal.requeue_lean_delta(&upserts, &forgets)
+                                                })
+                                                .await;
                                             break;
                                         }
                                         if (pid as usize) < covered.len() {
@@ -43509,8 +43555,8 @@ async fn main() {
                         // placeholder is serialized as-is). Non-lean path (#1463):
                         // stream the combined snapshot off the engine thread so no
                         // partition's cold set is held in RAM.
-                        let write_result = if varstore.is_some() {
-                            seglog::write_multi_snapshot_lean(&shared.dir, entries)
+                        let write_result = if let Some(vs) = &varstore {
+                            seglog::write_multi_snapshot_lean(&shared.dir, entries, vs)
                         } else {
                             let write_dir = shared.dir.clone();
                             tokio::task::spawn_blocking(move || {

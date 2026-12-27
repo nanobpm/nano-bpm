@@ -244,7 +244,7 @@ pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, s
 /// shape still needs its entry), and the count of non-flat two-field
 /// combinations matches its `pair_cost_ratchet` exactly.
 fn family_costs_are_flat_or_listed(name: &str) {
-    use crate::query::cost_scaling::{HISTORY, cost_shapes, measure, pair_shapes};
+    use crate::query::cost_scaling::{HISTORY, cost_shapes, eq_range_shapes, measure, pair_shapes};
     let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
     let store = ReadStore::open(None).unwrap();
     let mut failures = Vec::new();
@@ -311,6 +311,24 @@ fn family_costs_are_flat_or_listed(name: &str) {
                         r.name
                     ));
                 }
+                let mut grows = 0usize;
+                for s in eq_range_shapes(r) {
+                    let v = measure(c, r, &s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if !v.is_flat() {
+                        grows += 1;
+                    }
+                }
+                let want = family
+                    .eq_range_cost_ratchet
+                    .iter()
+                    .find(|(n, _, _)| *n == key)
+                    .map_or(0, |(_, n, _)| *n);
+                if grows != want {
+                    failures.push(format!(
+                        "{}: {grows} `$eq` x range combinations grow, EQ_RANGE_COST_RATCHET says {want}",
+                        r.name
+                    ));
+                }
                 for g in family.cost_gaps.iter().filter(|g| g.resource == key) {
                     if !shapes.iter().any(|s| s.id() == g.shape) {
                         failures.push(format!("{}: COST_GAPS names unknown shape `{}`", r.name, g.shape));
@@ -345,7 +363,11 @@ fn family_costs_are_flat_or_listed(name: &str) {
             g.shape
         );
     }
-    for (n, _, _) in family.pair_cost_ratchet {
+    for (n, _, _) in family
+        .pair_cost_ratchet
+        .iter()
+        .chain(family.eq_range_cost_ratchet)
+    {
         assert!(
             family.resources.iter().any(|r| r.name == *n),
             "PAIR_COST_RATCHET names resource {n} outside family {name}"
@@ -594,7 +616,7 @@ fn reopening_a_pre_4001_store_bounds_every_admitted_element_instance_shape() {
         .filter(|i| i.columns.contains(&"(element_instance_key < 0)"))
         .map(|i| i.name)
         .collect();
-    assert_eq!(unsigned.len(), 22, "{unsigned:?}");
+    assert_eq!(unsigned.len(), 25, "{unsigned:?}");
     let (store, dir) = reopen_without_indexes("4001", &unsigned);
     drop(store);
     let path = dir.join("rm.sqlite");
@@ -641,4 +663,61 @@ fn reopening_a_pre_4001_store_bounds_every_admitted_element_instance_shape() {
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #4657: the `$eq` x one-sided range pairs real requests use are served
+/// by a composite index (`$eq` column, then the range column): page and
+/// count cost work proportional to the matches, on every range operator,
+/// whatever the history carrying only one side.
+#[test]
+fn served_eq_range_pairs_do_not_scale_with_history() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, RANGE_OPS, measure};
+    const SERVED: &[(&str, &str, &str)] = &[
+        ("jobs", "type", "creationTime"),
+        ("jobs", "type", "lastUpdateTime"),
+        ("jobs", "processInstanceKey", "creationTime"),
+        ("jobs_cold", "type", "lastUpdateTime"),
+        ("jobs_cold", "processInstanceKey", "creationTime"),
+        ("element_instances", "processInstanceKey", "startDate"),
+        ("element_instances", "processDefinitionKey", "startDate"),
+        ("element_instances", "elementId", "startDate"),
+        ("decision_instances", "processInstanceKey", "evaluationDate"),
+        (
+            "decision_instances",
+            "decisionDefinitionKey",
+            "evaluationDate",
+        ),
+        (
+            "decision_instances",
+            "decisionDefinitionId",
+            "evaluationDate",
+        ),
+        ("decision_instances", "state", "evaluationDate"),
+    ];
+    let resources: Vec<&ResourceDecl> = FAMILIES
+        .iter()
+        .flat_map(|f| {
+            f.resources
+                .iter()
+                .chain(f.cost_twins.iter().map(|(_, t)| t))
+        })
+        .collect();
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let mut grows = Vec::new();
+            for &(name, eq, range) in SERVED {
+                let r = resources.iter().find(|r| r.name == name).unwrap();
+                for op in RANGE_OPS {
+                    let shape = CostShape::EqRange { eq, range, op: *op };
+                    let v = measure(c, r, &shape, HISTORY).unwrap();
+                    if !v.is_flat() {
+                        grows.push(format!("{name} {}: {v:?}", shape.id()));
+                    }
+                }
+            }
+            assert!(grows.is_empty(), "{grows:#?}");
+            Ok(())
+        })
+        .unwrap();
 }

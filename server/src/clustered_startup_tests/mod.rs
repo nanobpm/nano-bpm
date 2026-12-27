@@ -5231,13 +5231,19 @@ async fn serve_router(app: axum::Router) -> (String, u16) {
     (crate::test_peer_url::peer_url(port), port)
 }
 
+type PeerSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Reads text frames from a peer socket until a `commandResult` arrives,
 /// returning its `status`. Skips the `welcome`/`submissionCredits` greeting.
-async fn next_command_status(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> u64 {
+async fn next_command_status(ws: &mut PeerSocket) -> u64 {
+    next_command_result(ws).await["status"]
+        .as_u64()
+        .expect("status")
+}
+
+/// [`next_command_status`], returning the whole `commandResult` frame.
+async fn next_command_result(ws: &mut PeerSocket) -> serde_json::Value {
     use futures_util::StreamExt;
     for _ in 0..10 {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -5248,7 +5254,7 @@ async fn next_command_status(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
             let v: serde_json::Value = serde_json::from_str(&txt).expect("json frame");
             if v["type"] == "commandResult" {
-                return v["status"].as_u64().expect("status");
+                return v;
             }
         }
     }
@@ -5283,6 +5289,160 @@ async fn update_job_distinguishes_malformed_keys_from_missing_jobs() {
         .unwrap();
         assert_eq!(next_command_status(&mut ws).await, status, "{key}");
     }
+}
+
+/// #4304: the join check's feature requirement holds for the life of an inbound
+/// `/cluster` socket. When a feature becomes required after two peers joined,
+/// the socket of the one that lacks it ends, whether it is idle or sends another
+/// command, and the other one's keeps working.
+#[tokio::test]
+async fn a_feature_required_after_the_join_ends_a_peer_socket_that_lacks_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let (_, port) = serve_router(peer_facing_app(server.clone(), falcon::Registry::new())).await;
+    let dial = |features: Vec<&'static str>| {
+        let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+        request.headers_mut().insert(
+            cj::CLUSTER_FEATURES_HEADER,
+            features.join(",").parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    let command = || {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": 1, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    let all = cj::LOCAL_CLUSTER_FEATURES.to_vec();
+    let legacy: Vec<_> = all.iter().copied().filter(|f| *f != LATE).collect();
+    let (mut current, _) = dial(all).await.unwrap();
+    let (mut idle, _) = dial(legacy.clone()).await.unwrap();
+    let (mut busy, _) = dial(legacy).await.unwrap();
+    for ws in [&mut current, &mut idle, &mut busy] {
+        ws.send(command()).await.unwrap();
+        assert_eq!(next_command_status(ws).await, 404, "joined and serving");
+    }
+
+    server.peers.require_feature(LATE).await;
+    // May fail if the socket is already gone, which is the point.
+    let _ = busy.send(command()).await;
+    for (name, ws) in [("idle", &mut idle), ("busy", &mut busy)] {
+        let ended = async {
+            while let Some(Ok(message)) = ws.next().await {
+                assert!(
+                    !message.to_string().contains("commandResult"),
+                    "{name}: a command crossed the link after the requirement: {message}"
+                );
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the legacy peer's socket stayed open"));
+    }
+    current.send(command()).await.unwrap();
+    assert_eq!(next_command_status(&mut current).await, 404);
+}
+
+/// #4304 review: the fence does not wait for the peer's in-flight command. A
+/// reader awaiting an inline handler cannot act on the requirement, so the
+/// connection must be unregistered (no more frames written to the peer)
+/// independently of it. The accepted command still runs to completion, and the
+/// next frame, already buffered behind it, is not executed.
+#[tokio::test]
+async fn a_feature_required_during_an_inline_command_unregisters_the_peer_at_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let wait = std::time::Duration::from_secs(5);
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let registry = falcon::Registry::new();
+    let (_, port) = serve_router(peer_facing_app(server.clone(), registry.clone())).await;
+    let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let legacy: Vec<_> = cj::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != LATE)
+        .collect();
+    request.headers_mut().insert(
+        cj::CLUSTER_FEATURES_HEADER,
+        legacy.join(",").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let command = |corr: u64| {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": corr, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    ws.send(command(1)).await.unwrap();
+    assert_eq!(next_command_status(&mut ws).await, 404, "joined");
+
+    // A definition this server lacks (it boots with the demo one).
+    let donor = ServerImpl::default();
+    donor
+        .deploy_resources_locally_with_forms(
+            vec![rf3_callee()],
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            "<default>",
+        )
+        .await
+        .expect("donor deploy");
+    let events = donor
+        .engine
+        .deploy_partition()
+        .with(|journal| deployment_replication_events(journal))
+        .await;
+
+    // Block the install handler, which the reader awaits inline, on the
+    // partition's lifecycle lock.
+    let engine = server.engine.all()[0].clone();
+    let before = engine.with(|j| j.state().processes.len()).await;
+    let exclusive = engine.lifecycle_exclusive().await;
+    let install = nano_falcon_protocol::ClientFrame::InstallDeployment {
+        corr: 2,
+        events,
+        operation_reference: None,
+    };
+    let install = serde_json::to_string(&install).unwrap();
+    ws.send(Message::Text(install.into())).await.unwrap();
+    ws.send(command(3)).await.unwrap();
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        next_command_status(&mut ws),
+    );
+    assert!(blocked.await.is_err(), "the reader awaits the install");
+    assert_eq!(registry.connection_count(), 1);
+
+    server.peers.require_feature(LATE).await;
+    tokio::time::timeout(wait, async {
+        while registry.connection_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fenced peer is unregistered while its command is still running");
+
+    drop(exclusive);
+    tokio::time::timeout(wait, async {
+        while let Some(Ok(message)) = ws.next().await {
+            assert!(
+                !message.to_string().contains("commandResult"),
+                "a reply crossed the link after the requirement: {message}"
+            );
+        }
+    })
+    .await
+    .expect("the socket ends once the in-flight command is done");
+    let installed = engine.with(|j| j.state().processes.len()).await;
+    assert_eq!(before, 1, "only the demo definition at boot");
+    assert_eq!(installed, 2, "the accepted install was abandoned");
 }
 
 /// ADR 0039: the public client `/falcon` channel must refuse intra-cluster
@@ -21653,7 +21813,25 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
         process_instance_key: instance_key.to_string(),
     };
     for node in [&node0, &node1, &node2] {
-        match node.get_process_instance_impl(&path).await.unwrap() {
+        // Right after the transfer the owner's apply barrier may not yet be
+        // confirmable against the new leader (it has not committed in its
+        // term), so the owner answers the documented retryable 503. A client
+        // retries that; only a non-retryable answer, or a 503 that outlives
+        // the bound, fails the test.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let resp = loop {
+            let resp = node.get_process_instance_impl(&path).await.unwrap();
+            let retryable = matches!(
+                &resp,
+                R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(pd)
+                    if pd.status == 503
+            );
+            if !retryable || tokio::time::Instant::now() >= deadline {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        match resp {
             R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
                 assert_eq!(r.process_instance_key.0, instance_key.to_string());
             }
