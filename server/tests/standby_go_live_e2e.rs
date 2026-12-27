@@ -108,6 +108,23 @@ impl Pair {
         run(self.command("go-live", &args, env))
     }
 
+    fn proof(&self) -> PathBuf {
+        self.root.join("release.json")
+    }
+
+    /// Runs one half of a rollback on `dir`.
+    fn rollback(&self, sub: &str, dir: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
+        let mut command = Command::new(common::server_bin());
+        command
+            .args(["standby", sub, "--data-dir"])
+            .arg(dir)
+            .arg("--proof")
+            .arg(self.proof())
+            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .envs(env.iter().copied());
+        run(command)
+    }
+
     fn record(&self, dir: &Path) -> Option<Record> {
         handover::load(dir).unwrap()
     }
@@ -1072,6 +1089,48 @@ fn a_new_leader_starts_only_on_the_stores_it_took_over() {
     assert_eq!(activate(leader.port, 5000, 600_000).len(), acked.len());
 }
 
+/// A new leader that hands over again and gets the lead back still holds only
+/// the stores it once took over (A to B, B to C, back to B).
+#[test]
+fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
+    let first = Pair::new("chain");
+    let mut a = first.source(&[]);
+    let mut acked = create_n(a.port, 20);
+    first.attach();
+    let (code, _, err) = first.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    a.restarted();
+    a.kill();
+
+    let b_dir = first.standby_dir();
+    let second = Pair::new("chain-next");
+    let mut b = second.source_on(&b_dir, &[]);
+    acked.extend(create_n(b.port, 1));
+    second.attach();
+    let (code, _, err) = second.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    b.restarted();
+    b.kill();
+    for (sub, dir) in [
+        ("rollback-release", second.standby_dir()),
+        ("rollback-resume", b_dir.clone()),
+    ] {
+        let (code, _, err) = second.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+
+    let db = second.root.join("read-model.sqlite");
+    let split = [("NANOBPMN_READ_DB", db.to_str().unwrap())];
+    let before = tree(&b_dir);
+    for env in OTHER_LAYOUTS.into_iter().chain([&split[..]]) {
+        refuses_to_serve(&b_dir, env);
+        assert!(before == tree(&b_dir), "{env:?} changed the directory");
+    }
+    let b = Node::boot(&b_dir, &[]);
+    holds_all(b.port, &acked);
+    assert_eq!(activate(b.port, 5000, 600_000).len(), acked.len());
+}
+
 /// The no-write rollback: the new node gives the lead up for good, then the
 /// old source serves again. Killed between its steps, it still ends that way.
 /// With a write on the new leader it is refused.
@@ -1086,18 +1145,8 @@ fn a_rollback_without_writes_returns_the_lead() {
     source.restarted();
     source.kill();
 
-    let proof = pair.root.join("release.json");
-    let rollback = |sub: &str, dir: &Path, env: &[(&str, &str)]| {
-        let mut command = Command::new(common::server_bin());
-        command
-            .args(["standby", sub, "--data-dir"])
-            .arg(dir)
-            .arg("--proof")
-            .arg(&proof)
-            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
-            .envs(env.iter().copied());
-        run(command)
-    };
+    let proof = pair.proof();
+    let rollback = |sub: &str, dir: &Path, env: &[(&str, &str)]| pair.rollback(sub, dir, env);
     let (new, old) = (pair.standby_dir(), pair.source_dir());
     assert_eq!(
         rollback("rollback-resume", &old, &[]).0,
@@ -1218,18 +1267,7 @@ fn a_platform_without_durable_renames_hands_nothing_over() {
     assert_eq!(code, 0, "{err}");
     source.restarted();
     source.kill();
-    let proof = pair.root.join("release.json");
-    let rollback = |sub: &str, dir: &Path, env: &[(&str, &str)]| {
-        let mut command = Command::new(common::server_bin());
-        command
-            .args(["standby", sub, "--data-dir"])
-            .arg(dir)
-            .arg("--proof")
-            .arg(&proof)
-            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
-            .envs(env.iter().copied());
-        run(command)
-    };
+    let rollback = |sub: &str, dir: &Path, env: &[(&str, &str)]| pair.rollback(sub, dir, env);
     refused(rollback("rollback-release", &pair.standby_dir(), &no_sync));
     assert_eq!(pair.leaders(), (false, true));
     let (code, _, err) = rollback("rollback-release", &pair.standby_dir(), &[]);

@@ -378,13 +378,9 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
         return not_fenced(&dir, ticket, aborted);
     }
     crash_point("source-before-fence");
-    let record = Record::Fenced {
-        ticket: ticket.clone(),
-        new_leader,
-    };
-    let written = record.clone();
+    let fenced_for = ticket.clone();
     state.in_doubt = true;
-    tokio::task::spawn_blocking(move || handover::store(&dir, &written))
+    let record = tokio::task::spawn_blocking(move || handover::fence(&dir, fenced_for, new_leader))
         .await
         .map_err(|e| unavailable(format!("the fence is in doubt: {e}")))?
         .map_err(|e| unavailable(format!("the fence is in doubt: {e}")))?;
@@ -423,7 +419,9 @@ fn restart_fenced() -> ! {
 fn lock_fenced(dir: &Path) -> io::Result<Option<(std::fs::File, Ticket, String)>> {
     let lock = basecopy_transfer::lock_data_dir(dir)?;
     Ok(match handover::load_settled(dir)? {
-        Some(Record::Fenced { ticket, new_leader }) => Some((lock, ticket, new_leader)),
+        Some(Record::Fenced {
+            ticket, new_leader, ..
+        }) => Some((lock, ticket, new_leader)),
         _ => None,
     })
 }
@@ -1133,15 +1131,17 @@ fn resume_source(dir: &Path, proof: &Path) -> Result<(), Stop> {
         return Err(failed(format!("{} is not a release", proof.display())));
     };
     match handover::load_settled(dir).map_err(failed)? {
-        Some(Record::Resumed { ticket }) if ticket == released => {}
-        Some(Record::Fenced { ticket, .. }) => {
+        Some(Record::Resumed { ticket, .. }) if ticket == released => {}
+        Some(Record::Fenced {
+            ticket, took_over, ..
+        }) => {
             let resumed = SourceAction::Resume {
                 release_current: ticket == released,
             };
             if source_step(SourcePhase::Fenced, resumed) != SourcePhase::Serving {
                 return Err(failed("the release is for another handover"));
             }
-            handover::store(dir, &Record::Resumed { ticket }).map_err(failed)?;
+            handover::store(dir, &Record::Resumed { ticket, took_over }).map_err(failed)?;
             crash_point("rollback-resumed");
         }
         _ => return Err(failed("this data directory is not fenced")),
@@ -1201,10 +1201,15 @@ mod tests {
         let fenced = Record::Fenced {
             ticket: ticket.clone(),
             new_leader: "http://new.example.com".into(),
+            took_over: false,
         };
         handover::store(&dir, &fenced).unwrap();
         assert!(lock_fenced(&dir).unwrap().is_some());
-        handover::store(&dir, &Record::Resumed { ticket }).unwrap();
+        let resumed = Record::Resumed {
+            ticket,
+            took_over: false,
+        };
+        handover::store(&dir, &resumed).unwrap();
         assert!(lock_fenced(&dir).unwrap().is_none());
         // The lock is free again for the ordinary start.
         assert!(basecopy_transfer::lock_data_dir_for_serving(&dir, || Ok(())).is_ok());

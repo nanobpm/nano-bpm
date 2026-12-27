@@ -316,7 +316,9 @@ What each side does after a crash, by the state it finds in its own file:
   single-node, segmented store. Under other settings a server would open other files and serve without
   acknowledged instances, with the source already fenced. `go-live` therefore checks its own settings
   before S1, in every mode. A server start checks them again under the data-directory lock whenever
-  `handover.json` says `leading`, and changes nothing when it refuses.
+  `handover.json` says that the directory took over, and changes nothing when it refuses. `leading`
+  says so; `fenced` and `resumed` keep it as `took_over`, for a new leader that hands over again and
+  gets the lead back.
 
 So exactly one node can lead at any time: before the fence, only the source; after the fence, only a
 standby that has applied through `F`. Killing either process at any point never yields two leaders,

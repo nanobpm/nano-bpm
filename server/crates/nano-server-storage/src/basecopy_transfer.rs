@@ -602,12 +602,13 @@ pub fn lock_data_dir(dest: &Path) -> io::Result<File> {
 /// again must then require a fresh `standby attach` rather than trusting the
 /// local cursor (#4455 review). Fails if the record cannot be removed.
 ///
-/// `leading` runs for a directory that took over from a source, before
-/// anything in it changes: it refuses a node configured to open other stores
-/// than the ones handed over ([`crate::basecopy::check_layout`]).
+/// `took_over` runs for a directory that once took over from a source
+/// ([`crate::handover::Record::took_over`]), before anything in it changes:
+/// it refuses a node configured to open other stores than the ones handed over
+/// ([`crate::basecopy::check_layout`]).
 pub fn lock_data_dir_for_serving(
     dest: &Path,
-    leading: impl FnOnce() -> Result<(), BaseCopyError>,
+    took_over: impl FnOnce() -> Result<(), BaseCopyError>,
 ) -> io::Result<File> {
     let lock = lock_data_dir(dest)?;
     // The one place a node may become a data directory's leader: a fenced
@@ -615,8 +616,8 @@ pub fn lock_data_dir_for_serving(
     let record = crate::handover::load_settled(dest)?;
     crate::handover::may_serve(record.as_ref(), dest.join(ATTACHED_NAME).exists())
         .map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
-    if matches!(record, Some(crate::handover::Record::Leading { .. })) {
-        leading().map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
+    if record.is_some_and(|r| r.took_over()) {
+        took_over().map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
     }
     match fs::remove_file(dest.join(ATTACHED_NAME)) {
         Ok(()) => sync_dir(dest)?,

@@ -452,6 +452,29 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     assert!(check_attached(&dest, "http://a.example.com").is_err());
 }
 
+/// #4333: a former standby that leads again after a rollback is still held to
+/// the stores it took over; a source that never was one is not.
+#[test]
+fn a_resumed_directory_is_checked_only_if_it_took_over() {
+    for took_over in [false, true] {
+        let dest = temp_dir("resumed");
+        fs::create_dir_all(&dest).unwrap();
+        let ticket = crate::handover::Ticket {
+            attempt: "a1".into(),
+            position: 1,
+            standby_id: "s1".into(),
+        };
+        crate::handover::store(
+            &dest,
+            &crate::handover::Record::Resumed { ticket, took_over },
+        )
+        .unwrap();
+        let other = || Err(BaseCopyError::Adoption("other stores".into()));
+        assert_eq!(lock_data_dir_for_serving(&dest, other).is_err(), took_over);
+        lock_data_dir_for_serving(&dest, || Ok(())).unwrap();
+    }
+}
+
 #[test]
 fn an_attach_holds_the_lock_from_before_the_pull() {
     let (_node, outbox, _) = source_copy("lock-before-pull");

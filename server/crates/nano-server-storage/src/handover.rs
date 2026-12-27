@@ -59,6 +59,9 @@ pub enum Record {
         ticket: Ticket,
         /// Where clients find the new leader.
         new_leader: String,
+        /// See [`Record::took_over`].
+        #[serde(default)]
+        took_over: bool,
     },
     /// Standby: applied and synced through `F`; does not know of a fence.
     Applied { ticket: Ticket, new_leader: String },
@@ -77,7 +80,27 @@ pub enum Record {
     /// Former standby: gave the lead back before it wrote anything.
     RolledBack { ticket: Ticket },
     /// Source: leads again after the rollback of this ticket.
-    Resumed { ticket: Ticket },
+    Resumed {
+        ticket: Ticket,
+        /// See [`Record::took_over`].
+        #[serde(default)]
+        took_over: bool,
+    },
+}
+
+impl Record {
+    /// Whether this directory once took over from a source. It then holds a
+    /// base copy's stores for good, also after it handed over in turn or got
+    /// the lead back, and opens only as those
+    /// ([`crate::basecopy::check_layout`]). A directory that was only ever a
+    /// source may keep its stores elsewhere.
+    pub fn took_over(&self) -> bool {
+        match self {
+            Self::Leading { .. } | Self::RolledBack { .. } => true,
+            Self::Fenced { took_over, .. } | Self::Resumed { took_over, .. } => *took_over,
+            Self::Applied { .. } | Self::FenceProof { .. } => false,
+        }
+    }
 }
 
 impl fmt::Display for Record {
@@ -172,6 +195,18 @@ pub fn store(dir: &Path, record: &Record) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+/// Durably fences the source in `dir` for `ticket`, and returns the record.
+/// After an error the fence may be on disk (see [`store`]).
+pub fn fence(dir: &Path, ticket: Ticket, new_leader: String) -> io::Result<Record> {
+    let record = Record::Fenced {
+        ticket,
+        new_leader,
+        took_over: load(dir)?.is_some_and(|r| r.took_over()),
+    };
+    store(dir, &record)?;
+    Ok(record)
 }
 
 /// Durably notes on a leader after a go-live that it hands out jobs under
@@ -298,6 +333,7 @@ mod tests {
                 Record::Fenced {
                     ticket: t(),
                     new_leader: new_leader.clone(),
+                    took_over: false,
                 },
                 false,
             ),
@@ -318,7 +354,13 @@ mod tests {
                 true,
             ),
             (Record::RolledBack { ticket: t() }, false),
-            (Record::Resumed { ticket: t() }, true),
+            (
+                Record::Resumed {
+                    ticket: t(),
+                    took_over: true,
+                },
+                true,
+            ),
         ]
     }
 
@@ -340,6 +382,38 @@ mod tests {
                 matches!(record, Record::Applied { .. })
             );
         }
+    }
+
+    /// A fence keeps what the record before it said about the stores, however
+    /// often the lead moves on and comes back.
+    #[test]
+    fn a_fence_keeps_that_the_directory_took_over() {
+        let dir = temp_dir("took-over");
+        fs::create_dir_all(&dir).unwrap();
+        let ticket = Ticket {
+            attempt: "a".into(),
+            position: 7,
+            standby_id: "s".into(),
+        };
+        let fenced = || fence(&dir, ticket.clone(), "http://new.example.com".into()).unwrap();
+        let resumed = |took_over| Record::Resumed {
+            ticket: ticket.clone(),
+            took_over,
+        };
+        assert!(!fenced().took_over(), "never a standby");
+        store(&dir, &resumed(false)).unwrap();
+        assert!(!fenced().took_over());
+        let leading = Record::Leading {
+            ticket: ticket.clone(),
+            source_unreachable: false,
+            activated: false,
+        };
+        store(&dir, &leading).unwrap();
+        assert!(fenced().took_over());
+        assert!(fenced().took_over(), "written again");
+        store(&dir, &resumed(true)).unwrap();
+        assert!(fenced().took_over());
+        assert_eq!(load(&dir).unwrap(), Some(fenced()));
     }
 
     #[test]
