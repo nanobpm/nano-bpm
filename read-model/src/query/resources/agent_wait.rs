@@ -375,6 +375,10 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[];
+
 /// The `elementInstanceKeys` association (#4422): one row per
 /// `(element_instance_key, agent_instance_key)` pair of every agent
 /// instance's `element_instance_keys_json` array, so an `elementInstanceKeys`
