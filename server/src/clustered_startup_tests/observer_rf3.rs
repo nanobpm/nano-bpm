@@ -2758,6 +2758,98 @@ async fn promoted_observer_lineage_survives_a_restart() {
     }
 }
 
+/// #4229: a promoted lineage whose feature-enabling entry was compacted
+/// into its snapshot holds that requirement ONLY in recovered state. On a
+/// restart the resumed member must hold outbound replication until the
+/// recovered requirements are scanned and latched, so the snapshot can
+/// never be streamed to a peer that cannot decode it. Red before the fix:
+/// the member replicated with no requirement latched (the boot-time scan
+/// ran before the promoted snapshot was restored).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_replicating() {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "observer learns p{p}"
+        );
+    }
+    kill_every_voter(&nodes).await;
+    observer
+        .promote_observer(1)
+        .await
+        .expect("promotion allowed once every voter is lost");
+    // Enable the feature through p0's promoted log, then compact the log so
+    // the enabling entry survives only in the snapshot.
+    let part = observer.raft_registry().get(0).expect("promoted group");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        part.propose_result(
+            Command::SetLenientCompletion { lenient: true },
+            now_millis(),
+        ),
+    )
+    .await
+    .expect("the proposal does not hang")
+    .expect("the proposal commits");
+    let snapshot = part.compact_to_applied(30_000).await.expect("compaction");
+    let first_retained = part
+        .raft
+        .metrics()
+        .borrow()
+        .purged
+        .map_or(0, |l| l.index + 1);
+    assert!(
+        first_retained > snapshot,
+        "precondition: the enabling entry is purged, snapshot {snapshot}, \
+         first retained {first_retained}"
+    );
+    for p in 0..3u64 {
+        if let Some(part) = observer.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root.path());
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    assert!(
+        !restarted.peers.requires_feature(LC),
+        "precondition: a fresh process latches nothing"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    let part = restarted.raft_registry().get(0).expect("resumed group");
+    assert!(
+        restarted.peers.requires_feature(LC),
+        "the snapshot-only requirement is latched once the lineage is hosted"
+    );
+    assert!(
+        part.outbound_released(),
+        "replication is released after the scan"
+    );
+    for p in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
 /// #3703 review: a marker retirement whose persistence is uncertain (here the
 /// marker cannot even be read) must refuse the adoption AND fence the
 /// standing member, so it acknowledges no write a restart would ignore; the
