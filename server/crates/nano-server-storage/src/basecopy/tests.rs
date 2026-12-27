@@ -1635,6 +1635,142 @@ fn a_listed_file_replaced_by_a_symlink_is_refused() {
     );
 }
 
+#[cfg(unix)]
+type Link = fn(&Path, &Path) -> io::Result<()>;
+
+/// Plants `target` as a second name of a file outside the copy holding the
+/// same bytes, so checksums still match.
+#[cfg(unix)]
+fn alias(target: &Path, outside: &Path, link: Link) {
+    let bytes = fs::read(target).unwrap_or_else(|_| b"outside".to_vec());
+    let _ = fs::remove_file(target);
+    fs::write(outside, bytes).unwrap();
+    link(outside, target).unwrap();
+}
+
+/// #4382: every file of a copy is the copy's own. Each file on disk in turn,
+/// and each reserved name (the adoption staging file, which adoption writes
+/// through, among them), is replaced by a symlink or a hard link to a
+/// byte-identical file outside the copy: verification and the start refuse
+/// it, and the outside file keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_file_shared_with_another_directory_is_refused() {
+    let (node, sources) = archived_node("shared-file");
+    let dest = temp_dir("shared-file-dest");
+    let manifest = node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let outside_dir = temp_dir("shared-file-outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("outside");
+
+    let mut names: Vec<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
+    assert!(names.iter().any(|n| n == ACTIVE_NAME));
+    assert!(names.iter().any(|n| n.starts_with("external/")));
+    names.extend(RESERVED_NAMES.iter().map(|n| (*n).to_string()));
+    let links: [(&str, Link); 2] = [
+        ("not a regular file", |from, to| {
+            std::os::unix::fs::symlink(from, to)
+        }),
+        ("hard link", |from, to| fs::hard_link(from, to)),
+    ];
+    for name in &names {
+        let target = dest.join(name);
+        let original = fs::read(&target).ok();
+        for (reason, link) in links {
+            alias(&target, &outside, link);
+            let before = fs::read(&outside).unwrap();
+            let err = verify_base_copy(&dest).unwrap_err();
+            assert!(
+                matches!(&err, BaseCopyError::Corrupt(m) if m.contains(name) && m.contains(reason)),
+                "{name}: {err}"
+            );
+            assert!(
+                startup_check(&dest, Some(&copied_binding(&dest))).is_err(),
+                "{name}: {reason}"
+            );
+            assert!(dest.join(MANIFEST_NAME).exists(), "{name}: {reason}");
+            assert_eq!(fs::read(&outside).unwrap(), before, "{name}: {reason}");
+            fs::remove_file(&target).unwrap();
+            fs::remove_file(&outside).unwrap();
+            if let Some(bytes) = &original {
+                fs::write(&target, bytes).unwrap();
+            }
+        }
+    }
+    // Untampered again, the copy is adopted.
+    verify_base_copy(&dest).unwrap();
+    startup_check(&dest, Some(&copied_binding(&dest))).unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
+/// #4382: a control file read before the directory walk (the manifest, the
+/// adoption marker) is checked before it is opened, so a link to a device is
+/// refused unread; and a dangling link counts as present, so it never passes
+/// for an ordinary directory that needs no verification.
+#[cfg(unix)]
+#[test]
+fn a_linked_control_file_is_refused_before_it_is_read() {
+    let (node, sources) = archived_node("linked-control");
+    let dest = temp_dir("linked-control-dest");
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    let missing = temp_dir("linked-control-missing").join("gone");
+    let binding = copied_binding(&dest);
+    let start = || startup_check(&dest, Some(&binding));
+    let refused = |name: &str, r: Result<(), BaseCopyError>| {
+        assert!(
+            matches!(&r, Err(BaseCopyError::Corrupt(m))
+                if m.contains(name) && m.contains("not a regular file")),
+            "{name}: {r:?}"
+        );
+    };
+
+    let manifest = dest.join(MANIFEST_NAME);
+    let raw = fs::read(&manifest).unwrap();
+    for to in [Path::new("/dev/null"), &missing] {
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(to, &manifest).unwrap();
+        refused(MANIFEST_NAME, verify_base_copy(&dest).map(|_| ()));
+        refused(MANIFEST_NAME, start());
+        let layout = StoreLayout {
+            segmented: false,
+            partitions: 1,
+            single_node: true,
+        };
+        assert!(check_store_paths(&dest, None, None, layout).is_err());
+    }
+    fs::remove_file(&manifest).unwrap();
+    fs::write(&manifest, &raw).unwrap();
+
+    let marker = dest.join(ADOPTING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &marker).unwrap();
+        refused(ADOPTING_NAME, start());
+        fs::remove_file(&marker).unwrap();
+    }
+
+    let in_progress = dest.join(IN_PROGRESS_NAME);
+    std::os::unix::fs::symlink(&missing, &in_progress).unwrap();
+    assert!(matches!(
+        verify_base_copy(&dest),
+        Err(BaseCopyError::Incomplete)
+    ));
+    assert!(matches!(start(), Err(BaseCopyError::Incomplete)));
+    fs::remove_file(&in_progress).unwrap();
+
+    let record = dest.join(RECOVERING_NAME);
+    for to in [Path::new("/dev/null"), &missing] {
+        std::os::unix::fs::symlink(to, &record).unwrap();
+        refused(
+            RECOVERING_NAME,
+            read_own_file(&dest, RECOVERING_NAME).map(|_| ()),
+        );
+        fs::remove_file(&record).unwrap();
+    }
+
+    start().unwrap();
+    assert_serves_copied_archive(&dest);
+}
+
 /// A torn console-settings read (the console writes it in place, outside the
 /// barrier) refuses the copy instead of shipping bytes that fall back to
 /// defaults on the restored node.
@@ -1887,7 +2023,8 @@ fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
 }
 
 /// #4454: the copy holds the pinned documents as `settle` leaves them at
-/// `B`, whether or not the live store lies in the journal directory.
+/// `B`, whether or not the live store lies in the journal directory. The
+/// server pins them by hard links, which the copy must not inherit (#4382).
 #[test]
 fn the_copy_holds_the_documents_settled_at_its_position() {
     let node = Node::loaded("documents", 2);
@@ -1897,7 +2034,7 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     fs::write(store.join("live.bin"), b"live").unwrap();
     fs::write(pinned.join("a.bin"), b"a").unwrap();
     fs::write(pinned.join("a.json"), b"{}").unwrap();
-    let at = pinned.clone();
+    let (live, at) = (store.clone(), pinned.clone());
     let documents = |settle: SettleDocuments| BaseCopySources {
         documents: Some(DocumentsSource {
             store: store.clone(),
@@ -1910,7 +2047,8 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     let settled = documents(std::sync::Arc::new(move |base| {
         fs::remove_file(at.join("a.bin"))?;
         fs::remove_file(at.join("a.json"))?;
-        fs::write(at.join("b.bin"), base.to_string())?;
+        fs::write(live.join("b.bin"), base.to_string())?;
+        fs::hard_link(live.join("b.bin"), at.join("b.bin"))?;
         Ok(42)
     }));
     let manifest = node.copy_with(&dest, &settled, &|_| {}).unwrap();
