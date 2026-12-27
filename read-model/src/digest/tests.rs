@@ -349,6 +349,7 @@ fn digests_match_across_a_read_model_migration() {
 fn schema(version: i64, tables: &[(&str, &[&str])]) -> SchemaInfo {
     SchemaInfo {
         version,
+        digest_rules: HISTORY_DIGEST_RULES,
         tables: tables
             .iter()
             .map(|(t, cols)| (t.to_string(), cols.iter().map(|c| c.to_string()).collect()))
@@ -514,6 +515,7 @@ fn every_declared_table_and_column_exists_in_the_schema() {
 fn no_plan_spans_the_deletion_reconcile() {
     let a = SchemaInfo {
         version: 29,
+        digest_rules: HISTORY_DIGEST_RULES,
         tables: BTreeMap::from([("jobs".to_string(), BTreeSet::from(["key".to_string()]))]),
     };
     let b = SchemaInfo {
@@ -638,10 +640,12 @@ fn a_cross_version_plan_compares_lease_columns_by_text() {
             .collect::<BTreeSet<_>>(),
     );
     let old = SchemaInfo {
+        digest_rules: HISTORY_DIGEST_RULES,
         version: 53,
         tables: tables.clone(),
     };
     let new = SchemaInfo {
+        digest_rules: HISTORY_DIGEST_RULES,
         version: 54,
         tables,
     };
@@ -992,4 +996,102 @@ fn the_repair_is_a_fixed_point_after_one_open() {
     assert_eq!(completion(&dst), once, "second open changed the row");
     let (a, b) = digest_pair(&src, &dst);
     assert_eq!(a.compare(&b), HistoryComparison::FullMatch);
+}
+
+/// #4418: two releases at one schema version may hash by different rules. The
+/// full plan is not comparable then; the check falls back to the projection
+/// without the repaired columns, and agreement is only partial.
+#[test]
+fn different_hashing_rules_at_one_schema_version_use_the_normalized_plan() {
+    let dir = TempDir::new("rules");
+    let (src, dst) = (dir.file("src.sqlite"), dir.file("dst.sqlite"));
+    seeded_store(&src, 3);
+    seed_legacy_timestamps(&src);
+    copy_store(&src, &dst);
+    let (ca, cb) = (
+        open_for_digest(&src).unwrap(),
+        open_for_digest(&dst).unwrap(),
+    );
+    let ours = schema_info(&ca).unwrap();
+    let theirs = SchemaInfo {
+        digest_rules: HISTORY_DIGEST_RULES + 1,
+        ..schema_info(&cb).unwrap()
+    };
+    let plan = DigestPlan::between(&ours, &theirs).unwrap();
+    assert_eq!(
+        plan,
+        DigestPlan::between(&theirs, &ours).unwrap(),
+        "the plan is symmetric"
+    );
+    let repaired: BTreeSet<NotCompared> = UNGATED_REPAIRS
+        .iter()
+        .map(|r| NotCompared::Column(r.table.to_string(), r.column.to_string()))
+        .collect();
+    let (a, b) = (digest(&ca, &plan).unwrap(), digest(&cb, &plan).unwrap());
+    assert_eq!(
+        a.compare(&b),
+        HistoryComparison::PartialMatch {
+            not_compared: repaired
+        }
+    );
+    // An incomplete copy is still incomparable, whatever the rules.
+    let mut incomplete = theirs;
+    incomplete.tables.remove("sequence_flows_taken");
+    assert_eq!(DigestPlan::between(&ours, &incomplete), None);
+}
+
+/// #4418: pins what [`HISTORY_DIGEST_RULES`] stands for. The fixture is raw
+/// SQL, not the store's schema, so only a rules change can move the digests.
+#[test]
+fn the_hashing_rules_are_pinned() {
+    const HINT: &str = "the full digest's hashing rules changed: bump HISTORY_DIGEST_RULES \
+                        (read-model/src/digest.rs) and pin the new values here";
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER); \
+         INSERT INTO meta VALUES ('schema_version', 1), ('exported_position', 1); \
+         CREATE TABLE plain (i, r, t, b, n); \
+         INSERT INTO plain VALUES (-7, 1.5, 'text', x'00ff', NULL), (1, 0.0, '', x'', NULL); \
+         CREATE TABLE jobs (key INTEGER, lease_token TEXT); \
+         CREATE TABLE jobs_cold (key INTEGER, lease_token TEXT); \
+         INSERT INTO jobs VALUES (1, '5'); \
+         INSERT INTO jobs_cold VALUES (2, NULL); \
+         CREATE TABLE incidents (key INTEGER, created_at_ms INTEGER); \
+         INSERT INTO incidents VALUES (1, 7), (2, -1); \
+         CREATE TABLE user_tasks (key INTEGER, created_at_ms INTEGER, \
+         completion_date_ms INTEGER); \
+         INSERT INTO user_tasks VALUES (1, 5, NULL), (2, -1, 5000), (3, 9, 3), (4, 9, -4);",
+    )
+    .unwrap();
+    let d = digest(&conn, &DigestPlan::full(&schema_info(&conn).unwrap())).unwrap();
+    let got: Vec<(String, String)> = d
+        .tables
+        .iter()
+        .map(|t| (t.table.clone(), format!("{:032x}", t.digest)))
+        .collect();
+    let pinned = [
+        ("incidents", "67dec09e890daf932e41f2d0c5851986"),
+        ("jobs", "ecf7f15f953d1bf10cbbb824f8b3ab2a"),
+        ("plain", "38d0e7befc930c44d76796712d5a1564"),
+        ("user_tasks", "9158cc8ba064be16be75b8a75749c36d"),
+    ]
+    .map(|(t, h)| (t.to_string(), h.to_string()));
+    assert_eq!(got, pinned, "{HINT}");
+
+    // The declared lists are rules too, for tables the fixture lacks.
+    let repairs: Vec<_> = UNGATED_REPAIRS
+        .iter()
+        .map(|r| (r.table, r.column, r.floor))
+        .collect();
+    assert_eq!(
+        repairs,
+        [
+            ("incidents", "created_at_ms", None),
+            ("user_tasks", "created_at_ms", None),
+            ("user_tasks", "completion_date_ms", Some("created_at_ms")),
+        ],
+        "{HINT}"
+    );
+    assert_eq!(MERGED_TABLES, [("jobs", "jobs_cold")], "{HINT}");
+    assert_eq!(HISTORY_DIGEST_RULES, 1, "pin the new rules' values above");
 }

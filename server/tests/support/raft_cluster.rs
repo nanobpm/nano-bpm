@@ -1,7 +1,7 @@
 //! A real multi-process Raft cluster for e2e harnesses: spawned server
 //! binaries, one data directory each, plus the HTTP helpers that drive them.
 //!
-//! Shared by `rf3_create_failover_e2e.rs` and `orphan_sweep_cluster_e2e.rs`
+//! Shared by the cluster harnesses (e.g. `rf3_create_failover_e2e.rs`)
 //! with `#[path = "support/raft_cluster.rs"] mod raft_cluster;` (alongside
 //! `mod common;`, `mod server_guard;` and the `ports` module), so the spawn
 //! environment and the convergence probe have one implementation.
