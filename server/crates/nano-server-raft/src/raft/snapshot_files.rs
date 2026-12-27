@@ -135,7 +135,8 @@ impl GatedFile {
 /// Windows (`GetFileInformationByHandle`). Used to prove a path still names
 /// the file a handle was opened on (#3925 review, #4059). There is no
 /// size/mtime fallback: a same-size replacement written within one timestamp
-/// tick would be indistinguishable, so an unreadable ID fails closed.
+/// tick would be indistinguishable, so an unreadable ID fails closed. A target
+/// that is neither Unix nor Windows has no implementation and does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FileIdentity {
     device: u64,
@@ -176,15 +177,6 @@ impl FileIdentity {
             file: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
         })
     }
-
-    /// No portable handle identity on this target: fail closed.
-    #[cfg(not(any(unix, windows)))]
-    pub(super) fn of(_handle: &std::fs::File) -> std::io::Result<Self> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file identity is unavailable on this platform",
-        ))
-    }
 }
 
 /// Opens `path` itself — never following a final reparse point — so its
@@ -216,12 +208,9 @@ fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
     }))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn identity_at_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
-    #[cfg(windows)]
     let at_path = open_no_follow(path)?;
-    #[cfg(not(windows))]
-    let at_path = std::fs::File::open(path)?;
     if !at_path.metadata()?.file_type().is_file() {
         return Ok(None);
     }
@@ -542,15 +531,6 @@ fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
         .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_dir_for_sync(dir: &Path) -> std::io::Result<std::fs::File> {
-    let _ = dir;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no directory sync barrier on this platform",
-    ))
 }
 
 /// Test-only fault injection for [`sync_dir`] (#4059): a sync of an armed
