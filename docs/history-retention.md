@@ -5,6 +5,9 @@ history of process instances: the instance, its variables, jobs, incidents,
 user tasks and element instances. It grows with every instance that
 completes. This page says how the node bounds that growth. The design comes
 from https://github.com/nanobpm/nano-bpm/issues/1781.
+[ADR 0075](adr/0075-hot-and-history-read-stores.md) (proposed) would split this
+database into a hot store and a history store. This page describes the current
+behaviour.
 
 **Principle:** the node never deletes history that the operator has neither
 archived nor agreed to lose. Under disk pressure it rejects new work first. It
