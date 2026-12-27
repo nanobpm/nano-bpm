@@ -43374,6 +43374,12 @@ async fn main() {
                                             failure = Some(format!(
                                                 "var store checkpoint failed (partition {pid}): {e}"
                                             ));
+                                            drop(ups);
+                                            handle
+                                                .with(move |journal| {
+                                                    journal.requeue_lean_delta(&upserts, &forgets)
+                                                })
+                                                .await;
                                             break;
                                         }
                                         if (pid as usize) < covered.len() {
@@ -43438,8 +43444,8 @@ async fn main() {
                         // placeholder is serialized as-is). Non-lean path (#1463):
                         // stream the combined snapshot off the engine thread so no
                         // partition's cold set is held in RAM.
-                        let write_result = if varstore.is_some() {
-                            seglog::write_multi_snapshot_lean(&shared.dir, entries)
+                        let write_result = if let Some(vs) = &varstore {
+                            seglog::write_multi_snapshot_lean(&shared.dir, entries, vs)
                         } else {
                             let write_dir = shared.dir.clone();
                             tokio::task::spawn_blocking(move || {
