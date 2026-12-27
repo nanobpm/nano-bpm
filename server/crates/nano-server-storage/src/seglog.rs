@@ -755,6 +755,25 @@ pub struct SegShared {
     /// never be published OVER a newer adopted base. Acquire it BEFORE entering
     /// the engine actor (never on it) so the two paths cannot deadlock.
     pub checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Where the last single-partition chunk read stopped (#4481), so the
+    /// next read of the same segment resumes at that byte offset instead of
+    /// decoding the segment from its start: a standby tail poll then costs
+    /// O(records returned), not O(segment).
+    pub chunk_cursor: Mutex<Option<ChunkCursor>>,
+}
+
+/// A resume point inside one segment file for [`read_chunk_with`] (#4481):
+/// the byte offset just past a record boundary and the absolute position of
+/// the first event at that offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkCursor {
+    path: PathBuf,
+    /// Absolute position of the segment's first event; tells a reopened
+    /// active segment (after a seal) apart from the one the cursor was in.
+    seg_start: u64,
+    /// Absolute position of the first event at `byte`.
+    position: u64,
+    byte: u64,
 }
 
 /// Proof of holding a journal directory's
@@ -817,6 +836,7 @@ impl SegShared {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         })
     }
 
@@ -2394,6 +2414,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
         per_partition_active_start: Vec::new(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok((
@@ -2941,12 +2962,12 @@ pub fn read_partition_chunk(
     to: u64,
 ) -> io::Result<Vec<Event>> {
     let tagged = shared.partitions();
-    read_chunk_with(shared, partition, from, to, |path, tail| {
+    read_chunk_with(shared, partition, from, to, |path, span, tail| {
         if tagged == 0 {
-            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+            read_segment_span(path, span, tail, decode_journal_event)
         } else {
-            read_segment_events_tagged_with(path, tagged, tail)
-                .map(|t| only_partition(t, partition))
+            read_segment_tagged_by(path, span, tagged, tail, decode_journal_event)
+                .map(|(t, end)| (only_partition(t, partition), end))
         }
     })
 }
@@ -2965,19 +2986,51 @@ pub fn read_records_chunk(
             "the record tail reads the single-partition log only",
         ));
     }
-    read_chunk_with(shared, 0, from, to, |path, tail| {
-        read_segment_with(path, tail, decode_record_json).map(|(records, _)| records)
+    read_chunk_with(shared, 0, from, to, |path, span, tail| {
+        read_segment_span(path, span, tail, |line| {
+            #[cfg(test)]
+            chunk_decode_count::bump();
+            decode_record_json(line)
+        })
     })
 }
 
+/// Counts the lines the record chunk reader decodes on this thread, so a
+/// test can bound the read work of a chunk (#4481).
+#[cfg(test)]
+pub(crate) mod chunk_decode_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DECODED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump() {
+        DECODED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Returns the count since the last call and resets it.
+    pub(crate) fn take() -> u64 {
+        DECODED.with(|c| c.replace(0))
+    }
+}
+
 /// The one chunk reader behind [`read_partition_chunk`] and
-/// [`read_records_chunk`]: `read` decodes one segment file.
+/// [`read_records_chunk`]: `read` decodes one span of a segment file and
+/// returns the values and the byte offset it stopped at.
+///
+/// On the single-partition log, positions are line indices, so the read
+/// resumes from [`SegShared::chunk_cursor`] when it points into the same
+/// segment at or before `from`, and stops near `to` (#4481): a tail read of
+/// a few records decodes a few records, not the whole active segment. The
+/// tagged multi-partition log counts per partition, so it reads whole
+/// segments.
 fn read_chunk_with<T>(
     shared: &SegShared,
     partition: u64,
     from: u64,
     to: u64,
-    read: impl Fn(&Path, TailPolicy) -> io::Result<Vec<T>>,
+    read: impl Fn(&Path, SegmentSpan, TailPolicy) -> io::Result<(Vec<T>, u64)>,
 ) -> io::Result<Vec<T>> {
     if from >= to {
         return Ok(Vec::new());
@@ -3007,47 +3060,93 @@ fn read_chunk_with<T>(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let active_start = active_start_now();
-    let (seg_start, events) = if from >= active_start {
-        let events = read(&shared.active_path, TailPolicy::DropTorn)?;
-        // A seal between the load and the read swapped the active file.
-        if active_start_now() != active_start {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the active segment was sealed during the read",
-            ));
-        }
-        (active_start, events)
-    } else {
-        let seg_end = |s: &SealedSeg| {
-            if single {
-                Some(s.end)
-            } else {
-                s.per_partition_end.get(slot).copied()
+    if !single {
+        let (seg_start, events) = if from >= active_start {
+            let (events, _) = read(
+                &shared.active_path,
+                SegmentSpan::WHOLE,
+                TailPolicy::DropTorn,
+            )?;
+            if active_start_now() != active_start {
+                return Err(sealed_during_read());
             }
+            (active_start, events)
+        } else {
+            let Some((seg, end)) = sealed
+                .iter()
+                .filter_map(|s| s.per_partition_end.get(slot).map(|end| (s, *end)))
+                .find(|(_, end)| *end > from)
+            else {
+                return Err(not_yet_held(from, partition));
+            };
+            let (events, _) = read(&seg.path, SegmentSpan::WHOLE, TailPolicy::Strict)?;
+            (end.saturating_sub(events.len() as u64), events)
         };
-        let Some((seg, end)) = sealed
-            .iter()
-            .filter_map(|s| seg_end(s).map(|end| (s, end)))
-            .find(|(_, end)| *end > from)
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("no segment holds position {from} of partition {partition} yet"),
-            ));
+        return slice_chunk(events, seg_start, from, to, partition);
+    }
+    let (path, seg_start, tail) = if from >= active_start {
+        (&shared.active_path, active_start, TailPolicy::DropTorn)
+    } else {
+        let Some(seg) = sealed.iter().find(|s| s.end > from) else {
+            return Err(not_yet_held(from, partition));
         };
-        let events = read(&seg.path, TailPolicy::Strict)?;
-        (end.saturating_sub(events.len() as u64), events)
+        (&seg.path, seg.start, TailPolicy::Strict)
     };
     if from < seg_start {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "position {from} of partition {partition} is below the retained log \
-                 (segment starts at {seg_start})"
-            ),
-        ));
+        return Err(below_retained(from, partition, seg_start));
     }
-    let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
+    let resume = shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|c| c.path == *path && c.seg_start == seg_start && c.position <= from)
+        .map_or((seg_start, 0), |c| (c.position, c.byte));
+    let (first, byte) = resume;
+    let span = SegmentSpan {
+        from: byte,
+        limit: to - first,
+    };
+    let (mut events, mut end) = read(path, span, tail)?;
+    // A multi-event frame that straddles `to` stops the bounded read short of
+    // `from`; read on to the frame's end.
+    if (events.len() as u64) <= from - first {
+        (events, end) = read(
+            path,
+            SegmentSpan {
+                from: byte,
+                limit: u64::MAX,
+            },
+            tail,
+        )?;
+    }
+    if tail == TailPolicy::DropTorn && active_start_now() != active_start {
+        return Err(sealed_during_read());
+    }
+    *shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(ChunkCursor {
+        path: path.clone(),
+        seg_start,
+        position: first.saturating_add(events.len() as u64),
+        byte: end,
+    });
+    slice_chunk(events, first, from, to, partition)
+}
+
+/// `[from, to)` of `events`, whose first value sits at position `first`.
+fn slice_chunk<T>(
+    events: Vec<T>,
+    first: u64,
+    from: u64,
+    to: u64,
+    partition: u64,
+) -> io::Result<Vec<T>> {
+    if from < first {
+        return Err(below_retained(from, partition, first));
+    }
+    let skip = usize::try_from(from - first).unwrap_or(usize::MAX);
     let take = usize::try_from(to - from).unwrap_or(usize::MAX);
     let chunk: Vec<T> = events.into_iter().skip(skip).take(take).collect();
     if chunk.is_empty() {
@@ -3059,7 +3158,30 @@ fn read_chunk_with<T>(
     Ok(chunk)
 }
 
-/// Keeps only `partition`'s events of a tagged (shared-writer) read.
+fn sealed_during_read() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the active segment was sealed during the read",
+    )
+}
+
+fn not_yet_held(from: u64, partition: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        format!("no segment holds position {from} of partition {partition} yet"),
+    )
+}
+
+fn below_retained(from: u64, partition: u64, seg_start: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "position {from} of partition {partition} is below the retained log \
+             (segment starts at {seg_start})"
+        ),
+    )
+}
+
 fn only_partition(tagged: Vec<(u64, Event)>, partition: u64) -> Vec<Event> {
     tagged
         .into_iter()
@@ -4341,6 +4463,7 @@ fn recover_multi_scoped_unchecked(
             .collect(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok(MultiSegRecovery {
@@ -8469,6 +8592,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -14622,6 +14746,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let entry = |i: u64| {
             let (ev, marker) = entry_lines(i);
@@ -14689,6 +14814,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -15408,6 +15534,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
         seg.write_all(b"{}\n", 1).unwrap();

@@ -18,6 +18,7 @@ fn shared(dir: &std::path::Path, segment_bytes: u64) -> Arc<SegShared> {
         per_partition_active_start: Vec::new(),
         compress: false,
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     })
 }
 
@@ -223,4 +224,36 @@ fn selected_events_never_pass_an_undelivered_document() {
             }
         }
     }
+}
+
+/// #4481: a tail poll of the active segment decodes the records it returns
+/// (plus at most the frame they sit in), not the whole segment.
+#[test]
+fn tail_reads_decode_only_the_new_records() {
+    let dir = crate::basecopy::tests::temp_dir("standby-tail-bounded");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = shared(&dir, u64::MAX);
+    let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
+    let backlog: Vec<Record> = (1..=500).map(record).collect();
+    append_records(&mut seg, &backlog).unwrap();
+    let mut from = 0;
+    while from < 500 {
+        from += seglog::read_records_chunk(&shared, from, 500)
+            .unwrap()
+            .len() as u64;
+    }
+    seglog::chunk_decode_count::take();
+    for i in 501..=520u64 {
+        append_records(&mut seg, &[record(i)]).unwrap();
+        let chunk = seglog::read_records_chunk(&shared, i - 1, i).unwrap();
+        assert_eq!(chunk, vec![record(i)]);
+        let decoded = seglog::chunk_decode_count::take();
+        assert!(
+            decoded <= 1,
+            "poll for record {i} decoded {decoded} records"
+        );
+    }
+    // A re-read below the cursor still works (from the segment start).
+    let again = seglog::read_records_chunk(&shared, 3, 5).unwrap();
+    assert_eq!(again, vec![record(4), record(5)]);
 }
