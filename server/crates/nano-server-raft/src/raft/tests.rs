@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 mod compacted_while_sending;
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
+/// #4531: power loss at each step of a snapshot install.
+mod install_power_loss;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
