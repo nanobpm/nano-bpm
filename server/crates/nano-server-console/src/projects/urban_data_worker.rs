@@ -148,13 +148,14 @@ impl From<Option<u32>> for Tree {
 }
 
 impl Tree {
-    /// Pin the tree's current members so a later liveness probe waits for
-    /// their real exit even if they exit by themselves (#2611). No-op without
-    /// a Job Object.
-    fn pin_members(&self) {
+    /// Call before releasing the worker's stdin: members may react to the EOF
+    /// by exiting, or by starting a helper. Stops the tree from growing, then
+    /// pins its members, so a later liveness probe waits for the real exit of
+    /// every one of them (#2611). No-op without a Job Object.
+    fn seal_members(&self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
-            job.pin_members();
+            job.seal_members();
         }
     }
 
@@ -274,10 +275,13 @@ mod win_job {
         handle: Owned,
         /// Members seen so far whose process object is not yet signalled.
         members: Mutex<Vec<Pinned>>,
-        /// Sticky: a pin attempt failed, so a member may have left the job
-        /// unseen and its real exit cannot be established. Liveness then
+        /// Sticky: a seal or pin attempt failed, so a member may have left the
+        /// job unseen and its real exit cannot be established. Liveness then
         /// fails closed (`Eperm`) for the job's lifetime (#2611).
-        pin_failed: std::sync::atomic::AtomicBool,
+        untracked: std::sync::atomic::AtomicBool,
+        /// Test seam: make every seal attempt fail.
+        #[cfg(test)]
+        pub(super) fail_seals: std::sync::atomic::AtomicBool,
         /// Test seam: make every pin attempt fail.
         #[cfg(test)]
         pub(super) fail_pins: std::sync::atomic::AtomicBool,
@@ -295,7 +299,9 @@ mod win_job {
             let job = Self {
                 handle: Owned(h),
                 members: Mutex::default(),
-                pin_failed: std::sync::atomic::AtomicBool::new(false),
+                untracked: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_seals: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 fail_pins: std::sync::atomic::AtomicBool::new(false),
             };
@@ -310,6 +316,10 @@ mod win_job {
         /// Kill-on-close, always; `sealed` also stops members from starting
         /// new processes (the starter alone already fills the limit of one).
         fn set_limits(&self, sealed: bool) -> std::io::Result<()> {
+            #[cfg(test)]
+            if sealed && self.fail_seals.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("injected seal failure"));
+            }
             // SAFETY: an all-zero struct is a valid "no limits" value.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -337,10 +347,7 @@ mod win_job {
         /// first, so no member can die unseen: [`Self::liveness`] then waits
         /// for each one's real exit (#2611).
         pub(super) fn terminate(&self) {
-            if let Err(error) = self.set_limits(true) {
-                tracing::warn!(%error, "data worker: sealing the Job Object failed");
-            }
-            self.pin_members();
+            self.seal_members();
             // SAFETY: the handle is valid until `drop`.
             if unsafe { TerminateJobObject(self.handle.0, 1) } == 0 {
                 tracing::warn!(
@@ -350,8 +357,14 @@ mod win_job {
             }
         }
 
-        /// Open a handle to every current member not pinned yet.
-        pub(super) fn pin_members(&self) {
+        /// Stop members from starting processes, then open a handle to every
+        /// member not pinned yet. In that order: the member set can only
+        /// shrink once sealed, so the listing misses no later arrival.
+        pub(super) fn seal_members(&self) {
+            if let Err(error) = self.set_limits(true) {
+                self.mark_untracked();
+                tracing::warn!(%error, "data worker: sealing the Job Object failed");
+            }
             if let Err(error) = self.pin_into(&mut self.members()) {
                 tracing::warn!(%error, "data worker: listing the Job Object's members failed");
             }
@@ -365,20 +378,23 @@ mod win_job {
         fn pin_into(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
             #[cfg(test)]
             if self.fail_pins.load(std::sync::atomic::Ordering::Acquire) {
-                self.pin_failed
-                    .store(true, std::sync::atomic::Ordering::Release);
+                self.mark_untracked();
                 return Err(std::io::Error::other("injected pin failure"));
             }
             let r = self.try_pin(members);
             if r.is_err() {
-                self.pin_failed
-                    .store(true, std::sync::atomic::Ordering::Release);
+                self.mark_untracked();
             }
             r
         }
 
-        fn pin_incomplete(&self) -> bool {
-            self.pin_failed.load(std::sync::atomic::Ordering::Acquire)
+        fn mark_untracked(&self) {
+            self.untracked
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn is_untracked(&self) -> bool {
+            self.untracked.load(std::sync::atomic::Ordering::Acquire)
         }
 
         fn try_pin(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
@@ -467,7 +483,7 @@ mod win_job {
             let mut members = self.members();
             // Pin before counting: a member listed here is waited for even if
             // the job has stopped counting it by the query below.
-            if self.pin_into(&mut members).is_err() || self.pin_incomplete() {
+            if self.pin_into(&mut members).is_err() || self.is_untracked() {
                 return Liveness::Eperm;
             }
             // SAFETY: an all-zero struct is a valid out-buffer.
@@ -1189,10 +1205,10 @@ pub(super) mod release_hook {
 /// (waiters==0) cannot finish while the worker may still hold the dir (#1836).
 fn kill_detached(limiter: &DataGatewayLimiter, slot: &Slot, mut w: Worker) {
     let pid = w.pid;
-    // Pin before anything can release the worker's stdin (dropping `w`
-    // below or in the task): an EOF-responsive descendant must not leave the
-    // job unseen while still exiting (#2611).
-    pid.pin_members();
+    // Before anything can release the worker's stdin (dropping `w` below or in
+    // the task): an EOF-responsive descendant, or a helper it starts, must not
+    // leave the job unseen while still exiting (#2611).
+    pid.seal_members();
     let ticket = Reaping::new(limiter);
     let hold = ReapHold::new(slot);
     // The Unix group signal is a cheap syscall: send it now so the worker
@@ -1397,7 +1413,7 @@ async fn teardown_owned(
             retire_child(&budget, &mut child, stdin, &pid).await
         } else {
             // Before the EOF, as in `retire_child` (#2611).
-            pid.pin_members();
+            pid.seal_members();
             drop(stdin);
             kill_tree(&budget, &mut child, &pid).await
         };
@@ -1410,8 +1426,9 @@ async fn teardown_owned(
 }
 
 /// Retire a healthy worker gracefully: close stdin (serve mode exits 0 on EOF)
-/// and kill it only if it doesn't go within [`RETIRE_GRACE`]. Returns whether
-/// it exited.
+/// and kill it only if it doesn't go within [`RETIRE_GRACE`]. On Windows the
+/// worker cannot start new processes during the grace: one started and gone
+/// between two probes could never be waited for. Returns whether it exited.
 async fn retire_child(
     budget: &Arc<ReapBudget>,
     child: &mut Child,
@@ -1419,7 +1436,7 @@ async fn retire_child(
     pid: &Tree,
 ) -> bool {
     // Before the EOF: descendants may exit by themselves during the grace.
-    pid.pin_members();
+    pid.seal_members();
     drop(stdin);
     if tokio::time::timeout(RETIRE_GRACE, child.wait())
         .await
@@ -3426,6 +3443,93 @@ mod windows_tests {
             .expect("terminate did not kill the member")
             .unwrap();
         assert_eq!(budget.liveness(&tree), Liveness::Eperm);
+    }
+
+    /// #2611: a failed seal is sticky too. A member could have started a
+    /// helper after the listing, so an empty job does not prove it exited.
+    #[tokio::test]
+    async fn failed_seal_stays_fail_closed_after_job_empties() {
+        let budget = Arc::new(ReapBudget::default());
+        let mut child = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let tree = Tree::contain(&child);
+        let job = tree.job.as_ref().expect("launcher not assigned to a job");
+        job.fail_seals
+            .store(true, std::sync::atomic::Ordering::Release);
+        tree.seal_members();
+        job.fail_seals
+            .store(false, std::sync::atomic::Ordering::Release);
+        job.terminate();
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("terminate did not kill the member")
+            .unwrap();
+        assert_eq!(budget.liveness(&tree), Liveness::Eperm);
+    }
+
+    /// #2611: a worker that reacts to the stdin EOF by starting a helper must
+    /// not get one during graceful retirement: it could leave the job between
+    /// two probes, never pinned, while still exiting. The first half proves
+    /// the worker does start its helper when the job is not sealed.
+    #[tokio::test]
+    async fn graceful_retirement_refuses_eof_created_helpers() {
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-data-worker-win-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready.txt");
+        let helper = dir.join("helper.txt");
+        let shim = dir.join("urban.cmd");
+        // `set /p` blocks until the EOF. The quoted redirection belongs to
+        // the helper, so only a helper that ran creates the file.
+        std::fs::write(
+            &shim,
+            "@echo off\r\necho ready>ready.txt\r\nset /p x=\r\n\
+             cmd /C \"echo started>helper.txt\"\r\n",
+        )
+        .unwrap();
+        let spawn_ready = async || {
+            let _ = std::fs::remove_file(&ready);
+            let w = spawn_worker(&shim, &dir, 0).unwrap();
+            assert!(w.pid.job.is_some(), "launcher not assigned to a job");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "worker never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            w
+        };
+
+        // Control: an unsealed worker starts its helper on EOF.
+        let Worker {
+            mut child, stdin, ..
+        } = spawn_ready().await;
+        drop(stdin);
+        tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .expect("worker did not exit on EOF")
+            .unwrap();
+        assert!(helper.exists(), "the worker must start a helper on EOF");
+        std::fs::remove_file(&helper).unwrap();
+
+        let lim = DataGatewayLimiter::with_timeout(2, 8, Duration::from_secs(10));
+        let slot = lim.workers.slot_for(&dir);
+        let w = spawn_ready().await;
+        assert!(teardown_owned(&lim, &slot, w, true).await);
+        assert!(
+            !helper.exists(),
+            "a helper started after the members were pinned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An empty job is gone; a job whose last handle drops kills its members.
