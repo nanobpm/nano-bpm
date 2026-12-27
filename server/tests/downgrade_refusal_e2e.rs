@@ -26,6 +26,7 @@
 )]
 
 mod common;
+#[cfg(unix)]
 mod server_guard;
 
 use std::{
