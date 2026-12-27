@@ -2200,8 +2200,27 @@ impl Journal {
         &mut self,
         snapshot: nanobpmn_engine_core::EngineSnapshot,
     ) -> io::Result<()> {
-        self.restore_engine_from_snapshot_marked(snapshot)
+        self.restore_engine_from_snapshot_marked(snapshot, None)
             .map(|_| ())
+    }
+
+    /// The retained history an adoption's settlement backfill folds, for
+    /// [`AdoptionHistory::read`](crate::seglog::AdoptionHistory::read). `None`
+    /// when there is nothing to fold: no segmented log, or a known-diverged
+    /// one.
+    pub fn loss_history_source(&self) -> Option<crate::seglog::LossHistorySource> {
+        let shared = self.seg.clone().filter(|_| !self.divergence_recovery)?;
+        // The shared multi-partition writer journals `<partition>\t<json>`
+        // records: read them tagged and keep only this partition's own.
+        let tag = self
+            .shared_exporter
+            .is_some()
+            .then(|| (self.partition_id, shared.partitions()));
+        Some(crate::seglog::LossHistorySource::new(
+            shared,
+            tag,
+            self.floor_partition(),
+        ))
     }
 
     /// [`restore_engine_from_snapshot`](Self::restore_engine_from_snapshot),
@@ -2211,6 +2230,7 @@ impl Journal {
     fn restore_engine_from_snapshot_marked(
         &mut self,
         snapshot: nanobpmn_engine_core::EngineSnapshot,
+        history: Option<crate::seglog::LossHistoryRead>,
     ) -> io::Result<Option<std::path::PathBuf>> {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
@@ -2280,42 +2300,20 @@ impl Journal {
         // maps as the recovery base. Skip the backfill: the leader's snapshot
         // is the whole truth here, and the fence stays armed until it is
         // checkpointed.
-        if !self.divergence_recovery
-            && self.engine.raft_applied().is_some()
-            && let Some(shared) = self.seg.clone()
+        //
+        // Chronological order, retained cold run first and active segment
+        // last, so a later termination is folded AFTER the quarantine it
+        // supersedes. Never below this partition's backfill floor: a previous
+        // divergence recovery left the diverged pre-recovery prefix in the
+        // sealed segments / cold archive (#1608 review).
+        //
+        // This runs on the engine thread, so an install reads the history
+        // ahead (#4569) and only what was appended since is read here.
+        if self.engine.raft_applied().is_some()
+            && let Some(source) = self.loss_history_source()
         {
-            // The shared multi-partition writer journals `<partition>\t<json>`
-            // records: read them tagged and keep only this partition's own.
-            let tag = self
-                .shared_exporter
-                .is_some()
-                .then(|| (self.partition_id, shared.partitions()));
-            // Chronological order — retained cold run, sealed segments oldest
-            // first, then the active segment — so a later termination is
-            // folded AFTER the quarantine it supersedes.
-            // Never fold history below this partition's backfill floor: a
-            // previous divergence recovery left the diverged pre-recovery
-            // prefix in the sealed segments / cold archive (#1608 review).
-            let floor = crate::seglog::read_backfill_floor(&shared.dir, self.floor_partition());
-            let cold = crate::seglog::read_cold_retained(&shared.dir, tag, floor);
-            let sealed: Vec<(u64, std::path::PathBuf)> = shared
-                .sealed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .map(|seg| (seg.start, seg.path.clone()))
-                .collect();
-            let active_start = shared
-                .active_start
-                .load(std::sync::atomic::Ordering::SeqCst);
-            let hot = crate::seglog::read_hot_retained(
-                &sealed,
-                (active_start, &shared.active_path),
-                tag,
-                floor,
-            );
-            self.engine
-                .backfill_settled_orphan_episodes(cold.iter().chain(hot.iter()));
+            let events = crate::seglog::loss_history(&source, history);
+            self.engine.backfill_settled_orphan_episodes(events.iter());
         }
         // Drop the snapshot's terminal shells: hot state keeps only in-flight
         // work. Deliberately AFTER the backfill (#1608 review): the backfill's
@@ -2417,7 +2415,27 @@ impl Journal {
         snapshot: nanobpmn_engine_core::EngineSnapshot,
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
-        let marker = match self.restore_engine_from_snapshot_marked(snapshot) {
+        self.adopt_snapshot(snapshot, permit, None)
+    }
+
+    /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) under the
+    /// permit of a `history` already read off the engine thread (#4569).
+    pub fn adopt_snapshot_with_history(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+        history: crate::seglog::AdoptionHistory,
+    ) -> io::Result<()> {
+        let (history, permit) = history.into_parts();
+        self.adopt_snapshot(snapshot, Some(&permit), Some(history))
+    }
+
+    fn adopt_snapshot(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+        permit: Option<&crate::seglog::CheckpointPermit>,
+        history: Option<crate::seglog::LossHistoryRead>,
+    ) -> io::Result<()> {
+        let marker = match self.restore_engine_from_snapshot_marked(snapshot, history) {
             Ok(marker) => marker,
             Err(e) => {
                 // The live state is no longer what the durable journal recovers.
@@ -14523,6 +14541,141 @@ mod tests {
             "adoption backfilled the settlement map from the retained prefix"
         );
         assert!(receiver.instance(key).is_some(), "no data loss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4569: an adoption runs on the partition's engine thread, so its cost
+    /// must not grow with the payloads of the retained journal. The backfill
+    /// folds only loss-lifecycle events, so only those may be decoded, from
+    /// the hot segments and the cold archive alike.
+    #[test]
+    fn snapshot_adoption_decodes_only_the_loss_lifecycle_history() {
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nanobpmn-adopt-decodes-{archived}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (mut journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
+            let mut events = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap()
+                .to_vec();
+            for _ in 0..50 {
+                let created = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+                events.extend(created.iter().cloned());
+            }
+            let instance_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+            let cancelled = journal
+                .apply_synced(Command::CancelInstance {
+                    instance_key,
+                    terminate_suspended: false,
+                })
+                .unwrap();
+            events.extend(cancelled.iter().cloned());
+            if archived {
+                let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+                crate::seglog::write_snapshot(&dir, snap, covered).expect("write snapshot");
+                assert_eq!(crate::seglog::compact(&recovery.shared, covered), 1);
+            }
+            let folded = events.iter().filter(|e| e.is_loss_lifecycle()).count() as u64;
+            assert!(folded > 0, "the history holds an event to fold");
+            assert!(
+                events.len() as u64 > folded + 100,
+                "a journal worth skipping"
+            );
+
+            let mut snapshot = journal.engine_snapshot();
+            snapshot.raft_applied = Some((42, "raft-state".to_string()));
+            let permit = recovery
+                .shared
+                .try_checkpoint_permit()
+                .expect("checkpoint gate free");
+            let decodes = || crate::seglog::FULL_DECODES.with(|n| n.get());
+            let before = decodes();
+            journal
+                .adopt_snapshot_as_base(snapshot, Some(&permit))
+                .expect("adoption publishes the new base");
+            assert_eq!(decodes() - before, folded, "archived: {archived}");
+            drop(permit);
+            drop(journal);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4569 review: a loss event appended between the read-ahead and the
+    /// adoption turn is folded exactly once, and the turn decodes nothing else.
+    #[test]
+    fn a_loss_event_appended_after_the_read_ahead_is_folded_once() {
+        let decodes = || crate::seglog::FULL_DECODES.with(|n| n.get());
+        let dir = std::env::temp_dir().join(format!("nanobpmn-adopt-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut history = Vec::new();
+        let mut create_and_cancel = |journal: &mut Journal| {
+            let created = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+            let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+            let cancelled = journal
+                .apply_synced(Command::CancelInstance {
+                    instance_key,
+                    terminate_suspended: false,
+                })
+                .unwrap();
+            let lost = cancelled.iter().filter(|e| e.is_loss_lifecycle()).cloned();
+            history.extend(lost);
+            history.clone()
+        };
+        // One in the sealed segment, one in the active segment.
+        create_and_cancel(&mut journal);
+        let _ = journal.snapshot_and_rotate().expect("snapshot+rotate");
+        let ahead_events = create_and_cancel(&mut journal);
+
+        let read_ahead = |journal: &Journal| {
+            let permit = recovery.shared.try_checkpoint_permit().expect("gate free");
+            let source = journal.loss_history_source().expect("a segmented log");
+            crate::seglog::AdoptionHistory::read(source, permit).expect("read ahead")
+        };
+        // A read-ahead alone holds what was journaled before it.
+        let (read, permit) = read_ahead(&journal).into_parts();
+        let source = journal.loss_history_source().unwrap();
+        assert_eq!(
+            crate::seglog::loss_history(&source, Some(read)),
+            ahead_events
+        );
+        drop(permit);
+
+        // The gap: one more loss event lands after the read-ahead.
+        let (read, permit) = read_ahead(&journal).into_parts();
+        let all = create_and_cancel(&mut journal);
+        assert_eq!(all.len(), ahead_events.len() + 1);
+        let before = decodes();
+        assert_eq!(crate::seglog::loss_history(&source, Some(read)), all);
+        assert_eq!(decodes() - before, 1, "only the appended event is decoded");
+        // Without a read-ahead the same history is read whole.
+        assert_eq!(crate::seglog::loss_history(&source, None), all);
+        drop(permit);
+
+        // The adoption entry point continues from the read-ahead too.
+        let ahead = read_ahead(&journal);
+        create_and_cancel(&mut journal);
+        let mut snapshot = journal.engine_snapshot();
+        snapshot.raft_applied = Some((42, "raft-state".to_string()));
+        let before = decodes();
+        journal
+            .adopt_snapshot_with_history(snapshot, ahead)
+            .expect("adoption publishes the new base");
+        assert_eq!(decodes() - before, 1, "the turn decodes the gap only");
+        assert!(
+            recovery.shared.try_checkpoint_permit().is_some(),
+            "the permit is released after publication"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

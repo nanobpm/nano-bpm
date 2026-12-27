@@ -6619,6 +6619,82 @@ async fn adoption_holds_checkpoint_permit_across_restore_and_publication() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4569: an adoption reads the journal's retained history off the engine
+/// thread, so the partition answers however long that takes. Barrier: a cold
+/// archive file that is a FIFO, which blocks its reader until the test closes
+/// it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_answers_while_an_adoption_reads_the_retained_history() {
+    let dir = unique_log_dir("4569-adopt-responsive");
+    let engine = durable_engine(&dir.join("replica"));
+    let sm = Arc::new(
+        PartitionStateMachine::new(
+            engine.clone(),
+            0,
+            dir.join("snapshots"),
+            None,
+            0,
+            false,
+            Arc::new(AtomicU64::new(u64::MAX)),
+        )
+        .expect("sm"),
+    );
+    apply_entry(
+        &sm,
+        1,
+        vec![ReplicatedCommand::new(wait_process_command(), 1)],
+    )
+    .await
+    .expect("1");
+    let captured = engine.with(|j| j.engine_snapshot()).await;
+    let seg = engine
+        .with(|j| j.seg_shared())
+        .await
+        .expect("segmented journal");
+    let fifo = seg
+        .dir
+        .join("journal.cold.00000000000000000000.00000000000000000001.jsonl.z");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let meta = SnapshotMeta {
+        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 1)),
+        ..Default::default()
+    };
+    let adopting = tokio::spawn({
+        let sm = Arc::clone(&sm);
+        async move { sm.adopt_engine_snapshot(captured, &meta).await }
+    });
+    // Opening the write end returns once the adoption has opened the file.
+    let writer = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open the FIFO")
+    })
+    .await
+    .expect("join");
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.with(|j| j.raft_applied()),
+    )
+    .await;
+    assert!(!adopting.is_finished(), "the history is still being read");
+    drop(writer);
+    adopting.await.expect("join").expect("adopt");
+    assert!(
+        answered.is_ok(),
+        "the engine must answer while the history is read"
+    );
+    drop(sm);
+    shutdown_engine(engine).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The round-robin start-dispatch cursor is the one engine field not
 /// derived from events, so a replica seeding `last_applied` from its
 /// journal (skipping command re-execution) must restore it from the
