@@ -3509,12 +3509,11 @@ mod windows_tests {
             w
         };
 
-        // Control: an unsealed worker starts its helper on EOF.
-        let Worker {
-            mut child, stdin, ..
-        } = spawn_ready().await;
-        drop(stdin);
-        tokio::time::timeout(Duration::from_secs(60), child.wait())
+        // Control: an unsealed worker starts its helper on EOF. `w` stays
+        // bound: dropping its tree would close, and so kill, the job.
+        let mut w = spawn_ready().await;
+        drop(w.stdin);
+        tokio::time::timeout(Duration::from_secs(60), w.child.wait())
             .await
             .expect("worker did not exit on EOF")
             .unwrap();
