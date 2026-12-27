@@ -2786,14 +2786,9 @@ async fn failed_marker_retirement_fences_the_member() {
     );
 }
 
-/// #4231: a first promotion that fails part-way at a HIGH generation, then a
-/// successful one at a LOWER generation, must never leave a formed-epoch
-/// watermark (in memory or on disk) above the committed marker's epoch:
-/// otherwise the next boot either refuses to resume the lineage or forms a
-/// fresh log past it. The marker, the watermark and the restarted node's
-/// register all agree, and the acknowledged writes survive the restart.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_marker() {
+/// A cluster whose observer has a data root and applied one acknowledged
+/// instance per partition, with every voter lost: ready to be promoted.
+async fn observer_ready_to_promote() -> ([ServerImpl; 4], tempfile::TempDir) {
     let nodes = start_observer_cluster().await;
     let observer = &nodes[OBSERVER as usize];
     let root = tempfile::tempdir().expect("tempdir");
@@ -2829,8 +2824,12 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
             .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
     }
     kill_every_voter(&nodes).await;
+    (nodes, root)
+}
 
-    // Generation 5 promotes p0 and p1 locally, then fails at p2: rolled back.
+/// Promotes `observer` at generation 5, which fails at p2 after p0 and p1
+/// were promoted locally, and is rolled back.
+async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) {
     *observer
         .rebuild_depth_probe
         .fail_observer_promotion_at
@@ -2845,7 +2844,75 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
         .fail_observer_promotion_at
         .lock()
         .expect("probe lock") = None;
-    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+    assert_eq!(crate::promoted_lineage::read_marker(root), Ok(None));
+}
+
+/// Restarts `observer` over `root`: it resumes exactly the lineage `marker`
+/// names, with both acknowledged instances of every partition.
+async fn assert_restart_resumes(
+    observer: &ServerImpl,
+    root: &std::path::Path,
+    marker: &crate::promoted_lineage::PromotionMarker,
+) {
+    for p in 0..3u64 {
+        if let Some(part) = observer.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
+    set_promotion_root(&restarted, root);
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        restarted.raft_bootstrap(),
+    )
+    .await
+    .expect("the restarted node boots");
+    for p in 0..3u64 {
+        assert!(
+            eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
+            "the restarted node leads p{p} again"
+        );
+        assert_eq!(
+            restarted.current_app_epoch(p),
+            marker.epoch_of(p).expect("marked partition"),
+            "p{p} resumes at the marker's epoch"
+        );
+        let part = restarted.raft_registry().get(p).expect("resumed group");
+        part.raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(
+                part.raft.metrics().borrow().last_log_index,
+                "the resumed lineage re-applies its log",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        assert_eq!(
+            obs_jobs(&restarted, p).await,
+            2,
+            "p{p}'s acknowledged writes survive the restart"
+        );
+    }
+    for p in 0..3u64 {
+        if let Some(part) = restarted.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
+/// #4231: a first promotion that fails part-way at a HIGH generation, then a
+/// successful one at a LOWER generation, must never leave a formed-epoch
+/// watermark (in memory or on disk) above the committed marker's epoch:
+/// otherwise the next boot either refuses to resume the lineage or forms a
+/// fresh log past it. The marker, the watermark and the restarted node's
+/// register all agree, and the acknowledged writes survive the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_marker() {
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    fail_generation_5_at_p2(observer, root.path()).await;
 
     // A LOWER generation then succeeds.
     let report = observer
@@ -2886,53 +2953,66 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
     }
 
-    // A restart resumes exactly the marked lineage.
+    assert_restart_resumes(observer, root.path(), &marker).await;
+}
+
+/// #4231 review: when the rollback cannot restore the watermark (an I/O
+/// fault), a later LOWER generation is refused before anything changes, also
+/// once only the file still holds the raised watermark (a restart): it would
+/// commit a marker the next boot refuses, losing its acknowledged writes. A
+/// generation at the retained watermark succeeds and survives a restart. Red
+/// before the fix: generation 3 committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_watermark() {
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    // p0 has an earlier watermark, so its restore rewrites the file; a
+    // directory in the way of the temp file makes that write fail.
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(&watermark, format!("{stride}\n")).expect("earlier watermark");
+    let blocker = crate::promoted_lineage::atomic_staging_path(&watermark);
+    std::fs::create_dir(&blocker).expect("block the restore");
+    fail_generation_5_at_p2(observer, root.path()).await;
+    std::fs::remove_dir(&blocker).expect("the fault clears");
+    assert_eq!(
+        crate::restart_safe_formed_epoch(None, Some(&watermark)).expect("readable"),
+        Some(5 * stride),
+        "the restore failed"
+    );
+
+    let refused = Some(crate::ObserverPromotionError::Generation(
+        crate::fence::RecoveryGenerationError::BelowFormed {
+            formed_epoch: 5 * stride,
+            min: 5,
+        },
+    ));
+    assert_eq!(observer.promote_observer(3).await.err(), refused);
+    observer
+        .promotion_formed_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    assert_eq!(observer.promote_observer(3).await.err(), refused);
+    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+    assert!(
+        (0..3).all(|p| !observer.i_lead_raft(p)),
+        "a refused generation changes nothing"
+    );
+
+    observer
+        .promote_observer(5)
+        .await
+        .expect("the generation the refusal names");
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker");
     for p in 0..3u64 {
-        if let Some(part) = observer.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
     }
-    let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
-    set_promotion_root(&restarted, root.path());
-    for i in 0..3u32 {
-        restarted.peers.fail_node(i).await;
-    }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
-    for p in 0..3u64 {
-        assert!(
-            eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
-            "the restarted node leads p{p} again"
-        );
-        assert_eq!(
-            restarted.current_app_epoch(p),
-            marker.epoch_of(p).expect("marked partition"),
-            "p{p} resumes at the marker's epoch"
-        );
-        let part = restarted.raft_registry().get(p).expect("resumed group");
-        part.raft
-            .wait(Some(std::time::Duration::from_secs(30)))
-            .applied_index_at_least(
-                part.raft.metrics().borrow().last_log_index,
-                "the resumed lineage re-applies its log",
-            )
-            .await
-            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
-        assert_eq!(
-            obs_jobs(&restarted, p).await,
-            2,
-            "p{p}'s acknowledged writes survive the restart"
-        );
-    }
-    for p in 0..3u64 {
-        if let Some(part) = restarted.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    assert_restart_resumes(observer, root.path(), &marker).await;
 }
 
 /// Builds a fresh process for `node` over the same topology: empty in-memory

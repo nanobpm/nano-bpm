@@ -584,23 +584,33 @@ impl ServerImpl {
     /// Captures the formed-epoch watermark of partitions `0..n` before a
     /// manual observer promotion raises it (#4231), for
     /// [`Self::restore_formed_watermark`]. An unreadable watermark fails the
-    /// promotion before anything changes.
+    /// promotion before anything changes, and so does a durable promotion
+    /// whose epoch (`epochs`, indexed by partition) is below a retained
+    /// watermark, left by a rollback that could not restore it or by a crash
+    /// before the marker commit: the next boot would refuse that lineage
+    /// ([`crate::fence::admit_over_formed`]).
     pub(crate) fn capture_formed_watermarks(
         &self,
-        n: u64,
+        epochs: &[u64],
     ) -> Result<promoted_lineage::FormedPriors, ObserverPromotionError> {
         let mut priors = promoted_lineage::FormedPriors::new();
         let formed = self
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for p in 0..n {
+        for (p, &epoch) in (0u64..).zip(epochs) {
+            let mem = formed.get(&p).copied();
             let disk = match self.formed_epoch_marker(p) {
-                Some(m) => read_formed_epoch_file(&m)
-                    .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?,
+                Some(m) => {
+                    let disk = read_formed_epoch_file(&m)
+                        .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?;
+                    crate::fence::admit_over_formed(epoch, mem.max(disk))
+                        .map_err(ObserverPromotionError::Generation)?;
+                    disk
+                }
                 None => None,
             };
-            priors.insert(p, (formed.get(&p).copied(), disk));
+            priors.insert(p, (mem, disk));
         }
         Ok(priors)
     }
@@ -609,8 +619,9 @@ impl ServerImpl {
     /// observer promotion raised to `staged` to its `(in memory, on disk)`
     /// value before the promotion (#4231; see
     /// [`promoted_lineage::restores_formed_watermark`]): the file first, then
-    /// the in-memory value. A failure keeps the raised watermark (the
-    /// conservative side) and is logged.
+    /// the in-memory value. A failure keeps the raised watermark and is
+    /// logged; [`Self::capture_formed_watermarks`] then refuses every later
+    /// promotion below it.
     fn restore_formed_watermark(
         &self,
         p: u64,

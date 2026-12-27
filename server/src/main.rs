@@ -27086,7 +27086,7 @@ impl ServerImpl {
         let me = u64::from(topology.node_id);
         // #4231: remember the watermarks a rollback must restore.
         let mut undo = crate::promoted_lineage::PromotionRollback {
-            priors: self.capture_formed_watermarks(n)?,
+            priors: self.capture_formed_watermarks(&epochs)?,
             epochs,
             reserved: Vec::new(),
         };

@@ -135,7 +135,11 @@ impl Cluster {
                 "NANOBPMN_RAFT_SNAPSHOT_LOGS",
                 OBSERVER_SNAPSHOT_LOGS.to_string(),
             )
-            .env("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0");
+            .env("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0")
+            // Retain nothing below a snapshot, so each one purges the log
+            // and a restart recovers from the snapshot plus a short tail.
+            .env("NANOBPMN_RAFT_KEEP_LOGS", "0")
+            .env("NANOBPMN_RAFT_LAGGING_RETAIN", "0");
         }
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
     }
@@ -213,6 +217,7 @@ struct RaftView {
     last_log: i64,
     applied: i64,
     snapshot: i64,
+    purged: i64,
 }
 
 /// Every partition's view on `port`, indexed by partition; `None` while the
@@ -244,6 +249,7 @@ fn hosted_raft_views(port: u16) -> Option<Vec<Option<RaftView>>> {
                 last_log: num("last_log")?,
                 applied: num("applied")?,
                 snapshot: num("snapshot")?,
+                purged: num("purged")?,
             });
         }
     }
@@ -563,16 +569,13 @@ fn a_promoted_observer_killed_after_its_marker_commit_and_its_snapshots_keeps_ev
     assert_visible_everywhere(&c, "after the marker-commit crash", &keys);
 
     // Crash 2, the Raft snapshots: acknowledge writes until every promoted
-    // log has snapshotted past its seed, then SIGKILL in the middle of a
-    // write stream (snapshots keep being built and logs purged).
-    let before: Vec<i64> = raft_views(c.port(OBS))
-        .expect("observer view")
-        .iter()
-        .map(|v| v.snapshot)
-        .collect();
+    // log has snapshotted past its seed AND purged the entries it covers, so
+    // recovery needs the snapshot plus the truncated tail; then SIGKILL in the
+    // middle of a write stream (snapshots keep being built and logs purged).
+    let before = raft_views(c.port(OBS)).expect("observer view");
     ack_creates(&c, OBS, 2, "before the snapshots", &mut keys);
     wait_for(
-        "every promoted log to take a new Raft snapshot",
+        "every promoted log to take a new Raft snapshot and purge up to it",
         Duration::from_secs(60),
         || {
             if let Some(k) = try_create(c.port(OBS)) {
@@ -581,7 +584,7 @@ fn a_promoted_observer_killed_after_its_marker_commit_and_its_snapshots_keeps_ev
             raft_views(c.port(OBS)).is_some_and(|v| {
                 v.iter()
                     .zip(&before)
-                    .all(|(x, &b)| x.snapshot > b && x.snapshot >= 0)
+                    .all(|(x, b)| x.snapshot > b.snapshot && x.purged > b.purged)
             })
         },
     );
