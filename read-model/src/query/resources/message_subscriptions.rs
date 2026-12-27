@@ -569,7 +569,18 @@ fn candidate_keys(
     extra: Option<&str>,
 ) -> Result<Vec<i64>, ReadModelError> {
     let (sql, params) = candidate_sql(resource, predicates, budget, extra)?;
-    let mut stmt = conn.prepare_cached(&sql)?;
+    budgeted_keys(conn, &sql, &params, budget)
+}
+
+/// Runs a [`candidate_sql`] read: up to `budget` keys, sorted; one more
+/// fails with [`ReadModelError::RowBudgetExceeded`].
+fn budgeted_keys(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    budget: usize,
+) -> Result<Vec<i64>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut keys = Vec::new();
     while let Some(r) = rows.next()? {
@@ -652,14 +663,76 @@ pub fn correlations(
     budget: usize,
     instance_scoped_only: bool,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let extra = instance_scoped_only.then_some(INSTANCE_SCOPED);
-    let keys = candidate_keys(
-        conn,
-        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
-        predicates,
-        budget,
-        extra,
-    )?;
+    correlations_visible(conn, predicates, budget, instance_scoped_only, None)
+}
+
+/// The SQL condition admitting a correlation row whose attributed process id
+/// (#4136) is one of a JSON array bound as its single parameter. The process
+/// id is resolved in the same query, exactly as the search attributes it
+/// (#2045): the consumption-time definition snapshot's `process_id` when the
+/// snapshot and its definition are known, else the owning instance's current
+/// `process_definition_id`. A row whose instance is not projected on this
+/// shard resolves to no process and is hidden: only a caller that may read
+/// every process (who passes no visibility) sees it. Bound by
+/// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
+/// rows are never read and never count against a candidate or group budget.
+pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
+     (SELECT d.process_id FROM message_correlation_definitions s \
+      JOIN process_definitions d ON d.key = CAST(s.process_definition_key AS INTEGER) \
+      WHERE s.message_key = correlated_message_subscriptions.message_key \
+        AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND EXISTS (SELECT 1 FROM process_instances i \
+                    WHERE i.key = correlated_message_subscriptions.instance_key)), \
+     (SELECT i.process_definition_id FROM process_instances i \
+      WHERE i.key = correlated_message_subscriptions.instance_key)) \
+     IN (SELECT value FROM json_each(?))";
+
+/// The JSON array parameter of [`CORRELATION_VISIBLE_SQL`].
+fn visible_param(process_ids: &[String]) -> Result<Value, ReadModelError> {
+    serde_json::to_string(process_ids)
+        .map(Value::Text)
+        .map_err(|_| ReadModelError::InvalidValue {
+            field: "processDefinitionId".to_owned(),
+            reason: "visible process ids are not encodable",
+        })
+}
+
+/// [`correlations`] restricted to the rows whose attributed process id is in
+/// `visible` (`None`: every row). The restriction is part of the SQL, so a
+/// hidden row is never read and never charged against `budget` (#4136).
+pub fn correlations_visible(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    instance_scoped_only: bool,
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let keys = match visible {
+        None => candidate_keys(
+            conn,
+            &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            predicates,
+            budget,
+            instance_scoped_only.then_some(INSTANCE_SCOPED),
+        )?,
+        Some(ids) => {
+            let extra = if instance_scoped_only {
+                format!("{INSTANCE_SCOPED} AND {CORRELATION_VISIBLE_SQL}")
+            } else {
+                CORRELATION_VISIBLE_SQL.to_owned()
+            };
+            let (sql, mut params) = candidate_sql(
+                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                predicates,
+                budget,
+                Some(&extra),
+            )?;
+            // The visibility clause sits before the trailing `LIMIT ?`.
+            let at = params.len().saturating_sub(1);
+            params.insert(at, visible_param(ids)?);
+            budgeted_keys(conn, &sql, &params, budget)?
+        }
+    };
     fetch_by_keys(
         conn,
         &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
@@ -838,14 +911,42 @@ pub fn correlations_in_order(
     descending: bool,
     backwards: bool,
     from: Option<&CorrelatedMessageSubscriptionRow>,
-    (limit, group_budget): (usize, usize),
+    window: (usize, usize),
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let where_ = crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    correlations_in_order_visible(
+        conn,
+        predicates,
+        (order, descending, backwards),
+        from,
+        window,
+        None,
+    )
+}
+
+/// [`correlations_in_order`] restricted to the rows whose attributed process
+/// id is in `visible` (`None`: every row), in SQL ([`CORRELATION_VISIBLE_SQL`]):
+/// hidden rows are never read, so they never fill a chunk or count against
+/// `group_budget`, and a visible tie group is bounded exactly as for a caller
+/// that sees every row (#4136).
+pub fn correlations_in_order_visible(
+    conn: &Connection,
+    predicates: &[Predicate],
+    (order, descending, backwards): (CorrelationOrder, bool, bool),
+    from: Option<&CorrelatedMessageSubscriptionRow>,
+    (limit, group_budget): (usize, usize),
+    visible: Option<&[String]>,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let mut where_ =
+        crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
             reason: "ordered correlation reads push every predicate into SQL",
         });
+    }
+    if let Some(ids) = visible {
+        where_.clauses.push(CORRELATION_VISIBLE_SQL.to_owned());
+        where_.params.push(visible_param(ids)?);
     }
     if order.index_served() {
         return walk_index_served(

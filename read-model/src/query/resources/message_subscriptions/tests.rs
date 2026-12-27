@@ -1334,3 +1334,89 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
         })
         .unwrap();
 }
+
+/// R9309 (#4136): the visibility restriction resolves each correlation's
+/// process id in the same SQL read (definition snapshot first, then the
+/// owning instance), before tie grouping and the budget: a hidden tie group
+/// larger than the group budget is never read, rows without a projected
+/// instance are hidden, and the unrestricted read still fails on it.
+#[test]
+fn visibility_is_resolved_in_sql_before_the_group_budget() {
+    with_seeded(|c| {
+        c.execute_batch(
+            "INSERT INTO process_definitions (key, process_id, version) VALUES \
+               (70, 'vis', 1), (71, 'hid', 1);
+             INSERT INTO process_instances (key, process_id, process_definition_id, \
+               process_definition_key, version, state, start_date_ms, has_incident, tags) \
+             VALUES (10, 'vis', 'vis', '70', 1, 0, 0, 0, ''), \
+                    (11, 'hid', 'hid', '71', 1, 0, 0, 0, '');",
+        )?;
+        // A hidden tie group (instance 11) far over the group budget.
+        for i in 0..50i64 {
+            c.execute(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                 correlation_time_ms, partition_id) VALUES (?1, ?1, 11, 1, 'e', 'm', 'k', 0, 1)",
+                [9000 + i],
+            )?;
+        }
+        // One of instance 11's correlations consumed under the visible
+        // definition (#2045 snapshot): it is visible.
+        c.execute(
+            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70')",
+            [],
+        )?;
+        let visible = vec!["vis".to_owned()];
+        let expect: Vec<(u64, u64)> = {
+            let mut v: Vec<(u64, u64)> = correlations(c, vec![], 10_000, false)?
+                .into_iter()
+                .filter(|r| r.instance_key == 10 || r.message_key == 9000)
+                .map(|r| (r.message_key, r.subscription_key))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let keys = |rows: Vec<CorrelatedMessageSubscriptionRow>| {
+            let mut v: Vec<(u64, u64)> = rows
+                .into_iter()
+                .map(|r| (r.message_key, r.subscription_key))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            keys(correlations_visible(c, vec![], 20, false, Some(&visible))?),
+            expect
+        );
+        assert!(matches!(
+            correlations(c, vec![], 20, false),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        for order in [CorrelationOrder::InstanceKey, CorrelationOrder::MessageKey] {
+            let read = correlations_in_order_visible(
+                c,
+                &[],
+                (order, false, false),
+                None,
+                (1000, 20),
+                Some(&visible),
+            )?;
+            assert_eq!(keys(read), expect, "{order:?}");
+        }
+        assert!(matches!(
+            correlations_in_order(
+                c,
+                &[],
+                CorrelationOrder::InstanceKey,
+                false,
+                false,
+                None,
+                (15, 20)
+            ),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        // No visible process: nothing is read.
+        assert!(correlations_visible(c, vec![], 20, false, Some(&[]))?.is_empty());
+        Ok(())
+    });
+}

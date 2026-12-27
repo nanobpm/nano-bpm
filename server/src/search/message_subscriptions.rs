@@ -672,6 +672,7 @@ impl ServerImpl {
         with_message_key: bool,
         budget: usize,
         instance_scoped_only: bool,
+        visible: Option<&[String]>,
     ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
@@ -681,7 +682,13 @@ impl ServerImpl {
             rows.extend(
                 shard
                     .with_read_conn(|c| {
-                        layer::correlations(c, preds.clone(), budget, instance_scoped_only)
+                        layer::correlations_visible(
+                            c,
+                            preds.clone(),
+                            budget,
+                            instance_scoped_only,
+                            visible,
+                        )
                     })
                     .map_err(narrow)?,
             );
@@ -712,7 +719,7 @@ impl ServerImpl {
         membership: OpenMembership<'_>,
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let rows = self.correlation_rows(pushed, false, budget, true)?;
+        let rows = self.correlation_rows(pushed, false, budget, true, None)?;
         let looked_up;
         let open_keys = match membership {
             OpenMembership::Read(keys) => keys,
@@ -1016,24 +1023,12 @@ impl ServerImpl {
                 ),
             );
         }
-        let read = match self.correlated_page(filter, &sort, page_request, None) {
-            // Hidden rows may have spent the budget: read again under scan
-            // admission, charging only the rows the caller may read (#4136).
-            Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
-                let server = self.clone();
-                let body = scoped.clone();
-                super::scan_blocking(move || {
-                    server.correlated_page(
-                        body.as_ref().and_then(|q| q.filter.as_ref()),
-                        &sort,
-                        body.as_ref().and_then(|q| q.page.as_ref()),
-                        Some(&visible),
-                    )
-                })
-                .await?
-            }
-            read => read,
+        // #4136: the visible process ids are pushed into every SQL read.
+        let visible_ids: Option<Vec<String>> = match &visible {
+            ReadScope::All => None,
+            ReadScope::Only(ids) => Some(ids.iter().cloned().collect()),
         };
+        let read = self.correlated_page(filter, &sort, page_request, visible_ids.as_deref());
         let page = match read {
             Ok(page) => page,
             Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
@@ -1311,9 +1306,9 @@ struct CorrWalk<'a> {
     backwards: bool,
     /// Rows read per shard at most (plus one probe row).
     budget: usize,
-    /// Set on a restricted caller's scan-admitted retry (#4136): only the
-    /// rows this scope admits count against `budget`.
-    scope: Option<&'a ReadScope>,
+    /// A restricted caller's visible process ids (#4136; `None`: every
+    /// row). Applied in SQL, so hidden rows are never read or charged.
+    visible: Option<&'a [String]>,
 }
 
 /// What a walk found on one shard.
@@ -1466,16 +1461,16 @@ impl ServerImpl {
 
     /// One page of `searchCorrelatedMessageSubscriptions`.
     ///
-    /// `scope` is `None` on the first attempt, where every row read counts
-    /// against the candidate budget. A restricted caller's retry passes its
-    /// scope, under scan admission: only rows it may read count, so hidden
-    /// rows never fail the search (#4136).
+    /// `visible` is a restricted caller's readable process ids (#4136;
+    /// `None`: every process). The restriction is part of every SQL read, so
+    /// hidden rows are never loaded and never count against the candidate or
+    /// group budget: one bounded attempt serves every caller.
     fn correlated_page(
         &self,
         filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page_request: Option<&models::SearchQueryPageRequest>,
-        scope: Option<&ReadScope>,
+        visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
@@ -1487,59 +1482,17 @@ impl ServerImpl {
         // (and its 400 above the candidate budget).
         // The walk's cursor seek binds extra parameters: a filter list that
         // leaves no room for them keeps the reference path, which accepts it.
-        match (
-            correlated_walk_order(sort).filter(|(order, _)| walk_admitted(*order, &pushed)),
-            scope,
-        ) {
-            (Some(walk_order), _) => self.correlated_page_walked(
+        match correlated_walk_order(sort).filter(|(order, _)| walk_admitted(*order, &pushed)) {
+            Some(walk_order) => self.correlated_page_walked(
                 filter,
                 &pushed,
                 sort,
                 walk_order,
                 page_request,
-                (CANDIDATE_BUDGET, scope),
+                (CANDIDATE_BUDGET, visible),
             ),
-            (None, None) => self.correlated_page_in_memory(filter, &pushed, sort, page_request),
-            (None, Some(scope)) => self.correlated_page_scoped(
-                filter,
-                &pushed,
-                sort,
-                page_request,
-                CANDIDATE_BUDGET,
-                scope,
-            ),
+            None => self.correlated_page_in_memory(filter, &pushed, sort, page_request, visible),
         }
-    }
-
-    /// [`Self::correlated_page_in_memory`] for a restricted caller (#4136):
-    /// the candidates are walked in key order, so only the rows `scope`
-    /// admits are held and counted against `budget` (per shard).
-    fn correlated_page_scoped(
-        &self,
-        filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
-        pushed: &Pushed,
-        sort: &[query::SortKey],
-        page: Option<&models::SearchQueryPageRequest>,
-        budget: usize,
-        scope: &ReadScope,
-    ) -> Result<CorrPage, CorrPageError> {
-        let mut matched = Vec::new();
-        if let Some(predicates) = pushed.predicates("subscriptionKey", true) {
-            let walk = CorrWalk {
-                filter,
-                predicates: &predicates,
-                order: layer::CorrelationOrder::MessageKey,
-                descending: false,
-                backwards: false,
-                budget,
-                scope: Some(scope),
-            };
-            for (_, shard) in self.store.shards() {
-                let out = self.walk_correlations(&shard, &walk, None, usize::MAX, usize::MAX)?;
-                matched.extend(out.kept);
-            }
-        }
-        page_correlations(matched, sort, page)
     }
 
     /// The reference path: every candidate under the per-shard budget,
@@ -1551,8 +1504,9 @@ impl ServerImpl {
         pushed: &Pushed,
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
+        visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
-        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false)?;
+        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible)?;
         let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
@@ -1589,50 +1543,35 @@ impl ServerImpl {
         // reference path serves it.
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            // A restricted walk's budget says nothing about how many hidden
-            // rows lie ahead, so it does not shorten the chunk.
-            let (n, group_budget) = match walk.scope {
-                None => (chunk.min(reach.saturating_sub(scanned)), walk.budget),
-                Some(_) => (chunk.min(reach.max(WALK_CHUNK)), usize::MAX),
-            };
+            let n = chunk.min(reach.saturating_sub(scanned));
             let mut rows = shard
                 .with_read_conn(|c| {
-                    layer::correlations_in_order(
+                    layer::correlations_in_order_visible(
                         c,
                         walk.predicates,
-                        walk.order,
-                        walk.descending,
-                        walk.backwards,
+                        (walk.order, walk.descending, walk.backwards),
                         pos.as_ref(),
-                        (n, group_budget),
+                        (n, walk.budget),
+                        walk.visible,
                     )
                 })
                 .map_err(narrow)?;
             let exhausted = rows.len() < n;
             let in_budget = walk.budget.saturating_sub(scanned);
-            let mut over = walk.scope.is_none() && rows.len() > in_budget;
-            if walk.scope.is_none() {
-                rows.truncate(in_budget);
-                scanned = scanned.saturating_add(rows.len());
-            }
+            let over = rows.len() > in_budget;
+            rows.truncate(in_budget);
+            scanned = scanned.saturating_add(rows.len());
             if let Some(last) = rows.last() {
                 pos = Some(last.clone());
             }
             // Count-only chunks skip the definition hydration when the
             // filter cannot observe it (#4151).
-            let hydrate = walk.scope.is_some()
-                || out.kept.len() < keep
-                || filter_needs_definition(walk.filter);
-            let mut entries = if hydrate {
+            let hydrate = out.kept.len() < keep || filter_needs_definition(walk.filter);
+            let entries = if hydrate {
                 self.correlated_entries(rows)?
             } else {
                 self.correlated_entries_unhydrated(rows)?
             };
-            if let Some(scope) = walk.scope {
-                (entries, over) =
-                    charge_visible(entries, scope, in_budget, |e| &e.process_definition_id);
-                scanned = scanned.saturating_add(entries.len());
-            }
             for e in entries {
                 if !corr_matches(walk.filter, &e) {
                     continue;
@@ -1701,7 +1640,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        (budget, scope): (usize, Option<&ReadScope>),
+        (budget, visible): (usize, Option<&[String]>),
     ) -> Result<CorrPage, CorrPageError> {
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1745,7 +1684,7 @@ impl ServerImpl {
             descending,
             backwards,
             budget,
-            scope,
+            visible,
         };
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -2630,9 +2569,13 @@ mod tests {
     fn unhydrated_count_join_matches_the_hydrated_join() {
         let server = ServerImpl::default();
         seed_correlations(&server);
-        let Ok(rows) =
-            server.correlation_rows(&Pushed::correlated(None), true, CANDIDATE_BUDGET, false)
-        else {
+        let Ok(rows) = server.correlation_rows(
+            &Pushed::correlated(None),
+            true,
+            CANDIDATE_BUDGET,
+            false,
+            None,
+        ) else {
             panic!("rows");
         };
         let Ok(full) = server.correlated_entries(rows.clone()) else {
@@ -2679,7 +2622,7 @@ mod tests {
         seed_correlations(&server);
         // 90 rows, 12 of them owned by the unprojected instance 106.
         let all = server
-            .correlated_page_in_memory(None, &Pushed::correlated(None), &[], None)
+            .correlated_page_in_memory(None, &Pushed::correlated(None), &[], None, None)
             .ok()
             .expect("reference page");
         assert_eq!(all.response.total_items, 78);
@@ -2742,6 +2685,7 @@ mod tests {
                                 &pushed,
                                 &sort,
                                 page.as_ref(),
+                                None,
                             )
                             .ok()
                             .expect("reference page");
@@ -2815,7 +2759,7 @@ mod tests {
                 Some(&p),
                 (CANDIDATE_BUDGET, None),
             );
-            let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p));
+            let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p), None);
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
             assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
         }
@@ -2855,7 +2799,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "processDefinitionId": "proc1" })).unwrap();
         let narrowed = Pushed::correlated(Some(&one));
         let reference = server
-            .correlated_page_in_memory(Some(&one), &narrowed, &[], None)
+            .correlated_page_in_memory(Some(&one), &narrowed, &[], None, None)
             .ok()
             .expect("reference");
         let walked = page(Some(&one), &narrowed, 90).ok().expect("exact budget");
@@ -2967,7 +2911,13 @@ mod tests {
                         .ok()
                         .expect("walked page");
                     let reference = server
-                        .correlated_page_in_memory(filter.as_ref(), &pushed, &sort, Some(&page))
+                        .correlated_page_in_memory(
+                            filter.as_ref(),
+                            &pushed,
+                            &sort,
+                            Some(&page),
+                            None,
+                        )
                         .ok()
                         .expect("reference page");
                     assert_eq!(

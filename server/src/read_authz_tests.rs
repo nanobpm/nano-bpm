@@ -2085,6 +2085,161 @@ async fn hidden_message_subscriptions_never_exhaust_a_restricted_search() {
     }
 }
 
+/// The status and body of a correlated-subscription search, 200 or 400.
+async fn correlated_outcome(s: &ServerImpl, body: serde_json::Value) -> (u16, serde_json::Value) {
+    use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Correlated;
+    let q = Some(serde_json::from_value(body).expect("a query"));
+    match s.search_correlated_message_subscriptions_impl(&q).await {
+        Ok(Correlated::Status200_TheCorrelatedMessageSubscriptionsSearchResult(r)) => {
+            (200, serde_json::to_value(r).expect("serializes"))
+        }
+        Ok(Correlated::Status400_TheProvidedDataIsNotValid(p)) => {
+            (400, serde_json::to_value(p).expect("serializes"))
+        }
+        other => panic!("expected a 200 or a 400: {other:?}"),
+    }
+}
+
+/// `rows` correlations of `instance`, message keys from `first`, inserted
+/// straight into the history (no definition snapshot: the instance's own
+/// definition attributes them).
+fn seed_correlations_of(f: &Fixture, rows: i64, first: i64, instance: u64) {
+    hide(
+        f,
+        rows,
+        &format!(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) \
+             SELECT i + {first}, i + {first} + 5000000, ?1, 1, 'work', 'm', 'k', 0, 1 FROM n"
+        ),
+        instance,
+    );
+}
+
+/// R9309 (#4136): a restricted correlated search pushes the caller's
+/// readable process ids into the SQL read, before equal-key grouping. A
+/// hidden instance whose correlations alone exceed the candidate (and tie
+/// group) budget never fails it, in every walk order and the in-memory plan.
+#[tokio::test]
+async fn hidden_oversized_correlation_group_never_fails_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    seed_correlations_of(&f, HIDDEN_ROWS, 0, f.instances["pb"]);
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in [
+        serde_json::json!({}),
+        sorted_by("processInstanceKey"),
+        sorted_by("messageKey"),
+        sorted_by("messageName"),
+    ] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 1, "{body}");
+        assert_eq!(field_values(&page, "processDefinitionId"), ["pa"], "{body}");
+    }
+    // The same hidden group fails the unrestricted caller's index-served
+    // walk: it is over the group budget, and only the restriction skips it.
+    let (status, _) = correlated_outcome(s, sorted_by("processInstanceKey")).await;
+    assert_eq!(status, 400);
+}
+
+/// R9309 (#4136): a caller with no process grant reads no correlation and
+/// gets an empty page, not a failure, however many rows exist.
+#[tokio::test]
+async fn ungranted_caller_gets_an_empty_correlated_page() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    seed_correlations_of(&f, HIDDEN_ROWS, 0, f.instances["pb"]);
+    for body in [serde_json::json!({}), sorted_by("processInstanceKey")] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 0, "{body}");
+    }
+}
+
+/// R9309 (#4136): a visible tie group over the budget behaves for a
+/// restricted caller exactly as for an unrestricted one (the same bounded
+/// group budget, no unlimited retry).
+#[tokio::test]
+async fn visible_oversized_correlation_group_matches_the_unrestricted_result() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_correlations_of(&f, HIDDEN_ROWS, 0, f.instances["pa"]);
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let pa = f.instances["pa"].to_string();
+    for sort in ["processInstanceKey", "messageKey", "messageName"] {
+        let body = serde_json::json!({
+            "filter": { "processInstanceKey": pa },
+            "sort": [{ "field": sort }],
+            "page": { "limit": 5 },
+        });
+        let restricted = as_alice(correlated_outcome(s, body.clone())).await;
+        let unrestricted = correlated_outcome(s, body.clone()).await;
+        assert_eq!(restricted, unrestricted, "{body}");
+    }
+    let (status, _) = as_alice(correlated_outcome(s, sorted_by("processInstanceKey"))).await;
+    assert_eq!(status, 400, "the visible group alone is over the budget");
+}
+
+/// R9309 (#4136): a restricted walk pages across several SQL chunks with
+/// hidden rows interleaved, page-for-page as the unrestricted caller pages
+/// the visible rows alone.
+#[tokio::test]
+async fn restricted_correlated_pages_cross_chunk_boundaries() {
+    let f = fixture().await;
+    let s = &f.server;
+    // Interleaved message keys: the hidden instance's rows fall between the
+    // visible ones in message-key order.
+    for i in 0..3 {
+        seed_correlations_of(&f, 300, i * 2000, f.instances["pa"]);
+        seed_correlations_of(&f, 300, i * 2000 + 1000, f.instances["pb"]);
+    }
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let pa = f.instances["pa"].to_string();
+    for sort in ["messageKey", "processInstanceKey", "messageName"] {
+        let mut keys = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut page = serde_json::json!({ "limit": 170 });
+            if let Some(a) = &after {
+                page["after"] = serde_json::json!(a);
+            }
+            let body = serde_json::json!({ "sort": [{ "field": sort }], "page": page });
+            let (status, restricted) = as_alice(correlated_outcome(s, body.clone())).await;
+            assert_eq!(status, 200, "{body}: {restricted}");
+            let mut filtered = body.clone();
+            filtered["filter"] = serde_json::json!({ "processInstanceKey": pa });
+            let (_, unrestricted) = correlated_outcome(s, filtered).await;
+            assert_eq!(restricted, unrestricted, "{body}");
+            let items = restricted["items"].as_array().expect("items");
+            if items.is_empty() {
+                break;
+            }
+            keys.extend(items.iter().map(|i| i["messageKey"].clone()));
+            after = restricted["page"]["endCursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(keys.len(), 900, "{sort}");
+    }
+}
+
 /// #4136 review: as above, for open wait states.
 #[tokio::test]
 async fn hidden_wait_states_never_exhaust_a_restricted_search() {
