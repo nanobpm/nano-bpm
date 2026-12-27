@@ -364,6 +364,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(HANDOVER_NAME), b"{\"state\":\"fen").unwrap();
         assert!(load(&dir).is_err());
-        assert!(crate::basecopy_transfer::lock_data_dir_for_serving(&dir).is_err());
+        assert!(crate::basecopy_transfer::lock_data_dir_for_serving(&dir, || Ok(())).is_err());
     }
 }

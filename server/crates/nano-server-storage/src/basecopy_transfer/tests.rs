@@ -419,7 +419,9 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
     record_attached(&dest, "http://a.example.com/", "j1", Some(7)).unwrap();
     check_attached(&dest, "http://a.example.com").unwrap();
     // #4333: without a completed go-live its source may still lead.
-    let refused = lock_data_dir_for_serving(&dest).unwrap_err().to_string();
+    let refused = lock_data_dir_for_serving(&dest, || Ok(()))
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains("go-live"), "{refused}");
     check_attached(&dest, "http://a.example.com").unwrap();
     let ticket = crate::handover::Ticket {
@@ -436,7 +438,13 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
         },
     )
     .unwrap();
-    let held = lock_data_dir_for_serving(&dest).unwrap();
+    // Refused settings leave the directory as it was.
+    let other = || Err(BaseCopyError::Adoption("other stores".into()));
+    let refused = lock_data_dir_for_serving(&dest, other).unwrap_err();
+    assert!(refused.to_string().contains("other stores"), "{refused}");
+    assert!(dest.join(ATTACHED_NAME).exists());
+    let held = lock_data_dir_for_serving(&dest, || Ok(())).unwrap();
+    assert!(!dest.join(ATTACHED_NAME).exists());
     // A follower is refused while the node serves, and after it stops the
     // directory needs a fresh attach: its journal may hold local events.
     assert!(lock_data_dir(&dest).is_err());
@@ -452,7 +460,7 @@ fn an_attach_holds_the_lock_from_before_the_pull() {
     // The attach takes the lock before the pull validates the empty
     // directory, so a serving node starting meanwhile is refused.
     let held = lock_data_dir(&dest).unwrap();
-    assert!(lock_data_dir_for_serving(&dest).is_err());
+    assert!(lock_data_dir_for_serving(&dest, || Ok(())).is_err());
     pull_base_copy(&mut DirSource::new(&outbox), &dest, &PullOptions::default()).unwrap();
     recover_pulled_copy(&dest, None).unwrap();
     drop(held);

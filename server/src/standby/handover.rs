@@ -795,6 +795,16 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
                 .into(),
         ));
     }
+    // The server that will lead, before the source is asked for anything: under
+    // these settings it must open the stores this go-live hands over. One
+    // started later is checked again when it locks the directory.
+    nano_server_storage::basecopy::check_layout(
+        dir,
+        Some(&dir.join("journal.jsonl")),
+        Some(&dir.join("read-model.sqlite")),
+        crate::base_copy_trigger::configured_layout(),
+    )
+    .map_err(|e| (2, format!("go-live refused: {e}")))?;
     handover::check_platform().map_err(failed)?;
     let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     let record = handover::load_settled(dir).map_err(failed)?;
@@ -1197,7 +1207,7 @@ mod tests {
         handover::store(&dir, &Record::Resumed { ticket }).unwrap();
         assert!(lock_fenced(&dir).unwrap().is_none());
         // The lock is free again for the ordinary start.
-        assert!(basecopy_transfer::lock_data_dir_for_serving(&dir).is_ok());
+        assert!(basecopy_transfer::lock_data_dir_for_serving(&dir, || Ok(())).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

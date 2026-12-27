@@ -430,6 +430,31 @@ fn hold_archive(dir: &Path, single_node: bool, data_dirs: &[PathBuf]) {
     }
 }
 
+/// Which stores this process's settings open.
+pub(crate) fn configured_layout() -> basecopy::StoreLayout {
+    let partitions = crate::partition_count_from_env();
+    basecopy::StoreLayout {
+        segmented: crate::seglog::segmented_enabled(),
+        partitions,
+        // An invalid topology is refused by the start itself; it is no reason
+        // to adopt a copy first.
+        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
+            .is_ok_and(|t| t.is_single_node()),
+    }
+}
+
+/// Locks `dir` for this serving node. A directory that took over from a
+/// source opens only with the stores it took over (#4333).
+pub(crate) fn lock_for_serving(
+    dir: &Path,
+    journal: Option<&Path>,
+    db: Option<&Path>,
+) -> std::io::Result<std::fs::File> {
+    nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir, || {
+        basecopy::check_layout(dir, journal, db, configured_layout())
+    })
+}
+
 /// Checks every directory a base copy may have been restored into, before any
 /// store is opened or changed (#4329). A copy cut off mid-way, or one that
 /// fails its checksums or is not the store the node is configured to open,
@@ -439,15 +464,7 @@ fn hold_archive(dir: &Path, single_node: bool, data_dirs: &[PathBuf]) {
 /// this node is configured with.
 pub(crate) fn check_restored_copies(journal: Option<&Path>, db: Option<&Path>) {
     let archive = archive_binding(crate::archive_target_from_env().as_ref());
-    let partitions = crate::partition_count_from_env();
-    let layout = basecopy::StoreLayout {
-        segmented: crate::seglog::segmented_enabled(),
-        partitions,
-        // An invalid topology is refused by the start itself; it is no reason
-        // to adopt a copy first.
-        single_node: crate::cluster::Topology::try_from_env(partitions as u64)
-            .is_ok_and(|t| t.is_single_node()),
-    };
+    let layout = configured_layout();
     if let Some(crate::ArchiveTarget::Dir(dir)) = crate::archive_target_from_env() {
         hold_archive(&dir, layout.single_node, &copy_dirs(journal, db));
     }

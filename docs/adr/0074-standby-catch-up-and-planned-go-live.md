@@ -312,6 +312,11 @@ What each side does after a crash, by the state it finds in its own file:
   `Applied` and keeps asking; the only other way out is the independently fenced
   `--source-unreachable` path above. The case "standby crashes between S3 and S4" above uses this
   recorded proof, not `applied(F)`, when the source is down.
+- **The new leader opens only the stores it took over.** The handed-over directory is a one-partition,
+  single-node, segmented store. Under other settings a server would open other files and serve without
+  acknowledged instances, with the source already fenced. `go-live` therefore checks its own settings
+  before S1, in every mode. A server start checks them again under the data-directory lock whenever
+  `handover.json` says `leading`, and changes nothing when it refuses.
 
 So exactly one node can lead at any time: before the fence, only the source; after the fence, only a
 standby that has applied through `F`. Killing either process at any point never yields two leaders,

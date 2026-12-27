@@ -19,6 +19,11 @@ from backup, which loses the writes since the switch.
 - **Never start a fenced source, a standby that has not gone live, or a rolled-back new node with a
   release that lacks this feature.** An older binary ignores `handover.json`, so it would lead next to
   the other node.
+- The new node keeps the source's store layout: one node, one partition, the segmented journal, and the
+  journal and `read-model.sqlite` both in `<dir>`. `go-live` exits 2 before it asks the source for
+  anything if `NANOBPMN_JOURNAL_SEGMENTED=0`, `NANOBPMN_PARTITIONS` or `NANOBPMN_NODES` says
+  otherwise. Every later start on `<dir>` checks the same and refuses without changing `<dir>`:
+  correct the setting and start it again.
 - Two nodes never share one history archive directory. The second one to start refuses.
 
 ## Go live

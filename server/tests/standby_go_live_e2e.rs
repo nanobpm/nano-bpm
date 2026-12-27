@@ -130,6 +130,27 @@ impl Drop for Pair {
 
 fn run(mut command: Command) -> (i32, String, String) {
     let out = command.output().expect("run a standby command");
+    outcome(out)
+}
+
+/// [`run`] for a command that must exit although `--serve` would keep it
+/// running: one that serves instead is killed and fails the test.
+fn run_refused(mut command: Command) -> (i32, String, String) {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().expect("run a standby command");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > BUDGET {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the command was not refused: {command:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    outcome(child.wait_with_output().unwrap())
+}
+
+fn outcome(out: std::process::Output) -> (i32, String, String) {
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -306,8 +327,8 @@ fn is_fenced(port: u16) {
 }
 
 /// The server does not start on `dir`, and says why.
-fn refuses_to_serve(dir: &Path) {
-    let mut child = Node::spawn(dir, &[]);
+fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
+    let mut child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
 }
@@ -598,7 +619,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     assert!(!(on_a && on_b), "{point}: two nodes may lead");
     assert_eq!(on_a, !fenced && first != Some(0), "{point}");
     if !on_b {
-        refuses_to_serve(&pair.standby_dir());
+        refuses_to_serve(&pair.standby_dir(), &[]);
     }
     if on_a {
         // Before the fence the source returns to service by itself.
@@ -923,6 +944,134 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
     }
 }
 
+/// Settings under which a server opens other stores than the one-partition,
+/// segmented ones that a go-live leaves.
+const OTHER_LAYOUTS: [&[(&str, &str)]; 3] = [
+    &[("NANOBPMN_JOURNAL_SEGMENTED", "0")],
+    &[("NANOBPMN_PARTITIONS", "2")],
+    &[
+        ("NANOBPMN_NODES", "http://127.0.0.1:1,http://127.0.0.1:2"),
+        ("NANOBPMN_NODE_ID", "0"),
+    ],
+];
+
+/// Every file below `dir` with its bytes.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(tree(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+/// `--serve` hands its settings to the new server. Settings that would open
+/// other stores stop every go-live, first or resumed, planned or without the
+/// source, before anything is asked of the source or recorded.
+#[test]
+fn a_go_live_with_another_store_layout_is_refused() {
+    let pair = Pair::new("layout");
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 5);
+    pair.attach();
+    let standby = pair.standby_dir();
+    let gone = ["--source-unreachable", "--confirm-source-stopped"];
+    let refused = |extra: &[&str]| {
+        let before = tree(&standby);
+        for env in OTHER_LAYOUTS {
+            let args = [
+                &["--new-leader", LEADER, "--ready-ms", "50", "--serve"],
+                extra,
+            ]
+            .concat();
+            let (code, out, err) = run_refused(pair.command("go-live", &args, env));
+            assert_eq!(code, 2, "{env:?}: {out} {err}");
+            assert!(err.contains(env[0].0), "{env:?}: {err}");
+            assert!(!out.contains("STANDBY_DRAINED"), "{out}");
+            assert!(before == tree(&standby), "{env:?} changed the standby");
+        }
+    };
+    refused(&[]);
+    acked.extend(create_n(source.port, 1));
+    assert_eq!(pair.leaders(), (true, false));
+
+    // Resumed, with the source's fence unknown and then proven.
+    pair.go_live(&[(CRASH, "standby-applied")]);
+    assert!(matches!(
+        pair.record(&standby),
+        Some(Record::Applied { .. })
+    ));
+    refused(&[]);
+    // The first run only learns that the source serves on, and tails again.
+    let died = (0..3).any(|_| pair.go_live(&[(CRASH, "standby-fence-proof")]).0 == -1);
+    assert!(died, "the go-live reached the fence proof");
+    assert!(matches!(
+        pair.record(&standby),
+        Some(Record::FenceProof { .. })
+    ));
+    refused(&[]);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    let leader = Node::boot(&standby, &[]);
+    holds_all(leader.port, &acked);
+    drop((source, leader));
+
+    let pair = Pair::new("layout-gone");
+    let mut source = pair.source(&[]);
+    create_n(source.port, 1);
+    pair.attach();
+    source.kill();
+    let standby = pair.standby_dir();
+    for env in OTHER_LAYOUTS {
+        let args = [&["--new-leader", LEADER][..], &gone].concat();
+        let (code, _, err) = run_refused(pair.command("go-live", &args, env));
+        assert_eq!(code, 2, "{env:?}: {err}");
+        assert_eq!(pair.record(&standby), None);
+    }
+}
+
+/// The server may start later, with other settings than the go-live had. One
+/// that would open other stores than the handed-over ones is refused and
+/// changes nothing, so correcting the setting is enough.
+#[test]
+fn a_new_leader_starts_only_on_the_stores_it_took_over() {
+    let pair = Pair::new("layout-start");
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 20);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    let dir = pair.standby_dir();
+    let elsewhere = pair.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let db = elsewhere.join("read-model.sqlite");
+    let split = [("NANOBPMN_READ_DB", db.to_str().unwrap())];
+    let refused = || {
+        let before = tree(&dir);
+        for env in OTHER_LAYOUTS.into_iter().chain([&split[..]]) {
+            refuses_to_serve(&dir, env);
+            assert!(before == tree(&dir), "{env:?} changed the directory");
+        }
+    };
+    // Before its first start, and after it served.
+    refused();
+    let mut leader = Node::boot(&dir, &[]);
+    holds_all(leader.port, &acked);
+    acked.extend(create_n(leader.port, 1));
+    leader.kill();
+    refused();
+    let leader = Node::boot(&dir, &[]);
+    holds_all(leader.port, &acked);
+    assert_eq!(activate(leader.port, 5000, 600_000).len(), acked.len());
+}
+
 /// The no-write rollback: the new node gives the lead up for good, then the
 /// old source serves again. Killed between its steps, it still ends that way.
 /// With a write on the new leader it is refused.
@@ -962,7 +1111,7 @@ fn a_rollback_without_writes_returns_the_lead() {
     assert_eq!((code, proof.exists()), (1, false));
     let (code, _, err) = rollback("rollback-release", &new, &[]);
     assert_eq!(code, 0, "{err}");
-    refuses_to_serve(&new);
+    refuses_to_serve(&new, &[]);
     let (code, _, err) = rollback("rollback-resume", &old, &[]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(pair.leaders(), (true, false));

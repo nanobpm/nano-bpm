@@ -42679,7 +42679,7 @@ async fn main() {
     let _data_dir_locks: Vec<std::fs::File> = data_dirs
         .iter()
         .map(|dir| {
-            nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir)
+            base_copy_trigger::lock_for_serving(dir, journal, db)
                 .unwrap_or_else(|e| standby::refuse_boot(&e.to_string()))
         })
         .collect();

@@ -601,13 +601,23 @@ pub fn lock_data_dir(dest: &Path) -> io::Result<File> {
 /// events, so its journal is no longer a prefix of the source's; following
 /// again must then require a fresh `standby attach` rather than trusting the
 /// local cursor (#4455 review). Fails if the record cannot be removed.
-pub fn lock_data_dir_for_serving(dest: &Path) -> io::Result<File> {
+///
+/// `leading` runs for a directory that took over from a source, before
+/// anything in it changes: it refuses a node configured to open other stores
+/// than the ones handed over ([`crate::basecopy::check_layout`]).
+pub fn lock_data_dir_for_serving(
+    dest: &Path,
+    leading: impl FnOnce() -> Result<(), BaseCopyError>,
+) -> io::Result<File> {
     let lock = lock_data_dir(dest)?;
     // The one place a node may become a data directory's leader: a fenced
     // source, or a standby without a completed go-live, never serves (#4333).
     let record = crate::handover::load_settled(dest)?;
     crate::handover::may_serve(record.as_ref(), dest.join(ATTACHED_NAME).exists())
         .map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
+    if matches!(record, Some(crate::handover::Record::Leading { .. })) {
+        leading().map_err(|e| io::Error::other(format!("{}: {e}", dest.display())))?;
+    }
     match fs::remove_file(dest.join(ATTACHED_NAME)) {
         Ok(()) => sync_dir(dest)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
