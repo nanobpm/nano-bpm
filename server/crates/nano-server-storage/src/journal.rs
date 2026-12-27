@@ -2178,6 +2178,25 @@ impl Journal {
             .map(|_| ())
     }
 
+    /// The retained history an adoption's settlement backfill folds, for
+    /// [`AdoptionHistory::read`](crate::seglog::AdoptionHistory::read). `None`
+    /// when there is nothing to fold: no segmented log, or a known-diverged
+    /// one.
+    pub fn loss_history_source(&self) -> Option<crate::seglog::LossHistorySource> {
+        let shared = self.seg.clone().filter(|_| !self.divergence_recovery)?;
+        // The shared multi-partition writer journals `<partition>\t<json>`
+        // records: read them tagged and keep only this partition's own.
+        let tag = self
+            .shared_exporter
+            .is_some()
+            .then(|| (self.partition_id, shared.partitions()));
+        Some(crate::seglog::LossHistorySource::new(
+            shared,
+            tag,
+            self.floor_partition(),
+        ))
+    }
+
     /// [`restore_engine_from_snapshot`](Self::restore_engine_from_snapshot),
     /// returning the durable reconcile marker (#2589) it wrote, if any, so
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) can confirm it
@@ -2415,25 +2434,6 @@ impl Journal {
             self.fenced = true;
         }
         published
-    }
-
-    /// The retained history an adoption's settlement backfill folds, for
-    /// [`AdoptionHistory::read`](crate::seglog::AdoptionHistory::read). `None`
-    /// when there is nothing to fold: no segmented log, or a known-diverged
-    /// one.
-    pub fn loss_history_source(&self) -> Option<crate::seglog::LossHistorySource> {
-        let shared = self.seg.clone().filter(|_| !self.divergence_recovery)?;
-        // The shared multi-partition writer journals `<partition>\t<json>`
-        // records: read them tagged and keep only this partition's own.
-        let tag = self
-            .shared_exporter
-            .is_some()
-            .then(|| (self.partition_id, shared.partitions()));
-        Some(crate::seglog::LossHistorySource::new(
-            shared,
-            tag,
-            self.floor_partition(),
-        ))
     }
 
     /// During divergence recovery, durably raises this partition's backfill
