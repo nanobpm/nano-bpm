@@ -1363,6 +1363,9 @@ fn writer_loop(
         let idle_start = Instant::now();
         enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        // A base copy may hold the writer between two cycles (#4343).
+        let shared = Arc::clone(seg.shared());
+        let _cycle = shared.write_gate.enter(|| {});
         enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
@@ -1610,6 +1613,16 @@ fn writer_loop_async(
                 Err(_) => break,
             }
         };
+        // A base copy may hold the writer between two cycles (#4343).
+        let shared = Arc::clone(seg.shared());
+        let _cycle = shared.write_gate.enter(|| {
+            do_fsync(
+                &mut seg,
+                &mut unsynced_bytes,
+                &mut unsynced_writes,
+                &mut last_fsync,
+            );
+        });
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 

@@ -54,14 +54,26 @@
 //! file with more than one hard link (#4382), so a tool that moves a copy must
 //! not hard-link its files.
 //!
-//! Scope: the single-partition segmented layout. The multi-partition layout
-//! (`msnapshot.bin`, `*.ppmeta`) is refused; see ADR 0074 step I2.
+//! Several partitions (#4343, [`create_multi_base_copy`]): the partitions
+//! share one journal, but each has its own read-model shard with its own
+//! cursor, and the shards never stand at one journal position while the node
+//! works. The copy therefore also pauses the journal writer between two write
+//! cycles, waits (for at most [`DRAIN_WAIT`] at a time) until every shard has
+//! projected all its events, and fixes the copy there: `B` is then the end of
+//! the journal, and the base position of each partition is its shard's
+//! cursor. Each shard is backed up like the single read model; the combined
+//! snapshot (`msnapshot.bin`), the per-partition segment counts (`*.ppmeta`,
+//! `journal.pphead`) and the per-partition floors are copied with the
+//! journal. [`recover_multi`](crate::seglog::recover_multi) opens the result.
+//!
+//! Scope: a single node on the segmented journal. A cluster node holds only
+//! some of the partitions and is not a source.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::Engine;
 use nanobpmn_read_model::ReadStore;
@@ -69,6 +81,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::readstore::shard_db_path;
 use crate::seglog::{
     self, ACTIVE_NAME, CheckpointPermit, HEAD_NAME, INCARNATION_NAME, MULTI_SNAP_NAME,
     PP_META_SUFFIX, PPHEAD_NAME, RESEED_PENDING_PREFIX, SegRecovery, SegShared, UNIQUE_TMP_INFIX,
@@ -107,8 +120,31 @@ pub fn documents_dir(dir: &Path) -> PathBuf {
     dir.join("external").join(DOCUMENTS_LABEL)
 }
 
-/// The manifest format version this build writes and reads.
+/// The manifest format version of a single-partition copy.
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// The manifest format version of a copy with several partitions (#4343): a
+/// release that knows only one read model refuses it by its version.
+pub const MULTI_MANIFEST_VERSION: u32 = 2;
+
+/// The read model of a single-partition copy, and the name the shards of a
+/// copy with several partitions derive theirs from ([`shard_file`]).
+const READ_MODEL_NAME: &str = "read-model.sqlite";
+
+/// The name of partition `partition`'s read-model shard in a copy: the name
+/// the node derives from [`READ_MODEL_NAME`].
+pub fn shard_file(partition: u64) -> String {
+    shard_db_path(Some(Path::new(READ_MODEL_NAME)), partition, false)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The name of the terminal archive beside the read model named `read_model`.
+pub fn terminal_archive_file(read_model: &str) -> String {
+    ReadStore::terminal_archive_path(Path::new(read_model))
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// What the base copy does with one data-directory file (ADR 0074 section 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,10 +190,10 @@ pub fn classify(name: &str) -> Option<Disposition> {
     {
         return Some(Journal);
     }
-    if seglog::is_snap_file(name).is_some() {
+    if seglog::is_snap_file(name).is_some() || name == MULTI_SNAP_NAME {
         return Some(Journal);
     }
-    if name == HEAD_NAME {
+    if name == HEAD_NAME || name == PPHEAD_NAME {
         return Some(Regenerated);
     }
     if name == INCARNATION_NAME
@@ -165,19 +201,13 @@ pub fn classify(name: &str) -> Option<Disposition> {
         || name == "journal.backfill-floor"
         || name.ends_with(".archive-epoch")
         || name == "console-settings.json"
-    {
-        return Some(Copied);
-    }
-    if name.starts_with(RESEED_PENDING_PREFIX) || name.starts_with(seglog::STAGED_BASE_PREFIX) {
-        return Some(Refused);
-    }
-    if name == MULTI_SNAP_NAME
-        || name == PPHEAD_NAME
         || name.ends_with(PP_META_SUFFIX)
         || name.starts_with("journal.rebase-floor.p")
         || name.starts_with("journal.backfill-floor.p")
     {
-        // Multi-partition layout: not supported by this copy (see module doc).
+        return Some(Copied);
+    }
+    if name.starts_with(RESEED_PENDING_PREFIX) || name.starts_with(seglog::STAGED_BASE_PREFIX) {
         return Some(Refused);
     }
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -213,7 +243,32 @@ fn is_sqlite_store(name: &str) -> bool {
             | "read-model.terminal-archive.sqlite"
             | "var-spill.sqlite"
             | "var-store.sqlite"
-    )
+    ) || is_shard_store(name)
+}
+
+/// A read-model shard, or a shard's terminal archive.
+fn is_shard_store(name: &str) -> bool {
+    name.strip_prefix("read-model.p")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(p, _)| p.parse::<u64>().ok())
+        .is_some_and(|p| {
+            let shard = shard_file(p);
+            name == shard || name == terminal_archive_file(&shard)
+        })
+}
+
+/// A file only the other layout writes: such a directory was run both with
+/// one partition and with several, and its copy would leave data behind.
+fn is_other_layout(name: &str, partitioned: bool) -> bool {
+    if partitioned {
+        return seglog::is_snap_file(name).is_some();
+    }
+    name == MULTI_SNAP_NAME
+        || name == PPHEAD_NAME
+        || name.ends_with(PP_META_SUFFIX)
+        || name.starts_with("journal.rebase-floor.p")
+        || name.starts_with("journal.backfill-floor.p")
+        || is_shard_store(name)
 }
 
 /// The disposition of `name` when it is one of the `configured` SQLite store
@@ -298,7 +353,31 @@ pub struct Manifest {
     /// source keeps no `local` document store.
     #[serde(default)]
     pub documents_seq: Option<u64>,
+    /// The base position of every partition of a copy with several (#4343),
+    /// in partition order; empty for a single-partition copy. The partitions
+    /// share one journal, so `base_position` is the sum of theirs. The
+    /// snapshot coverage and the read-model digest are per partition:
+    /// `snapshot_covered` is 0 and `read_model_digest` is `None` above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partitions: Vec<PartitionBase>,
     pub files: Vec<ManifestFile>,
+}
+
+/// One partition of a base copy with several (#4343). All counts are of the
+/// partition's own events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionBase {
+    pub partition: u64,
+    /// The partition's events in the copied journal, and the cursor of its
+    /// read-model shard.
+    pub base_position: u64,
+    /// Events the copied engine snapshot covers, 0 without one.
+    pub snapshot_covered: u64,
+    /// The partition's events before the copied hot segments
+    /// (`<= snapshot_covered`): recovery replays the partition from here.
+    pub first_retained_event: u64,
+    /// The full digest of the shard at its base position.
+    pub read_model_digest: history_digest::CopyDigest,
 }
 
 /// Brings the pinned documents to their state at the base position `B`, and
@@ -334,7 +413,8 @@ impl std::fmt::Debug for DocumentsSource {
 /// from the journal directory.
 #[derive(Clone, Debug, Default)]
 pub struct BaseCopySources {
-    /// The read-model shard. Its cursor at the barrier is the base position.
+    /// The read model. Its cursor at the barrier is the base position. Not
+    /// used with several partitions, whose shards name their own files.
     pub read_model: PathBuf,
     /// Other SQLite stores (terminal archive, variable spill, variable store):
     /// the name the store has in the copy, and its path on the source.
@@ -426,14 +506,66 @@ pub fn create_base_copy(
     sources: &BaseCopySources,
     stage: &dyn Fn(CopyStage),
 ) -> io::Result<Manifest> {
+    if shared.partitions() != 0 {
+        return Err(io::Error::other(
+            "base copy: the journal has several partitions; use create_multi_base_copy",
+        ));
+    }
+    let read_models = [(READ_MODEL_NAME.to_string(), sources.read_model.clone())];
+    create(shared, permit, &[store], &read_models, dest, sources, stage)
+}
+
+/// [`create_base_copy`] of a journal with several partitions (#4343): `shards`
+/// holds the read-model shard of every partition. While the copy is pinned the
+/// journal writer is paused as well, so that every shard reaches the same
+/// journal position (see the module doc); writes wait for that moment.
+pub fn create_multi_base_copy(
+    shared: &SegShared,
+    permit: CheckpointPermit,
+    shards: &[(u64, std::sync::Arc<ReadStore>)],
+    dest: &Path,
+    sources: &BaseCopySources,
+    stage: &dyn Fn(CopyStage),
+) -> io::Result<Manifest> {
+    let mut shards: Vec<(u64, &ReadStore)> = shards.iter().map(|(p, s)| (*p, &**s)).collect();
+    shards.sort_by_key(|(p, _)| *p);
+    if shared.partitions() == 0
+        || !shards
+            .iter()
+            .map(|(p, _)| *p)
+            .eq(0..shared.partitions() as u64)
+    {
+        return Err(io::Error::other(format!(
+            "base copy needs the read-model shard of each of the journal's {} partitions",
+            shared.partitions()
+        )));
+    }
+    let mut stores = Vec::with_capacity(shards.len());
+    let mut read_models = Vec::with_capacity(shards.len());
+    for (partition, store) in shards {
+        let path = store.path().ok_or_else(|| {
+            io::Error::other("base copy refused: a read-model shard is in memory")
+        })?;
+        read_models.push((shard_file(partition), path.to_path_buf()));
+        stores.push(store);
+    }
+    create(shared, permit, &stores, &read_models, dest, sources, stage)
+}
+
+/// The copy of either layout: `stores` are the open read models and
+/// `read_models` their names in the copy and paths, in partition order.
+fn create(
+    shared: &SegShared,
+    permit: CheckpointPermit,
+    stores: &[&ReadStore],
+    read_models: &[(String, PathBuf)],
+    dest: &Path,
+    sources: &BaseCopySources,
+    stage: &dyn Fn(CopyStage),
+) -> io::Result<Manifest> {
     if !permit.is_for(shared) {
         return Err(io::Error::other(
             "base copy needs the checkpoint permit of the journal it copies",
-        ));
-    }
-    if !shared.per_partition_total.is_empty() {
-        return Err(io::Error::other(
-            "base copy supports the single-partition journal layout only",
         ));
     }
     if sources.history_archive_id.is_some()
@@ -465,24 +597,41 @@ pub fn create_base_copy(
     // after the barrier; pinning then would capture a torn archive. Under the
     // barrier, pin only when no append to a copied directory is in flight,
     // else release it (so the append can finish) and retry, within a bound.
-    let deadline = std::time::Instant::now() + ARCHIVE_SETTLE_TIMEOUT;
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let pinned = loop {
         {
-            let _barrier = store.copy_barrier();
-            let busy = sources
+            // Several partitions: no new events, and every shard at the end of
+            // its own. The shards keep projecting, so their barriers come
+            // after; both guards end with this attempt.
+            let paused_at = Instant::now();
+            let _pause = (shared.partitions() > 0).then(|| shared.write_gate.pause());
+            let drained = drain(shared, stores);
+            let _barriers: Vec<_> = stores.iter().map(|s| s.copy_barrier()).collect();
+            let appending = sources
                 .external
                 .iter()
-                .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0);
+                .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0)
+                .map(|(label, _)| format!("an append to the {label} archive is still in flight"));
+            let busy = if drained {
+                appending
+            } else {
+                Some("the read model has not projected the whole journal".to_string())
+            };
             match busy {
                 None => {
-                    let pinned = pin(shared, sources)?;
+                    let pinned = pin(shared, read_models, sources)?;
                     stage(CopyStage::Pinned);
+                    if shared.partitions() > 0 {
+                        tracing::info!(
+                            paused_us = paused_at.elapsed().as_micros() as u64,
+                            "base copy: journal writes were paused to pin every partition"
+                        );
+                    }
                     break pinned;
                 }
-                Some((label, _)) if std::time::Instant::now() >= deadline => {
+                Some(why) if Instant::now() >= deadline => {
                     return Err(io::Error::other(format!(
-                        "base copy refused: an append to the {label} archive is still in flight; \
-                         retry later"
+                        "base copy refused: {why}; retry later"
                     )));
                 }
                 Some(_) => {}
@@ -494,8 +643,30 @@ pub fn create_base_copy(
     write(pinned, dest, sources, stage)
 }
 
-/// How long the copy waits for in-flight history-archive appends to finish.
-const ARCHIVE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the copy retries while a history-archive append is in flight or
+/// (with several partitions) the read model is behind.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest the journal writer stays paused for the shards to catch up
+/// (#4343). A longer backlog is worked off over several short pauses.
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+
+/// Waits, with the writer paused, until every shard has projected all events
+/// of its partition; `false` when that takes longer than [`DRAIN_WAIT`].
+/// Always `true` for a single partition, whose cursor may be anywhere.
+fn drain(shared: &SegShared, stores: &[&ReadStore]) -> bool {
+    let give_up = Instant::now() + DRAIN_WAIT;
+    let totals = shared.per_partition_totals();
+    totals.iter().zip(stores).all(|(total, store)| {
+        while (store.exported_position() as u64) < *total {
+            if Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    })
+}
 
 /// Fails when the WAL of any store still pinned grew past `budget`.
 fn check_wals(wals: &[PathBuf], budget: u64) -> io::Result<()> {
@@ -693,12 +864,23 @@ struct PinnedSeg {
     file: PinnedFile,
 }
 
+/// One partition's counts at the barrier (see [`PartitionBase`]).
+struct PinnedPartition {
+    base: u64,
+    covered: u64,
+    first_retained: u64,
+    active_start: u64,
+}
+
 /// Everything the copy reads, fixed at the barrier.
 struct Pinned {
     base: u64,
     covered: u64,
     first_retained: u64,
-    read_model: PinnedDb,
+    /// Name in the copy and pinned store, in partition order.
+    read_models: Vec<(String, PinnedDb)>,
+    /// Per partition with several, else empty.
+    partitions: Vec<PinnedPartition>,
     sqlite: Vec<(String, PinnedDb)>,
     snapshot: Option<PinnedFile>,
     cold: Vec<PinnedFile>,
@@ -714,8 +896,13 @@ struct Pinned {
 }
 
 /// Pins the copy's state. Runs under the barrier: keep it to opening handles.
-fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
+fn pin(
+    shared: &SegShared,
+    read_models: &[(String, PathBuf)],
+    sources: &BaseCopySources,
+) -> io::Result<Pinned> {
     let src = shared.dir.as_path();
+    let partitioned = shared.partitions() > 0;
     // 1. Inventory: every file must be classified, none may be refused.
     let mut names: Vec<String> = Vec::new();
     for entry in fs::read_dir(src)? {
@@ -726,7 +913,9 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     let mut small = Vec::new();
     // The stores configured in this directory under a custom basename
     // (`NANOBPMN_READ_DB=<journal-dir>/history.sqlite`) and their sidecars.
-    let configured: Vec<String> = std::iter::once(&sources.read_model)
+    let configured: Vec<String> = read_models
+        .iter()
+        .map(|(_, p)| p)
         .chain(sources.sqlite.iter().map(|(_, p)| p))
         .filter(|p| p.parent().is_some_and(|d| same_dir(d, src)))
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -751,12 +940,19 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
                     .any(|e| e == name)
                     .then_some(Disposition::NotMoved)
             });
+        if is_other_layout(name, partitioned) {
+            return Err(io::Error::other(format!(
+                "base copy refused: {name} belongs to a node with {} (the directory was run with \
+                 another NANOBPMN_PARTITIONS)",
+                if partitioned { "one partition" } else { "several partitions" }
+            )));
+        }
         match kind {
             None => unknown.push(name.clone()),
             Some(Disposition::Refused) => {
                 return Err(io::Error::other(format!(
-                    "base copy refused: {name} is present (a repair is pending, a copy is cut off \
-                     or the layout is multi-partition)"
+                    "base copy refused: {name} is present (a repair is pending or a copy is cut \
+                     off)"
                 )));
             }
             Some(Disposition::Copied) => {
@@ -785,18 +981,31 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     }
 
     // 2. The SQLite stores, the read model first: its cursor R becomes B.
-    let read_model = PinnedDb::open(&sources.read_model)?;
-    let base = read_model.exported_position()?;
+    // Several shards were drained with the writer paused, so B is the end of
+    // the journal and each cursor is its partition's share of it.
+    let mut shards = Vec::with_capacity(read_models.len());
+    let mut cursors = Vec::with_capacity(read_models.len());
+    for (name, path) in read_models {
+        let db = PinnedDb::open(path)?;
+        cursors.push(db.exported_position()?);
+        shards.push((name.clone(), db));
+    }
+    let base: u64 = cursors.iter().sum();
     let mut sqlite = Vec::new();
     for (name, path) in &sources.sqlite {
         sqlite.push((name.clone(), PinnedDb::open(path)?));
     }
 
     // 3. The newest snapshot, C (no checkpoint runs while the permit is held).
-    let snapshot = names
-        .iter()
-        .filter_map(|n| seglog::is_snap_file(n).map(|c| (c, n.clone())))
-        .max_by_key(|(c, _)| *c);
+    let snapshot = if partitioned {
+        let name = MULTI_SNAP_NAME.to_string();
+        names.contains(&name).then_some((0, name))
+    } else {
+        names
+            .iter()
+            .filter_map(|n| seglog::is_snap_file(n).map(|c| (c, n.clone())))
+            .max_by_key(|(c, _)| *c)
+    };
     let covered = snapshot.as_ref().map_or(0, |(c, _)| *c);
     if base < covered {
         return Err(io::Error::other(format!(
@@ -808,6 +1017,13 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     if base > total {
         return Err(invalid(format!(
             "read model cursor {base} is past the durable journal end {total}"
+        )));
+    }
+    if partitioned && (cursors != shared.per_partition_totals() || base != total) {
+        return Err(invalid(format!(
+            "base copy refused: the read-model shards stand at {cursors:?}, the partitions' \
+             events in the journal at {:?} (of {total})",
+            shared.per_partition_totals()
         )));
     }
     let snapshot = match snapshot {
@@ -843,7 +1059,14 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
     let active_start = shared.active_start.load(Ordering::Acquire);
     let active = PinnedFile::open(&shared.active_path, ACTIVE_NAME.to_string())?;
     let hot: Vec<(u64, u64)> = sealed.iter().map(|s| (s.start, s.end)).collect();
-    let first_retained = first_retained_event(&cold_ranges, &hot, active_start, covered, base)?;
+    let partitions = if partitioned {
+        pin_partitions(shared, &listed, &cursors)?
+    } else {
+        Vec::new()
+    };
+    // Each partition's own coverage of what was compacted is checked above.
+    let checked = if partitioned { u64::MAX } else { covered };
+    let first_retained = first_retained_event(&cold_ranges, &hot, active_start, checked, base)?;
 
     // 5. External directories, as they stand now: the pruner appends to the
     // history archive only between barriers, so each file's length now is a
@@ -871,7 +1094,8 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         base,
         covered,
         first_retained,
-        read_model,
+        read_models: shards,
+        partitions,
         sqlite,
         snapshot,
         cold,
@@ -883,6 +1107,51 @@ fn pin(shared: &SegShared, sources: &BaseCopySources) -> io::Result<Pinned> {
         documents,
         documents_seq,
     })
+}
+
+/// The per-partition counts of a journal with several partitions, checked as
+/// recovery needs them: the combined snapshot covers, for every partition,
+/// everything before the first hot segment, and nothing past its cursor.
+fn pin_partitions(
+    shared: &SegShared,
+    sealed: &[seglog::SealedSeg],
+    cursors: &[u64],
+) -> io::Result<Vec<PinnedPartition>> {
+    let active = shared.per_partition_starts();
+    let first = match sealed.first() {
+        None => active.clone(),
+        Some(seg) => {
+            let name = seglog::pp_meta_name(seg.start);
+            seglog::read_pp_meta(&shared.dir.join(&name))
+                .filter(|v| v.len() == cursors.len() && v.iter().sum::<u64>() == seg.start)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "base copy refused: {name} does not hold the per-partition counts of its \
+                         segment"
+                    ))
+                })?
+        }
+    };
+    let covered = seglog::multi_snapshot_covered(&shared.dir)?;
+    let counts = cursors.iter().zip(first).zip(active);
+    (0u64..)
+        .zip(counts)
+        .map(|(p, ((&base, first_retained), active_start))| {
+            let covered = covered.get(&p).copied().unwrap_or(0);
+            if first_retained > covered || covered > base {
+                return Err(invalid(format!(
+                    "base copy refused: partition {p} has {base} events, its snapshot covers \
+                     {covered} and its journal starts at {first_retained}"
+                )));
+            }
+            Ok(PinnedPartition {
+                base,
+                covered,
+                first_retained,
+                active_start,
+            })
+        })
+        .collect()
 }
 
 /// Opens every regular file under `dir` (staging files excepted).
@@ -933,7 +1202,8 @@ fn write(
         base,
         covered,
         first_retained,
-        read_model,
+        mut read_models,
+        partitions,
         sqlite,
         snapshot,
         cold,
@@ -958,21 +1228,27 @@ fn write(
     // (an early error drops, and so releases, every remaining pin).
     // The full history digest of the pinned snapshot the backup writes. The
     // scan keeps every store pinned, so it checks every WAL as it goes.
-    let mut read_model = read_model;
-    let mut wals: Vec<PathBuf> = vec![wal_path(&read_model.src)];
-    wals.extend(sqlite.iter().map(|(_, db)| wal_path(&db.src)));
-    let scan_wals = wals.clone();
-    let read_model_digest = history_digest::digest_pinned(&mut read_model.conn, move || {
-        check_wals(&scan_wals, budget).err().map(|e| e.to_string())
-    })
-    .map_err(|e| {
-        if e.starts_with("base copy aborted") {
-            io::Error::other(e)
-        } else {
-            io::Error::other(format!("digesting the read model: {e}"))
-        }
-    })?;
-    let mut dbs = vec![("read-model.sqlite".to_string(), read_model)];
+    let wals: Vec<PathBuf> = read_models
+        .iter()
+        .chain(&sqlite)
+        .map(|(_, db)| wal_path(&db.src))
+        .collect();
+    let mut digests = Vec::with_capacity(read_models.len());
+    for (_, db) in &mut read_models {
+        let scan_wals = wals.clone();
+        let digest = history_digest::digest_pinned(&mut db.conn, move || {
+            check_wals(&scan_wals, budget).err().map(|e| e.to_string())
+        })
+        .map_err(|e| {
+            if e.starts_with("base copy aborted") {
+                io::Error::other(e)
+            } else {
+                io::Error::other(format!("digesting the read model: {e}"))
+            }
+        })?;
+        digests.push(digest);
+    }
+    let mut dbs = read_models;
     dbs.extend(sqlite);
     for (i, (name, db)) in dbs.into_iter().enumerate() {
         let pinned_wals = wals.get(i..).unwrap_or(&[]);
@@ -994,10 +1270,16 @@ fn write(
         sealed,
         active_start,
         active,
-        covered,
+        partitions.is_empty().then_some(covered),
         base,
         dest,
     )?);
+    if !partitions.is_empty() {
+        let starts: Vec<u64> = partitions.iter().map(|p| p.active_start).collect();
+        let counts = seglog::encode_counts(&starts);
+        write_synced(&dest.join(PPHEAD_NAME), counts.as_bytes())?;
+        files.push(manifest_entry(dest, PPHEAD_NAME)?);
+    }
     for (name, bytes) in small {
         write_synced(&dest.join(&name), &bytes)?;
         files.push(manifest_entry(dest, &name)?);
@@ -1024,15 +1306,32 @@ fn write(
         seglog::fsync_dir(parent);
     }
 
+    let mut digests = digests.into_iter();
+    let (version, read_model_digest) = if partitions.is_empty() {
+        (MANIFEST_VERSION, digests.next())
+    } else {
+        (MULTI_MANIFEST_VERSION, None)
+    };
+    let partitions = (0u64..)
+        .zip(partitions.into_iter().zip(digests))
+        .map(|(partition, (p, read_model_digest))| PartitionBase {
+            partition,
+            base_position: p.base,
+            snapshot_covered: p.covered,
+            first_retained_event: p.first_retained,
+            read_model_digest,
+        })
+        .collect();
     let manifest = Manifest {
-        version: MANIFEST_VERSION,
+        version,
         base_position: base,
         snapshot_covered: covered,
         first_retained_event: first_retained,
         read_model_position: base,
         source_history_archive_id: sources.history_archive_id,
-        read_model_digest: Some(read_model_digest),
+        read_model_digest,
         documents_seq,
+        partitions,
         files,
     };
     write_manifest(dest, &manifest)?;
@@ -1116,17 +1415,21 @@ fn copy_pinned(file: PinnedFile, dest: &Path) -> io::Result<ManifestFile> {
 /// `B` byte for byte, then the events of the segment holding `B` (a sealed
 /// one, or the active one) streamed record by record into the copy's active
 /// segment.
+///
+/// `covered` is the snapshot's coverage of a single-partition journal. `None`
+/// with several partitions: the caller checked the coverage per partition, and
+/// `B` is the end of the journal, so the active segment is copied whole.
 fn copy_journal(
     sealed: Vec<PinnedSeg>,
     active_start: u64,
     active: PinnedFile,
-    covered: u64,
+    covered: Option<u64>,
     base: u64,
     dest: &Path,
 ) -> io::Result<Vec<ManifestFile>> {
     let mut files = Vec::new();
     let first = sealed.first().map_or(active_start, |s| s.start);
-    if first > covered {
+    if let Some(covered) = covered.filter(|c| first > *c) {
         return Err(invalid(format!(
             "journal events [{covered}, {first}) are no longer on disk; the base copy cannot be \
              taken"
@@ -1160,9 +1463,11 @@ fn copy_journal(
             (active_start, active)
         }
     };
-    let want = base - tail_start;
-    let target = dest.join(ACTIVE_NAME);
-    {
+    if covered.is_none() {
+        files.push(copy_pinned(tail_file, dest)?);
+    } else {
+        let want = base - tail_start;
+        let target = dest.join(ACTIVE_NAME);
         let mut src = io::BufReader::new((&tail_file.file).take(tail_file.len));
         let mut to = BufWriter::new(File::create(&target)?);
         let copied = seglog::copy_segment_prefix(&mut src, &mut to, want)?;
@@ -1173,8 +1478,8 @@ fn copy_journal(
             )));
         }
         to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        files.push(manifest_entry(dest, ACTIVE_NAME)?);
     }
-    files.push(manifest_entry(dest, ACTIVE_NAME)?);
     write_synced(&dest.join(HEAD_NAME), tail_start.to_string().as_bytes())?;
     files.push(manifest_entry(dest, HEAD_NAME)?);
     Ok(files)
@@ -1417,7 +1722,12 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     let raw = read_own_file(dir, MANIFEST_NAME)?.ok_or(BaseCopyError::Incomplete)?;
     let manifest: Manifest = serde_json::from_slice(&raw)
         .map_err(|e| BaseCopyError::Corrupt(format!("manifest: {e}")))?;
-    if manifest.version != MANIFEST_VERSION {
+    let version = if manifest.partitions.is_empty() {
+        MANIFEST_VERSION
+    } else {
+        MULTI_MANIFEST_VERSION
+    };
+    if manifest.version != version {
         return Err(BaseCopyError::Corrupt(format!(
             "manifest version {} (this build reads {MANIFEST_VERSION})",
             manifest.version
@@ -1440,30 +1750,72 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
             )));
         }
     }
-    let r = exported_position(&dir.join("read-model.sqlite")).map_err(BaseCopyError::Io)?;
-    if r != manifest.read_model_position
-        || r != manifest.base_position
-        || manifest.snapshot_covered > manifest.base_position
-        || manifest.first_retained_event > manifest.snapshot_covered
+    if manifest.partitions.is_empty() {
+        let Some(digest) = manifest.read_model_digest.as_ref() else {
+            return Err(BaseCopyError::Corrupt(
+                "the manifest records no read-model digest (a copy taken by an older release); \
+                 take a new base copy"
+                    .into(),
+            ));
+        };
+        check_read_model(
+            dir,
+            READ_MODEL_NAME,
+            [
+                manifest.first_retained_event,
+                manifest.snapshot_covered,
+                manifest.base_position,
+            ],
+            digest,
+        )?;
+    } else {
+        for (index, p) in (0u64..).zip(&manifest.partitions) {
+            if p.partition != index {
+                return Err(BaseCopyError::Corrupt(format!(
+                    "the manifest lists partition {} in place of {index}",
+                    p.partition
+                )));
+            }
+            check_read_model(
+                dir,
+                &shard_file(index),
+                [p.first_retained_event, p.snapshot_covered, p.base_position],
+                &p.read_model_digest,
+            )?;
+        }
+    }
+    let shared: u64 = manifest.partitions.iter().map(|p| p.base_position).sum();
+    if manifest.read_model_position != manifest.base_position
+        || (!manifest.partitions.is_empty() && shared != manifest.base_position)
     {
         return Err(BaseCopyError::Corrupt(format!(
-            "positions disagree: read model {r}, manifest B={} R={} C={} first={}",
-            manifest.base_position,
-            manifest.read_model_position,
-            manifest.snapshot_covered,
-            manifest.first_retained_event
+            "positions disagree: manifest B={} R={}, partitions {shared}",
+            manifest.base_position, manifest.read_model_position,
         )));
     }
-    let Some(digest) = manifest.read_model_digest.as_ref() else {
-        return Err(BaseCopyError::Corrupt(
-            "the manifest records no read-model digest (a copy taken by an older release); \
-             take a new base copy"
-                .into(),
-        ));
-    };
-    history_digest::check_copy(&dir.join("read-model.sqlite"), digest)
-        .map_err(|e| BaseCopyError::Corrupt(format!("read-model digest: {e}")))?;
     Ok(manifest)
+}
+
+/// Checks one copied read model: its cursor is the base position, the
+/// snapshot covers what the journal no longer holds, and its full history
+/// digest is the source's. `positions` are the first retained event, the
+/// snapshot's coverage and the base position.
+fn check_read_model(
+    dir: &Path,
+    name: &str,
+    positions: [u64; 3],
+    digest: &history_digest::CopyDigest,
+) -> Result<(), BaseCopyError> {
+    let [first, covered, base] = positions;
+    let db = dir.join(name);
+    let r = exported_position(&db).map_err(BaseCopyError::Io)?;
+    if r != base || covered > base || first > covered {
+        return Err(BaseCopyError::Corrupt(format!(
+            "positions disagree: {name} {r}, manifest B={base} C={covered} first={first}"
+        )));
+    }
+    history_digest::check_copy(&db, digest)
+        .map_err(|e| BaseCopyError::Corrupt(format!("{name} digest: {e}")))
 }
 
 /// Root-level names a copy may hold without the manifest listing them: the
@@ -1581,6 +1933,35 @@ pub fn recover_base_copy(
     Ok((engine, recovery, manifest))
 }
 
+/// [`recover_base_copy`] of a copy with several partitions (#4343): recovers
+/// every partition with [`recover_multi`](seglog::recover_multi) and checks
+/// that the journal, and each partition's part of it, ends at its base
+/// position. `varstore` opens the copied variable store after the adoption;
+/// it returns `None` when the source kept none.
+pub fn recover_multi_base_copy(
+    dir: &Path,
+    archive: Option<&ArchiveBinding>,
+    varstore: impl FnOnce(&Path) -> io::Result<Option<crate::varstore::VarStore>>,
+) -> io::Result<(seglog::MultiSegRecovery, Manifest)> {
+    let manifest = verify_base_copy(dir)?;
+    let bases: Vec<u64> = manifest.partitions.iter().map(|p| p.base_position).collect();
+    if bases.is_empty() {
+        return Err(invalid("the base copy has a single partition"));
+    }
+    startup_check(dir, archive)?;
+    let varstore = varstore(dir)?;
+    let owned: Vec<u64> = (0..bases.len() as u64).collect();
+    let recovery = seglog::recover_multi(dir, &owned, bases.len(), varstore.as_ref())?;
+    let ends = recovery.shared.per_partition_totals();
+    if recovery.total_events != manifest.base_position || ends != bases {
+        return Err(invalid(format!(
+            "recovered journal ends at {} {ends:?}, the base copy was taken at {} {bases:?}",
+            recovery.total_events, manifest.base_position
+        )));
+    }
+    Ok((recovery, manifest))
+}
+
 /// Writes the committed state of the SQLite store `src` to `dst` (a test
 /// reference: called under the copy barrier, it is the store at `B`).
 pub fn reference_copy(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1603,6 +1984,20 @@ pub struct ArchiveBinding {
 #[derive(Serialize, Deserialize)]
 struct Adopting {
     source_history_archive_id: u64,
+    /// The partitions of a copy with several (#4343), 0 for a single one.
+    #[serde(default)]
+    partitions: u64,
+}
+
+impl Adopting {
+    fn read(dir: &Path) -> Result<Option<Self>, BaseCopyError> {
+        read_own_file(dir, ADOPTING_NAME)?
+            .map(|raw| {
+                serde_json::from_slice(&raw)
+                    .map_err(|e| BaseCopyError::Corrupt(format!("{ADOPTING_NAME}: {e}")))
+            })
+            .transpose()
+    }
 }
 
 /// The startup check (#4329): run before any store in `dir` is opened. A
@@ -1624,27 +2019,21 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
         return Err(BaseCopyError::Incomplete);
     }
     let marker = dir.join(ADOPTING_NAME);
-    let pending = match read_own_file(dir, ADOPTING_NAME)? {
-        Some(raw) => Some(
-            serde_json::from_slice::<Adopting>(&raw)
-                .map_err(|e| BaseCopyError::Corrupt(format!("{ADOPTING_NAME}: {e}")))?
-                .source_history_archive_id,
-        ),
-        None => None,
-    };
-    let source_id = match pending {
+    let adopting = match Adopting::read(dir)? {
         // The copy was verified before the marker was written.
-        Some(id) => Some(id),
+        Some(pending) => Some(pending),
         None => {
             if own_metadata(&dir.join(MANIFEST_NAME))?.is_none() {
                 return Ok(());
             }
             let manifest = verify_base_copy(dir)?;
-            if let Some(id) = manifest.source_history_archive_id {
-                let json = serde_json::to_vec(&Adopting {
-                    source_history_archive_id: id,
-                })
-                .map_err(|e| BaseCopyError::Io(invalid(e.to_string())))?;
+            let adopting = manifest.source_history_archive_id.map(|id| Adopting {
+                source_history_archive_id: id,
+                partitions: manifest.partitions.len() as u64,
+            });
+            if let Some(adopting) = &adopting {
+                let json = serde_json::to_vec(adopting)
+                    .map_err(|e| BaseCopyError::Io(invalid(e.to_string())))?;
                 let tmp = dir.join(ADOPTING_TMP_NAME);
                 write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
                 persisted("adoption marker staged").map_err(BaseCopyError::Io)?;
@@ -1652,7 +2041,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
                 seglog::fsync_dir(dir);
                 persisted("adoption marker").map_err(BaseCopyError::Io)?;
             }
-            manifest.source_history_archive_id
+            adopting
         }
     };
     // Verified: retire the check now, before any store is opened. Opening a
@@ -1660,8 +2049,14 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
     // leave a manifest that every following start would refuse.
     retire_startup_check(dir).map_err(BaseCopyError::Io)?;
     persisted("manifest retired").map_err(BaseCopyError::Io)?;
-    if let Some(source_id) = source_id {
-        adopt_history_archive(dir, source_id, archive)?;
+    if let Some(adopting) = adopting {
+        let source_id = adopting.source_history_archive_id;
+        if adopting.partitions == 0 {
+            adopt_history_archive(dir, READ_MODEL_NAME, source_id, archive)?;
+        }
+        for p in 0..adopting.partitions {
+            adopt_history_archive(dir, &shard_file(p), source_id, archive)?;
+        }
         persisted("archive provenance translated").map_err(BaseCopyError::Io)?;
         fs::remove_file(&marker).map_err(BaseCopyError::Io)?;
         seglog::fsync_dir(dir);
@@ -1671,8 +2066,8 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
 }
 
 /// The parts of a starting node's configuration that decide which stores it
-/// opens. A base copy is taken from, and opens only as, a single node with one
-/// partition on the segmented journal.
+/// opens. A base copy is taken from, and opens only as, a single node on the
+/// segmented journal, with the partitions of its source.
 #[derive(Clone, Copy, Debug)]
 pub struct StoreLayout {
     pub segmented: bool,
@@ -1687,8 +2082,8 @@ pub struct StoreLayout {
 /// completed history would be gone without an error. The node must also run
 /// the segmented journal: the legacy one reads neither the copied snapshot nor
 /// the sealed segments, so it would start an emptier engine and reset the
-/// copied projection to match. Several partitions, or a multi-node cluster,
-/// open other read-model files than the copied one. Run before
+/// copied projection to match. Another number of partitions, or a multi-node
+/// cluster, opens other read-model files than the copied ones. Run before
 /// [`startup_check`], which retires the manifest; a directory holding no copy
 /// awaiting adoption passes (one that took over is checked with
 /// [`check_layout`] when it is locked).
@@ -1698,22 +2093,41 @@ pub fn check_store_paths(
     read_model: Option<&Path>,
     layout: StoreLayout,
 ) -> Result<(), BaseCopyError> {
-    if own_metadata(&dir.join(MANIFEST_NAME))?.is_none()
-        && own_metadata(&dir.join(ADOPTING_NAME))?.is_none()
-    {
-        return Ok(());
-    }
-    check_layout(dir, journal, read_model, layout)
+    let partitions = match read_own_file(dir, MANIFEST_NAME)? {
+        Some(raw) => serde_json::from_slice::<Manifest>(&raw)
+            .map_err(|e| BaseCopyError::Corrupt(format!("manifest: {e}")))?
+            .partitions
+            .len(),
+        None => match own_metadata(&dir.join(ADOPTING_NAME))? {
+            Some(_) => Adopting::read(dir)?.map_or(0, |a| a.partitions as usize),
+            None => return Ok(()),
+        },
+    };
+    check_stores(dir, journal, read_model, layout, partitions.max(1))
 }
 
 /// The checks of [`check_store_paths`], whether or not the copy in `dir` was
 /// adopted already. An attach adopts its copy, so a directory that takes over
-/// from its source (#4333) has no manifest left.
+/// from its source (#4333) has no manifest left. Only a single-partition node
+/// can take over.
 pub fn check_layout(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
     layout: StoreLayout,
+) -> Result<(), BaseCopyError> {
+    check_stores(dir, journal, read_model, layout, 1)
+}
+
+/// The checks of [`check_layout`] for a copy with `partitions` partitions.
+/// The shards of several are found beside the configured read model, by its
+/// name, so that path is the same for every layout.
+fn check_stores(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+    partitions: usize,
 ) -> Result<(), BaseCopyError> {
     if !layout.segmented {
         return Err(BaseCopyError::Adoption(
@@ -1722,10 +2136,11 @@ pub fn check_layout(
                 .to_string(),
         ));
     }
-    if layout.partitions != 1 || !layout.single_node {
+    if layout.partitions != partitions || !layout.single_node {
         return Err(BaseCopyError::Adoption(format!(
-            "the node is configured with {} partition(s) in a {} cluster; a base copy starts \
-             only as a single node with one partition (NANOBPMN_PARTITIONS, NANOBPMN_NODES)",
+            "the node is configured with {} partition(s) in a {} cluster; this base copy \
+             starts only as a single node with {partitions} partition(s) (NANOBPMN_PARTITIONS, \
+             NANOBPMN_NODES)",
             layout.partitions,
             if layout.single_node {
                 "single-node"
@@ -1744,12 +2159,12 @@ pub fn check_layout(
     }
     // By name as well as directory: the terminal archive is found beside the
     // read model from the configured path.
-    let own = |p: &Path| in_copy(p) && p.file_name().is_some_and(|n| n == "read-model.sqlite");
+    let own = |p: &Path| in_copy(p) && p.file_name().is_some_and(|n| n == READ_MODEL_NAME);
     if !read_model.is_some_and(own) {
         return Err(BaseCopyError::Adoption(format!(
             "the configured read model is {}; it must be the copied {}",
             read_model.map_or_else(|| "not set".to_string(), |p| p.display().to_string()),
-            dir.join("read-model.sqlite").display()
+            dir.join(READ_MODEL_NAME).display()
         )));
     }
     Ok(())
@@ -1763,16 +2178,17 @@ pub fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Translates the read model's history-archive provenance of the copy in
-/// `dir` from the source archive `source_id` to the configured `archive`,
+/// Translates the history-archive provenance of the read model `name` of the
+/// copy in `dir` from the source archive `source_id` to the configured `archive`,
 /// which must be the copy's own `external/history-archive`. With no
 /// provenance recorded there is nothing to translate.
 fn adopt_history_archive(
     dir: &Path,
+    name: &str,
     source_id: u64,
     archive: Option<&ArchiveBinding>,
 ) -> Result<(), BaseCopyError> {
-    let db = dir.join("read-model.sqlite");
+    let db = dir.join(name);
     let stored = nanobpmn_read_model::instance_history_archive_provenance(&db)
         .map_err(|e| BaseCopyError::Io(io::Error::other(e.to_string())))?;
     if stored.iter().all(Option::is_none) {

@@ -389,6 +389,7 @@ fn read_state(dest: &Path) -> Result<Option<Manifest>, PullError> {
                 source_history_archive_id: None,
                 read_model_digest: None,
                 documents_seq: None,
+                partitions: Vec::new(),
                 files: Vec::new(),
             })),
         },

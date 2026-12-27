@@ -812,6 +812,78 @@ pub struct SegShared {
     /// decoding the segment from its start: a standby tail poll then costs
     /// O(records returned), not O(segment).
     pub chunk_cursor: Mutex<Option<ChunkCursor>>,
+    /// Lets a base copy pause the writer between two write cycles (#4343).
+    pub write_gate: WriteGate,
+}
+
+/// Pauses the journal writer between two write cycles (#4343). A base copy of
+/// a multi-partition journal uses it to bring every read-model shard to one
+/// journal position. The writer holds the gate for a whole cycle (append,
+/// count, forward to the exporters, seal), so while it is paused the counts,
+/// the file and the exporter queues agree.
+#[derive(Default)]
+pub struct WriteGate {
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    pauses: usize,
+    writing: bool,
+}
+
+impl WriteGate {
+    fn wait(&self, blocked: impl Fn(&GateState) -> bool) -> std::sync::MutexGuard<'_, GateState> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed
+            .wait_while(state, |s| blocked(s))
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut GateState)) {
+        change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.changed.notify_all();
+    }
+
+    /// Starts one write cycle, once no pause is held. `before_wait` runs first
+    /// when a pause is held: the async writer flushes its acknowledged tail
+    /// there, so a pause does not widen its power-loss window.
+    pub(crate) fn enter(&self, before_wait: impl FnOnce()) -> WriteCycle<'_> {
+        let paused = self.state.lock().unwrap_or_else(|e| e.into_inner()).pauses > 0;
+        if paused {
+            before_wait();
+        }
+        self.wait(|s| s.pauses > 0).writing = true;
+        WriteCycle(self)
+    }
+
+    /// Stops new write cycles and waits for the running one to end. Writes
+    /// queue behind the pause until the guard is dropped: hold it briefly.
+    pub(crate) fn pause(&self) -> WritePause<'_> {
+        self.update(|s| s.pauses += 1);
+        let pause = WritePause(self);
+        drop(self.wait(|s| s.writing));
+        pause
+    }
+}
+
+/// One running write cycle ([`WriteGate::enter`]).
+pub(crate) struct WriteCycle<'a>(&'a WriteGate);
+
+impl Drop for WriteCycle<'_> {
+    fn drop(&mut self) {
+        self.0.update(|s| s.writing = false);
+    }
+}
+
+/// A held writer pause ([`WriteGate::pause`]).
+pub(crate) struct WritePause<'a>(&'a WriteGate);
+
+impl Drop for WritePause<'_> {
+    fn drop(&mut self) {
+        self.0.update(|s| s.pauses = s.pauses.saturating_sub(1));
+    }
 }
 
 /// A resume point inside one segment file for [`read_chunk_with`] (#4481):
@@ -889,6 +961,7 @@ impl SegShared {
             compress: false,
             checkpoint_gate: Arc::default(),
             chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
         })
     }
 
@@ -963,7 +1036,7 @@ impl SegShared {
     }
 
     /// Snapshot of the current per-partition cumulative totals.
-    fn per_partition_totals(&self) -> Vec<u64> {
+    pub(crate) fn per_partition_totals(&self) -> Vec<u64> {
         self.per_partition_total
             .iter()
             .map(|c| c.load(Ordering::Acquire))
@@ -971,7 +1044,7 @@ impl SegShared {
     }
 
     /// Snapshot of the per-partition active-segment start counts.
-    fn per_partition_starts(&self) -> Vec<u64> {
+    pub(crate) fn per_partition_starts(&self) -> Vec<u64> {
         self.per_partition_active_start
             .iter()
             .map(|c| c.load(Ordering::Acquire))
@@ -1194,7 +1267,7 @@ fn read_head(path: &Path) -> Option<u64> {
 }
 
 /// Serializes a per-partition count vector as a compact comma-separated line.
-fn encode_counts(counts: &[u64]) -> String {
+pub(crate) fn encode_counts(counts: &[u64]) -> String {
     counts
         .iter()
         .map(u64::to_string)
@@ -1218,7 +1291,12 @@ fn write_pp_meta(path: &Path, per_partition_start: &[u64]) {
     }
 }
 
-fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
+/// The name of the START counts sidecar of the sealed segment at `start`.
+pub(crate) fn pp_meta_name(start: u64) -> String {
+    format!("{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}")
+}
+
+pub(crate) fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
     decode_counts(&fs::read_to_string(path).ok()?)
 }
 
@@ -2756,6 +2834,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
         chunk_cursor: Mutex::default(),
+        write_gate: WriteGate::default(),
     });
 
     Ok((
@@ -4258,6 +4337,44 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
     }))
 }
 
+/// The events of each partition the combined snapshot in `dir` covers (empty
+/// without one), read from its control frames only: a base copy asks while it
+/// holds the checkpoint permit, and the instances can be large.
+pub fn multi_snapshot_covered(dir: &Path) -> io::Result<std::collections::BTreeMap<u64, u64>> {
+    /// A control frame; a chunk frame has no `covered_events`.
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        partition: u64,
+        #[serde(default)]
+        covered_events: Option<u64>,
+    }
+    let path = dir.join(MULTI_SNAP_NAME);
+    let Some(version) = peek_snapshot_format_version(&path)? else {
+        return Ok(Default::default());
+    };
+    if version < STREAMING_SNAPSHOT_FORMAT_VERSION {
+        let loaded = load_multi_snapshot_marked(dir)?;
+        return Ok(loaded
+            .map(|(map, _)| map.into_iter().map(|(p, (c, _))| (p, c)).collect())
+            .unwrap_or_default());
+    }
+    let mut covered = std::collections::BTreeMap::new();
+    // The header line, then every control frame before the first chunk.
+    for line in io::BufRead::lines(BufReader::new(File::open(&path)?)).skip(1) {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let frame: Frame = serde_json::from_str(&line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let Some(c) = frame.covered_events else {
+            break;
+        };
+        covered.insert(frame.partition, c);
+    }
+    Ok(covered)
+}
+
 /// [`load_multi_snapshot`] plus what each entry records about itself.
 fn load_multi_snapshot_marked(
     dir: &Path,
@@ -4457,9 +4574,7 @@ fn recover_multi_scoped_unchecked(
     let first_sealed_start = sealed_files.first().map(|(s, _)| *s);
     let zeros = || vec![0u64; num_partitions];
     let pp_base: Vec<u64> = match first_sealed_start {
-        Some(start) => read_pp_meta(&dir.join(format!(
-            "{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}"
-        )))
+        Some(start) => read_pp_meta(&dir.join(pp_meta_name(start)))
         .filter(|v| v.len() == num_partitions)
         .unwrap_or_else(zeros),
         None => read_pphead(&dir.join(PPHEAD_NAME))
@@ -4954,6 +5069,7 @@ fn recover_multi_scoped_unchecked(
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
         chunk_cursor: Mutex::default(),
+        write_gate: WriteGate::default(),
     });
 
     Ok(MultiSegRecovery {
@@ -9196,6 +9312,7 @@ pub(crate) mod tests {
             compress: true,
             checkpoint_gate: Arc::default(),
             chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -15350,6 +15467,7 @@ pub(crate) mod tests {
             compress: false,
             checkpoint_gate: Arc::default(),
             chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
         });
         let entry = |i: u64| {
             let (ev, marker) = entry_lines(i);
@@ -15418,6 +15536,7 @@ pub(crate) mod tests {
             compress: true,
             checkpoint_gate: Arc::default(),
             chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -16713,6 +16832,7 @@ pub(crate) mod tests {
             compress: false,
             checkpoint_gate: Arc::default(),
             chunk_cursor: Mutex::default(),
+            write_gate: WriteGate::default(),
         });
         let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
         seg.write_all(b"{}\n", 1).unwrap();
