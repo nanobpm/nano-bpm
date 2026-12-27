@@ -222,6 +222,10 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// Whether Raft replication is enabled on this node.
     fn raft_enabled(&self) -> bool;
 
+    /// This node's live active-instance backlog, the count its `/metrics`
+    /// reports as `nanobpm_active_backlog`.
+    fn active_backlog(&self) -> i64;
+
     /// Per-node recovery counters for the topology dashboard.
     fn recovery_counts(&self) -> RecoveryCounts;
 
@@ -2566,7 +2570,7 @@ pub fn build_local_metrics(server: &dyn ConsoleServer) -> MetricsDto {
         exporter_fill_permille: s.exporter_fill_permille,
         sla_mode: server.sla_mode().as_str().to_string(),
         pending_create_queue: s.pending_create_queue,
-        active_backlog: s.active_backlog,
+        active_backlog: server.active_backlog(),
         admission_backlog_limit: s.admission_backlog_limit,
         admission_create_queue_limit: s.admission_create_queue_limit,
         admission_shed_total: s.admission_shed_total,
@@ -3482,6 +3486,88 @@ pub struct InstanceDetailDto {
     /// (parent -> child navigation, #1115). Empty when it has no call activities
     /// (or none have spawned a child yet).
     called_instances: Vec<CalledInstanceDto>,
+    /// What maps a variable's `scope_key` to its element and run (#4583).
+    /// Absent only for an archived record that carries none or whose rows do
+    /// not decode.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    element_instances: Option<ElementInstancesDto>,
+}
+
+/// The instance's element instances, bounded by [`MAX_ELEMENT_INSTANCES`]
+/// (#4583). `total` counts all of them, so a truncated list is never silent.
+#[derive(Serialize)]
+struct ElementInstancesDto {
+    #[serde(rename = "element_instances")]
+    items: Vec<ElementInstanceDto>,
+    #[serde(rename = "element_instances_total")]
+    total: usize,
+}
+
+/// One run of an element: the scope a local variable belongs to.
+#[derive(Serialize)]
+struct ElementInstanceDto {
+    /// Element instance key, the `scope_key` of the run's local variables.
+    key: String,
+    element_id: String,
+    element_name: Option<String>,
+    element_type: String,
+    /// `Active` | `Completed` | `Terminated`.
+    state: String,
+    start_date_ms: u64,
+    /// The enclosing element instance (sub-process, multi-instance body);
+    /// `None` at process level.
+    parent_scope_key: Option<String>,
+}
+
+/// How many element instances without local variables the instance detail
+/// lists. Runs that own variables are always listed: the detail already
+/// carries those variables, and each must resolve to its element.
+const MAX_ELEMENT_INSTANCES: usize = 1000;
+
+/// Bounds an instance's element instances to those owning a variable plus, up
+/// to `max` rows in all, the active ones and then the newest. Listed in start
+/// order, so the runs of one element number stably.
+fn build_element_instances(
+    mut rows: Vec<nano_server_storage::readstore::ElementInstanceRow>,
+    variables: &[VariableDto],
+    max: usize,
+) -> ElementInstancesDto {
+    use nano_server_storage::readstore::ElementInstanceState;
+
+    let total = rows.len();
+    if total > max {
+        let scopes: std::collections::HashSet<&str> =
+            variables.iter().map(|v| v.scope_key.as_str()).collect();
+        let (mut kept, mut rest): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|e| scopes.contains(e.element_instance_key.to_string().as_str()));
+        rest.sort_by_key(|e| {
+            (
+                e.state != ElementInstanceState::Active,
+                std::cmp::Reverse((e.start_date_ms, e.element_instance_key)),
+            )
+        });
+        rest.truncate(max.saturating_sub(kept.len()));
+        kept.append(&mut rest);
+        rows = kept;
+    }
+    rows.sort_by_key(|e| (e.start_date_ms, e.element_instance_key));
+    ElementInstancesDto {
+        items: rows
+            .into_iter()
+            .map(|e| ElementInstanceDto {
+                key: e.element_instance_key.to_string(),
+                parent_scope_key: (e.scope_key != 0 && e.scope_key != e.instance_key)
+                    .then(|| e.scope_key.to_string()),
+                element_id: e.element_id,
+                element_name: e.element_name,
+                element_type: e.element_type,
+                state: format!("{:?}", e.state),
+                start_date_ms: e.start_date_ms,
+            })
+            .collect(),
+        total,
+    }
 }
 
 /// One child process instance spawned by a call activity in this (parent)
@@ -4025,6 +4111,12 @@ pub async fn instance_detail(
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
+    let element_instances = build_element_instances(
+        store.element_instances_of_instance(key),
+        &variables,
+        MAX_ELEMENT_INSTANCES,
+    );
+
     Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
         variables,
@@ -4032,7 +4124,84 @@ pub async fn instance_detail(
         incidents,
         active_elements,
         called_instances,
+        element_instances: Some(element_instances),
     }))
+}
+
+#[cfg(test)]
+mod element_instances_tests {
+    use nano_server_storage::readstore::{ElementInstanceRow, ElementInstanceState};
+    use nanobpmn_engine_core::Key;
+
+    use super::*;
+
+    fn run(key: Key, state: ElementInstanceState, scope_key: Key) -> ElementInstanceRow {
+        ElementInstanceRow {
+            element_instance_key: key,
+            instance_key: 1,
+            process_definition_id: "p".to_string(),
+            process_definition_key: "7".to_string(),
+            element_id: "Task".to_string(),
+            element_name: None,
+            element_type: "SERVICE_TASK".to_string(),
+            state,
+            start_date_ms: key,
+            end_date_ms: None,
+            scope_key,
+            incident_key: None,
+            has_incident: false,
+            tenant_id: "<default>".to_string(),
+        }
+    }
+
+    fn keys(dto: &ElementInstancesDto) -> Vec<&str> {
+        dto.items.iter().map(|e| e.key.as_str()).collect()
+    }
+
+    #[test]
+    fn lists_every_run_in_start_order_with_its_parent_scope() {
+        use ElementInstanceState::{Active, Completed};
+        let dto = build_element_instances(
+            vec![
+                run(12, Active, 10),
+                run(11, Completed, 0),
+                run(10, Active, 1),
+            ],
+            &[],
+            10,
+        );
+        assert_eq!(keys(&dto), ["10", "11", "12"]);
+        assert_eq!(dto.total, 3);
+        // The process itself is not a parent element.
+        assert_eq!(dto.items[0].parent_scope_key, None);
+        assert_eq!(dto.items[1].parent_scope_key, None);
+        assert_eq!(dto.items[1].state, "Completed");
+        assert_eq!(dto.items[2].parent_scope_key.as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn a_bounded_list_keeps_variable_scopes_then_active_then_newest_and_the_total() {
+        use ElementInstanceState::{Active, Completed};
+        let local = |scope: &str| VariableDto {
+            name: "x".to_string(),
+            value: "1".to_string(),
+            scope_key: scope.to_string(),
+        };
+        let rows = || {
+            (10..20)
+                .map(|k| run(k, if k == 12 { Active } else { Completed }, 0))
+                .collect::<Vec<_>>()
+        };
+        let dto = build_element_instances(rows(), &[local("10"), local("1")], 3);
+        assert_eq!(keys(&dto), ["10", "12", "19"]);
+        assert_eq!(dto.total, 10);
+
+        // Scopes that own variables are listed even past the bound.
+        let vars: Vec<_> = ["10", "11", "13"].map(local).into();
+        let dto = build_element_instances(rows(), &vars, 2);
+        assert_eq!(keys(&dto), ["10", "11", "13"]);
+        assert_eq!(dto.total, 10);
+    }
 }
 
 #[cfg(test)]

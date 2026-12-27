@@ -347,12 +347,6 @@ struct Metrics {
     /// number for "is the engine gathering creates toward OOM?"; plot against
     /// `nanobpm_admission_limit{limit="create_queue"}`.
     pending_create_queue: IntGauge,
-    /// Live active-instance backlog (the read-model exporter's projected
-    /// `created − completed`) — the `active_backlog` latency-rail signal. Stays ~0
-    /// for fast create→complete workloads; climbs when instances park (absent/slow
-    /// workers, timers, waiting events). Plot against
-    /// `nanobpm_admission_limit{limit="backlog"}`.
-    active_backlog: IntGauge,
     /// Cached resident-memory estimate (refreshed by the mem-pressure tick) that the
     /// `mem_watermark` rail keys off. Plot against
     /// `nanobpm_admission_limit{limit="mem_watermark"}`.
@@ -1131,11 +1125,6 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         "Submitted-but-not-yet-applied create-queue depth: the create-apply backlog that holds resident memory under an arrival flood (the create_queue/create_backlog shed signal).",
     )
     .expect("valid gauge");
-    let active_backlog = IntGauge::new(
-        "nanobpm_active_backlog",
-        "Active-instance backlog (exporter-projected created-minus-completed); the active_backlog latency-rail signal. ~0 for fast create->complete; climbs when instances park (absent/slow workers).",
-    )
-    .expect("valid gauge");
     let mem_pressure_bytes = IntGauge::new(
         "nanobpm_mem_pressure_bytes",
         "Cached resident-memory estimate the mem_watermark admission rail keys off.",
@@ -1328,7 +1317,6 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(admission_shed_total.clone())))
         .and(registry.register(Box::new(admission_shed_probe_total.clone())))
         .and(registry.register(Box::new(pending_create_queue.clone())))
-        .and(registry.register(Box::new(active_backlog.clone())))
         .and(registry.register(Box::new(mem_pressure_bytes.clone())))
         .and(registry.register(Box::new(runnable_backlog.clone())))
         .and(registry.register(Box::new(active_worker_target.clone())))
@@ -1431,7 +1419,6 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         admission_shed_total,
         admission_shed_probe_total,
         pending_create_queue,
-        active_backlog,
         mem_pressure_bytes,
         runnable_backlog,
         active_worker_target,
@@ -1733,20 +1720,39 @@ pub fn set_sla_mode(mode: &str) {
 }
 
 /// Publishes the admission-ceiling input signals — the raw numbers behind the
-/// `nanobpm_ceiling_active` LED: the create-apply queue depth, the active-instance
-/// backlog, and the resident-memory estimate. Called ~1 Hz from the monitor loop,
+/// `nanobpm_ceiling_active` LED: the create-apply queue depth and the
+/// resident-memory estimate. The active-instance backlog is not sampled here: see
+/// [`active_backlog_text`]. Called ~1 Hz from the monitor loop,
 /// off the hot path. Pair each with its `nanobpm_admission_limit` reference line to
 /// watch pressure climb toward (and headroom shrink to) the shed point.
 pub fn set_admission_signals(
     pending_create_queue: i64,
-    active_backlog: i64,
     mem_pressure_bytes: i64,
     runnable_backlog: i64,
 ) {
     METRICS.pending_create_queue.set(pending_create_queue);
-    METRICS.active_backlog.set(active_backlog);
     METRICS.mem_pressure_bytes.set(mem_pressure_bytes);
     METRICS.runnable_backlog.set(runnable_backlog);
+}
+
+/// `nanobpm_active_backlog` in Prometheus text format, for the scrape handler to
+/// append with the live in-flight count: the read-model exporter's projected
+/// `created − completed`, the `active_backlog` latency-rail signal. Stays ~0 for
+/// fast create→complete workloads; climbs when instances park (absent/slow
+/// workers, timers, waiting events). Plot against
+/// `nanobpm_admission_limit{limit="backlog"}`.
+///
+/// Deliberately not a registry gauge (#4500): a copy set by the ~1 Hz monitor
+/// tick returned a count up to a second old, so members scraped together
+/// reported different moments and a gauge rose with nothing created.
+pub fn active_backlog_text(active_backlog: i64) -> String {
+    format!(
+        "# HELP nanobpm_active_backlog Active-instance backlog (exporter-projected \
+         created-minus-completed), read on scrape; the active_backlog latency-rail signal. \
+         ~0 for fast create->complete; climbs when instances park (absent/slow workers).\n\
+         # TYPE nanobpm_active_backlog gauge\n\
+         nanobpm_active_backlog {active_backlog}\n"
+    )
 }
 
 /// Publishes the worker-concurrency governor's live active dispatch width
@@ -2564,7 +2570,6 @@ pub struct MetricsSnapshot {
     pub ceiling_flow_control_active: bool,
     pub exporter_fill_permille: i64,
     pub pending_create_queue: i64,
-    pub active_backlog: i64,
     pub admission_backlog_limit: i64,
     pub admission_create_queue_limit: i64,
     pub admission_shed_total: u64,
@@ -2622,7 +2627,6 @@ pub fn snapshot() -> MetricsSnapshot {
             != 0,
         exporter_fill_permille: m.exporter_fill_permille.get(),
         pending_create_queue: m.pending_create_queue.get(),
-        active_backlog: m.active_backlog.get(),
         admission_backlog_limit: m.admission_limit.with_label_values(&["backlog"]).get(),
         admission_create_queue_limit: m.admission_limit.with_label_values(&["create_queue"]).get(),
         admission_shed_total: SHED_REASONS
