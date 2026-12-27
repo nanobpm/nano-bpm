@@ -3994,6 +3994,13 @@ fn dirty_var_tracking_drains_upserts_and_forgets_for_lean_snapshot() {
     // Draining clears the set.
     let (again, _) = engine.drain_dirty_vars();
     assert!(again.is_empty());
+    // A delta the host failed to store comes back with the next drain (#4561);
+    // an instance that is gone by then is only forgotten.
+    let gone = b + 1_000;
+    engine.requeue_dirty_vars([a, b, gone], &[gone]);
+    let (again, forgets) = engine.drain_dirty_vars();
+    assert_eq!(again, upserts);
+    assert_eq!(forgets, [gone]);
 
     // A spilled instance is skipped in the upserts (spill write-through owns it).
     let mut v2 = std::collections::BTreeMap::new();
