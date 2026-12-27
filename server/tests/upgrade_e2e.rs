@@ -62,6 +62,8 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/standby_attach.rs"]
+mod standby_attach;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -2156,13 +2158,18 @@ fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
 /// One multipart deployment attempt through `via`: the HTTP status and the
 /// whole raw response, or `None` when the member did not answer.
 fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Option<(u16, String)> {
+    deploy_attempt_at(c.port(via), filename, content)
+}
+
+/// [`deploy_attempt`] against the node listening on `port`.
+fn deploy_attempt_at(port: u16, filename: &str, content: &str) -> Option<(u16, String)> {
     let boundary = "----nanoUpgradeBoundary";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
          filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
          --{boundary}--\r\n"
     );
-    let mut s = TcpStream::connect(("127.0.0.1", c.port(via))).ok()?;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let req = format!(
         "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
@@ -6590,4 +6597,304 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after replaying the oversized teardown");
+}
+
+// ---------------------------------------------------------------------------
+// #4670: the kill-and-resume sweep of `standby attach` across a real version
+// upgrade (the same-build sweep is `standby_attach_e2e.rs`, #4424).
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` value that selects the standby-attach sweep. It
+/// names no capability: the old release is pinned in the workflow matrix.
+const STANDBY_ATTACH_FEATURE: &str = "standby-attach-upgrade";
+const STANDBY_SECRET: &str = "standby-upgrade-e2e-secret-0123456789abcdef";
+
+/// A single old-release node serving as a standby source.
+struct OldSource {
+    child: Child,
+    port: u16,
+    standby_url: String,
+}
+
+impl OldSource {
+    fn boot(data: &Path, outbox: &Path, log: &Path) -> Self {
+        let mut command = common::server_command_for(&Bin::Old.path());
+        command
+            .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
+            .env("PORT", "0")
+            .env("NANOBPMN_STANDBY_SOURCE", "1")
+            .env("NANOBPMN_STANDBY_OUTBOX", outbox)
+            .env("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:0")
+            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
+            // Snapshot soon, so the copy carries an old-format snapshot.
+            .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "500")
+            .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET);
+        let mut child = command.spawn().expect("spawn the old source");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = log.to_path_buf();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut file = std::fs::File::create(log).expect("source log");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let _ = file.write_all(line.as_bytes());
+                let l = line.trim();
+                if let Some(p) = l.strip_prefix("LISTENING_PORT=") {
+                    let _ = tx.send(("port", p.to_string()));
+                }
+                if let Some(a) = l.strip_prefix("STANDBY_SOURCE_ADDR=") {
+                    let _ = tx.send(("standby", a.to_string()));
+                }
+                line.clear();
+            }
+        });
+        let (mut port, mut standby) = (None, None);
+        while port.is_none() || standby.is_none() {
+            let (k, v) = rx
+                .recv_timeout(Duration::from_secs(90))
+                .expect("the old source reported its ports");
+            match k {
+                "port" => port = Some(v.parse::<u16>().expect("port")),
+                _ => standby = Some(v),
+            }
+        }
+        let port = port.expect("port");
+        assert!(
+            holds_within(Duration::from_secs(90), || request(
+                port,
+                "GET",
+                "/v2/process-instances/0",
+                None
+            )
+            .is_some()),
+            "the old source never became ready"
+        );
+        Self {
+            child,
+            port,
+            standby_url: format!("http://{}", standby.expect("standby address")),
+        }
+    }
+}
+
+impl Drop for OldSource {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: the child leads its own process group (common::server_command_for).
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `standby attach` on this build, killed at `crash` (`""`: never).
+fn attach_with_this_build(source: &str, dest: &Path, crash: &str) -> (i32, String, String) {
+    let out = Command::new(common::server_bin())
+        .args(["standby", "attach", "--source", source, "--data-dir"])
+        .arg(dest)
+        .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET)
+        .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+        .env("NANOBPMN_DEBUG_HANDOVER_CRASH", crash)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run standby attach");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn standby_base_position(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("STANDBY_BASE_POSITION="))
+        .expect("base position reported")
+        .trim()
+        .parse()
+        .expect("numeric base position")
+}
+
+/// `meta.schema_version` of the read model in `dir`.
+fn read_model_schema(dir: &Path) -> i64 {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("read-model.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the read model");
+    conn.query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
+        r.get(0)
+    })
+    .expect("schema_version")
+}
+
+/// The highest envelope format version of the snapshots in `dir`, if any.
+fn snapshot_format(dir: &Path) -> Option<u32> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot."))
+        .filter_map(|e| {
+            nano_server_storage::seglog::peek_snapshot_format_version(&e.path()).ok()?
+        })
+        .max()
+}
+
+/// Whether a migration assertion applies: the old release wrote an older
+/// `copy` stamp than this build's `current`. A skip is printed, never silent.
+fn migration_applies<T: PartialOrd + std::fmt::Debug>(
+    what: &str,
+    copy: Option<T>,
+    current: T,
+) -> bool {
+    match copy {
+        Some(old) if old < current => {
+            eprintln!(
+                "[upgrade] standby attach: checking the {what} migration ({old:?} -> {current:?})"
+            );
+            true
+        }
+        other => {
+            eprintln!(
+                "[upgrade] standby attach: SKIPPED the {what} migration assertion: the old \
+                 release's copy has {other:?}, this build writes {current:?} (no migration runs; \
+                 #4670 stays open for a release that qualifies)"
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn migration_applies_only_to_an_older_stamp() {
+    assert!(migration_applies("x", Some(55_i64), 56));
+    assert!(!migration_applies("x", Some(56_i64), 56));
+    assert!(!migration_applies::<u32>("x", None, 18));
+}
+
+/// #4670: `standby attach` on this build, from a source running the previous
+/// release, killed at every crash point after its pull and run again, ends as
+/// an uninterrupted attach does: no byte moves again (zero-transfer resume),
+/// the engine state at `B` equals the uninterrupted attach's, and the
+/// recovery record is gone. When the old release wrote an older snapshot
+/// format or read-model schema, every resumed standby carries this build's
+/// (the migration ran on the standby); otherwise that assertion is skipped
+/// with a printed notice.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
+    if feature() != STANDBY_ATTACH_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={STANDBY_ATTACH_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        binary_carries_feature(&old, "NANOBPMN_STANDBY_SOURCE"),
+        "harness precondition: the old binary can serve as a standby source"
+    );
+    let c = Cluster::new("standby-attach");
+    let data = c.root.join("source");
+    let outbox = c.root.join("outbox");
+    std::fs::create_dir_all(&data).expect("source dir");
+    let source = OldSource::boot(&data, &outbox, &c.root.join("source.log"));
+
+    let demo = parked_bpmn("demo");
+    assert!(
+        holds_within(Duration::from_secs(90), || {
+            deploy_attempt_at(source.port, "demo.bpmn", &demo).is_some_and(|(s, _)| s == 200)
+        }),
+        "deploy on the old source"
+    );
+    for _ in 0..20 {
+        let (status, body) = request(
+            source.port,
+            "POST",
+            "/v2/process-instances",
+            Some(r#"{"processDefinitionId":"demo"}"#),
+        )
+        .expect("create");
+        assert_eq!(status, 200, "create: {body}");
+    }
+    if !holds_within(Duration::from_secs(30), || snapshot_format(&data).is_some()) {
+        eprintln!("[upgrade] standby attach: the old source wrote no snapshot in 30s");
+    }
+
+    let reference = c.root.join("standby-reference");
+    let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &reference, "");
+    assert_eq!(code, 0, "standby attach from the old release: {stderr}");
+    let b = standby_base_position(&stdout);
+    let current_schema = read_model_schema(&reference);
+    let current_snapshot = snapshot_format(&reference);
+    let check_schema = migration_applies(
+        "read-model schema",
+        Some(read_model_schema(&outbox)),
+        current_schema,
+    );
+    let check_snapshot = match current_snapshot {
+        Some(current) => migration_applies("snapshot format", snapshot_format(&outbox), current),
+        None => {
+            eprintln!(
+                "[upgrade] standby attach: SKIPPED the snapshot format migration assertion: \
+                 the attached standby holds no snapshot"
+            );
+            false
+        }
+    };
+    let (engine, recovery) = nano_server_storage::seglog::recover(&reference).expect("recover");
+    assert_eq!(recovery.total_events, b);
+    let state = serde_json::to_value(engine.snapshot()).expect("state");
+
+    for point in standby_attach::RECOVERY_POINTS {
+        let dest = c.root.join(format!("standby-{}", point.replace(' ', "-")));
+        let (code, _, stderr) = attach_with_this_build(&source.standby_url, &dest, point);
+        assert_ne!(code, 0, "{point}: the attach was killed: {stderr}");
+        assert!(
+            stderr.contains(&format!("NANOBPMN_DEBUG_HANDOVER_CRASH={point}")),
+            "{point}: killed at the point: {stderr}"
+        );
+        if point != standby_attach::LAST_POINT {
+            let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &dest, "");
+            assert_eq!(code, 0, "{point}: the attach again: {stderr}");
+            assert!(
+                stderr.contains(standby_attach::ZERO_TRANSFER),
+                "{point}: no byte moves again: {stderr}"
+            );
+            assert_eq!(standby_base_position(&stdout), b, "{point}");
+        }
+        nano_server_storage::basecopy_transfer::check_attached(&dest, &source.standby_url)
+            .unwrap_or_else(|e| panic!("{point}: attached: {e}"));
+        if check_schema {
+            assert_eq!(
+                read_model_schema(&dest),
+                current_schema,
+                "{point}: the read-model schema migration ran on the standby"
+            );
+        }
+        if check_snapshot {
+            assert_eq!(
+                snapshot_format(&dest),
+                current_snapshot,
+                "{point}: the snapshot replay migration ran on the standby"
+            );
+        }
+        let (engine, recovery) = nano_server_storage::seglog::recover(&dest)
+            .unwrap_or_else(|e| panic!("{point}: recover: {e}"));
+        assert_eq!(recovery.total_events, b, "{point}");
+        assert_eq!(
+            serde_json::to_value(engine.snapshot()).expect("state"),
+            state,
+            "{point}: the engine state at B"
+        );
+    }
+    drop(source);
 }

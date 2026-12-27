@@ -338,6 +338,8 @@ jobs:
               - '.github/workflows/upgrade-harness.yml'
               - 'scripts/upgrade-harness.sh'
               - 'server/tests/upgrade_e2e.rs'
+              - 'server/tests/support/standby_attach.rs'
+              - 'server/src/standby.rs'
               - 'server/src/engine_enforcement.rs'
               - 'server/crates/nano-falcon-protocol/src/cluster_join.rs'
               - 'server/crates/nano-server-raft/src/**'
