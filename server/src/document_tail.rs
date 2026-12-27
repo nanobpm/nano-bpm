@@ -643,6 +643,49 @@ pub(crate) fn sync_dirs_with(
     Ok(())
 }
 
+/// Creates `dir` with every missing directory above it, durably. Always syncs
+/// all the parents: a start that was killed, or whose sync failed, leaves its
+/// directories behind for the next one to find.
+pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
+    create_dirs_with(dir, &sync_dir)
+}
+
+/// A parent is synced before anything is created in it. One that this process
+/// can never sync (say, it may not read it) therefore holds nothing it created,
+/// and is left as it is when the next directory down exists.
+pub(crate) fn create_dirs_with(
+    dir: &Path,
+    sync: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    let mut children: Vec<&Path> = dir.ancestors().collect();
+    children.pop();
+    for child in children.into_iter().rev() {
+        let parent = match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let synced = sync(parent)
+            .map_err(|e| io::Error::new(e.kind(), format!("syncing {}: {e}", parent.display())));
+        if !child.is_dir() {
+            synced?;
+            match fs::create_dir(child) {
+                Err(_) if child.is_dir() => {}
+                created => created?,
+            }
+            sync(parent)?;
+        } else if let Err(e) = synced
+            && !matches!(
+                e.kind(),
+                PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
+            )
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Makes the names in `dir` durable. Only Unix can, and only there is a store
 /// handed over ([`nano_server_storage::handover::check_platform`]).
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {

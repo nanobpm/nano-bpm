@@ -108,17 +108,39 @@ struct Drained {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FenceRequest {
     ticket: Ticket,
+    /// The standby's engine at the fence position; `None` once it restarted.
+    /// A source of an earlier release reads this and [`Self::ticket`] alone.
+    digests: Option<HandoverDigests>,
+    /// Its [`State::documents`].
+    #[serde(default)]
+    documents: Option<String>,
+}
+
+impl FenceRequest {
+    fn new(ticket: Ticket, standby: Option<State>) -> Self {
+        let (digests, documents) = standby.map(|s| (s.digests, s.documents)).unzip();
+        Self {
+            ticket,
+            digests,
+            documents: documents.flatten(),
+        }
+    }
+
     /// The standby's state at the fence position; `None` once it restarted.
-    state: Option<State>,
+    fn standby(&self) -> Option<State> {
+        self.digests.clone().map(|digests| State {
+            digests,
+            documents: self.documents.clone(),
+        })
+    }
 }
 
 /// What both sides hold at the fence position: the engine's digests, and the
 /// documents' [`document_tail::inventory`] when the source keeps a local
 /// document store.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 struct State {
     digests: HandoverDigests,
-    #[serde(default)]
     documents: Option<String>,
 }
 
@@ -436,7 +458,7 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
     // disk: only the fence can follow, also for a standby that restarted and
     // no longer knows its digest.
     if !state.in_doubt {
-        let why = match &req.state {
+        let why = match &req.standby() {
             None => Some(
                 "the standby restarted before the fence; the source serves on, run \
                  `standby go-live` again"
@@ -1144,7 +1166,7 @@ fn prove_fence(
     ticket: Ticket,
     state: Option<State>,
 ) -> Result<Ticket, Stop> {
-    let request = FenceRequest { ticket, state };
+    let request = FenceRequest::new(ticket, state);
     let started = Instant::now();
     loop {
         let why = match post(remote, handle, FENCE_PATH, &request) {
@@ -1396,6 +1418,79 @@ mod tests {
         assert!(req("").check_lag(100, Some(50)).is_ok());
     }
 
+    /// The handover messages of the release before #4548, frozen: an upgrade
+    /// goes live from such a source to this release's standby.
+    mod before_documents {
+        use super::HandoverDigests;
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        pub struct Ticket {
+            pub attempt: String,
+            pub position: u64,
+            pub standby_id: String,
+        }
+
+        #[derive(serde::Serialize)]
+        pub struct Drained {
+            pub ticket: Ticket,
+            pub locks_at: u64,
+        }
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        pub struct FenceRequest {
+            pub ticket: Ticket,
+            pub digests: Option<HandoverDigests>,
+        }
+    }
+
+    /// #4548: both sides may run the earlier release, without documents.
+    #[test]
+    fn a_fence_request_crosses_releases() {
+        let digests = HandoverDigests {
+            engine: "e".into(),
+            continuation: "c".into(),
+            locks: "l".into(),
+        };
+        let old_ticket = || before_documents::Ticket {
+            attempt: "a".into(),
+            position: 7,
+            standby_id: "s".into(),
+        };
+        // An older source's answer, and this standby's request to it.
+        let drained = before_documents::Drained {
+            ticket: old_ticket(),
+            locks_at: 3,
+        };
+        let drained: Drained = parse(&serde_json::to_vec(&drained).unwrap()).unwrap();
+        let at_fence = State {
+            digests: digests.clone(),
+            documents: None,
+        };
+        let request = FenceRequest::new(drained.ticket.clone(), Some(at_fence.clone()));
+        let read: before_documents::FenceRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(read.digests.as_ref(), Some(&digests));
+        assert_eq!(read.ticket.attempt, "a");
+
+        // An older standby's request to this source, which refuses it only
+        // when there are documents to hand over.
+        let request: FenceRequest = parse(&serde_json::to_vec(&read).unwrap()).unwrap();
+        let standby = request.standby().unwrap();
+        assert_eq!(at_fence.difference(&standby), None);
+        let with_documents = State {
+            documents: Some("d".into()),
+            ..at_fence
+        };
+        assert!(with_documents.difference(&standby).is_some());
+
+        // This release on both sides.
+        let request = FenceRequest::new(drained.ticket.clone(), Some(with_documents.clone()));
+        let request: FenceRequest = parse(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(with_documents.difference(&request.standby().unwrap()), None);
+        let restarted = FenceRequest::new(drained.ticket, None);
+        assert!(restarted.standby().is_none());
+    }
+
     /// A `rollback-resume` between the first look at the record and the lock.
     #[test]
     fn a_lifted_fence_is_seen_under_the_lock() {
@@ -1438,9 +1533,11 @@ mod tests {
                 attempt: "a".into(),
                 position: 7,
                 standby_id: "s".into(),
+                documents: None,
             },
             new_leader: "http://new.example.com".into(),
             took_over: false,
+            took_documents: false,
         };
         handover::store(&dir, &fenced).unwrap();
         let old = basecopy_transfer::lock_data_dir(&dir).unwrap();

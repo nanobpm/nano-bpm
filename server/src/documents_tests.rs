@@ -1652,6 +1652,58 @@ fn a_concurrent_acknowledgement_never_hides_a_change() {
     });
 }
 
+/// #4548: a start that died between creating the store's directory and syncing
+/// its parents leaves that to the next start.
+#[test]
+fn every_start_makes_the_store_directory_durable() {
+    use std::cell::RefCell;
+    use std::io::{Error, ErrorKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data/external/documents");
+    let above: Vec<&Path> = dir.ancestors().skip(1).collect();
+    let external = above[0];
+
+    // The entry of `documents` was created, but could not be synced.
+    let failed = document_tail::create_dirs_with(&dir, &|d| {
+        if d == external && dir.exists() {
+            return Err(Error::other("lost"));
+        }
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert!(dir.exists());
+
+    let synced = RefCell::new(Vec::new());
+    document_tail::create_dirs_with(&dir, &|d| {
+        synced.borrow_mut().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    for d in &above {
+        assert!(synced.borrow().iter().any(|s| s == d), "{}", d.display());
+    }
+
+    // A failure on an existing directory still refuses the start, but not one
+    // that this process can never sync: it created nothing there.
+    let fails = |kind: ErrorKind, dir: &Path| {
+        document_tail::create_dirs_with(dir, &|d| {
+            if d == external {
+                return Err(Error::from(kind));
+            }
+            Ok(())
+        })
+    };
+    assert!(fails(ErrorKind::Other, &dir).is_err());
+    assert!(fails(ErrorKind::PermissionDenied, &dir).is_ok());
+    let other = external.join("other");
+    assert!(fails(ErrorKind::PermissionDenied, &other).is_err());
+    assert!(!other.exists());
+
+    // And with the real sync.
+    document_tail::create_dirs(&other).unwrap();
+    assert!(other.is_dir());
+}
+
 /// The attach creates the directories the documents are in: each one's entry is
 /// synced, up to the data directory.
 #[test]

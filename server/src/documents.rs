@@ -263,23 +263,12 @@ impl DocumentStore {
         let Some(dir) = self.local_dir() else {
             return Ok(());
         };
-        let missing = |d: &&Path| !d.as_os_str().is_empty() && !d.exists();
-        let created = dir.ancestors().take_while(missing).count();
-        std::fs::create_dir_all(dir)
-            .and_then(|()| {
-                // Each new directory's name is in its parent.
-                let parents = dir.ancestors().skip(1).take(created);
-                parents.into_iter().try_for_each(|d| {
-                    let here = d.as_os_str().is_empty();
-                    document_tail::sync_dir(if here { Path::new(".") } else { d })
-                })
-            })
-            .map_err(|e| {
-                format!(
-                    "cannot create document store directory {}: {e}",
-                    dir.display()
-                )
-            })
+        document_tail::create_dirs(dir).map_err(|e| {
+            format!(
+                "cannot create document store directory {}: {e}",
+                dir.display()
+            )
+        })
     }
 
     /// Refuses every change of the `local` store from now on, until
