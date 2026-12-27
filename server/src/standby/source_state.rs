@@ -68,6 +68,19 @@ impl SourceState {
     pub(crate) fn served_by(&self, local: &AttachInfo) -> bool {
         self.attach.as_ref() == Some(local)
     }
+
+    /// The state a source running as `local` boots with: this one when
+    /// [`served_by`](Self::served_by) holds, else a fresh identity. Checked
+    /// at every served position, 0 included: an empty source serves a valid
+    /// base copy at position 0, so a standby may hold this identity although
+    /// nothing was served (#4543 review).
+    pub(crate) fn kept_at_boot(self, local: &AttachInfo) -> Self {
+        if !self.served_by(local) {
+            Self::fresh()
+        } else {
+            self
+        }
+    }
 }
 
 /// Reads the state of `dir`: `Ok(None)` when there is none yet. An
@@ -224,6 +237,22 @@ mod tests {
         let mut durability = local.clone();
         durability.durability = format!("{}-other", local.durability);
         assert!(!state.served_by(&durability));
+    }
+
+    /// #4543 review: a standby attached to an empty source holds a base copy
+    /// at position 0. A source restarted with another configuration must
+    /// start a new identity, so the standby is refused.
+    #[test]
+    fn a_position_zero_identity_is_not_kept_by_another_configuration() {
+        let local = crate::standby::local_info();
+        let mut state = SourceState::fresh();
+        state.attach = Some(local.clone());
+        assert_eq!(state.served, 0, "an empty source's base copy");
+        let journal = state.journal.clone();
+        assert_eq!(state.clone().kept_at_boot(&local).journal, journal);
+        let mut other = local.clone();
+        other.release = "999.0.0".into();
+        assert_ne!(state.kept_at_boot(&other).journal, journal);
     }
 
     #[test]

@@ -1015,6 +1015,40 @@ fn a_standby_follows_a_source_restarted_on_the_same_directory() {
     assert_eq!(sb.total_events, src.total_events, "same position");
 }
 
+/// #4543 review: a standby attached to a source with only its boot records
+/// is refused after the source restarts on the same directory with another
+/// durability setting. (A served position of 0 is pinned by the
+/// `source_state` unit test: a booted server always has boot records.)
+#[test]
+fn an_empty_source_restarted_with_another_durability_refuses_the_standby() {
+    let scratch = Scratch::new("empty-restart");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let before = journal_bytes(&dest);
+    let url = source.standby_url.clone();
+    source.kill();
+    let addr = url.trim_start_matches("http://").to_string();
+    let env = [
+        ("NANOBPMN_INTERNAL_ADDR", addr.as_str()),
+        ("NANOBPMN_DURABILITY", "async"),
+    ];
+    let source = Source::boot(&data, &outbox, &env);
+    assert_eq!(source.standby_url, url, "the same URL");
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 3, "told to take a new base copy: {stdout}{stderr}");
+    assert!(
+        stderr.contains("attached to a different source journal"),
+        "{stderr}"
+    );
+    assert_eq!(journal_bytes(&dest), before, "nothing appended");
+    drop(source);
+}
+
 /// The files of `from` whose names start with one of `prefixes`, copied to
 /// `to` in place of the ones there.
 fn restore_files(from: &Path, to: &Path, prefixes: &[&str]) {

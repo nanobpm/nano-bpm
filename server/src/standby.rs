@@ -464,15 +464,14 @@ pub(crate) fn restore_source_state(dir: &Path) {
         }
     };
     let local = local_info();
-    let state = if state.served > 0 && !state.served_by(&local) {
+    let previous = state.journal.clone();
+    let state = state.kept_at_boot(&local);
+    if state.journal != previous {
         tracing::warn!(
             "the standby source restarted with another release or configuration; a new \
              journal identity is used and any standby must take a new base copy"
         );
-        source_state::SourceState::fresh()
-    } else {
-        state
-    };
+    }
     let source_state::SourceState {
         journal,
         served,
