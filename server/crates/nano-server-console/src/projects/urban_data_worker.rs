@@ -274,6 +274,13 @@ mod win_job {
         handle: Owned,
         /// Members seen so far whose process object is not yet signalled.
         members: Mutex<Vec<Pinned>>,
+        /// Sticky: a pin attempt failed, so a member may have left the job
+        /// unseen and its real exit cannot be established. Liveness then
+        /// fails closed (`Eperm`) for the job's lifetime (#2611).
+        pin_failed: std::sync::atomic::AtomicBool,
+        /// Test seam: make every pin attempt fail.
+        #[cfg(test)]
+        pub(super) fail_pins: std::sync::atomic::AtomicBool,
     }
 
     impl Job {
@@ -288,6 +295,9 @@ mod win_job {
             let job = Self {
                 handle: Owned(h),
                 members: Mutex::default(),
+                pin_failed: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_pins: std::sync::atomic::AtomicBool::new(false),
             };
             job.set_limits(false)?;
             // SAFETY: both handles are valid for the duration of the call.
@@ -342,13 +352,33 @@ mod win_job {
 
         /// Open a handle to every current member not pinned yet.
         pub(super) fn pin_members(&self) {
-            if let Err(error) = self.try_pin(&mut self.members()) {
+            if let Err(error) = self.pin_into(&mut self.members()) {
                 tracing::warn!(%error, "data worker: listing the Job Object's members failed");
             }
         }
 
         fn members(&self) -> MutexGuard<'_, Vec<Pinned>> {
             self.members.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Pin, recording any failure as sticky incomplete tracking.
+        fn pin_into(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
+            #[cfg(test)]
+            if self.fail_pins.load(std::sync::atomic::Ordering::Acquire) {
+                self.pin_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(std::io::Error::other("injected pin failure"));
+            }
+            let r = self.try_pin(members);
+            if r.is_err() {
+                self.pin_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            r
+        }
+
+        fn pin_incomplete(&self) -> bool {
+            self.pin_failed.load(std::sync::atomic::Ordering::Acquire)
         }
 
         fn try_pin(&self, members: &mut Vec<Pinned>) -> std::io::Result<()> {
@@ -437,7 +467,7 @@ mod win_job {
             let mut members = self.members();
             // Pin before counting: a member listed here is waited for even if
             // the job has stopped counting it by the query below.
-            if self.try_pin(&mut members).is_err() {
+            if self.pin_into(&mut members).is_err() || self.pin_incomplete() {
                 return Liveness::Eperm;
             }
             // SAFETY: an all-zero struct is a valid out-buffer.
@@ -1159,6 +1189,10 @@ pub(super) mod release_hook {
 /// (waiters==0) cannot finish while the worker may still hold the dir (#1836).
 fn kill_detached(limiter: &DataGatewayLimiter, slot: &Slot, mut w: Worker) {
     let pid = w.pid;
+    // Pin before anything can release the worker's stdin (dropping `w`
+    // below or in the task): an EOF-responsive descendant must not leave the
+    // job unseen while still exiting (#2611).
+    pid.pin_members();
     let ticket = Reaping::new(limiter);
     let hold = ReapHold::new(slot);
     // The Unix group signal is a cheap syscall: send it now so the worker
@@ -1362,6 +1396,8 @@ async fn teardown_owned(
         let exited = if graceful {
             retire_child(&budget, &mut child, stdin, &pid).await
         } else {
+            // Before the EOF, as in `retire_child` (#2611).
+            pid.pin_members();
             drop(stdin);
             kill_tree(&budget, &mut child, &pid).await
         };
@@ -3364,6 +3400,32 @@ mod windows_tests {
             unsafe { CloseHandle(h) };
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2611: a failed pin is sticky. Once pinning fails, a member may have
+    /// left the job unseen, so even a later successful, empty job query must
+    /// not report the tree gone (which would release both holds).
+    #[tokio::test]
+    async fn failed_pin_stays_fail_closed_after_job_empties() {
+        let budget = Arc::new(ReapBudget::default());
+        let mut child = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let tree = Tree::contain(&child);
+        let job = tree.job.as_ref().expect("launcher not assigned to a job");
+        job.fail_pins
+            .store(true, std::sync::atomic::Ordering::Release);
+        job.terminate();
+        job.fail_pins
+            .store(false, std::sync::atomic::Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("terminate did not kill the member")
+            .unwrap();
+        assert_eq!(budget.liveness(&tree), Liveness::Eperm);
     }
 
     /// An empty job is gone; a job whose last handle drops kills its members.
