@@ -52,6 +52,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod source_state;
 pub(crate) use handover::serve_if_fenced;
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
@@ -320,13 +321,13 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
         // again and every attach would end in 410 (#4455 review). Take a new
         // one instead. A copy still held is reused, so a resumed pull keeps
         // its manifest.
-        if may_reuse_copy(hold_released()) && documents_followable(m) {
+        if may_reuse_copy(hold_released_for_reuse()) && documents_followable(m) {
             return Ok(m.clone());
         }
         *verified = None;
     }
     let dir = outbox.clone();
-    let reuse_existing = may_reuse_copy(hold_released());
+    let reuse_existing = may_reuse_copy(hold_released_for_reuse());
     let existing = tokio::task::spawn_blocking(move || {
         if reuse_existing && dir.join(basecopy::MANIFEST_NAME).exists() {
             basecopy::verify_base_copy(&dir)
@@ -412,8 +413,8 @@ fn documents_followable(m: &Manifest) -> bool {
 }
 
 /// Whether an outbox copy may be handed out again: only under a live hold
-/// this process installed (#4455 review). With no hold (a restarted source)
-/// the on-disk copy is regenerated: its prefix may since have been
+/// this process installed (#4455 review). With no hold, or one restored at
+/// boot (a restarted source, #4543), the on-disk copy is regenerated: its prefix may since have been
 /// reprojected (a WAL rewind after power loss replays with new times).
 fn may_reuse_copy(hold_released: Option<bool>) -> bool {
     hold_released == Some(false)
@@ -424,13 +425,100 @@ fn may_reuse_copy(hold_released: Option<bool>) -> bool {
 /// must present it (#4455 review).
 pub(crate) const JOURNAL_ID_HEADER: &str = "x-nano-standby-journal";
 
-/// A random identity for the journal this source process serves. Holds
-/// and copies are per process, so a copy (and every standby attached from
-/// it) is only ever tailed from the process, and so the journal, it was
-/// taken from: a source restarted elsewhere at the same URL refuses it.
+/// The identity of the journal this source serves. It is kept in the data
+/// directory ([`source_state`], #4543), so a source restarted on the same
+/// directory keeps serving its standby, while one restarted elsewhere at
+/// the same URL refuses it. Without a registered journal (no data
+/// directory) it is random per process.
 fn journal_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+    JOURNAL_ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+static JOURNAL_ID: OnceLock<String> = OnceLock::new();
+
+/// Where the durable source state lives, once the journal is registered.
+static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The generation of a hold restored at boot: its copy was taken by an
+/// earlier process, so it is tailed but never handed out again (the copy's
+/// prefix may have been reprojected since, #4455 review).
+static RESTORED_GENERATION: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// Loads the journal identity and the hold from `dir` and installs the
+/// hold again (#4543). Runs at boot, when the journal is registered and
+/// before the first compaction asks for [`compaction_floor`].
+pub(crate) fn restore_source_state(dir: &Path) {
+    let state = match source_state::load(dir) {
+        Ok(Some(state)) => state,
+        Ok(None) => source_state::SourceState::fresh(),
+        Err(e) => {
+            tracing::warn!(
+                "unreadable standby source state in {}: {e}; a new journal identity \
+                 is used and any standby must take a new base copy",
+                dir.display()
+            );
+            source_state::SourceState::fresh()
+        }
+    };
+    let journal = state.journal.clone();
+    let restored = state.hold;
+    if JOURNAL_ID.set(journal).is_err() || STATE_DIR.set(dir.to_path_buf()).is_err() {
+        tracing::warn!("the standby source state was already loaded");
+        return;
+    }
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    *hold = restored.map(|h| {
+        let generation = next_hold_generation();
+        *RESTORED_GENERATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(generation);
+        Hold {
+            acked: h.acked,
+            released: h.released,
+            generation,
+        }
+    });
+    if let Some(h) = *hold {
+        tracing::info!(
+            acked = h.acked,
+            released = h.released,
+            "restored the standby segment hold"
+        );
+    }
+    persist(&hold);
+}
+
+/// Writes the hold, with the journal identity, to the data directory. Called
+/// under the [`HOLD`] lock, so writes land in the order of the changes. A
+/// failed write leaves an older state, which is safe (see [`source_state`]).
+fn persist(hold: &Option<Hold>) {
+    let Some(dir) = STATE_DIR.get() else {
+        return;
+    };
+    let state = source_state::SourceState {
+        journal: journal_id().to_string(),
+        hold: hold.map(|h| source_state::DurableHold {
+            acked: h.acked,
+            released: h.released,
+        }),
+    };
+    if let Err(e) = source_state::store(dir, &state) {
+        tracing::warn!("cannot persist the standby segment hold: {e}");
+    }
+}
+
+/// Whether the current hold was released, for deciding whether an outbox
+/// copy may be handed out again: a hold restored at boot counts as released.
+fn hold_released_for_reuse() -> Option<bool> {
+    let hold = *HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let restored = *RESTORED_GENERATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    released_for_reuse(hold, restored)
+}
+
+fn released_for_reuse(hold: Option<Hold>, restored: Option<u64>) -> Option<bool> {
+    hold.map(|h| h.released || restored == Some(h.generation))
 }
 
 /// Refuses a tail request from a standby attached to another journal.
@@ -469,11 +557,10 @@ fn next_hold_generation() -> u64 {
 /// the hold in place (the pre-copy hold, or a reused copy's) was not released
 /// meanwhile. Returns `false`, leaving the release in place, when it was.
 fn finalize_copy_hold(acked: u64) -> bool {
-    finalize_hold(
-        &mut HOLD.lock().unwrap_or_else(|e| e.into_inner()),
-        acked,
-        next_hold_generation,
-    )
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let done = finalize_hold(&mut hold, acked, next_hold_generation);
+    persist(&hold);
+    done
 }
 
 /// Keeps the generation of the hold in place (the copy's own pre-copy hold);
@@ -495,10 +582,9 @@ fn finalize_hold(hold: &mut Option<Hold>, acked: u64, fresh: impl FnOnce() -> u6
 /// the next attach takes a new one instead of reusing it (#4455 review). A
 /// hold installed since (a newer attach) is left alone.
 fn release_hold(generation: u64) {
-    release_matching(
-        &mut HOLD.lock().unwrap_or_else(|e| e.into_inner()),
-        generation,
-    );
+    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    release_matching(&mut hold, generation);
+    persist(&hold);
 }
 
 fn release_matching(hold: &mut Option<Hold>, generation: u64) {
@@ -538,13 +624,6 @@ pub(crate) fn check_hold() {
     }
 }
 
-/// Whether the current hold was released (`None`: no hold).
-fn hold_released() -> Option<bool> {
-    HOLD.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map(|h| h.released)
-}
-
 /// Installs a hold at the source read model's cursor ahead of a new base
 /// copy, returning the hold it replaced (#4455 review). Without a
 /// registered source there is nothing to compact, so nothing is held.
@@ -557,13 +636,18 @@ fn install_pre_copy_hold() -> Option<Hold> {
             released: false,
             generation: next_hold_generation(),
         });
+        persist(&hold);
     }
     previous
 }
 
 /// Puts back the hold [`install_pre_copy_hold`] replaced, after a failed copy.
 fn restore_hold(previous: Option<Hold>) {
-    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+    {
+        let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        *hold = previous;
+        persist(&hold);
+    }
     end_unheld_documents();
 }
 
@@ -590,6 +674,7 @@ pub(crate) fn compaction_floor(shared: &nano_server_storage::seglog::SegShared) 
                 );
                 h.released = true;
                 end_documents();
+                persist(&hold);
                 u64::MAX
             }
         },
@@ -662,6 +747,21 @@ async fn tail(
                         return recopy("the source no longer has the standby's document position");
                     }
                 }
+                // A standby ahead of this journal's head followed records
+                // this journal no longer has (e.g. a source that lost
+                // unsynced writes in a crash): they cannot come back the same.
+                let head = shared
+                    .total_events
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if after > head {
+                    h.released = true;
+                    end_documents();
+                    persist(&hold);
+                    return recopy(format!(
+                        "the standby is at position {after}, past this journal's head {head}"
+                    ));
+                }
+                let moved = h.acked != after;
                 h.acked = after;
                 let d = standby_tail::decide_hold_now(
                     &shared,
@@ -672,10 +772,15 @@ async fn tail(
                 if let standby_tail::HoldDecision::Release { held_bytes } = d {
                     h.released = true;
                     end_documents();
+                    persist(&hold);
                     tracing::warn!(after, held_bytes, "standby past the segment-hold budget");
                     return recopy(format!("{held_bytes} bytes behind, past the hold budget"));
                 }
-                (d, h.generation)
+                let generation = h.generation;
+                if moved {
+                    persist(&hold);
+                }
+                (d, generation)
             }
         }
     };
@@ -1687,6 +1792,24 @@ mod tests {
         assert!(!may_reuse_copy(None));
         assert!(!may_reuse_copy(Some(true)));
         assert!(may_reuse_copy(Some(false)));
+    }
+
+    /// #4543: a hold restored at boot is tailed, but its outbox copy is
+    /// never handed out again; a hold this process installed since is.
+    #[test]
+    fn a_restored_hold_never_reuses_the_outbox_copy() {
+        let held = |generation| {
+            Some(Hold {
+                acked: 3,
+                released: false,
+                generation,
+            })
+        };
+        assert_eq!(released_for_reuse(held(4), Some(4)), Some(true));
+        assert_eq!(released_for_reuse(held(5), Some(4)), Some(false));
+        assert_eq!(released_for_reuse(held(5), None), Some(false));
+        assert_eq!(released_for_reuse(None, Some(4)), None);
+        assert!(!may_reuse_copy(released_for_reuse(held(4), Some(4))));
     }
 
     /// #4455 review: a tail request must present this process's journal

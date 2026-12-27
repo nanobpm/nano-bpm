@@ -912,6 +912,73 @@ fn a_source_restarted_on_another_directory_refuses_the_old_standby() {
     assert_eq!(journal_bytes(&old), before, "nothing appended");
 }
 
+/// #4543: a source that crashed and restarted on the same data directory
+/// keeps its journal identity and reinstalls the standby's segment hold at
+/// boot, before its first compaction. The standby attached before the crash
+/// follows it to caught-up without a new base copy, although the restarted
+/// source compacts aggressively, and ends with the source's records.
+#[test]
+fn a_standby_follows_a_source_restarted_on_the_same_directory() {
+    let scratch = Scratch::new("source-restart");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let compacting = [
+        ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+    ];
+    let mut source = Source::boot(&data, &outbox, &compacting);
+    load(source.port, 10, 5);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow before the crash: {stderr}");
+    let copy = std::fs::metadata(outbox.join(basecopy::MANIFEST_NAME))
+        .and_then(|m| m.modified())
+        .unwrap();
+
+    // The standby stays away while the source moves on, crashes, restarts
+    // on the same directory and moves on further, compacting all along.
+    load(source.port, 20, 10);
+    let url = source.standby_url.clone();
+    source.kill();
+    let addr = url.trim_start_matches("http://").to_string();
+    let mut env = compacting.to_vec();
+    env.push(("NANOBPMN_INTERNAL_ADDR", addr.as_str()));
+    let source = Source::boot(&data, &outbox, &env);
+    assert_eq!(source.standby_url, url, "the same URL");
+    for _ in 0..3 {
+        load(source.port, 20, 10);
+    }
+    std::thread::sleep(Duration::from_millis(600));
+
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 0, "follow after the source restarted: {stderr}");
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("STANDBY_LAG "))
+        .expect("lag reported");
+    assert!(last.contains(" events=0 "), "caught up: {last}");
+    assert_eq!(
+        std::fs::metadata(outbox.join(basecopy::MANIFEST_NAME))
+            .and_then(|m| m.modified())
+            .unwrap(),
+        copy,
+        "no new base copy was taken"
+    );
+    drop(source);
+    let (_, src) = seglog::recover(&data).unwrap();
+    let (_, sb) = seglog::recover(&dest).unwrap();
+    assert_eq!(sb.total_events, src.total_events, "same position");
+}
+
 /// Uploads `content` as document `id` (#4454).
 fn upload(port: u16, id: &str, content: &str) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
