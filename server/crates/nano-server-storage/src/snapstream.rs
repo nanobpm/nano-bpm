@@ -456,9 +456,13 @@ pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// checkpoint. The content is complete and fsynced; only the directory entry's
 /// durability is uncertain: after a crash `path` may hold either the
 /// pre-rename state or this replacement, so recovery must not assume a
-/// rollback. A previous checkpoint at `path` is not preserved separately
-/// (tracked in #4065). The error still propagates, so the caller skips compaction and
+/// rollback. The error still propagates, so the caller skips compaction and
 /// pointer publication; a later successful write's own cleanup reaps the file.
+///
+/// A previous checkpoint at `path` is first preserved beside it (#4065, see
+/// [`preserve_previous_checkpoint`]), so at every step at least one checkpoint
+/// is durable. A barrier failure while preserving it aborts BEFORE the rename:
+/// `path` keeps the previous checkpoint, as for a failed content fsync.
 ///
 /// `f` is the writer's OWN serialization handle (#3927 review), never a reopen
 /// of `tmp`: the content is fsynced through it, and the promotion refuses
@@ -469,16 +473,88 @@ fn promote_snapshot_with(
     f: File,
     tmp: &Path,
     path: &Path,
-    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+    mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
     f.sync_all()?;
     ensure_path_names_handle(tmp, &f)?;
+    let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
     std::fs::rename(tmp, path)?;
     // Re-check after the rename: a swap between the check and the rename must
     // not be published as the writer's output either.
     ensure_path_names_handle(path, &f)?;
     dir_barrier(path)?;
+    // The replacement's directory entry is durable: the preserved copy is no
+    // longer the only usable checkpoint. A failed reap is harmless (the next
+    // promotion replaces it), so it never fails the promotion.
+    if let Some(prev) = prev {
+        let _ = std::fs::remove_file(prev);
+    }
     Ok(f)
+}
+
+/// The side name a checkpoint at `path` is preserved under while a
+/// replacement is promoted over it (#4065).
+pub(crate) fn previous_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".prev");
+    std::path::PathBuf::from(name)
+}
+
+/// Before a rename replaces the checkpoint at `path` (the shared-journal
+/// `msnapshot.bin` is overwritten in place), keep the existing body reachable
+/// under [`previous_checkpoint_path`] (#4065): if the post-rename directory
+/// barrier fails, the last checkpoint known to be durable is not lost.
+///
+/// The copy is a hard link where the file system has them: the rename swaps the
+/// directory entry and leaves the old inode's bytes untouched, so the link
+/// keeps them intact.
+///
+/// Two directory barriers keep a durable checkpoint at every step, and either
+/// one failing aborts the promotion with `path` untouched:
+/// - A `.prev` left by an earlier failed barrier may be the ONLY durable
+///   checkpoint, so it is dropped only once the entry at `path` is durable.
+/// - The new `.prev` entry is durable before the caller's rename replaces
+///   `path`, so a crash after a failed post-rename barrier cannot lose it.
+///
+/// Returns the preserved path, or `None` when `path` did not exist.
+fn preserve_previous_checkpoint(
+    path: &Path,
+    dir_barrier: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if !entry_exists(path)? {
+        return Ok(None);
+    }
+    let prev = previous_checkpoint_path(path);
+    if entry_exists(&prev)? {
+        dir_barrier(path)?;
+        std::fs::remove_file(&prev)?;
+    }
+    std::fs::hard_link(path, &prev).or_else(|_| copy_checkpoint(path, &prev))?;
+    dir_barrier(path)?;
+    Ok(Some(prev))
+}
+
+/// Whether `path` names a directory entry (not following a symlink). Any error
+/// other than "not found" propagates, never reads as absence.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The fallback for a file system without hard links: an fsynced copy into a
+/// file it creates. It never truncates an existing `to`, which could be a link
+/// to `from`.
+fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()
 }
 
 /// Fail unless `path` (not following a symlink) names the same on-disk file
@@ -1103,12 +1179,14 @@ pub fn write_multi_streaming_snapshot(
     write_multi_streaming_snapshot_with(path, header_line, entries, marks, sync_rename_dir)
 }
 
-/// [`write_multi_streaming_snapshot`] with an injectable post-rename directory
-/// barrier (production passes [`sync_rename_dir`]; tests inject a failure to
-/// pin the crash-recovery guarantee of #4066).
+/// [`write_multi_streaming_snapshot`] with an injectable directory barrier
+/// (production passes [`sync_rename_dir`]; tests inject a failure to pin the
+/// crash-recovery guarantee of #4066). The barrier also runs BEFORE the rename
+/// when a checkpoint is being replaced (#4065, see [`promote_snapshot_with`]);
+/// a failure there leaves the old checkpoint at `path`.
 ///
-/// **Guarantee when the barrier fails (#4066).** The rename has already
-/// happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// **Guarantee when the post-rename barrier fails (#4066).** The rename has
+/// already happened, so `path` holds the NEW, fully fsynced checkpoint and the error
 /// propagates. After a crash the directory entry may hold either the OLD or
 /// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
 /// write returned an error, the maintenance tick skips `compact_multi` and
@@ -1121,7 +1199,7 @@ pub(crate) fn write_multi_streaming_snapshot_with(
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     marks: &MultiMarks,
-    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+    dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, marks);
@@ -1533,17 +1611,28 @@ mod tests {
         assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
         assert_eq!(std::fs::read(&fin).unwrap(), b"first");
         assert!(!tmp.exists());
-        // A file already at the final name is replaced, not rolled back.
+        // A file already at the final name is replaced, not rolled back, when
+        // only the post-rename barrier fails.
         std::fs::write(&tmp, b"new").unwrap();
-        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        let mut calls = 0;
+        let fail_after_rename = |_: &Path| {
+            calls += 1;
+            if calls == 1 { Ok(()) } else { fail(&fin) }
+        };
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail_after_rename).is_err());
         // ...and keeps the fsynced replacement: a rollback would discard the
         // only snapshot matching a recovery floor the caller already published.
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
+        // #4065: the replaced checkpoint stays reachable, intact, beside it.
+        let prev = super::previous_checkpoint_path(&fin);
+        assert_eq!(std::fs::read(&prev).unwrap(), b"first");
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
         super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // ...and a durable promotion reaps the preserved copy.
+        assert!(!prev.exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
@@ -1559,6 +1648,77 @@ mod tests {
         }
         drop(held);
         assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #4611 review: whatever sequence of barriers fails over consecutive
+    /// promotions, a checkpoint whose directory entry is durable stays on disk.
+    /// The barrier records the durable entries (name -> body) at each success;
+    /// at every barrier and return, one of them must still be in place.
+    #[test]
+    fn a_durable_checkpoint_survives_every_barrier_failure_sequence() {
+        use std::cell::RefCell;
+        use std::path::Path;
+        let wr = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        // Two promotions take at most 2 + 3 barriers.
+        for mask in 0u32..1 << 5 {
+            let d = tmp_path("promote-seq").parent().unwrap().to_path_buf();
+            let (tmp, fin) = (d.join("m.tmp"), d.join("msnapshot.bin"));
+            let prev = super::previous_checkpoint_path(&fin);
+            let entries = || [&fin, &prev].map(|p| std::fs::read(p).ok());
+            std::fs::write(&fin, b"0").unwrap();
+            let durable = RefCell::new(entries());
+            let check = |at: &str| {
+                let now = entries();
+                let kept = durable
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .any(|b| now.iter().flatten().any(|n| n == b));
+                assert!(kept, "mask {mask:#b}, {at}: no durable checkpoint is left");
+            };
+            let mut calls = 0;
+            for body in [b"1", b"2"] {
+                std::fs::write(&tmp, body).unwrap();
+                let before = std::fs::read(&fin).unwrap();
+                let res = super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| {
+                    check("barrier");
+                    // The preserved entry must be durable before the rename.
+                    if std::fs::read(&fin).unwrap() == body {
+                        assert_eq!(
+                            durable.borrow()[1].as_deref(),
+                            Some(before.as_slice()),
+                            "mask {mask:#b}: renamed over an unsynced backup"
+                        );
+                    }
+                    calls += 1;
+                    if mask & (1 << (calls - 1)) != 0 {
+                        return Err(std::io::Error::other("sync"));
+                    }
+                    *durable.borrow_mut() = entries();
+                    Ok(())
+                });
+                check("return");
+                if res.is_ok() {
+                    assert_eq!(std::fs::read(&fin).unwrap(), body);
+                    assert!(!prev.exists());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The no-hard-link fallback copies the body and never truncates a target.
+    #[test]
+    fn copy_checkpoint_copies_and_never_overwrites() {
+        let d = tmp_path("promote-copy").parent().unwrap().to_path_buf();
+        let (from, to) = (d.join("a.bin"), d.join("a.bin.prev"));
+        std::fs::write(&from, b"body").unwrap();
+        super::copy_checkpoint(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
+        std::fs::write(&from, b"other").unwrap();
+        assert!(super::copy_checkpoint(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
         let _ = std::fs::remove_dir_all(&d);
     }
 
