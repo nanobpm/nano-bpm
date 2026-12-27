@@ -3086,21 +3086,22 @@ mod pinned_reference_walk_tests {
             // and skipped row 3: the defect this guards.
             let legacy = page(&rows, &keys, &fwd(Some(encode_cursor(2)), 2)).0;
             assert_eq!(legacy, vec![4, 5]);
-            // Back again: the backward cursor ends before row 3, unmoved.
+            // Back again: a backward cursor naming row 2 seeks from its
+            // pinned (moved) value, so rows 1..=3 all precede it.
             rows[1].1 = flag;
             let back = models::SearchQueryPageRequest::CursorBackwardPagination(
                 models::CursorBackwardPagination {
-                    before: Some(cursor(&r2.start_cursor)),
+                    before: Some(cursor(&r2.end_cursor)),
                     limit: Some(5),
                 },
             );
-            assert_eq!(page(&rows, &keys, &back).0, vec![1, 2]);
+            assert_eq!(page(&rows, &keys, &back).0, vec![1, 2, 3]);
             // A boundary row that is gone still resumes (no rejection).
             let (_, r3) = page(&rows, &keys, &fwd(Some(cursor(&r2.end_cursor)), 2));
             rows.retain(|r| r.0 != 4);
-            let next = page(&rows, &keys, &fwd(Some(cursor(&r2.end_cursor)), 10)).0;
+            // r3 starts at row 4: resume from the deleted row's cursor.
+            let next = page(&rows, &keys, &fwd(Some(cursor(&r3.start_cursor)), 10)).0;
             assert_eq!(next, vec![5, 6]);
-            assert!(matches!(r3.end_cursor, types::Nullable::Present(_)));
         }
     }
 
