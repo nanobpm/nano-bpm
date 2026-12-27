@@ -735,11 +735,40 @@ fn follows_under_load(tag: &str, env: &[(&str, &str)]) {
         "engine state"
     );
 
-    // History at the same position, row for row.
-    let (src_rm, sb_rm) = (
-        dump(&data.join("read-model.sqlite")),
-        dump(&dest.join("read-model.sqlite")),
+    // Each side copies completed instances into its terminal archive at its
+    // own pace (#4534). A killed node resumes from its durable queue, so once
+    // both queues are drained, the archived history is complete and equal.
+    let (src_db, sb_db) = (
+        data.join("read-model.sqlite"),
+        dest.join("read-model.sqlite"),
     );
+    let archived = [&src_db, &sb_db].map(|db| {
+        let store = nanobpmn_read_model::ReadStore::open(Some(db)).unwrap();
+        while store.drain_terminal_captures(1).unwrap() {}
+        let archive = store.terminal_archive().unwrap().to_path_buf();
+        let ended = store
+            .process_instances()
+            .iter()
+            .filter(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active)
+            .count();
+        drop(store);
+        let rows = dump(&archive).remove("process_instances").unwrap();
+        assert!(ended > 0, "the load ends instances");
+        assert_eq!(rows.len(), ended, "every ended instance is archived");
+        rows
+    });
+    assert_eq!(archived[0], archived[1], "archived history");
+
+    // History at the same position, row for row, except the capture's own
+    // bookkeeping: its progress names the store's archive file by a random
+    // identity, and a standby that creates its own archive has another one.
+    let [src_rm, sb_rm] = [&src_db, &sb_db].map(|db| {
+        let mut tables = dump(db);
+        let meta = tables.get_mut("meta").unwrap();
+        meta.retain(|row| !row.starts_with("Text(\"terminal_capture_"));
+        tables.remove("terminal_capture").unwrap();
+        tables
+    });
     let differing: Vec<&String> = src_rm
         .keys()
         .filter(|t| src_rm.get(*t) != sb_rm.get(*t))

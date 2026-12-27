@@ -46,6 +46,11 @@ use nano_server_storage::journal::ExportBatch;
 use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
 
+/// How long the exporter's channel must stay empty before queued archiving
+/// runs for whatever is pending (#4534). Long enough that a steady stream of
+/// small batches does not pay for an archive commit after each one.
+const CAPTURE_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The last exporting-phase change carried by `events`, if any, with the
 /// request revision that set it (#3971).
 pub(crate) fn phase_change(events: &[Event]) -> Option<(ExportingPhase, u64)> {
@@ -578,22 +583,72 @@ impl ExportingGate {
         rx: &std::sync::mpsc::Receiver<ExportBatch>,
         sink: &dyn ProjectionSink,
     ) -> Option<GateItem> {
+        // #4534: archiving waits until the channel has been quiet for a
+        // while, then runs step by step, with a look at the channel between
+        // steps, until none is left.
+        let mut quiet_since = std::time::Instant::now();
+        let mut captures_left = true;
         loop {
             // Between exports (#3448): everything popped before was delivered.
             let draining = self.publish(sink);
             if let Some(item) = self.pop() {
                 return Some(item);
             }
-            let batch = if draining {
-                match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            let batch = if draining || captures_left {
+                let wait = if draining {
+                    std::time::Duration::from_millis(20)
+                } else {
+                    CAPTURE_IDLE.saturating_sub(quiet_since.elapsed())
+                };
+                match rx.recv_timeout(wait) {
                     Ok(b) => b,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if captures_left && quiet_since.elapsed() >= CAPTURE_IDLE {
+                            captures_left = sink.capture_when_idle();
+                        }
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
                 }
             } else {
                 rx.recv().ok()?
             };
             self.intake(batch, sink);
+            quiet_since = std::time::Instant::now();
+        }
+    }
+
+    /// Whether more work is released and waiting (#4534), admitting what the
+    /// channel already holds until something is. Takes nothing out.
+    pub(crate) fn has_waiting(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> bool {
+        while self.ready.is_empty() {
+            match rx.try_recv() {
+                Ok(batch) => self.intake(batch, sink),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Runs the archiving an export left queued (#4534): steps while the sink
+    /// has one worth running, looking for new work before each, so a step
+    /// never delays a batch by more than its own bounded hold. `carried` says
+    /// the exporter already holds the next batch.
+    pub(crate) fn pace_capture(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+        carried: bool,
+    ) {
+        loop {
+            let behind = carried || self.has_waiting(rx, sink);
+            if !sink.pace_capture(behind) || behind {
+                return;
+            }
         }
     }
 
@@ -718,6 +773,91 @@ mod tests {
                 _ => "?".into(),
             },
         }
+    }
+
+    /// A sink with queued archiving (#4534): `left` steps of it, recording
+    /// how each was asked for, and sending `arrives` during its first step.
+    #[derive(Default)]
+    struct Archiving {
+        left: Mutex<usize>,
+        paced: Mutex<Vec<bool>>,
+        idle: Mutex<usize>,
+        arrives: Mutex<Option<(std::sync::mpsc::Sender<ExportBatch>, ExportBatch)>>,
+    }
+
+    impl Archiving {
+        fn step(&self) -> bool {
+            if let Some((tx, batch)) = self.arrives.lock().unwrap().take() {
+                tx.send(batch).unwrap();
+            }
+            let mut left = self.left.lock().unwrap();
+            *left = left.saturating_sub(1);
+            *left > 0
+        }
+    }
+
+    impl ProjectionSink for Archiving {
+        fn export_at(
+            &self,
+            _base: Option<u64>,
+            _events: &[&Event],
+        ) -> anyhow::Result<ExportOutcome> {
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+        fn pace_capture(&self, behind: bool) -> bool {
+            self.paced.lock().unwrap().push(behind);
+            self.step()
+        }
+        fn capture_when_idle(&self) -> bool {
+            *self.idle.lock().unwrap() += 1;
+            self.step()
+        }
+    }
+
+    /// #4534: after an export, archiving steps run only while nothing waits;
+    /// with a batch waiting the sink is told so, once, and the batch is next.
+    #[test]
+    fn archiving_yields_to_waiting_batches() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 9;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        gate.pace_capture(&rx, &sink, true);
+        assert_eq!(*sink.paced.lock().unwrap(), [true], "a carried batch waits");
+        // A batch arriving during a step ends the steps.
+        sink.paced.lock().unwrap().clear();
+        *sink.arrives.lock().unwrap() = Some((tx, plain(1)));
+        gate.pace_capture(&rx, &sink, false);
+        assert_eq!(*sink.paced.lock().unwrap(), [false, true]);
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        assert_eq!(*sink.idle.lock().unwrap(), 0);
+    }
+
+    /// #4534: an idle exporter archives everything still queued, however
+    /// little, but takes a batch that arrives in between first.
+    #[test]
+    fn an_idle_exporter_drains_the_queued_archiving_between_batches() {
+        let sink = Archiving::default();
+        *sink.left.lock().unwrap() = 3;
+        let mut gate = ExportingGate::new(&sink);
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        *sink.arrives.lock().unwrap() = Some((tx.clone(), plain(1)));
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        assert_eq!(*sink.idle.lock().unwrap(), 1, "the batch waited for more");
+        // The two steps left run before the idle exporter blocks for good.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while *sink.left.lock().unwrap() > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                tx.send(plain(2)).unwrap();
+            });
+            assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e2"));
+        });
+        assert_eq!(*sink.idle.lock().unwrap(), 3);
     }
 
     /// A sink whose phase read fails `failures` times before returning `phase`.
