@@ -78,12 +78,16 @@ impl ProjectionLedger {
     }
 
     /// The highest Raft index at or below which no ended instance awaits
-    /// projection, given that `applied` is the last applied index.
-    pub fn projected_through(&self, applied: u64) -> u64 {
-        self.ended_at
-            .values()
-            .min()
-            .map_or(applied, |first| applied.min(first.saturating_sub(1)))
+    /// projection, given that `applied` is the last applied index; `None` when
+    /// that is no index at all. Index 0 is a real entry (a fresh promotion log
+    /// applies its membership there, and a restarted log restamps pending ends
+    /// to it), so "through 0" would cover ends that were never projected.
+    pub fn projected_through(&self, applied: u64) -> Option<u64> {
+        match self.ended_at.values().min() {
+            Some(&first) => first.checked_sub(1).map(|p| p.min(applied)),
+            None => Some(applied),
+        }
+        .filter(|&p| p > 0)
     }
 
     /// At most `limit` instances that ended at or below `projected`, in key
@@ -114,16 +118,32 @@ mod tests {
     #[test]
     fn projected_through_stops_before_the_first_unprojected_end() {
         let mut l = ProjectionLedger::seeded(0, []);
-        assert_eq!(l.projected_through(9), 9, "nothing awaits projection");
+        assert_eq!(l.projected_through(9), Some(9), "nothing awaits projection");
         l.record(4, [40]);
         l.record(7, [30, 31]);
-        assert_eq!(l.projected_through(9), 3);
+        assert_eq!(l.projected_through(9), Some(3));
         l.projected(&[40]);
-        assert_eq!(l.projected_through(9), 6);
+        assert_eq!(l.projected_through(9), Some(6));
         l.projected(&[30]);
-        assert_eq!(l.projected_through(9), 6, "entry 7 is half projected");
+        assert_eq!(l.projected_through(9), Some(6), "entry 7 is half projected");
         l.projected(&[31]);
-        assert_eq!(l.projected_through(9), 9);
+        assert_eq!(l.projected_through(9), Some(9));
+    }
+
+    #[test]
+    fn nothing_is_projected_through_index_zero() {
+        // A fresh promotion log applies at index 0, and a restart restamps the
+        // pending ends there: no mark may cover them before they are projected.
+        let mut l = ProjectionLedger::seeded(500, [1]);
+        l.record(0, [2]);
+        assert_eq!(l.projected_through(0), None);
+        assert_eq!(l.projected_through(3), None);
+        let mut l = ProjectionLedger::seeded(0, []);
+        assert_eq!(l.projected_through(0), None, "only index 0 applied");
+        l.record(1, [7]);
+        assert_eq!(l.projected_through(4), None);
+        l.projected(&[7]);
+        assert_eq!(l.projected_through(4), Some(4));
     }
 
     #[test]
@@ -153,7 +173,7 @@ mod tests {
     fn a_restarted_log_restamps_older_ends() {
         let mut l = ProjectionLedger::seeded(500, [1]);
         l.record(2, [2]);
-        assert_eq!(l.projected_through(2), 1);
+        assert_eq!(l.projected_through(2), Some(1));
         assert_eq!(l.covered_by(2, usize::MAX), vec![1, 2]);
     }
 

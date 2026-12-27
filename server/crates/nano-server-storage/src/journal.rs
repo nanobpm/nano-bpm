@@ -4877,6 +4877,24 @@ impl Journal {
         self.retire_instances(&keys)
     }
 
+    /// Acknowledges a read-model backfill (#4517 review): the ended instances
+    /// it seeded are projected, so they leave the ledger and hot state exactly
+    /// as the exporter would leave them after projecting their ends. Without
+    /// this a member that starts projecting after they ended never sees their
+    /// ends again, and they pin [`projected_through`](Self::projected_through).
+    /// Returns how many were evicted.
+    pub fn acknowledge_backfill(&mut self) -> usize {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let ended: Vec<Key> = self
+            .engine
+            .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k)))
+            .collect();
+        if let Some(ledger) = self.projection_ledger.as_mut() {
+            ledger.projected(&ended);
+        }
+        self.evict_instances(&ended)
+    }
+
     /// The projection ledger (#4517), seeded at applied index `index` from the
     /// ended instances the engine holds if it has none yet.
     fn projection_ledger_at(&mut self, index: u64) -> &mut ProjectionLedger {
@@ -4901,24 +4919,24 @@ impl Journal {
     /// The Raft index up to which every instance ended in this partition has
     /// been projected, on the member that projects it (#4517): what that member
     /// broadcasts for [`retire_projected`](Self::retire_projected). `None` when
-    /// no Raft entry was applied yet.
+    /// nothing is projected through any applied entry yet (see
+    /// [`ProjectionLedger::projected_through`]).
     pub fn projected_through(&mut self) -> Option<u64> {
         let applied = self.engine.raft_applied().map(|(index, _)| *index)?;
         if self.projection_ledger_at(applied).prune_due() {
             self.prune_projection_ledger();
         }
-        Some(
-            self.projection_ledger_at(applied)
-                .projected_through(applied),
-        )
+        self.projection_ledger_at(applied)
+            .projected_through(applied)
     }
 
     /// Replica-side reaping for the projecting member's retirement mark (#4517):
     /// drops the ended instances whose ending Raft entry `projected` covers, then
     /// sweeps below `low_water` ([`retire_below`](Self::retire_below)) without
     /// passing an instance that still awaits projection. `projected` is `None`
-    /// from a member that predates it; every recorded instance is then kept for
-    /// the per-key digest, which names projected instances only.
+    /// from a member that predates it, and ignored above this replica's own
+    /// applied index; every recorded instance is then kept for the per-key
+    /// digest, which names projected instances only.
     pub fn retire_projected(
         &mut self,
         projected: Option<u64>,
@@ -4926,14 +4944,29 @@ impl Journal {
         max_remove: usize,
     ) -> usize {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
+        // A mark ahead of this replica's apply names entries it cannot place.
+        let projected = projected.filter(|&p| p <= applied);
         let covered = projected
             .map(|p| self.projection_ledger_at(applied).covered_by(p, max_remove))
             .unwrap_or_default();
-        let reaped = self.retire_instances(&covered);
+        // Leaf-first and bounded by `max_remove` removals, not by selected
+        // roots: one ended parent must not purge its whole tree in one turn.
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let (removed, deferred) =
+            self.engine
+                .retire_instances_leaf_first_with(&covered, max_remove, &|k| {
+                    cold.is_some_and(|i| i.contains(k))
+                });
+        let reaped = self.forget_reaped(removed);
         // Covered entries are projected whether or not they were still resident,
-        // so they leave the ledger here; a full prune stays amortized.
+        // so they leave the ledger here, except the ended ones kept for their
+        // descendants, which a later tick retires; a full prune stays amortized.
         let ledger = self.projection_ledger_at(applied);
-        ledger.projected(&covered);
+        let done: Vec<Key> = covered
+            .into_iter()
+            .filter(|k| !deferred.contains(k))
+            .collect();
+        ledger.projected(&done);
         if ledger.prune_due() {
             self.prune_projection_ledger();
         }
@@ -20188,6 +20221,30 @@ mod tests {
             1,
             "the live one stays"
         );
+    }
+
+    /// #4517 review: a member that starts projecting after instances ended
+    /// backfills them; acknowledging that backfill unpins its projected mark.
+    #[test]
+    fn acknowledging_a_backfill_unpins_the_projected_mark() {
+        let mut member = Journal::in_memory();
+        let key = ended_at_entry_three(&mut member);
+        assert_eq!(member.projected_through(), Some(2), "the end is pending");
+        assert_eq!(member.acknowledge_backfill(), 1);
+        assert!(member.instance(key).is_none());
+        assert_eq!(member.projected_through(), Some(4));
+    }
+
+    /// #4517 review: a mark ahead of the replica's own apply comes from a log
+    /// it cannot place its entries in, so it reaps nothing it covers.
+    #[test]
+    fn a_mark_ahead_of_the_replica_apply_is_ignored() {
+        let mut replica = Journal::in_memory();
+        let key = ended_at_entry_three(&mut replica);
+        assert_eq!(replica.retire_projected(Some(5), 0, 100), 0);
+        assert!(replica.instance(key).is_some());
+        assert_eq!(replica.retire_projected(Some(4), 0, 100), 1);
+        assert!(replica.instance(key).is_none());
     }
 
     /// #4517: adopting a leader's snapshot keeps its ended instances on a

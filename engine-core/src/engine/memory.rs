@@ -487,6 +487,61 @@ impl Engine {
             .collect()
     }
 
+    /// Bounded, leaf-first [`Engine::retire_instances_with`] (#4517): removes at
+    /// most `max_remove` terminal instances from the trees rooted at `keys`,
+    /// only ones with no resident child, so a wide ended call-activity tree
+    /// drains across calls (like [`Engine::retire_below_with`]) instead of
+    /// being purged whole for one selected parent. Returns the removed keys and
+    /// the terminal `keys` still resident, which a later call retires once
+    /// their descendants are gone.
+    pub fn retire_instances_leaf_first_with(
+        &mut self,
+        keys: &[Key],
+        max_remove: usize,
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> (Vec<Key>, Vec<Key>) {
+        let visit_budget = max_remove
+            .saturating_mul(RETIRE_BELOW_SCAN_FACTOR)
+            .max(RETIRE_BELOW_MIN_SCAN);
+        let mut victims: BTreeSet<Key> = BTreeSet::new();
+        let mut visited = 0usize;
+        let mut stack: Vec<Key> = Vec::new();
+        for &root in keys {
+            if !self.is_terminal_instance(root, parent_is_cold) {
+                continue;
+            }
+            stack.clear();
+            stack.push(root);
+            while let Some(k) = stack.pop() {
+                if victims.len() >= max_remove || visited >= visit_budget {
+                    break;
+                }
+                visited = visited.saturating_add(1);
+                if k != root && !self.is_terminal_instance(k, parent_is_cold) {
+                    continue;
+                }
+                match self.state.children_by_parent.get(&k) {
+                    Some(children) if !children.is_empty() => {
+                        stack.extend(children.iter().copied());
+                    }
+                    _ => {
+                        victims.insert(k);
+                    }
+                }
+            }
+        }
+        let removed: Vec<Key> = self
+            .remove_instance_set(&victims, parent_is_cold)
+            .into_iter()
+            .collect();
+        let deferred = keys
+            .iter()
+            .copied()
+            .filter(|&k| self.is_terminal_instance(k, parent_is_cold))
+            .collect();
+        (removed, deferred)
+    }
+
     /// Whether `key` is a resident instance that is terminal (completed or
     /// terminated) in this engine's own applied state — the only instances an
     /// out-of-band reap may remove (#1908).

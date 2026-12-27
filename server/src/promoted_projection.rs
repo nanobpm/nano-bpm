@@ -148,6 +148,10 @@ impl ServerImpl {
                     "the partition's journal is fenced or its cold tier is unreadable".to_string()
                 })?;
                 seed_promoted_shard(&seeded, &snap.state)?;
+                // The backfill projected every ended instance it seeded, whose
+                // ends are never exported again: acknowledge them (#4517 review)
+                // so they do not pin the projected mark this member broadcasts.
+                j.acknowledge_backfill();
                 // A gate that starts paused acknowledges that pause at the
                 // engine's revision, captured in this same turn (#3732
                 // review), exactly like the boot path's `boot_pause_revisions`.

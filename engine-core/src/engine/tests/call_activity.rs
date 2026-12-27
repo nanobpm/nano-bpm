@@ -2215,6 +2215,35 @@ fn retire_below_reaps_an_ended_tree_leaf_first_within_budget() {
     }
 }
 
+/// #4517 review: retiring a named ended root must honour `max_remove` across
+/// its call-activity tree too: leaf-first, one instance per call, and the
+/// root is reported deferred until its descendants are gone.
+#[test]
+fn retire_instances_leaf_first_reaps_a_named_tree_within_budget() {
+    let (mut engine, root, mid, leaf) = ended_three_level_tree();
+    let none = |_: Key| false;
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![leaf], vec![root])
+    );
+    assert!(engine.instance(mid).is_some() && engine.instance(root).is_some());
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![mid], vec![root])
+    );
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![root], vec![])
+    );
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![], vec![])
+    );
+    for key in [root, mid, leaf] {
+        assert!(!holds_any_state_for(&engine, key), "{key} left behind");
+    }
+}
+
 /// #1982 review — a MULTI-INSTANCE call-activity child's own `zeebe:output`
 /// mapping (`result → o3`) propagates to the flow scope as each inner instance
 /// completes, exactly like a service-task child, so a later sequential sibling

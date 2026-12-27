@@ -23748,19 +23748,29 @@ async fn a_follower_keeps_an_ended_instance_until_the_owner_projected_it() {
     assert!(ended, "the follower applies the end and keeps the instance");
 
     let (term, leader) = node1.partition_term_and_leader(0).expect("follows node 0");
-    let mark = |term| nano_falcon_protocol::ProjectedThrough {
-        index: u64::MAX,
+    let applied = follower
+        .with(|j| j.engine().raft_applied().map(|(index, _)| *index))
+        .await
+        .expect("the follower applied the end");
+    let mark = |term, index| nano_falcon_protocol::ProjectedThrough {
+        index,
         term,
         leader,
     };
-    for unusable in [None, Some(mark(term + 1))] {
+    // A mark from another term, or beyond what this member applied, counts
+    // entries it cannot place (#4517 review).
+    for unusable in [
+        None,
+        Some(mark(term + 1, applied)),
+        Some(mark(term, u64::MAX)),
+    ] {
         node1.apply_retirement_watermark(0, u64::MAX, unusable);
         assert!(
             follower.with(move |j| j.instance(key).is_some()).await,
             "kept: nothing says the owner projected it"
         );
     }
-    node1.apply_retirement_watermark(0, u64::MAX, Some(mark(term)));
+    node1.apply_retirement_watermark(0, u64::MAX, Some(mark(term, applied)));
     await_reaped(&follower, key).await;
 
     for node in [&node0, &node1, &node2] {

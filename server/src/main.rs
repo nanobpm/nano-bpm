@@ -283,6 +283,18 @@ struct DeferredHistoryCleanupRetry {
     not_before: std::time::Instant,
 }
 
+/// The term and leader partition `p`'s member currently follows, or `None`
+/// without a hosted, seeded, live member that knows its leader (#4517).
+fn partition_term_and_leader(raft: &crate::raft::RaftRegistry, p: u64) -> Option<(u64, u64)> {
+    let part = raft
+        .get(p)
+        .filter(|part| !part.is_recovering() && !part.is_retired())?;
+    let metrics = part.raft.metrics();
+    let metrics = metrics.borrow();
+    metrics.last_applied?;
+    Some((metrics.current_term, metrics.current_leader?))
+}
+
 /// Backoff before re-driving a deferred cleanup after its `failures`-th
 /// failed batch (#3407 review): 1 s doubling, capped at 60 s.
 fn deferred_history_cleanup_backoff(failures: u32) -> std::time::Duration {
@@ -30622,11 +30634,7 @@ impl ServerImpl {
     /// The term and leader partition `p`'s member currently follows, or `None`
     /// without a hosted, seeded member that knows its leader.
     fn partition_term_and_leader(&self, p: u64) -> Option<(u64, u64)> {
-        let part = self.raft.get(p).filter(|part| !part.is_recovering())?;
-        let metrics = part.raft.metrics();
-        let metrics = metrics.borrow();
-        metrics.last_applied?;
-        Some((metrics.current_term, metrics.current_leader?))
+        partition_term_and_leader(&self.raft, p)
     }
 
     /// Applies a retirement low-water mark received from partition `p`'s owner: on
@@ -30663,17 +30671,21 @@ impl ServerImpl {
         if self.engine.local_for_partition(p).is_some() {
             return;
         }
-        let projected = projected
-            .filter(|m| self.partition_term_and_leader(p) == Some((m.term, m.leader)))
-            .map(|m| m.index);
         let handle = self
             .raft_replicas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .cloned();
+        let raft = Arc::clone(&self.raft);
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
+                // Validated inside the actor turn that retires (#4517 review): a
+                // snapshot adoption, rehost or new term between the receipt and
+                // this job would otherwise apply the mark to another log.
+                let projected = projected
+                    .filter(|m| partition_term_and_leader(&raft, p) == Some((m.term, m.leader)))
+                    .map(|m| m.index);
                 journal.retire_projected(projected, low_water, max_remove);
             });
         }
