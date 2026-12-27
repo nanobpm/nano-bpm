@@ -110,6 +110,8 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
+  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
+  measured peak RSS in the README fails a required check (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production

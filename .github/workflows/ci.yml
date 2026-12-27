@@ -672,6 +672,9 @@ jobs:
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' || needs.changes.outputs.docs == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The Kani cost guard compares with the first parent (#4228).
+          fetch-depth: 2
       - uses: ./.github/actions/sccache
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -853,6 +856,16 @@ jobs:
         # installs no distro packages, and a leg whose proof never ran is
         # recorded `setup-failed`, not `no-result`.
         run: node --test scripts/kani-nightly-setup.test.mjs
+      - name: Every Kani harness has a measured cost (#4228)
+        # The proofs do not gate merges, but this text-only guard does: a
+        # harness that landed without a recorded peak RSS turned every nightly
+        # run red. The first parent is the base (PR merge commit) or the
+        # previous main (push); its grandfather list may only shrink.
+        env:
+          KANI_COST_BASE: HEAD^1
+        run: |
+          formal/kani/cost-guard-selftest.sh
+          formal/kani/cost-guard.sh
       - name: No uncached / unretried tool fetch in CI (#2184)
         # A GitHub Releases 403 or Maven Central transfer error must not fail a
         # required job: cargo tools come only through .github/actions/cargo-tool
