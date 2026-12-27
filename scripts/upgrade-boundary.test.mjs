@@ -364,6 +364,14 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
     commit("and again");
     assert.equal(ref(), "v0.2.10");
 
+    // A newer release cut without go-live does not hide an older one with it.
+    git("rm", "-q", "server/src/standby/handover.rs");
+    git("commit", "-qm", "removed");
+    git("tag", "v0.2.11");
+    mkdirSync(dirname(src), { recursive: true });
+    commit("restored");
+    assert.equal(ref(), "v0.2.10");
+
     // A build without go-live is refused as the source before anything is built.
     const r = f.run(["go-live-run", resolve(f.dir, "out"), "v0.1.0"], "0.3.0");
     assert.notEqual(r.status, 0);

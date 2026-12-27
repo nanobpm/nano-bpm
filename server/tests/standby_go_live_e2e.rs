@@ -205,6 +205,12 @@ struct Node {
 impl Node {
     /// Runs `bin`, or this build for `None`.
     fn spawn(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let mut command = Self::command(bin, data, env);
+        ServerGuard::new(command.spawn().expect("spawn the server"))
+    }
+
+    /// The server command for `bin`, or this build for `None`, on `data`.
+    fn command(bin: Option<&Path>, data: &Path, env: &[(&str, &str)]) -> Command {
         let mut command = match bin {
             Some(bin) => common::server_command_for(bin),
             None => common::server_command(),
@@ -216,7 +222,7 @@ impl Node {
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .envs(env.iter().copied());
-        ServerGuard::new(command.spawn().expect("spawn the server"))
+        command
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
@@ -374,10 +380,11 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
     refuses_to_serve_with(None, dir, env);
 }
 
-fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) {
-    let mut child = Node::spawn(bin, dir, env);
-    until("the server refuses to start", || child.exited().is_some());
-    assert_eq!(child.exited().unwrap().code(), Some(2));
+/// Returns what it said on stderr.
+fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) -> String {
+    let (code, _, err) = run_refused(Node::command(bin, dir, env));
+    assert_eq!(code, 2, "{err}");
+    err
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -399,15 +406,17 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     assert_eq!(locked.len(), 10);
 
     let stop = Arc::new(AtomicBool::new(false));
+    let created = Arc::new(AtomicU64::new(0));
     let writers: Vec<_> = (0..3)
         .map(|_| {
-            let (port, stop) = (source.port, Arc::clone(&stop));
+            let (port, stop, created) = (source.port, Arc::clone(&stop), Arc::clone(&created));
             std::thread::spawn(move || {
                 let mut keys = BTreeSet::new();
                 while !stop.load(Ordering::Relaxed) {
                     // No answer or a 503 is the pause, or the fence.
                     if let Some(key) = create(port) {
                         assert!(keys.insert(key));
+                        created.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -415,6 +424,11 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
             })
         })
         .collect();
+    // The load is real: a background create is acknowledged after the attach
+    // before the go-live starts, and the writers keep going through it.
+    until("a background create is acknowledged", || {
+        created.load(Ordering::Relaxed) > 0
+    });
     // The writers never let up, and on a slow machine they outrun the standby.
     // So the lag may not decide when the drain starts, only how long it takes.
     let args = [
@@ -1418,10 +1432,20 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
         assert_eq!(code, 0, "{sub}: {err}");
     }
     assert_eq!(pair.leaders(), (true, false));
-    // Neither build leads on the directory that gave the lead back.
-    refuses_to_serve(&new_dir, &[]);
-    refuses_to_serve_with(Some(&old), &new_dir, &[]);
+    // Neither build leads on the directory that gave the lead back, and both
+    // say it is for that reason (an unstarted standby's attach record also
+    // refuses with the same exit code).
+    for bin in [None, Some(old.as_path())] {
+        let err = refuses_to_serve_with(bin, &new_dir, &[]);
+        assert!(
+            err.contains("it gave the lead back to its source"),
+            "{bin:?}: {err}"
+        );
+    }
 
+    // The older build's own record, before this build ever reads (and so
+    // rewrites) it.
+    let older_record = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
     let mut source = pair.source(&[]);
     holds_all(source.port, &acked);
     acked.extend(create_n(source.port, 1));
@@ -1430,11 +1454,10 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     source.kill();
 
     // This build reads the older one's `resumed` record, also without the
-    // field that says whether the directory took over.
+    // field that says whether the directory took over. Booting settles the
+    // record in this build's format, so each pass restores the older bytes.
     for strip in [false, true] {
-        if strip {
-            strip_took_over(&pair.source_dir());
-        }
+        restore_record(&pair.source_dir(), &older_record, strip);
         let source = Node::boot(&pair.source_dir(), &[]);
         holds_all(source.port, &acked);
     }
@@ -1455,10 +1478,11 @@ fn cross_release_fences_hold_for_the_other_build() {
         assert_eq!(code, 0, "{err}");
         source.restarted();
         source.kill();
+        // The writer's own fence, before a reader boot settles it in the
+        // reader's format.
+        let written = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
         for strip in [false, true] {
-            if strip {
-                strip_took_over(&pair.source_dir());
-            }
+            restore_record(&pair.source_dir(), &written, strip);
             let fenced = Node::boot_with(reader.as_deref(), &pair.source_dir(), &[]);
             is_fenced(fenced.port);
             drop(fenced);
@@ -1467,11 +1491,15 @@ fn cross_release_fences_hold_for_the_other_build() {
     }
 }
 
-/// Rewrites the record in `dir` as a build without `took_over` writes it.
-fn strip_took_over(dir: &Path) {
+/// Puts the record `raw` (as the other build wrote it) back in `dir`; with
+/// `strip`, as a build without `took_over` writes it.
+fn restore_record(dir: &Path, raw: &[u8], strip: bool) {
     let path = dir.join(handover::HANDOVER_NAME);
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    if !strip {
+        std::fs::write(&path, raw).unwrap();
+        return;
+    }
+    let mut record: serde_json::Value = serde_json::from_slice(raw).unwrap();
     record.as_object_mut().unwrap().remove("took_over");
     std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }

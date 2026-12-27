@@ -409,8 +409,8 @@ cmd_go_live_ref() {
       echo "$tag"
       return 0
     fi
-    # Older releases lack it too.
-    break
+    # Version order is not history order: an older tag can still carry a
+    # backport, so keep scanning.
   done
   commits=$(git -C "$ROOT" rev-list --first-parent HEAD -- "$GO_LIVE_SRC") || return 1
   echo "::notice::no release has \`standby go-live\` yet; using the unreleased commit that added it" >&2
