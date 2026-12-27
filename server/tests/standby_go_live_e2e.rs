@@ -235,7 +235,8 @@ impl Node {
     }
 
     fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        ServerGuard::new(Self::command(data, env).spawn().expect("spawn the server"))
+        let child = Self::command(data, env).spawn();
+        ServerGuard::new(child.expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
@@ -512,13 +513,6 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     let found = searched(port);
     let distinct: BTreeSet<&String> = found.iter().collect();
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
-}
-
-/// Those of `acked` that the journal in `dir` does not recover.
-fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
-    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
-    acked.iter().filter(lost).cloned().collect()
 }
 
 /// The node on `port` holds every write in `acked`, then takes a new one. In
