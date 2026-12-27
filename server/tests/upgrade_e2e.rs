@@ -74,7 +74,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV};
+use nano_server_raft::raft::{
+    DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
+    HOLD_REGISTRATION_ENV,
+};
 
 /// The voting members of every cluster (also its RF). Observers, when a
 /// scenario adds them ([`Cluster::with_observer`]), take the ids after them.
@@ -1624,6 +1627,86 @@ fn shared_interval_classifies_starved_matching_and_differing_logs() {
         shared_interval(&log(&[(5, 5), (6, 7)]), &log(&[(5, 5), (6, 6)])),
         SharedInterval::Differs(5)
     );
+}
+
+/// #4539: a member on this build is SIGKILLed while it installs a snapshot
+/// streamed by peers on the previous release. The member is stopped while
+/// its old peers purge their logs past it, then restarted with
+/// [`DEBUG_PARK_INSTALL_ENV`], so its first install parks after the body is
+/// received and before it is published; the harness waits for
+/// [`DEBUG_INSTALL_PARKED_LINE`] (an observable install state, not a sleep)
+/// and kills the process there. Restarted without the hook, the member must
+/// boot, catch up by snapshot install and agree with its peers.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn member_killed_mid_snapshot_install_from_an_old_peer_recovers() {
+    let mut c = Cluster::new("kill-mid-install");
+    c.env.extend(PURGE_TUNING);
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    assert_visible_everywhere(&mut c, &keys);
+
+    // The old peers purge past the stopped member, so it can only catch up
+    // from a snapshot one of them streams.
+    let lagging = NODES - 1;
+    let up: Vec<usize> = (0..lagging).collect();
+    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    kill_and_await_reelection(&mut c, lagging);
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    await_tip_snapshots(&c, &up, &mut keys);
+
+    // Upgrade boot with the park armed; kill it once an install is in flight.
+    c.env.push((DEBUG_PARK_INSTALL_ENV, "1"));
+    c.start(lagging, Bin::New);
+    c.env.retain(|(k, _)| *k != DEBUG_PARK_INSTALL_ENV);
+    let parked_boot = c.last_boot(lagging);
+    wait_for(
+        &format!("node {lagging} to park a snapshot install from an old peer"),
+        Duration::from_secs(180),
+        || strip_ansi(&c.log_of_boot(lagging, parked_boot)).contains(DEBUG_INSTALL_PARKED_LINE),
+        &c,
+    );
+    assert!(
+        c.running(lagging),
+        "node {lagging} exited while its install was parked\n{}",
+        tail(&c.log_of_boot(lagging, parked_boot))
+    );
+    c.kill(lagging);
+
+    // The crashed member boots again, catches up and agrees with its peers.
+    c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_caught_up(&c, lagging);
+    let log = strip_ansi(&c.log_of_boot(lagging, c.last_boot(lagging)));
+    assert!(
+        log.contains(SNAPSHOT_INSTALLED),
+        "node {lagging}: no snapshot install after the mid-install crash\n{}",
+        tail(&log)
+    );
+    for p in 0..PARTITIONS {
+        let installed = raft_last_purged(&c.members[lagging].data, p)
+            .expect("the restarted member purged its log through an installed snapshot");
+        assert!(
+            i128::from(installed) > behind[p as usize],
+            "partition {p}: node {lagging} purged only through {installed}, not past its \
+             applied {}: it did not catch up by snapshot install",
+            behind[p as usize]
+        );
+    }
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
+    keys.extend(create_instances(&c, lagging, PARTITIONS as usize));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the mid-install crash");
+    c.assert_no_divergence("after the mid-install crash");
 }
 
 /// #4452 (the #4445 cause, on purpose): a member that catches up by snapshot
