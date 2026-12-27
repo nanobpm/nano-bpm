@@ -1420,7 +1420,10 @@ pub(crate) fn publish_base(
             io::Error::other("a control-only adopted base needs the var store it was staged for")
         })?;
         let upserts: Vec<_> = base.upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
-        vs.checkpoint(
+        // Synced, because the staged file is the only other durable copy of these
+        // variables and goes at the end: a power loss must not roll them back
+        // from under the published snapshot.
+        vs.checkpoint_durable(
             partition.unwrap_or(0),
             base.covered,
             &upserts,
@@ -14480,6 +14483,38 @@ pub(crate) mod tests {
         (snap, last)
     }
 
+    /// [`donor_snapshot`] whose returned instance holds a variable, with that
+    /// instance's variables.
+    fn donor_snapshot_with_vars(
+        tag: &str,
+    ) -> (
+        nanobpmn_engine_core::EngineSnapshot,
+        u64,
+        Arc<std::collections::BTreeMap<String, nanobpmn_engine_core::Value>>,
+    ) {
+        let (mut snap, key) = donor_snapshot(tag);
+        let vars = &mut snap.state.instances.get_mut(&key).unwrap().variables;
+        let adopted = nanobpmn_engine_core::Value::Str("adopted".into());
+        Arc::make_mut(vars).insert("origin".into(), adopted);
+        let vars = Arc::clone(vars);
+        (snap, key, vars)
+    }
+
+    /// The on-disk var store of the journal at `dir`.
+    fn open_var_store(dir: &Path) -> Arc<crate::varstore::VarStore> {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("var-store.sqlite");
+        Arc::new(crate::varstore::VarStore::open(Some(&path)).expect("open var store"))
+    }
+
+    /// Closes `store`, as the end of its process does. Panics if something still
+    /// holds it, so a test cannot reuse a live store across boots by accident.
+    fn close_var_store(store: Option<Arc<crate::varstore::VarStore>>) {
+        if let Some(store) = store {
+            drop(Arc::into_inner(store).expect("the var store is still in use"));
+        }
+    }
+
     /// Adopts `donor` as `dir`'s journal base (as the Raft bootstrap does), then
     /// journals one more instance on top. Returns the donor-only key.
     fn adopt_base(dir: &Path, tag: &str) -> u64 {
@@ -14789,13 +14824,14 @@ pub(crate) mod tests {
                     let case = format!("lean={lean} {step:?} checkpointed={checkpointed}");
                     let dir = temp_dir("adopt-kill");
                     let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
-                    let varstore = lean.then(|| {
-                        Arc::new(crate::varstore::VarStore::open(None).expect("open var store"))
-                    });
-                    let (snap, donor_key) = donor_snapshot("adopt-kill-donor");
-                    let mut donor_vars = snap.state.instances[&donor_key].variables.clone();
+                    // On disk, and closed and reopened between the kill and
+                    // each boot: what a boot reads is what the file holds.
+                    let open_vars = || lean.then(|| open_var_store(&dir));
+                    let (snap, donor_key, mut donor_vars) =
+                        donor_snapshot_with_vars("adopt-kill-donor");
                     let old_key;
                     {
+                        let varstore = open_vars();
                         let (writer, recovery) = crate::journal::SharedWriter::open_segmented(
                             &dir,
                             &[0, 1],
@@ -14840,15 +14876,20 @@ pub(crate) mod tests {
                         FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
                         assert!(res.is_err(), "{case}: injected crash");
                         assert_eq!(pending_reseeds(&dir, 0).unwrap().len(), 1, "{case}");
+                        drop((j0, writer));
+                        close_var_store(varstore);
                     }
-                    match (step, &varstore) {
+                    match (step, open_vars()) {
                         // Recovery can be killed at each of its own steps too.
-                        (BaseStep::Floor | BaseStep::Varstore, _) => {
+                        (BaseStep::Floor | BaseStep::Varstore, opened) => {
+                            close_var_store(opened);
                             for again in [BaseStep::Varstore, BaseStep::Snapshot] {
+                                let varstore = open_vars();
                                 FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(again)));
                                 let res = recover_multi(&dir, &[0, 1], 2, varstore.as_deref());
                                 FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
                                 assert!(res.is_err(), "{case}: boot killed at {again:?}");
+                                close_var_store(varstore);
                             }
                         }
                         // The base is published: its old variable delta must
@@ -14859,11 +14900,13 @@ pub(crate) mod tests {
                             let (_, bases) = load_multi_snapshot_based(&dir).unwrap().unwrap();
                             vs.checkpoint(0, bases[&0].0, &[(donor_key, &donor_vars)], &[])
                                 .unwrap();
+                            close_var_store(Some(vs));
                         }
-                        _ => {}
+                        (_, opened) => close_var_store(opened),
                     }
                     // The second pass proves the finished base is itself durable.
                     for boot in 1..=2 {
+                        let varstore = open_vars();
                         let recovery = recover_multi(&dir, &[0, 1], 2, varstore.as_deref())
                             .unwrap_or_else(|e| panic!("{case}: boot {boot}: {e}"));
                         let engine = &recovery.engines.iter().find(|(p, _)| *p == 0).unwrap().1;
@@ -14895,11 +14938,93 @@ pub(crate) mod tests {
                                 .starts_with(STAGED_BASE_PREFIX)
                         });
                         assert!(!staged, "{case}: boot {boot}: no staged base is left");
+                        drop(recovery);
+                        close_var_store(varstore);
                     }
                     let _ = fs::remove_dir_all(&dir);
                 }
             }
         }
+    }
+
+    /// #4500 review: when the durable commit of the adopted variables fails, the
+    /// adoption stops there: the staged base, the only durable copy of those
+    /// variables, and the old snapshot stay in place, and the next boot finishes
+    /// the adoption with the adopted variables.
+    #[test]
+    fn a_failed_durable_variable_commit_keeps_the_staged_base() {
+        let dir = temp_dir("adopt-commit-fails");
+        let (snap, donor_key, donor_vars) = donor_snapshot_with_vars("adopt-commit-fails-donor");
+        let staged = || {
+            let names = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+            names
+                .filter(|n| n.to_string_lossy().starts_with(STAGED_BASE_PREFIX))
+                .count()
+        };
+        let old_snapshot;
+        {
+            let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+            let varstore = open_var_store(&dir);
+            let (writer, recovery) =
+                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, Some(&varstore))
+                    .expect("open multi");
+            let mut engines: std::collections::BTreeMap<u64, Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = crate::journal::Journal::from_engine_shared(
+                0,
+                engines.remove(&0).unwrap(),
+                true,
+                &writer,
+            );
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            j0.set_varstore(Arc::clone(&varstore));
+            let _ = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+            let seg = j0.seg_shared().expect("segmented");
+            let permit = seg.try_checkpoint_permit().expect("gate free");
+            j0.checkpoint_base(Some(&permit)).expect("old base");
+            old_snapshot = fs::read(dir.join(MULTI_SNAP_NAME)).unwrap();
+
+            varstore.fail_commits(true);
+            let res = j0.adopt_snapshot_as_base(snap, Some(&permit));
+            varstore.fail_commits(false);
+            assert!(res.is_err(), "the commit failure is reported");
+            assert_eq!(
+                varstore.commit_synchronous().last(),
+                Some(&2),
+                "the adoption commits at synchronous=FULL"
+            );
+            drop((permit, j0, writer));
+            close_var_store(Some(varstore));
+        }
+        let assert_untouched = |when: &str| {
+            assert_eq!(staged(), 1, "{when}: the staged base is kept");
+            let now = fs::read(dir.join(MULTI_SNAP_NAME)).unwrap();
+            assert!(now == old_snapshot, "{when}: the old snapshot is untouched");
+        };
+        assert_untouched("live adoption");
+
+        // The same failure while a boot finishes the adoption.
+        let varstore = open_var_store(&dir);
+        varstore.fail_commits(true);
+        assert!(recover_multi(&dir, &[0, 1], 2, Some(&varstore)).is_err());
+        varstore.fail_commits(false);
+        close_var_store(Some(varstore));
+        assert_untouched("resumed adoption");
+
+        for boot in 1..=2 {
+            let varstore = open_var_store(&dir);
+            let recovery = recover_multi(&dir, &[0, 1], 2, Some(&varstore)).expect("recovers");
+            let engine = &recovery.engines.iter().find(|(p, _)| *p == 0).unwrap().1;
+            assert_eq!(
+                engine.instance(donor_key).map(|i| i.variables.clone()),
+                Some(donor_vars.clone()),
+                "boot {boot}: the adopted variables are whole"
+            );
+            assert_eq!(staged(), 0, "boot {boot}: the adoption is finished");
+            drop(recovery);
+            close_var_store(Some(varstore));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #4500: the single-partition layout finishes an interrupted adoption too,
