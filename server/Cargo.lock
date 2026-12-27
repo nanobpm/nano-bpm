@@ -1755,6 +1755,7 @@ dependencies = [
 name = "nano-server-runtime"
 version = "0.0.16"
 dependencies = [
+ "futures-util",
  "nano-server-storage",
  "nanobpmn-engine-core",
  "serde_yaml",
@@ -1770,6 +1771,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
+ "libc",
  "nano-server-net",
  "nano-tls",
  "nanobpmn-engine-core",
