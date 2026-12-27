@@ -5044,8 +5044,15 @@ impl ServerImpl {
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        if is_snapshot {
+            let _required = self.required_cluster_features().await;
+        }
         // #4312: admitted before the member was suspended, answered after: the
-        // abandoned lineage's leader must not count this acknowledgement.
+        // abandoned lineage's leader must not count this acknowledgement. This
+        // is the LAST await-free step before the answer: any await after it
+        // (e.g. the snapshot feature sync above, which can block on another
+        // partition's engine probe) would reopen the window. Guarded by
+        // `the_suspension_gate_is_the_last_step_before_a_raft_answer`.
         if part.is_suspended() {
             return Err((
                 500u16,
@@ -5053,9 +5060,6 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        if is_snapshot {
-            let _required = self.required_cluster_features().await;
-        }
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }

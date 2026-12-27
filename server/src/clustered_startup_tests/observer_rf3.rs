@@ -5800,3 +5800,31 @@ mod handoff_crash_matrix;
 
 #[path = "observer_rf3_handoff_incumbent_crash_matrix.rs"]
 mod handoff_incumbent_crash_matrix;
+
+/// #4312 review: `dispatch_raft_rpc` must check suspension AFTER every await
+/// that follows the Raft dispatch. An await after the check (the snapshot
+/// feature sync blocks on another partition's engine probe) lets an adoption
+/// suspend the member in between, and the abandoned lineage's leader then
+/// counts the acknowledgement. Red before the fix: the snapshot feature sync
+/// awaited after the check.
+#[test]
+fn the_suspension_gate_is_the_last_step_before_a_raft_answer() {
+    let src = include_str!("../main.rs");
+    let start = src
+        .find("pub async fn dispatch_raft_rpc(")
+        .expect("dispatch_raft_rpc");
+    let body = &src[start..];
+    let end = body.find("\n    }\n").expect("end of dispatch_raft_rpc");
+    let body = &body[..end];
+    let gate = body
+        .find("if part.is_suspended()")
+        .expect("the suspension gate");
+    let dispatch = body
+        .find("crate::raft_net::dispatch(")
+        .expect("the raft dispatch");
+    assert!(dispatch < gate, "the gate follows the dispatch");
+    assert!(
+        !body[gate..].contains(".await"),
+        "an await after the suspension gate reopens the #4312 window"
+    );
+}
