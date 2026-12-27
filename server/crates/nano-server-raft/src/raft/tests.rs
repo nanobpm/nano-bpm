@@ -13622,6 +13622,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(10))
             .await
+            .expect("raft core running")
     );
     let term_of = |p: &RaftPartition| {
         let raft = p.raft.clone();
@@ -13642,6 +13643,7 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(
         held.wait_for_self_leadership(std::time::Duration::from_secs(1))
             .await
+            .expect("raft core running")
     );
     // Retire (not just shut down) so each member's volatile snapshot
     // directory is removed.
