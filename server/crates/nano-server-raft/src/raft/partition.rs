@@ -332,8 +332,10 @@ impl RaftPartition {
         // sole voter's self-election may still be in flight here. Wait for it
         // (bounded, best effort) so the caller's first proposal is not refused
         // as leaderless; a group that is still electing stays retryable.
+        // A fatal core (e.g. a storage error) is a startup failure, not a
+        // slow election: propagate it instead of returning a dead partition.
         part.wait_for_self_leadership(SINGLE_VOTER_ELECTION_WAIT)
-            .await;
+            .await?;
         Ok(part)
     }
 
@@ -1008,24 +1010,44 @@ impl RaftPartition {
     /// still lags and re-promote the SAME partition at the next epoch — an
     /// unbounded epoch climb under load. Tying the barrier to the leadership event
     /// (not wall-clock ticks) makes the reclaim epoch deterministic.
-    pub async fn wait_for_self_leadership(&self, timeout: std::time::Duration) -> bool {
+    ///
+    /// A Raft core that stopped (fatal `running_state`, or its metrics channel
+    /// closed) can never become leader, so that is an `Err`, not a slow
+    /// election that waits out the budget.
+    pub async fn wait_for_self_leadership(
+        &self,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<bool> {
         let mut metrics = self.raft.metrics();
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if metrics.borrow().current_leader == Some(self.node_id) {
-                return true;
+            {
+                let m = metrics.borrow();
+                if let Err(fatal) = &m.running_state {
+                    anyhow::bail!(
+                        "raft core of partition {} stopped before self-election: {fatal}",
+                        self.partition_id
+                    );
+                }
+                if m.current_leader == Some(self.node_id) {
+                    return Ok(true);
+                }
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                return false;
+                return Ok(false);
             }
             // Wake on the next metrics change or when the budget lapses, whichever
             // comes first — no busy-poll.
-            if tokio::time::timeout(remaining, metrics.changed())
-                .await
-                .is_err()
-            {
-                return metrics.borrow().current_leader == Some(self.node_id);
+            match tokio::time::timeout(remaining, metrics.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_closed)) => anyhow::bail!(
+                    "raft core of partition {} stopped before self-election",
+                    self.partition_id
+                ),
+                Err(_elapsed) => {
+                    return Ok(metrics.borrow().current_leader == Some(self.node_id));
+                }
             }
         }
     }

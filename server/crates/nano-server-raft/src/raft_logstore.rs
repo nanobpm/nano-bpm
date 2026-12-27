@@ -1662,7 +1662,16 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
-        self.read_planned(self.plan_read(&range)).map_err(io_err)
+        // The store mutex is held through an offloaded append's fsync (#4590),
+        // and disk rehydration is blocking I/O: run the whole read (lock
+        // acquisition included) on the blocking pool, never on the async worker.
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.read_planned(store.plan_read(&bounds)))
+            .await
+            .map_err(|e| io::Error::other(format!("raft log read task: {e}")))
+            .and_then(|r| r)
+            .map_err(io_err)
     }
 }
 
@@ -1831,10 +1840,14 @@ mod tests {
         let dir = tmp_dir("append-off-worker");
         let mut store = RaftLogStore::open(&dir).unwrap();
         let before = super::append_thread_probe::appends_on_this_thread();
-        store
-            .append_offloaded(vec![entry(0), entry(1), entry(2)])
-            .await
-            .unwrap();
+        // Drive the production `RaftLogStorage::append` trait method (with its
+        // `LogFlushed` callback), so reverting it to an inline write fails here.
+        openraft::storage::RaftLogStorageExt::blocking_append(
+            &mut store,
+            vec![entry(0), entry(1), entry(2)],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             super::append_thread_probe::appends_on_this_thread(),
             before,
