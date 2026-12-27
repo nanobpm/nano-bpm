@@ -619,6 +619,10 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[];
+
 /// Bound on `?` parameters per keyed process-id fetch statement.
 const PROCESS_ID_CHUNK: usize = 500;
 

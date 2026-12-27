@@ -244,7 +244,7 @@ pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, s
 /// shape still needs its entry), and the count of non-flat two-field
 /// combinations matches its `pair_cost_ratchet` exactly.
 fn family_costs_are_flat_or_listed(name: &str) {
-    use crate::query::cost_scaling::{HISTORY, cost_shapes, measure, pair_shapes};
+    use crate::query::cost_scaling::{HISTORY, cost_shapes, eq_range_shapes, measure, pair_shapes};
     let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
     let store = ReadStore::open(None).unwrap();
     let mut failures = Vec::new();
@@ -311,6 +311,24 @@ fn family_costs_are_flat_or_listed(name: &str) {
                         r.name
                     ));
                 }
+                let mut grows = 0usize;
+                for s in eq_range_shapes(r) {
+                    let v = measure(c, r, &s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if !v.is_flat() {
+                        grows += 1;
+                    }
+                }
+                let want = family
+                    .eq_range_cost_ratchet
+                    .iter()
+                    .find(|(n, _, _)| *n == key)
+                    .map_or(0, |(_, n, _)| *n);
+                if grows != want {
+                    failures.push(format!(
+                        "{}: {grows} `$eq` x range combinations grow, EQ_RANGE_COST_RATCHET says {want}",
+                        r.name
+                    ));
+                }
                 for g in family.cost_gaps.iter().filter(|g| g.resource == key) {
                     if !shapes.iter().any(|s| s.id() == g.shape) {
                         failures.push(format!("{}: COST_GAPS names unknown shape `{}`", r.name, g.shape));
@@ -345,7 +363,11 @@ fn family_costs_are_flat_or_listed(name: &str) {
             g.shape
         );
     }
-    for (n, _, _) in family.pair_cost_ratchet {
+    for (n, _, _) in family
+        .pair_cost_ratchet
+        .iter()
+        .chain(family.eq_range_cost_ratchet)
+    {
         assert!(
             family.resources.iter().any(|r| r.name == *n),
             "PAIR_COST_RATCHET names resource {n} outside family {name}"
