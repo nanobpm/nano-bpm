@@ -1517,6 +1517,29 @@ impl ProcessAcc {
             // otherwise minimal, avoiding a modeler cascade over arbitrary inner
             // leaf activities.
             if !pruned.is_empty() {
+                // A nested ad-hoc container is itself pruned, so a compensation
+                // handler inside it is contained in the nearest ancestor that
+                // stays in the graph (#633).
+                let handler_parents: BTreeMap<String, Option<String>> = wired_handler_ids
+                    .iter()
+                    .filter(|h| {
+                        parent_of
+                            .get(h.as_str())
+                            .is_some_and(|p| pruned.contains(*p))
+                    })
+                    .map(|h| {
+                        let mut cur = parent_of.get(h.as_str()).copied();
+                        while let Some(p) = cur.filter(|p| pruned.contains(*p)) {
+                            cur = parent_of.get(p).copied();
+                        }
+                        (h.clone(), cur.map(str::to_string))
+                    })
+                    .collect();
+                for n in &mut self.nodes {
+                    if let Some(parent) = handler_parents.get(&n.id) {
+                        n.parent = parent.clone();
+                    }
+                }
                 self.nodes.retain(|n| !pruned.contains(&n.id));
                 self.flows.retain(|f| {
                     let keep = |o: &Option<String>| {

@@ -269,6 +269,33 @@ fn a_throw_after_the_container_reaches_into_a_subprocess_tool() {
     assert!(run.done());
 }
 
+/// A nested ad-hoc container (#631) is a scope inside its own inner instance: a
+/// throw on the outer path after it, and one after the outer container, both
+/// reach the nested container's tools, each once.
+#[test]
+fn a_nested_adhoc_container_is_compensated_through_its_scope() {
+    let nested = |id: &str, tool: &str| {
+        format!(
+            r#"<bpmn:adHocSubProcess id="{id}">{}{}</bpmn:adHocSubProcess>"#,
+            activating(&format!(r#"["{tool}"]"#)),
+            compensable_task(tool)
+        )
+    };
+    let inner = nested("in1", "A")
+        + &nested("in2", "B")
+        + r#"<bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+             <bpmn:sequenceFlow id="i1" sourceRef="in1" targetRef="T" />"#;
+    let mut run = Run::start(model("p", &activating(r#"["in1","in2"]"#), &inner, ""));
+    run.complete("B");
+    run.complete("A");
+    assert!(run.open("undo-B").is_empty(), "B is on another path");
+    run.complete("undo-A");
+    run.complete("next");
+    assert!(run.open("undo-A").is_empty(), "A is compensated only once");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
 /// A path cut short by `cancelRemainingInstances` drops its subscriptions
 /// (Zeebe `deleteSubscriptionsOfSubprocess`); a finished path keeps them.
 #[test]
