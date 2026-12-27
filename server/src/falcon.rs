@@ -992,7 +992,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal, session).await
+        handle_socket(socket, state, worker, principal, session, None).await
     })
 }
 
@@ -1081,12 +1081,16 @@ async fn cluster_ws_handler(
         .server
         .advertise_cluster_version
         .load(std::sync::atomic::Ordering::Relaxed);
+    let fence = PeerFence {
+        advertised: cluster_join::parse_features(header(cluster_join::CLUSTER_FEATURES_HEADER)),
+        required: state.server.peers.watch_required_features(),
+    };
     let worker = params.worker.unwrap_or_default();
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response =
-        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
+        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None, Some(fence)));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -1110,6 +1114,45 @@ async fn cluster_ws_handler(
     response
 }
 
+/// Keeps the join check's feature requirement in force for the life of an
+/// inbound `/cluster` socket (#4304). A feature can become required after the
+/// peer joined (e.g. once this node leaves engine-checked commands to the
+/// engine); the peer's socket must then end, as a new join would be refused,
+/// or it would go on carrying the frames the requirement exists to stop.
+struct PeerFence {
+    /// What the peer advertised on its join handshake.
+    advertised: Vec<String>,
+    /// The features this node requires of every peer, as they grow.
+    required: tokio::sync::watch::Receiver<Vec<&'static str>>,
+}
+
+impl PeerFence {
+    fn first_missing(advertised: &[String], required: &[&'static str]) -> Option<&'static str> {
+        required
+            .iter()
+            .copied()
+            .find(|f| !advertised.iter().any(|a| a == f))
+    }
+
+    /// The required feature the peer lacks now, if any.
+    fn missing(&self) -> Option<&'static str> {
+        Self::first_missing(&self.advertised, &self.required.borrow())
+    }
+
+    /// Resolves once the peer lacks a required feature; never, if it does not.
+    async fn wait_missing(&mut self) {
+        let Self {
+            advertised,
+            required,
+        } = self;
+        let missing = required.wait_for(|r| Self::first_missing(advertised, r).is_some());
+        if missing.await.is_err() {
+            // The requirement set is gone: nothing more can become required.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
@@ -1119,6 +1162,7 @@ async fn handle_socket(
     default_worker: String,
     principal: Option<nano_server_net::security::Principal>,
     session: Option<nano_server_net::security::session::SessionHandle>,
+    fence: Option<PeerFence>,
 ) {
     let CsState {
         server,
@@ -1180,7 +1224,7 @@ async fn handle_socket(
     conn.send(welcome_frame(submission_window));
 
     reader_loop(
-        stream,
+        Inbound { stream, fence },
         &server,
         &registry,
         &conn,
@@ -1302,8 +1346,26 @@ struct ClientAuth<'a> {
     session: Option<&'a nano_server_net::security::session::SessionHandle>,
 }
 
+/// Whether an inbound peer socket must end because the peer lacks a feature
+/// required since it joined ([`PeerFence`]); logs the reason.
+fn refuse_fenced_peer(fence: Option<&PeerFence>) -> bool {
+    let Some(feature) = fence.and_then(PeerFence::missing) else {
+        return false;
+    };
+    let rejection = cluster_join::JoinRejection::MissingFeature(feature);
+    tracing::warn!("closing /cluster link: {rejection}");
+    true
+}
+
+/// The read half of a connection, with the fence its peer is held to (an
+/// inbound `/cluster` socket only).
+struct Inbound {
+    stream: futures_util::stream::SplitStream<WebSocket>,
+    fence: Option<PeerFence>,
+}
+
 async fn reader_loop(
-    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    inbound: Inbound,
     server: &ServerImpl,
     registry: &Arc<Registry>,
     conn: &Arc<Connection>,
@@ -1311,6 +1373,10 @@ async fn reader_loop(
     channel: Channel,
     auth: ClientAuth<'_>,
 ) {
+    let Inbound {
+        mut stream,
+        mut fence,
+    } = inbound;
     let ClientAuth { principal, session } = auth;
     // A console-session socket (#2706) re-checks its session periodically, so
     // an idle socket also ends after logout or expiry, not just at its next frame.
@@ -1320,6 +1386,17 @@ async fn reader_loop(
         let message = tokio::select! {
             // Reaped as a phantom: stop reading so the connection tears down.
             _ = conn.shutdown.notified() => break,
+            // A feature this peer lacks became required: end the socket even if
+            // idle, so the peer has to rejoin (and is refused).
+            () = async {
+                match fence.as_mut() {
+                    Some(fence) => fence.wait_missing().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                refuse_fenced_peer(fence.as_ref());
+                break;
+            }
             _ = session_check.tick(), if session.is_some() => {
                 if session.is_some_and(|s| !s.is_live()) {
                     crate::metrics::record_stream_frame("session_ended");
@@ -1333,6 +1410,12 @@ async fn reader_loop(
                 Some(Err(_)) | None => break,
             },
         };
+        // The requirement may have appeared while the previous command ran, and
+        // the select above picks a ready frame as readily as the fence: check
+        // before every frame, so none is executed past it.
+        if refuse_fenced_peer(fence.as_ref()) {
+            break;
+        }
         // Any inbound frame — command or heartbeat — proves the client is alive.
         conn.last_seen_ms.store(now_millis(), Ordering::Relaxed);
         match message {

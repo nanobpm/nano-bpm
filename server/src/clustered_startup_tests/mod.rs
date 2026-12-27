@@ -5284,6 +5284,61 @@ async fn update_job_distinguishes_malformed_keys_from_missing_jobs() {
     }
 }
 
+/// #4304: the join check's feature requirement holds for the life of an inbound
+/// `/cluster` socket. When a feature becomes required after two peers joined,
+/// the socket of the one that lacks it ends, whether it is idle or sends another
+/// command, and the other one's keeps working.
+#[tokio::test]
+async fn a_feature_required_after_the_join_ends_a_peer_socket_that_lacks_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let (_, port) = serve_router(peer_facing_app(server.clone(), falcon::Registry::new())).await;
+    let dial = |features: Vec<&'static str>| {
+        let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+        request.headers_mut().insert(
+            cj::CLUSTER_FEATURES_HEADER,
+            features.join(",").parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    let command = || {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": 1, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    let all = cj::LOCAL_CLUSTER_FEATURES.to_vec();
+    let legacy: Vec<_> = all.iter().copied().filter(|f| *f != LATE).collect();
+    let (mut current, _) = dial(all).await.unwrap();
+    let (mut idle, _) = dial(legacy.clone()).await.unwrap();
+    let (mut busy, _) = dial(legacy).await.unwrap();
+    for ws in [&mut current, &mut idle, &mut busy] {
+        ws.send(command()).await.unwrap();
+        assert_eq!(next_command_status(ws).await, 404, "joined and serving");
+    }
+
+    server.peers.require_feature(LATE).await;
+    // May fail if the socket is already gone, which is the point.
+    let _ = busy.send(command()).await;
+    for (name, ws) in [("idle", &mut idle), ("busy", &mut busy)] {
+        let ended = async {
+            while let Some(Ok(message)) = ws.next().await {
+                assert!(
+                    !message.to_string().contains("commandResult"),
+                    "{name}: a command crossed the link after the requirement: {message}"
+                );
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the legacy peer's socket stayed open"));
+    }
+    current.send(command()).await.unwrap();
+    assert_eq!(next_command_status(&mut current).await, 404);
+}
+
 /// ADR 0039: the public client `/falcon` channel must refuse intra-cluster
 /// control frames (a client cannot reach the cluster control plane) while
 /// still serving ordinary client commands.
