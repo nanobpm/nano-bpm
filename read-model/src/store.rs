@@ -3548,16 +3548,25 @@ fn rebuild_schema_queueing_retractions(
                 params![instance_key, source, target, origin],
             )?;
         }
-        for (instance_key, flow_id, origin, position) in &flow_ids {
+        // #4207 review: the reseed restarts the journal positions, so a
+        // carried take keeps no position (no later arrival links to it), and
+        // a carried token is re-keyed below every position, in its order:
+        // both are derived from the carried rows alone.
+        for (instance_key, flow_id, origin, _position) in &flow_ids {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flow_ids_taken \
                  (instance_key, flow_id, process_definition_id, last_taken_position) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![instance_key, flow_id, origin, position],
+                 VALUES (?1, ?2, ?3, 0)",
+                params![instance_key, flow_id, origin],
             )?;
         }
-        for row in &join_waiting {
-            row.park(conn)?;
+        let carried = i64::try_from(join_waiting.len()).unwrap_or(i64::MAX);
+        for (row, seq) in join_waiting.into_iter().zip(-carried..) {
+            JoinWaitingRow {
+                token_seq: seq,
+                ..row
+            }
+            .park(conn)?;
         }
         for key in &tombstones {
             conn.execute(
@@ -3725,15 +3734,16 @@ impl JoinWaitingRow {
         rows.collect()
     }
 
-    /// Parks this token. A new arrival (`token_seq` 0) is assigned a key
-    /// behind every token already parked; a row carried across a reseed keeps
-    /// its key, so the table (and the history digest) is unchanged by it.
+    /// Parks this token under its `token_seq`: a new arrival's journal
+    /// position, or the key a row carried across a reseed already had, so the
+    /// table (and the history digest) depends on neither eviction nor reseed
+    /// timing.
     fn park(&self, conn: &Connection) -> rusqlite::Result<()> {
         conn.cexecute(
             "INSERT INTO join_waiting_flows (token_seq, instance_key, scope_key, \
              join_element_id, source_element_id, flow_ordinal, taken_flow_id, \
              process_definition_key, join_instance_key) \
-             VALUES (NULLIF(?9, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 self.instance_key,
                 self.scope,
@@ -3874,10 +3884,22 @@ fn drop_join_rows(
     Ok(())
 }
 
+/// The `meta` key of the take floor (#4207): the cursor at the latest
+/// skipped-events gap. A take at or below it was projected before the gap,
+/// so an arrival after the gap never links to it (the take it came over may
+/// be among the skipped events).
+const JOIN_TAKE_FLOOR_KEY: &str = "join_take_floor";
+
 /// Deletes every parked token (#4207): this store skipped events, so any join
-/// may have fired unseen.
-fn drop_all_join_rows(conn: &Connection) -> rusqlite::Result<()> {
+/// may have fired unseen. Raises the take floor to `cursor`, so no later
+/// arrival links to a take projected before the gap.
+fn drop_all_join_rows(conn: &Connection, cursor: i64) -> rusqlite::Result<()> {
     conn.cexecute("DELETE FROM join_waiting_flows", [])?;
+    conn.cexecute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        params![JOIN_TAKE_FLOOR_KEY, cursor],
+    )?;
     Ok(())
 }
 
@@ -3978,7 +4000,15 @@ fn park_join_token(
     position: u64,
 ) -> rusqlite::Result<bool> {
     let taken_at = i64::try_from(position.saturating_sub(1)).unwrap_or(i64::MAX);
-    if taken_at == 0 {
+    let floor: i64 = conn
+        .cquery_row(
+            "SELECT v FROM meta WHERE k = ?1",
+            params![JOIN_TAKE_FLOOR_KEY],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if taken_at <= floor {
         return Ok(false);
     }
     let taken_flow_id: Option<String> = conn
@@ -4003,7 +4033,9 @@ fn park_join_token(
         |r| r.get(0),
     )?;
     JoinWaitingRow {
-        token_seq: 0,
+        // The arrival's journal position: a deterministic key, in arrival
+        // order, that no eviction or reseed timing can change.
+        token_seq: i64::try_from(position).unwrap_or(i64::MAX),
         instance_key: ik,
         scope,
         join: join.to_string(),
@@ -4054,33 +4086,41 @@ fn migrate_join_waiting_flows(
             .find(|(source, _)| *source == id)
             .map_or(id, |(_, target)| target.clone())
     };
-    for row in rows {
+    // Joins merged in one scope keep their smallest open instance, as in the
+    // engine; an unknown one (0) leaves the merged join's unknown. One pass
+    // over the rows computes every merged join's minimum, so each row is then
+    // updated once by its primary key.
+    let mapped: Vec<(JoinWaitingRow, String, String)> = rows
+        .into_iter()
+        .map(|row| {
+            let join = map(row.join.clone());
+            let source = map(row.source.clone());
+            (row, join, source)
+        })
+        .collect();
+    let mut join_instance: BTreeMap<(i64, &str), i64> = BTreeMap::new();
+    for (row, join, _) in &mapped {
+        join_instance
+            .entry((row.scope, join.as_str()))
+            .and_modify(|min| *min = (*min).min(row.join_instance))
+            .or_insert(row.join_instance);
+    }
+    for (row, join, source) in &mapped {
         conn.cexecute(
             "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3 \
              WHERE instance_key = ?1 AND flow_id = ?2",
             params![ik, row.taken_flow_id, target_process_id],
         )?;
+        let merged = join_instance
+            .get(&(row.scope, join.as_str()))
+            .copied()
+            .unwrap_or(row.join_instance);
         conn.cexecute(
             "UPDATE join_waiting_flows SET join_element_id = ?2, source_element_id = ?3, \
-             process_definition_key = ?4 WHERE token_seq = ?1",
-            params![
-                row.token_seq,
-                map(row.join),
-                map(row.source),
-                target_definition_key
-            ],
+             process_definition_key = ?4, join_instance_key = ?5 WHERE token_seq = ?1",
+            params![row.token_seq, join, source, target_definition_key, merged],
         )?;
     }
-    // Joins merged in one scope keep their smallest open instance, as in the
-    // engine; an unknown one (0) leaves the merged join's unknown.
-    conn.cexecute(
-        "UPDATE join_waiting_flows AS t SET join_instance_key = ( \
-           SELECT MIN(s.join_instance_key) FROM join_waiting_flows s \
-           WHERE s.instance_key = t.instance_key AND s.scope_key = t.scope_key \
-             AND s.join_element_id = t.join_element_id) \
-         WHERE t.instance_key = ?1",
-        params![ik],
-    )?;
     Ok(())
 }
 
@@ -9430,7 +9470,7 @@ impl ReadStore {
         // #4207: the skipped events may have fired any join. A reseed plants
         // the cursor from 0, over rows it already matched to the engine state.
         if cursor > n as i64 {
-            drop_all_join_rows(&tx)?;
+            drop_all_join_rows(&tx, cursor)?;
         }
         // #4455 review: the cursor moved without a batch time, so no recorded
         // clock covers the skipped range. Re-anchor the clock coverage at the
@@ -9898,7 +9938,7 @@ impl ReadStore {
                 "read-model export batch starts beyond the cursor; appending it \
                  at the cursor so no event is dropped (#3611)"
             );
-            drop_all_join_rows(&tx)?;
+            drop_all_join_rows(&tx, base)?;
         }
         let events = events.get(window.skip..).unwrap_or(&[]);
         let base = window.from as i64;
@@ -34664,8 +34704,9 @@ mod element_instance_tests {
         }
     }
 
-    /// #4207 review: a reseed carries parked tokens with their `token_seq`
-    /// keys (the history digest hashes them); a later arrival parks behind.
+    /// #4207 review: the reseed restarts journal positions, so it re-keys
+    /// carried tokens below them, in order (the history digest hashes the
+    /// keys); a later arrival parks behind, keyed by its position.
     #[test]
     fn reseed_keeps_parked_token_sequence_keys() {
         let store = ReadStore::open(None).unwrap();
@@ -34689,9 +34730,13 @@ mod element_instance_tests {
                 .map(|r| r.token_seq)
                 .collect()
         };
-        assert_eq!(seqs(&store), vec![2]);
+        assert_eq!(seqs(&store), vec![7], "keyed by its arrival position");
         store.reset_for_reseed().unwrap();
-        assert_eq!(seqs(&store), vec![2], "the reseed keeps the key");
+        assert_eq!(
+            seqs(&store),
+            vec![-1],
+            "the reseed re-keys it below every restarted position"
+        );
         store
             .export(&[
                 &join_target(),
@@ -34700,7 +34745,7 @@ mod element_instance_tests {
                 &join_arrival("a", "join", 0),
             ])
             .unwrap();
-        assert_eq!(seqs(&store), vec![2, 3]);
+        assert_eq!(seqs(&store), vec![-1, 4]);
     }
 
     fn parked_tokens(store: &ReadStore) -> Vec<(i64, String, String)> {
@@ -34825,6 +34870,59 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!(parked_tokens(&store), vec![]);
         assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 review: a batch beyond the cursor is appended at the cursor, so
+    /// its first event sits right after the last take projected before the
+    /// gap. An arrival there must not link to that take: the flow it came
+    /// over may be among the skipped events, and re-stamping the pre-gap flow
+    /// would change who can read it.
+    #[test]
+    fn an_arrival_first_after_a_gap_never_links_to_a_pre_gap_take() {
+        let store = store_with_parked_tokens();
+        store
+            .export(&[&join_take(INST, "a", "join", "f_30")])
+            .unwrap();
+        let base = store.exported_position() as u64 + 5;
+        store
+            .export_at(
+                Some(base),
+                &[&in_scope(join_arrival("a", "join", 0), Some(30))],
+            )
+            .unwrap();
+        assert_eq!(parked_tokens(&store), vec![]);
+        store.export(&[&join_migrated(INST, "B", &[])]).unwrap();
+        assert!(flow_stamps(&store).values().all(|process| process == "p"));
+    }
+
+    /// #4207 review: a parked token is keyed by its arrival's journal
+    /// position, never by an auto-assigned sequence, so the table (and the
+    /// history digest) does not depend on which earlier tokens were evicted
+    /// before it arrived.
+    #[test]
+    fn a_parked_token_is_keyed_by_its_arrival_position() {
+        let keys = |store: &ReadStore| -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            crate::store::JoinWaitingRow::load(&conn, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.token_seq)
+                .collect()
+        };
+        let store = store_with_parked_tokens();
+        assert_eq!(keys(&store), vec![5, 8, 11]);
+        // Evicting the newest token first leaves the next arrival's key at
+        // its own position, not one past the largest key left.
+        store
+            .export(&[&in_scope(join_fired("join"), Some(20))])
+            .unwrap();
+        store
+            .export(&[
+                &join_take(INST, "a", "join", "f_40"),
+                &in_scope(join_arrival("a", "join", 0), Some(40)),
+            ])
+            .unwrap();
+        assert_eq!(keys(&store), vec![5, 11, 14]);
     }
 
     /// #4207 (R9305): an arrival whose take the store did not project right
