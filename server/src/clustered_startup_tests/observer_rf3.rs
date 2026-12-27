@@ -2758,20 +2758,20 @@ async fn promoted_observer_lineage_survives_a_restart() {
     }
 }
 
-/// #4229: a promoted lineage whose feature-enabling entry was compacted
-/// into its snapshot holds that requirement ONLY in recovered state. On a
-/// restart the resumed member must hold outbound replication until the
-/// recovered requirements are scanned and latched, so the snapshot can
-/// never be streamed to a peer that cannot decode it. Red before the fix:
-/// the member replicated with no requirement latched (the boot-time scan
-/// ran before the promoted snapshot was restored).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_replicating() {
+/// #4229: a restarted promoted observer whose partition `p` holds the lenient
+/// completion requirement ONLY in its snapshot: the enabling entry is purged
+/// from the log. With `learner`, `p`'s persisted membership also names that
+/// node as a learner, so the resumed leader has a peer to replicate to. The
+/// returned node has not bootstrapped Raft yet.
+async fn restart_with_snapshot_only_requirement(
+    root: &std::path::Path,
+    p: u64,
+    learner: Option<u64>,
+) -> ServerImpl {
     use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
     let nodes = start_observer_cluster().await;
     let observer = &nodes[OBSERVER as usize];
-    let root = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(observer, root.path());
+    set_promotion_root(observer, root);
     assert!(
         eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
         "every partition elects a leader"
@@ -2788,9 +2788,9 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_repl
         .promote_observer(1)
         .await
         .expect("promotion allowed once every voter is lost");
-    // Enable the feature through p0's promoted log, then compact the log so
+    // Enable the feature through the promoted log, then compact the log so
     // the enabling entry survives only in the snapshot.
-    let part = observer.raft_registry().get(0).expect("promoted group");
+    let part = observer.raft_registry().get(p).expect("promoted group");
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         part.propose_result(
@@ -2813,14 +2813,15 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_repl
         "precondition: the enabling entry is purged, snapshot {snapshot}, \
          first retained {first_retained}"
     );
-    for p in 0..3u64 {
-        if let Some(part) = observer.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
+    if let Some(learner) = learner {
+        part.add_learner(learner, openraft::BasicNode::new("learner"))
+            .await
+            .expect("the learner joins the promoted group");
     }
+    shutdown_members(observer).await;
 
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
-    set_promotion_root(&restarted, root.path());
+    set_promotion_root(&restarted, root);
     for i in 0..3u32 {
         restarted.peers.fail_node(i).await;
     }
@@ -2828,6 +2829,28 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_repl
         !restarted.peers.requires_feature(LC),
         "precondition: a fresh process latches nothing"
     );
+    restarted
+}
+
+async fn shutdown_members(node: &ServerImpl) {
+    for p in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+}
+
+/// #4229: a promoted lineage whose feature-enabling entry was compacted
+/// into its snapshot holds that requirement ONLY in recovered state. A
+/// restart latches it and then releases replication. Red before the fix: the
+/// boot-time scan ran before the promoted snapshot was restored, so nothing
+/// was latched. The ordering of the two is covered by
+/// `resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latched`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_promoted_lineage_latches_snapshot_only_requirements() {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    let root = tempfile::tempdir().expect("tempdir");
+    let restarted = restart_with_snapshot_only_requirement(root.path(), 0, None).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         restarted.raft_bootstrap(),
@@ -2843,11 +2866,143 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements_before_repl
         part.outbound_released(),
         "replication is released after the scan"
     );
-    for p in 0..3u64 {
-        if let Some(part) = restarted.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
+    shutdown_members(&restarted).await;
+}
+
+/// Records every RPC a member hands to its transport as `(is a snapshot,
+/// whether lenient completion was already required of peers)`, and answers like
+/// an empty learner: a log probe conflicts, so the leader falls back to its
+/// snapshot, which is never accepted.
+struct LatchRecorder {
+    peers: crate::peer::PeerSet,
+    sent: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+}
+
+impl crate::raft_net::RaftTransport for LatchRecorder {
+    fn send<'a>(
+        &'a self,
+        _target: u64,
+        _partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> crate::raft_net::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        let snapshot = matches!(req, crate::raft_net::RaftRpcRequest::InstallSnapshot(_));
+        let latched = self.peers.requires_feature(
+            nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION,
+        );
+        self.sent
+            .lock()
+            .expect("recorder lock")
+            .push((snapshot, latched));
+        let answer = match req {
+            crate::raft_net::RaftRpcRequest::AppendEntries(_) => {
+                Ok(crate::raft_net::RaftRpcResponse::AppendEntries(
+                    openraft::raft::AppendEntriesResponse::Conflict(None),
+                ))
+            }
+            _ => Err(crate::raft_net::TransportError("recorded only".into())),
+        };
+        Box::pin(async move { answer })
     }
+}
+
+/// #4229 review: the resumed member hands NO RPC to its transport while the
+/// requirement scan is outstanding, and ships its snapshot afterwards. The
+/// scan visits partitions in order, so a blocked p1 engine parks it before it
+/// reaches the resumed p2, whose persisted learner gives the leader a peer
+/// that needs the snapshot. Red when the member boots unheld: it replicates
+/// to the learner during the parked scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_promoted_lineage_sends_nothing_until_its_requirements_are_latched() {
+    use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
+    const P: u64 = 2;
+    let root = tempfile::tempdir().expect("tempdir");
+    let restarted = restart_with_snapshot_only_requirement(root.path(), P, Some(0)).await;
+    let epoch = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("committed marker")
+        .epoch_of(P)
+        .expect("marked partition");
+    let blocked = restarted.replica_engine_for(1).await.expect("p1 engine");
+    let engine = restarted.replica_engine_for(P).await.expect("p2 engine");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = Arc::new(LatchRecorder {
+        peers: restarted.peers.clone(),
+        sent: sent.clone(),
+    });
+
+    let (unblock, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let blocker = tokio::spawn(async move {
+        blocked
+            .with(move |_| {
+                entered_tx.send(()).ok();
+                parked.recv().ok();
+            })
+            .await;
+    });
+    entered.await.expect("p1's engine is blocked");
+    let hosting = tokio::spawn({
+        let (node, engine) = (restarted.clone(), engine.clone());
+        async move {
+            node.host_promoted_lineage(P, epoch, engine, transport)
+                .await
+        }
+    });
+    // Once the snapshot is restored the Raft core starts and, as the sole
+    // voter, elects itself at once.
+    let mut restored = false;
+    for _ in 0..1500 {
+        restored = engine
+            .with(|journal| journal.engine().replicated_lenient_completion())
+            .await;
+        if restored {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(restored, "the promoted snapshot is restored");
+    // Well inside the scan's per-engine probe bound, which starts later.
+    let window = crate::ENGINE_HEALTH_PROBE_BOUND / 2;
+    let opened = std::time::Instant::now();
+    while opened.elapsed() < window && sent.lock().expect("recorder lock").is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let early = sent.lock().expect("recorder lock").clone();
+    let latched_early = restarted.peers.requires_feature(LC);
+    unblock.send(()).ok();
+    blocker.await.expect("p1's engine resumes");
+    let hosted = hosting.await.expect("hosting does not panic");
+    assert!(
+        !latched_early,
+        "precondition: the scan was still outstanding"
+    );
+    assert_eq!(
+        early,
+        Vec::new(),
+        "an RPC (snapshot, latched) left the member before the scan finished"
+    );
+
+    let part = hosted.expect("the lineage is hosted");
+    assert!(restarted.peers.requires_feature(LC));
+    assert!(
+        eventually(|| sent
+            .lock()
+            .expect("recorder lock")
+            .iter()
+            .any(|(snapshot, _)| *snapshot))
+        .await,
+        "the released member ships its snapshot to the learner: {:?}",
+        sent.lock().expect("recorder lock")
+    );
+    part.raft.shutdown().await.ok();
+    let sent = sent.lock().expect("recorder lock").clone();
+    assert!(
+        sent.iter().all(|(_, latched)| *latched),
+        "every RPC follows the latch: {sent:?}"
+    );
 }
 
 /// #3703 review: a marker retirement whose persistence is uncertain (here the
