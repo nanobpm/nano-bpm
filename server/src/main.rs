@@ -2316,6 +2316,11 @@ pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
 
+/// Test-only (#4020) probe: (frame type, runs as a client command).
+#[cfg(test)]
+type FrameWorkKindProbe =
+    Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>>>;
+
 /// Test-only (#2181) rendezvous: (reached-notifier, release-waiter).
 #[cfg(test)]
 type BroadcastRoutingGate<T = ()> = Arc<
@@ -2960,6 +2965,10 @@ pub struct ServerImpl {
     /// quorum were slow.
     #[cfg(test)]
     broadcast_proposal_gate_for_test: BroadcastRoutingGate<bool>,
+    /// Test-only (#4020): when set, the Falcon frame handler reports every
+    /// frame it runs (its type, and whether it runs as a client command).
+    #[cfg(test)]
+    frame_work_kind_for_test: FrameWorkKindProbe,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// when set, the builder notifies the first `Notify` after it has read its
     /// deployment seed but BEFORE it registers the replica, then waits on the
@@ -3830,6 +3839,8 @@ impl ServerImpl {
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             broadcast_proposal_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            frame_work_kind_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]

@@ -5240,7 +5240,7 @@ async fn serve_node(server: &ServerImpl) -> String {
 }
 
 /// Serves a router on an ephemeral port; returns `(base_url, port)`.
-async fn serve_router(app: axum::Router) -> (String, u16) {
+pub(crate) async fn serve_router(app: axum::Router) -> (String, u16) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -5409,7 +5409,7 @@ async fn cluster_channel_enforces_the_shared_secret() {
 /// joiner fails closed at every determinism boundary on a stamped release
 /// build (#1702), so every raw handshake that is meant to SUCCEED must go
 /// through here (versionless-rejection tests build their own request).
-fn versioned_cluster_request(
+pub(crate) fn versioned_cluster_request(
     url: &str,
 ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     use nano_falcon_protocol::cluster_join;

@@ -1752,6 +1752,18 @@ async fn handle_client_frame_body(
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
     crate::metrics::record_stream_frame(frame_type);
+    #[cfg(test)]
+    if let Some(probe) = server
+        .frame_work_kind_for_test
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = probe.send((
+            frame_type,
+            nano_server_storage::caller_scope::is_client_command(),
+        ));
+    }
 
     match frame {
         ClientFrame::Subscribe {
