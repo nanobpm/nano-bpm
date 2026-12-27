@@ -54,8 +54,8 @@
 //! and after its own upgrade and promotion it admits no ungranted caller.
 //!
 //! Ignored by default: it needs the old binary. Run it through
-//! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
-//! `upgrade-harness-nightly.yml`).
+//! `scripts/upgrade-harness.sh run <outdir>` (workflow
+//! `upgrade-harness.yml`, nightly and on merge batches).
 
 #![allow(
     clippy::unwrap_used,

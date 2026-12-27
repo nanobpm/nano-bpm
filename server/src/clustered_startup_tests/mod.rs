@@ -15,6 +15,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
 mod usage_metrics_rf3;
 
@@ -20466,6 +20467,10 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 /// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
 /// calls an election) and waits until every node agrees. The one canonical
 /// leadership-transfer helper for the RF=3 suites (#3055).
+///
+/// The target then KEEPS the role: its peers call no election of their own
+/// until the next transfer of `p` or a `rf3_harness::cut` (#4549). A test that
+/// fails the leader any other way must turn their elections back on first.
 pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
     rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
 }
@@ -20544,16 +20549,15 @@ async fn rf3_transfer_leadership_polling(
     // incumbent's leader lease; it still deposes the incumbent, and the
     // deposed incumbent's own election timer then races the target's. Left
     // enabled, the incumbent can win that race on every attempt (#3055).
-    let set_peer_elections = |enabled: bool| {
-        for (i, n) in nodes.iter().enumerate() {
-            if i != to
-                && let Some(part) = n.raft_registry().get(p)
-            {
-                part.raft.runtime_config().elect(enabled);
-            }
+    // They stay off once the target leads (#4549): a leader starved of CPU
+    // misses heartbeats, and a peer's timer would then depose it between two
+    // of the caller's assertions. The target itself may have been held back
+    // by an earlier transfer. `rf3_harness::cut` lifts the hold.
+    for (i, n) in nodes.iter().enumerate() {
+        if let Some(part) = n.raft_registry().get(p) {
+            part.raft.runtime_config().elect(i == to);
         }
-    };
-    set_peer_elections(false);
+    }
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -20563,7 +20567,6 @@ async fn rf3_transfer_leadership_polling(
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
-            set_peer_elections(true);
             return;
         }
         let max_peer_last_log = views
@@ -20586,7 +20589,6 @@ async fn rf3_transfer_leadership_polling(
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
     }
-    set_peer_elections(true);
     let views: Vec<String> = nodes
         .iter()
         .map(|n| match metrics_of(n) {

@@ -786,8 +786,8 @@ Latches are **one-way**:
   latch** (stop the cluster, restore every member's `NANOBPMN_DATA_DIR`, start
   the older binary). Take a backup before you begin a rolling upgrade.
 
-The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, nightly
-workflow `upgrade-harness-nightly.yml`) checks this contract with a real 3-node
+The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, workflow
+`upgrade-harness.yml`, run nightly and on merge batches) checks this contract with a real 3-node
 cluster that mixes the previous release and the current build.
 
 #### Stranded-completion repair during an upgrade
