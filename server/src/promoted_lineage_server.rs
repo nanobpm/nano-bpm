@@ -172,7 +172,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft_registry().insert(part);
+                self.publish_booted_core(p, part).await;
                 tracing::warn!(
                     "observer promotion: node {} resumed its promoted lineage of \
                      partition {p} (epoch {epoch}) as sole voter (#3703)",
@@ -726,6 +726,76 @@ impl ServerImpl {
         }
     }
 
+    /// Whether `p` has a pending adoption of ANOTHER node's lineage (#4312):
+    /// a core still on the old lineage must then stay suspended. A pending
+    /// self-promotion names this node in the register and is not one.
+    pub(crate) fn peer_adoption_pending(&self, p: u64) -> bool {
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied();
+        crate::adopted_lineage_guard::old_core_must_suspend(
+            self.promotion_adoption_pending(p),
+            register.map(|(_, leader)| leader),
+            u64::from(self.engine.topology().node_id),
+            crate::fence::NO_LEADER,
+        )
+    }
+
+    /// Whether boot must leave `p` unhosted (#4312): an announcement that
+    /// arrived first left a peer's adoption pending (e.g. its record could not
+    /// be written), so the local log is of an abandoned lineage and no core
+    /// may start on it. The re-announcement hosts the receiver. Call it with
+    /// `p`'s rebuild lock held, before constructing a core.
+    ///
+    /// `recorded`: the `(epoch, leader)` of the durable adoption record boot
+    /// is about to host, if any. A mark for exactly that lineage is satisfied
+    /// by hosting it ([`recovered_receiver_clears_mark`]); any other pending
+    /// adoption supersedes the record.
+    pub(crate) fn boot_leaves_unhosted(&self, p: u64, recorded: Option<(u64, u64)>) -> bool {
+        if !self.peer_adoption_pending(p) {
+            return false;
+        }
+        if let Some((epoch, leader)) = recorded
+            && self.promotion_epoch_is(p, epoch, leader)
+        {
+            return false;
+        }
+        tracing::warn!(
+            partition = p,
+            "raft: not hosting the partition from its old lineage: a peer's promotion is \
+             pending; its re-announcement hosts this node as a receiver (#4312)"
+        );
+        // Unhosted, so its live set is not authoritative for the GC sweep.
+        self.gc_recovery_incomplete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Publishes a core boot hosted for `p` and opens its replication, or
+    /// suspends it when an announcement that arrived during its construction
+    /// left a peer's adoption pending (#4312). Checked after the insert: an
+    /// adoption marked later finds the core in the registry and suspends it
+    /// itself.
+    pub(crate) async fn publish_booted_core(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
+        self.raft.insert(part.clone());
+        self.open_or_suspend_booted_core(p, &part).await;
+    }
+
+    /// The second half of [`Self::publish_booted_core`], for a core already in
+    /// the registry.
+    async fn open_or_suspend_booted_core(&self, p: u64, part: &crate::raft::RaftPartition) {
+        if self.peer_adoption_pending(p) {
+            if let Err(e) = part.suspend().await {
+                tracing::error!(partition = p, "raft: {e} (#4312)");
+            }
+        } else if let Err(e) = part.release_outbound().await {
+            tracing::warn!("raft: releasing partition {p} replication: {e} (#2241)");
+        }
+    }
+
     /// The adoption token an installer passes to `install_raft_group` for
     /// `p` (#3704 review): `observed` only when the pending adoption is
     /// durably recorded (see [`Self::pending_adoption_persisted`]), else 0,
@@ -800,7 +870,13 @@ impl ServerImpl {
     ) -> Result<(), String> {
         self.release_adoption_pin_once_voter(p, part).await;
         let pin = self.receiver_adopted_for(p);
-        let pinned = pin.is_some();
+        // #4312: an adoption whose record could not be written leaves the old
+        // core running unpinned; fence it to the admitted leader alone until
+        // the record persists and the adoption completes.
+        let (pinned, trust_members) = crate::adopted_lineage_guard::fence_mode(
+            pin.is_some(),
+            self.promotion_adoption_pending(p),
+        );
         if !pinned {
             return Ok(());
         }
@@ -816,16 +892,19 @@ impl ServerImpl {
         // incumbent even when the register does not).
         let admitted =
             crate::adopted_lineage_guard::admitted_leader(register, pin, crate::fence::NO_LEADER);
-        let members: Vec<u64> = part
-            .raft
-            .with_raft_state(|s| {
-                let ms = &s.membership_state;
-                let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
-                v.extend(ms.committed().membership().voter_ids());
-                v
-            })
-            .await
-            .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?;
+        let members: Vec<u64> = if !trust_members {
+            Vec::new()
+        } else {
+            part.raft
+                .with_raft_state(|s| {
+                    let ms = &s.membership_state;
+                    let mut v: Vec<u64> = ms.effective().membership().voter_ids().collect();
+                    v.extend(ms.committed().membership().voter_ids());
+                    v
+                })
+                .await
+                .map_err(|e| format!("cannot read the membership of partition {p}: {e}"))?
+        };
         if crate::adopted_lineage_guard::refuses(pinned, admitted, &members, sender) {
             return Err(format!(
                 "raft rpc from node {sender:?} refused: partition {p} follows the adopted \
@@ -1440,6 +1519,11 @@ impl ServerImpl {
         if self.raft_registry().get(p).is_some() {
             return;
         }
+        // #4312: `adopted` was read when boot began; a newer adoption may be
+        // pending since, and then the recorded lineage is abandoned too.
+        if self.boot_leaves_unhosted(p, Some((adopted.epoch, adopted.leader))) {
+            return;
+        }
         // #4303: a reserved hand-off's member directory holds the lineage the
         // incumbent transferred (or was transferring) onto this node's durable
         // receiver log, possibly with this node already its sole voter:
@@ -1528,7 +1612,9 @@ impl ServerImpl {
                 // #4280 review: a reserved hand-off may complete on this
                 // replacement; it accepts no proposal until the durable
                 // retirement ([`Self::release_adoption_pin_locked`]).
-                self.install_recovered_receiver(p, part, adopted.epoch, adopted.leader);
+                self.install_recovered_receiver(p, part.clone(), adopted.epoch, adopted.leader);
+                // #4312: a mark the install kept is a newer adoption's.
+                self.open_or_suspend_booted_core(p, &part).await;
                 tracing::warn!(
                     "node {me} hosts partition {p} as a receiver of node {}'s lineage (epoch \
                      {}) it adopted before the restart; it does not resume its old voting \
