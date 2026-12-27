@@ -1672,19 +1672,6 @@ impl ReadModel {
         Ok(rows)
     }
 
-    /// The open message subscriptions (MESSAGE wait states) — every one, or
-    /// one process instance's through the `instance_key` index — like
-    /// [`Self::open_jobs`] and [`Self::open_user_tasks`] (#4310). The table
-    /// holds open subscriptions only (a correlated one leaves it), so the
-    /// read is bounded by the live wait states, never the retained history.
-    pub fn open_message_subscriptions(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_message_subscriptions(instance))
-            .collect()
-    }
-
     /// Every open message subscription across all shards (MESSAGE wait states).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
@@ -1741,26 +1728,6 @@ impl ReadModel {
             .collect()
     }
 
-    /// The OPEN jobs (`Created`/`Activated`) of every shard — or of one
-    /// process instance — read through each shard's open-row partial index
-    /// (#3634), never the retained terminal history.
-    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_jobs(instance))
-            .collect()
-    }
-
-    /// The OPEN (`Created`) user tasks, like [`Self::open_jobs`] (#3634).
-    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
-        self.topo()
-            .shards
-            .iter()
-            .flat_map(|s| s.open_user_tasks(instance))
-            .collect()
-    }
-
     pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
         self.topo()
             .shards
@@ -1785,20 +1752,6 @@ impl ReadModel {
             .collect()
     }
 
-    /// The open event waits (of one instance, or all) across every shard plus
-    /// the raw rows read, counted before unrecognised wait types are dropped
-    /// (#3830 review).
-    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
-        let mut waits = Vec::new();
-        let mut read = 0usize;
-        for s in &self.topo().shards {
-            let (w, n) = s.event_waits_counted(instance);
-            waits.extend(w);
-            read = read.saturating_add(n);
-        }
-        (waits, read)
-    }
-
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
         self.topo()
             .shards
@@ -1807,19 +1760,12 @@ impl ReadModel {
             .collect()
     }
 
-    /// The first `q.limit` open wait-state rows after `q.after` across every
-    /// shard (#3756): each shard's keyset page (O(page) index entries, on
-    /// its pooled read connection), merged in the shared page order.
-    pub fn open_waits_page(
-        &self,
-        q: &OpenWaitQuery<'_>,
-    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
-        self.open_waits_page_counted(q).map(|(rows, _)| rows)
-    }
-
-    /// [`open_waits_page`](Self::open_waits_page) plus the source rows read
-    /// across every shard, summed **before** the shards' pages are merged
-    /// and truncated (#3830), so the count is the real read amplification.
+    /// The first `q.limit` open wait states after `q.after` across every
+    /// shard (#3756): each shard's keyset page (O(page) index entries, on its
+    /// pooled read connection), merged in the shared page order, plus the
+    /// source rows read across every shard, summed **before** the pages are
+    /// merged and truncated (#3830), so the count is the real read
+    /// amplification.
     pub fn open_waits_page_counted(
         &self,
         q: &OpenWaitQuery<'_>,
@@ -1847,6 +1793,23 @@ impl ReadModel {
             pages.push(page);
         }
         Ok((merge_open_wait_pages(pages, q.limit), read))
+    }
+
+    /// Every open wait state of `kinds` (of one `instance`, or all) across
+    /// every shard, plus the source rows read.
+    pub fn all_open_waits_counted(
+        &self,
+        kinds: OpenWaitKinds,
+        instance: Option<Key>,
+    ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
+        let mut pages = Vec::new();
+        let mut read = 0usize;
+        for shard in &self.topo().shards {
+            let (page, n) = shard.all_open_waits_counted(kinds, instance)?;
+            read = read.saturating_add(n);
+            pages.push(page);
+        }
+        Ok((merge_open_wait_pages(pages, usize::MAX), read))
     }
 
     /// How many per-source reads one page of `q` fans out to across every

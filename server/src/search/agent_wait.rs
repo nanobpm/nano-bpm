@@ -15,6 +15,43 @@ use crate::*;
 /// so one chunk never holds a read connection for an unbounded scan.
 const WAIT_STATE_MAX_CHUNK: usize = 1_024;
 
+/// Test-only interleaving points of the wait-states search, so a test can
+/// project an event between two of its reads (#4136 review).
+#[cfg(test)]
+pub(crate) mod interleave {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// Before a keyset chunk after the first one is read.
+        NextChunk,
+        /// Before the accepted waits are projected to the response.
+        Projection,
+    }
+
+    type Hook = Box<dyn FnMut(Point)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` with `hook` called at each point this thread reaches.
+    pub(crate) fn with<R>(hook: impl FnMut(Point) + 'static, f: impl FnOnce() -> R) -> R {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = f();
+        HOOK.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    pub(super) fn reach(point: Point) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(point);
+            }
+        });
+    }
+}
+
 /// The wait-state sources `wants` selects.
 fn wait_kinds(wants: &dyn Fn(models::WaitStateTypeEnum) -> bool) -> readstore::OpenWaitKinds {
     use models::WaitStateTypeEnum as T;
@@ -151,6 +188,182 @@ fn keyset_wait_page<T>(
     }
 }
 
+/// The wait state one open source row projects, or `None` when the row
+/// is not a wait state of a selected type — the single projection of
+/// both the in-memory collector and the SQL-paged read (#3756).
+pub(crate) fn wait_state_of(
+    row: readstore::OpenWait,
+    kinds: readstore::OpenWaitKinds,
+) -> Option<WaitState> {
+    // Everything reported comes from the row's own snapshot (#4136 review):
+    // this function has no store to re-read a migrated instance from.
+    let readstore::OpenWait {
+        source,
+        process_id,
+        element,
+    } = row;
+    let resolve = |fallback_element_id: &str| -> (String, String, String) {
+        match element {
+            Some(e) => (
+                e.element_type,
+                if e.tenant_id.is_empty() {
+                    "<default>".to_string()
+                } else {
+                    e.tenant_id
+                },
+                e.element_id,
+            ),
+            None => (
+                "UNKNOWN".to_string(),
+                "<default>".to_string(),
+                fallback_element_id.to_string(),
+            ),
+        }
+    };
+    match source {
+        // JOB wait states: an element instance parked on an
+        // activatable/locked job (`Created`/`Activated`). Failed/terminal
+        // jobs are not wait states.
+        readstore::OpenWaitSource::Job(job) => {
+            use nanobpmn_engine_core::JobState;
+            if !kinds.job || !matches!(job.state, JobState::Created | JobState::Activated) {
+                return None;
+            }
+            let (element_type, tenant_id, element_id) = resolve(&job.element_id);
+            let (job_kind, listener_event_type_enum) = job_kind_enums(&job.kind);
+            // `listenerEventType` is only meaningful for listener jobs.
+            let listener_event_type = if matches!(job_kind, models::JobKindEnum::BpmnElement) {
+                types::Nullable::Null
+            } else {
+                types::Nullable::Present(listener_event_type_enum)
+            };
+            Some(WaitState {
+                element_instance_key: job.element_instance_key,
+                source_key: job.key,
+                process_instance_key: job.instance_key,
+                process_id,
+                element_id,
+                element_type,
+                tenant_id,
+                details: models::JobWaitStateDetails::new(
+                    models::JobKey(job.key.to_string()),
+                    job.job_type.clone(),
+                    job_kind,
+                    listener_event_type,
+                    types::Nullable::Present(job.retries),
+                )
+                .into(),
+            })
+        }
+        // MESSAGE wait states: an element instance parked on an open
+        // message subscription. Correlation key is null for start events
+        // (never tracked here) so an empty stored key projects as null.
+        readstore::OpenWaitSource::Message(sub) => {
+            if !kinds.message {
+                return None;
+            }
+            let (element_type, tenant_id, element_id) = resolve(&sub.element_id);
+            let correlation_key = if sub.correlation_key.is_empty() {
+                types::Nullable::Null
+            } else {
+                types::Nullable::Present(sub.correlation_key.clone())
+            };
+            Some(WaitState {
+                element_instance_key: sub.element_instance_key,
+                source_key: sub.subscription_key,
+                process_instance_key: sub.instance_key,
+                process_id,
+                element_id,
+                element_type,
+                tenant_id,
+                details: models::MessageWaitStateDetails::new(
+                    sub.message_name.clone(),
+                    correlation_key,
+                )
+                .into(),
+            })
+        }
+        // USER_TASK wait states: an element instance parked on an open
+        // (native) user task. Two distinct things share the word "task"
+        // here, so keep them separate: the underlying `user_tasks`
+        // read-model *row* and the derived wait-state *view* projected
+        // from it. Canonical Camunda lifecycle — the row is inserted on
+        // `UserTaskCreated` and transitions to a terminal state
+        // (`COMPLETED`/`CANCELED`) on completion/cancellation; the row is
+        // retained with that terminal state, it is not deleted. The
+        // derived wait-state view exists only while the row is still
+        // `Created`, so an *open* park is exactly a row in `Created` and
+        // terminal rows contribute nothing. The park carries the
+        // user-task element instance's own `elementId`/`elementType:
+        // USER_TASK`, plus `taskKey` (and `dueDate` when the task
+        // declared one).
+        readstore::OpenWaitSource::UserTask(task) => {
+            use nanobpmn_engine_core::UserTaskState;
+            if !kinds.user_task || task.state != UserTaskState::Created {
+                return None;
+            }
+            let (element_type, tenant_id, element_id) = resolve(&task.element_id);
+            let due_date = task
+                .due_date
+                .as_deref()
+                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                .map(types::Nullable::Present)
+                .unwrap_or(types::Nullable::Null);
+            let details = models::UserTaskWaitStateDetails::new(
+                models::UserTaskKey(task.key.to_string()),
+                due_date,
+            );
+            Some(WaitState {
+                element_instance_key: task.element_instance_key,
+                source_key: task.key,
+                process_instance_key: task.instance_key,
+                process_id,
+                element_id,
+                element_type,
+                tenant_id,
+                details: details.into(),
+            })
+        }
+        // TIMER / SIGNAL / CONDITION wait states: an element instance
+        // parked on (or guarded by a boundary for) an armed timer or an
+        // open signal / conditional subscription. Engine timers are
+        // one-shot (no cycles), so `repetitions` is always null; a
+        // conditional fires on any change to a variable it references,
+        // so `events` is empty (= all events).
+        readstore::OpenWaitSource::Event(wait) => {
+            let details: models::WaitStateDetails = match wait.wait_type {
+                readstore::EventWaitType::Timer if kinds.timer => {
+                    models::TimerWaitStateDetails::new(
+                        wait.due_at_ms
+                            .map(|d| types::Nullable::Present(d as i64))
+                            .unwrap_or(types::Nullable::Null),
+                        types::Nullable::Null,
+                    )
+                    .into()
+                }
+                readstore::EventWaitType::Signal if kinds.signal => {
+                    models::SignalWaitStateDetails::new(wait.detail.clone()).into()
+                }
+                readstore::EventWaitType::Condition if kinds.condition => {
+                    models::ConditionWaitStateDetails::new(wait.detail.clone(), Vec::new()).into()
+                }
+                _ => return None,
+            };
+            let (element_type, tenant_id, element_id) = resolve(&wait.element_id);
+            Some(WaitState {
+                element_instance_key: wait.element_instance_key,
+                source_key: wait.wait_key,
+                process_instance_key: wait.instance_key,
+                process_id,
+                element_id,
+                element_type,
+                tenant_id,
+                details,
+            })
+        }
+    }
+}
+
 impl ServerImpl {
     /// Every open wait state in the read model whose type `wants` accepts —
     /// the single collector behind `searchElementInstanceWaitStates` (when
@@ -164,237 +377,29 @@ impl ServerImpl {
         &self,
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
         instance: Option<u64>,
-    ) -> Vec<WaitState> {
-        self.collect_wait_states_counted(wants, instance).0
+    ) -> Result<Vec<WaitState>, ()> {
+        Ok(self.collect_wait_states_counted(wants, instance)?.0)
     }
 
     /// [`collect_wait_states`](Self::collect_wait_states) plus the number of
-    /// raw source rows read — counted **before** the projection drops rows
-    /// that are not a selected wait state (e.g. event waits of an unselected
-    /// kind, read because any event kind was selected), so a search's
-    /// scanned-row metric reports what was actually read (#3830).
+    /// source rows read, for a search's scanned-row metric (#3830).
     pub(crate) fn collect_wait_states_counted(
         &self,
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
         instance: Option<u64>,
-    ) -> (Vec<WaitState>, usize) {
+    ) -> Result<(Vec<WaitState>, usize), ()> {
         let kinds = wait_kinds(wants);
-        let mut rows: Vec<readstore::OpenWait> = Vec::new();
-        // Only open rows are read (the open-row partial indexes, #3634).
-        if kinds.job {
-            rows.extend(
-                self.store
-                    .open_jobs(instance)
-                    .into_iter()
-                    .map(readstore::OpenWait::Job),
-            );
-        }
-        if kinds.message {
-            rows.extend(
-                self.store
-                    .open_message_subscriptions(instance)
-                    .into_iter()
-                    .map(readstore::OpenWait::Message),
-            );
-        }
-        if kinds.user_task {
-            rows.extend(
-                self.store
-                    .open_user_tasks(instance)
-                    .into_iter()
-                    .map(readstore::OpenWait::UserTask),
-            );
-        }
-        // Event-wait rows with an unrecognised `wait_type` are dropped by the
-        // reader, so its raw-row count is carried separately (#3830 review).
-        let mut dropped_event_rows = 0usize;
-        if kinds.timer || kinds.signal || kinds.condition {
-            let (waits, raw) = self.store.event_waits_counted(instance);
-            dropped_event_rows = raw.saturating_sub(waits.len());
-            rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
-        }
-        let read = rows.len().saturating_add(dropped_event_rows);
+        let (rows, read) = self
+            .store
+            .all_open_waits_counted(kinds, instance)
+            .map_err(|e| {
+                tracing::error!(error = %e, "reading the open wait states failed");
+            })?;
         let states = rows
             .into_iter()
-            .filter_map(|row| self.wait_state_of(row, kinds))
+            .filter_map(|row| wait_state_of(row, kinds))
             .collect();
-        (states, read)
-    }
-
-    /// The wait state one open source row projects, or `None` when the row
-    /// is not a wait state of a selected type — the single projection of
-    /// both the in-memory collector and the SQL-paged read (#3756).
-    pub(crate) fn wait_state_of(
-        &self,
-        row: readstore::OpenWait,
-        kinds: readstore::OpenWaitKinds,
-    ) -> Option<WaitState> {
-        // `elementType` and `tenantId` are resolved from the element-instance
-        // read model (the jobs/subscriptions rows do not carry them) by a
-        // primary-key lookup per open wait state (#3634) — never by loading
-        // every element instance into a map, which on a long-lived engine is
-        // the whole retained history.
-        let resolve = |eik: u64, fallback_element_id: &str| -> (String, String, String) {
-            match self.store.element_instance(eik) {
-                Some(ei) => (
-                    ei.element_type,
-                    if ei.tenant_id.is_empty() {
-                        "<default>".to_string()
-                    } else {
-                        ei.tenant_id
-                    },
-                    ei.element_id,
-                ),
-                None => (
-                    "UNKNOWN".to_string(),
-                    "<default>".to_string(),
-                    fallback_element_id.to_string(),
-                ),
-            }
-        };
-        match row {
-            // JOB wait states: an element instance parked on an
-            // activatable/locked job (`Created`/`Activated`). Failed/terminal
-            // jobs are not wait states.
-            readstore::OpenWait::Job(job) => {
-                use nanobpmn_engine_core::JobState;
-                if !kinds.job || !matches!(job.state, JobState::Created | JobState::Activated) {
-                    return None;
-                }
-                let (element_type, tenant_id, element_id) =
-                    resolve(job.element_instance_key, &job.element_id);
-                let (job_kind, listener_event_type_enum) = job_kind_enums(&job.kind);
-                // `listenerEventType` is only meaningful for listener jobs.
-                let listener_event_type = if matches!(job_kind, models::JobKindEnum::BpmnElement) {
-                    types::Nullable::Null
-                } else {
-                    types::Nullable::Present(listener_event_type_enum)
-                };
-                Some(WaitState {
-                    element_instance_key: job.element_instance_key,
-                    source_key: job.key,
-                    process_instance_key: job.instance_key,
-                    element_id,
-                    element_type,
-                    tenant_id,
-                    details: models::JobWaitStateDetails::new(
-                        models::JobKey(job.key.to_string()),
-                        job.job_type.clone(),
-                        job_kind,
-                        listener_event_type,
-                        types::Nullable::Present(job.retries),
-                    )
-                    .into(),
-                })
-            }
-            // MESSAGE wait states: an element instance parked on an open
-            // message subscription. Correlation key is null for start events
-            // (never tracked here) so an empty stored key projects as null.
-            readstore::OpenWait::Message(sub) => {
-                if !kinds.message {
-                    return None;
-                }
-                let (element_type, tenant_id, element_id) =
-                    resolve(sub.element_instance_key, &sub.element_id);
-                let correlation_key = if sub.correlation_key.is_empty() {
-                    types::Nullable::Null
-                } else {
-                    types::Nullable::Present(sub.correlation_key.clone())
-                };
-                Some(WaitState {
-                    element_instance_key: sub.element_instance_key,
-                    source_key: sub.subscription_key,
-                    process_instance_key: sub.instance_key,
-                    element_id,
-                    element_type,
-                    tenant_id,
-                    details: models::MessageWaitStateDetails::new(
-                        sub.message_name.clone(),
-                        correlation_key,
-                    )
-                    .into(),
-                })
-            }
-            // USER_TASK wait states: an element instance parked on an open
-            // (native) user task. Two distinct things share the word "task"
-            // here, so keep them separate: the underlying `user_tasks`
-            // read-model *row* and the derived wait-state *view* projected
-            // from it. Canonical Camunda lifecycle — the row is inserted on
-            // `UserTaskCreated` and transitions to a terminal state
-            // (`COMPLETED`/`CANCELED`) on completion/cancellation; the row is
-            // retained with that terminal state, it is not deleted. The
-            // derived wait-state view exists only while the row is still
-            // `Created`, so an *open* park is exactly a row in `Created` and
-            // terminal rows contribute nothing. The park carries the
-            // user-task element instance's own `elementId`/`elementType:
-            // USER_TASK`, plus `taskKey` (and `dueDate` when the task
-            // declared one).
-            readstore::OpenWait::UserTask(task) => {
-                use nanobpmn_engine_core::UserTaskState;
-                if !kinds.user_task || task.state != UserTaskState::Created {
-                    return None;
-                }
-                let (element_type, tenant_id, element_id) =
-                    resolve(task.element_instance_key, &task.element_id);
-                let due_date = task
-                    .due_date
-                    .as_deref()
-                    .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
-                    .map(types::Nullable::Present)
-                    .unwrap_or(types::Nullable::Null);
-                let details = models::UserTaskWaitStateDetails::new(
-                    models::UserTaskKey(task.key.to_string()),
-                    due_date,
-                );
-                Some(WaitState {
-                    element_instance_key: task.element_instance_key,
-                    source_key: task.key,
-                    process_instance_key: task.instance_key,
-                    element_id,
-                    element_type,
-                    tenant_id,
-                    details: details.into(),
-                })
-            }
-            // TIMER / SIGNAL / CONDITION wait states: an element instance
-            // parked on (or guarded by a boundary for) an armed timer or an
-            // open signal / conditional subscription. Engine timers are
-            // one-shot (no cycles), so `repetitions` is always null; a
-            // conditional fires on any change to a variable it references,
-            // so `events` is empty (= all events).
-            readstore::OpenWait::Event(wait) => {
-                let details: models::WaitStateDetails = match wait.wait_type {
-                    readstore::EventWaitType::Timer if kinds.timer => {
-                        models::TimerWaitStateDetails::new(
-                            wait.due_at_ms
-                                .map(|d| types::Nullable::Present(d as i64))
-                                .unwrap_or(types::Nullable::Null),
-                            types::Nullable::Null,
-                        )
-                        .into()
-                    }
-                    readstore::EventWaitType::Signal if kinds.signal => {
-                        models::SignalWaitStateDetails::new(wait.detail.clone()).into()
-                    }
-                    readstore::EventWaitType::Condition if kinds.condition => {
-                        models::ConditionWaitStateDetails::new(wait.detail.clone(), Vec::new())
-                            .into()
-                    }
-                    _ => return None,
-                };
-                let (element_type, tenant_id, element_id) =
-                    resolve(wait.element_instance_key, &wait.element_id);
-                Some(WaitState {
-                    element_instance_key: wait.element_instance_key,
-                    source_key: wait.wait_key,
-                    process_instance_key: wait.instance_key,
-                    element_id,
-                    element_type,
-                    tenant_id,
-                    details,
-                })
-            }
-        }
+        Ok((states, read))
     }
 
     /// Searches element-instance wait states: element instances currently parked
@@ -506,7 +511,7 @@ impl ServerImpl {
     /// `scan_admitted` it returns `None` instead of reading every open wait
     /// state (or passing over more hidden ones than the row budget, #4136), so
     /// the caller reruns it under scan admission (#4392).
-    fn search_element_instance_wait_states_observed(
+    pub(crate) fn search_element_instance_wait_states_observed(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
         visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
@@ -564,19 +569,9 @@ impl ServerImpl {
         // so a wait state's root chain is walked once even though the two passes
         // each ask for it.
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-        // #4136: whether the caller may read the wait's process, resolved once
-        // per instance (an unresolvable one is hidden).
-        let readable = std::cell::RefCell::new(std::collections::HashMap::<u64, bool>::new());
-        let is_readable = |instance: u64| {
-            visible.is_all()
-                || *readable.borrow_mut().entry(instance).or_insert_with(|| {
-                    self.store
-                        .process_instance(instance)
-                        .is_some_and(|pi| visible.admits(&pi.process_id))
-                })
-        };
         let matches = |ws: &WaitState| match filter {
-            _ if !is_readable(ws.process_instance_key) => false,
+            // #4136: an unresolvable process is hidden.
+            _ if !ws.visible_in(visible) => false,
             None => true,
             Some(f) => {
                 query::match_element_instance_key(
@@ -609,13 +604,6 @@ impl ServerImpl {
             }
         };
         let project = |ws: WaitState| {
-            // `bpmnProcessId` is the owning instance's process id; resolved
-            // only for the returned page, like the root key.
-            let bpmn_process_id = self
-                .store
-                .process_instance(ws.process_instance_key)
-                .map(|pi| pi.process_id)
-                .unwrap_or_default();
             models::ElementInstanceWaitStateResult::new(
                 types::Nullable::Present(models::ProcessInstanceKey(
                     roots
@@ -627,7 +615,7 @@ impl ServerImpl {
                 ws.element_id,
                 wait_state_element_type(&ws.element_type),
                 ws.tenant_id,
-                bpmn_process_id,
+                ws.process_id.unwrap_or_default(),
                 ws.details,
             )
         };
@@ -655,6 +643,10 @@ impl ServerImpl {
                 limit,
                 readstore::OPEN_WAITS_ROW_BUDGET,
                 |cursor, chunk, left| {
+                    #[cfg(test)]
+                    if cursor != after {
+                        interleave::reach(interleave::Point::NextChunk);
+                    }
                     let mut q = readstore::OpenWaitQuery {
                         instances,
                         kinds,
@@ -688,8 +680,12 @@ impl ServerImpl {
                 },
                 // #4136: once admitted as a scan, a restricted read passes
                 // over hidden waits for free, so they never fail the search.
-                |row| !scan_admitted || is_readable(row.instance_key()),
-                |row| self.wait_state_of(row, kinds).filter(|ws| matches(ws)),
+                |row| {
+                    !scan_admitted
+                        || visible.is_all()
+                        || row.process_id.as_deref().is_some_and(|p| visible.admits(p))
+                },
+                |row| wait_state_of(row, kinds).filter(|ws| matches(ws)),
             );
             let (items, more) = match page {
                 Ok(p) => p,
@@ -738,6 +734,8 @@ impl ServerImpl {
                     .map(|ws| (ws.element_instance_key, ws.source_key)),
             );
             response.has_more_total_items = has_more_total;
+            #[cfg(test)]
+            interleave::reach(interleave::Point::Projection);
             let items = items.into_iter().map(project).collect();
             return Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
                 models::ElementInstanceWaitStateQueryResult::new(response, items),
@@ -757,7 +755,7 @@ impl ServerImpl {
         match scope {
             Some(instances) => {
                 for k in instances {
-                    let (s, n) = self.collect_wait_states_counted(&wants, Some(k));
+                    let (s, n) = self.collect_wait_states_counted(&wants, Some(k))?;
                     states.extend(s);
                     read = read.saturating_add(n);
                 }
@@ -767,7 +765,7 @@ impl ServerImpl {
                     needs_scan.set(true);
                     return Err(());
                 }
-                let (s, n) = self.collect_wait_states_counted(&wants, None);
+                let (s, n) = self.collect_wait_states_counted(&wants, None)?;
                 states = s;
                 read = n;
             }
@@ -801,6 +799,8 @@ impl ServerImpl {
             .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
             .collect();
         let page = page_or_400!(query::paginate(sorted, page_request), Resp);
+        #[cfg(test)]
+        interleave::reach(interleave::Point::Projection);
         let items: Vec<models::ElementInstanceWaitStateResult> =
             page.items.into_iter().map(project).collect();
 

@@ -2265,6 +2265,114 @@ async fn hidden_wait_states_never_exhaust_a_restricted_search() {
     );
 }
 
+/// #4136 review: a `pa` -> `pb` migration projected while a `pa`-only wait
+/// search runs never reveals a `pb` wait, whichever of the search's reads it
+/// falls between: each wait is judged by the process read in the snapshot
+/// that yields its element and process ids, never by an earlier verdict.
+#[tokio::test]
+async fn a_migration_during_a_wait_search_never_reveals_the_target_process() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
+    use crate::search::agent_wait::interleave::{self, Point};
+
+    let late = serde_json::json!({ "filter": { "elementId": "late" }, "page": { "limit": 1 } });
+    let sorted = serde_json::json!({ "sort": [{ "field": "elementId" }] });
+    // (body, the point the migration is projected at, the rows still seen).
+    let cases = [
+        // The first chunk approves the instance and matches nothing; the
+        // migration then renames its element to the filtered `late`.
+        (late, Point::NextChunk, 0),
+        // Accepted under `pa` before the migration: still reported as `pa`.
+        (serde_json::json!({}), Point::Projection, 4),
+        (sorted, Point::Projection, 4),
+    ];
+    for (body, at, expected) in cases {
+        let f = fixture().await;
+        let instance = f.instances["pa"];
+        let store = Arc::clone(&f.server.store.shards()[0].1);
+        // Three timers on the parked element, next to its job.
+        let host = store
+            .active_element_instances(instance)
+            .into_iter()
+            .find(|e| e.element_id == "work")
+            .expect("the parked element")
+            .element_instance_key;
+        store
+            .with_read_conn(|c| {
+                for k in 1..=3i64 {
+                    c.execute(
+                        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                         element_instance_key, element_id, detail) \
+                         VALUES (?1, 'TIMER', ?2, ?3, 'work', 'd')",
+                        [k, instance as i64, host as i64],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("timers");
+        let target = f
+            .server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "pb")
+            .expect("pb is deployed")
+            .key;
+        // `pb` parks on `late`, not `work`.
+        store
+            .with_read_conn(|c| {
+                c.execute(
+                    "UPDATE definition_elements SET element_id = 'late' \
+                     WHERE element_id = 'work' AND process_definition_key = ?1",
+                    [target as i64],
+                )?;
+                Ok(())
+            })
+            .expect("target element");
+        let migrated: nanobpmn_engine_core::Event = serde_json::from_value(serde_json::json!({
+            "ProcessInstanceMigrated": {
+                "instance_key": instance,
+                "target_process_id": "pb",
+                "target_process_definition_key": target,
+                "element_mappings": [["work", "late"]],
+            }
+        }))
+        .expect("a migration event");
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&reached);
+        let hook_store = Arc::clone(&store);
+        let query = Some(serde_json::from_value(body.clone()).expect("a query"));
+        let visible = ReadScope::Only(std::iter::once("pa".to_string()).collect());
+        let response = interleave::with(
+            move |point| {
+                if point == at && !seen.replace(true) {
+                    hook_store.export(&[&migrated]).expect("migration projects");
+                }
+            },
+            || {
+                f.server.search_element_instance_wait_states_observed(
+                    &query,
+                    &visible,
+                    &Default::default(),
+                    true,
+                )
+            },
+        );
+        assert!(reached.get(), "{body}: the migration was interleaved");
+        let Some(Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(r))) = response else {
+            panic!("{body}: {response:?}");
+        };
+        let rows = serde_json::to_value(&r).expect("json");
+        let items = rows["items"].as_array().expect("items");
+        assert_eq!(items.len(), expected, "{body}: {rows}");
+        for item in items {
+            assert_eq!(item["bpmnProcessId"], "pa", "{body}: {item}");
+            assert_eq!(item["elementId"], "work", "{body}: {item}");
+        }
+    }
+}
+
 /// #4136 review: a caller with no readable process gets the empty page for
 /// the cursor an earlier page of the same search returned, and the `400` for
 /// a malformed one.

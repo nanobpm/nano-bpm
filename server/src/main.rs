@@ -17664,18 +17664,11 @@ impl ServerImpl {
         }
         // Scoped to this instance through the `instance_key` indexes; the
         // filter below is a belt-and-braces guard on the scoped read.
-        let states = self.collect_wait_states(&|_| true, Some(key));
-        // #2704: re-authorize after the read: the waits were collected
-        // before this check, so they belong to the process judged here even
-        // if the instance migrated since the preflight.
+        let states = self.collect_wait_states(&|_| true, Some(key))?;
+        // #2704: re-authorize after the read, on the process each wait was
+        // read under: the instance may have migrated since the preflight.
         let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        if !visible.is_all()
-            && !self
-                .store
-                .process_instance(key)
-                .is_some_and(|i| visible.admits(&i.process_definition_id))
-            && !states.is_empty()
-        {
+        if !states.iter().all(|w| w.visible_in(&visible)) {
             return Ok(Resp::Status403_Forbidden(
                 ReadFamily::ProcessInstance.forbidden(),
             ));
@@ -47335,12 +47328,23 @@ struct WaitState {
     /// source_key)` — unique per row, as `query::paginate` requires.
     source_key: u64,
     process_instance_key: u64,
+    /// The owning instance's process id, from the snapshot that yielded
+    /// `element_id`: authorize and report this one, never a later re-read
+    /// (#4136 review). `None` (unresolved) is hidden from a restricted caller.
+    process_id: Option<String>,
     element_id: String,
     element_type: String,
     tenant_id: String,
     /// The discriminated wait-state details; the wait-state type is
     /// derived from it (`wait_state_type_of`), never stored alongside.
     details: models::WaitStateDetails,
+}
+
+impl WaitState {
+    /// Whether `scope` admits the wait's process.
+    fn visible_in(&self, scope: &nanobpmn_engine_core::identity::read_scope::ReadScope) -> bool {
+        scope.is_all() || self.process_id.as_deref().is_some_and(|p| scope.admits(p))
+    }
 }
 
 /// The 400 detail when a process-instance filter carries both the deprecated

@@ -18,6 +18,8 @@
 //! then the negative `element_instance_key` half; within a segment signed and
 //! unsigned order agree, so SQLite can walk the index in order.
 
+use std::collections::{BTreeSet, HashMap};
+
 use nanobpmn_engine_core::{JobState, Key, UserTaskState};
 use rusqlite::Connection;
 
@@ -38,6 +40,9 @@ pub const OPEN_WAITS_COUNT_CAP: u64 = 10_000;
 /// more fails with [`ReadModelError::RowBudgetExceeded`] instead of walking
 /// every open wait state.
 pub const OPEN_WAITS_ROW_BUDGET: usize = 10_000;
+
+/// Keys bound per identity read.
+const IDENTITY_CHUNK: usize = 500;
 
 /// Which wait-state sources a page reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -77,32 +82,52 @@ impl OpenWaitKinds {
 }
 
 /// One open wait-state source row.
-pub enum OpenWait {
+pub enum OpenWaitSource {
     Job(JobRow),
     Message(MessageSubscriptionRow),
     UserTask(UserTaskRow),
     Event(EventWaitRow),
 }
 
+/// The element instance a wait is parked on, as the wait's snapshot saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWaitElement {
+    pub element_id: String,
+    pub element_type: String,
+    pub tenant_id: String,
+}
+
+/// One open wait state: its source row with the owning process and element
+/// read in the SAME snapshot (#4136 review). A migration rewrites all of them,
+/// so an authorization judged on [`process_id`](Self::process_id) covers
+/// exactly the ids reported; never re-read them by key.
+pub struct OpenWait {
+    pub source: OpenWaitSource,
+    /// The owning instance's process id (`None`: not projected here).
+    pub process_id: Option<String>,
+    /// The parked element instance (`None`: not projected here).
+    pub element: Option<OpenWaitElement>,
+}
+
 impl OpenWait {
     /// `(element_instance_key, source key)`: the row's unique position in
     /// the page order.
     pub fn order_key(&self) -> (Key, Key) {
-        match self {
-            Self::Job(r) => (r.element_instance_key, r.key),
-            Self::Message(r) => (r.element_instance_key, r.subscription_key),
-            Self::UserTask(r) => (r.element_instance_key, r.key),
-            Self::Event(r) => (r.element_instance_key, r.wait_key),
+        match &self.source {
+            OpenWaitSource::Job(r) => (r.element_instance_key, r.key),
+            OpenWaitSource::Message(r) => (r.element_instance_key, r.subscription_key),
+            OpenWaitSource::UserTask(r) => (r.element_instance_key, r.key),
+            OpenWaitSource::Event(r) => (r.element_instance_key, r.wait_key),
         }
     }
 
     /// The process instance the row belongs to.
     pub fn instance_key(&self) -> Key {
-        match self {
-            Self::Job(r) => r.instance_key,
-            Self::Message(r) => r.instance_key,
-            Self::UserTask(r) => r.instance_key,
-            Self::Event(r) => r.instance_key,
+        match &self.source {
+            OpenWaitSource::Job(r) => r.instance_key,
+            OpenWaitSource::Message(r) => r.instance_key,
+            OpenWaitSource::UserTask(r) => r.instance_key,
+            OpenWaitSource::Event(r) => r.instance_key,
         }
     }
 }
@@ -309,7 +334,7 @@ fn read_source(
     q: &OpenWaitQuery<'_>,
     instance: Option<i64>,
     allowance: usize,
-    out: &mut Vec<OpenWait>,
+    out: &mut Vec<OpenWaitSource>,
 ) -> rusqlite::Result<usize> {
     // At most one row past the allowance is read: it proves the budget is
     // exceeded without materializing the rest (#3835).
@@ -335,19 +360,73 @@ fn read_source(
         while let Some(r) = rows.next()? {
             taken += 1;
             match kind {
-                Kind::Job => out.push(OpenWait::Job(map_job(r)?)),
-                Kind::Message => out.push(OpenWait::Message(map_message_subscription(r)?)),
-                Kind::UserTask => out.push(OpenWait::UserTask(map_user_task(r)?)),
+                Kind::Job => out.push(OpenWaitSource::Job(map_job(r)?)),
+                Kind::Message => out.push(OpenWaitSource::Message(map_message_subscription(r)?)),
+                Kind::UserTask => out.push(OpenWaitSource::UserTask(map_user_task(r)?)),
                 // An unknown `wait_type` cannot match the inlined filter.
                 Kind::Event => {
                     if let Some(w) = map_event_wait(r)? {
-                        out.push(OpenWait::Event(w));
+                        out.push(OpenWaitSource::Event(w));
                     }
                 }
             }
         }
     }
     Ok(taken)
+}
+
+/// The `(key, value)` rows of `sql` (ending in `IN `) for the distinct `keys`,
+/// in chunked keyed reads on `conn`.
+fn by_keys<T>(
+    conn: &Connection,
+    sql: &str,
+    keys: impl Iterator<Item = Key>,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<HashMap<Key, T>> {
+    let keys: Vec<i64> = keys
+        .collect::<BTreeSet<Key>>()
+        .into_iter()
+        .map(|k| k as i64)
+        .collect();
+    let mut out = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(IDENTITY_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!("{sql}({marks})"))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+        while let Some(r) = rows.next()? {
+            out.insert(r.get::<_, i64>(0)? as Key, map(r)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Fills in the process and element of `waits` from `conn`'s snapshot. A wait
+/// is projected in its instance's own shard, so no other shard is asked.
+fn identify(conn: &Connection, waits: &mut [OpenWait]) -> rusqlite::Result<()> {
+    let processes = by_keys(
+        conn,
+        "SELECT key, process_id FROM process_instances WHERE key IN ",
+        waits.iter().map(OpenWait::instance_key),
+        |r| r.get::<_, String>(1),
+    )?;
+    let elements = by_keys(
+        conn,
+        "SELECT element_instance_key, element_id, element_type, tenant_id \
+         FROM element_instances WHERE element_instance_key IN ",
+        waits.iter().map(|w| w.order_key().0),
+        |r| {
+            Ok(OpenWaitElement {
+                element_id: r.get(1)?,
+                element_type: r.get(2)?,
+                tenant_id: r.get(3)?,
+            })
+        },
+    )?;
+    for w in waits {
+        w.process_id = processes.get(&w.instance_key()).cloned();
+        w.element = elements.get(&w.order_key().0).cloned();
+    }
+    Ok(())
 }
 
 /// Merges pages (each in ascending unsigned [`OpenWait::order_key`] order —
@@ -361,6 +440,43 @@ pub fn merge_open_wait_pages(pages: Vec<Vec<OpenWait>>, limit: usize) -> Vec<Ope
     all
 }
 
+/// The page `q` selects, read and identified on `conn`'s one snapshot, plus
+/// the source rows read.
+fn read_page(
+    conn: &Connection,
+    q: &OpenWaitQuery<'_>,
+) -> Result<(Vec<OpenWait>, usize), ReadModelError> {
+    let mut pages = Vec::new();
+    let mut read = 0usize;
+    // An instance-scoped page is one seek per named instance on the
+    // `instance_key`-prefixed order index, merged (#3835).
+    let scopes = scope_keys(q.instances);
+    for (src, kind) in sources(q.kinds) {
+        for instance in &scopes {
+            let mut page = Vec::new();
+            let allowance = q.max_read.saturating_sub(read);
+            let n = read_source(conn, &src, kind, q, *instance, allowance, &mut page)
+                .map_err(ReadModelError::Sqlite)?;
+            read = read.saturating_add(n);
+            if read > q.max_read {
+                return Err(ReadModelError::RowBudgetExceeded { budget: q.max_read });
+            }
+            pages.push(
+                page.into_iter()
+                    .map(|source| OpenWait {
+                        source,
+                        process_id: None,
+                        element: None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let mut waits = merge_open_wait_pages(pages, q.limit);
+    identify(conn, &mut waits).map_err(ReadModelError::Sqlite)?;
+    Ok((waits, read))
+}
+
 impl ReadStore {
     /// The first `q.limit` open wait-state rows after `q.after`, in
     /// ascending unsigned `(element_instance_key, source key)` order (see the
@@ -372,7 +488,8 @@ impl ReadStore {
     /// [`open_waits_page`](Self::open_waits_page) plus the number of source
     /// rows actually read: the sum of the per-source pages **before** they
     /// are merged and truncated to `q.limit`, so a search's scanned-row
-    /// metric reports the real read amplification (#3830).
+    /// metric reports the real read amplification (#3830). Every wait carries
+    /// the process and element ids of the snapshot its row was read in.
     pub fn open_waits_page_counted(
         &self,
         q: &OpenWaitQuery<'_>,
@@ -380,27 +497,25 @@ impl ReadStore {
         if q.limit == 0 || q.instances.is_some_and(<[Key]>::is_empty) {
             return Ok((Vec::new(), 0));
         }
-        self.with_read_conn(|conn| {
-            let mut pages = Vec::new();
-            let mut read = 0usize;
-            // An instance-scoped page is one seek per named instance on the
-            // `instance_key`-prefixed order index, merged (#3835).
-            let scopes = scope_keys(q.instances);
-            for (src, kind) in sources(q.kinds) {
-                for instance in &scopes {
-                    let mut page = Vec::new();
-                    let allowance = q.max_read.saturating_sub(read);
-                    let n = read_source(conn, &src, kind, q, *instance, allowance, &mut page)
-                        .map_err(ReadModelError::Sqlite)?;
-                    read = read.saturating_add(n);
-                    if read > q.max_read {
-                        return Err(ReadModelError::RowBudgetExceeded { budget: q.max_read });
-                    }
-                    pages.push(page);
-                }
-            }
-            Ok((merge_open_wait_pages(pages, q.limit), read))
-        })
+        self.with_read_conn(|conn| read_page(conn, q))
+    }
+
+    /// Every open wait state of `kinds` (of one `instance`, or all) plus the
+    /// source rows read, in the page order. Unscoped it reads every open row,
+    /// so it takes a scan connection and never starves point lookups (#4392).
+    pub fn all_open_waits_counted(
+        &self,
+        kinds: OpenWaitKinds,
+        instance: Option<Key>,
+    ) -> Result<(Vec<OpenWait>, usize), ReadModelError> {
+        let q = OpenWaitQuery {
+            instances: instance.as_ref().map(std::slice::from_ref),
+            kinds,
+            after: None,
+            limit: usize::MAX,
+            max_read: usize::MAX,
+        };
+        read_page(&self.read_or_scan_conn(instance.is_some()), &q)
     }
 
     /// How many open wait-state rows `instances` / `kinds` select (the
