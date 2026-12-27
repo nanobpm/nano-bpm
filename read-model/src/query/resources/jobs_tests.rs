@@ -84,7 +84,7 @@ fn value_of(j: &JobRow, field: &str) -> Value {
         "lastUpdateTime" => j
             .last_update_ms
             .map_or(Value::Null, |v| Value::Int(v as i64)),
-        "endTime" => j.end_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
+        "endTime" => Value::Int(end_time_value(j.end_ms)),
         "deadline" => j.deadline_ms.map_or(Value::Null, |v| Value::Int(v as i64)),
         "errorCode" => j.error_code.as_deref().map_or(Value::Null, t),
         "errorMessage" => j.error_message.as_deref().map_or(Value::Null, t),
@@ -814,7 +814,9 @@ fn reopening_an_older_store_adds_the_job_seek_indexes() {
         .map(|i| i.name)
         .filter(|n| {
             // The `_<field>_created_desc` twins are #3994's.
+            // The `_end_desc` twins are #4577's.
             (n.ends_with("_desc")
+                && !n.ends_with("_end_desc")
                 && (!n.ends_with("_created_desc") || *n == "qx_jobs_created_desc"))
                 || *n == "qx_jobs_closed_state"
         })
@@ -1041,6 +1043,30 @@ fn presence_floor_alone_does_not_scale_with_history() {
     assert_eq!(small, large, "a presence floor sorts the whole history");
 }
 
+/// #4664 review: `endTime` presence (`$exists: true`, spelled `>= 0` over the
+/// absent sentinel) reads only the present ends, page (both directions) and
+/// count, on `jobs` and `jobs_cold`, however many jobs have no end: the
+/// #4194 gap the old `IsNotNull` shape listed.
+#[test]
+fn end_time_presence_does_not_scale_with_absent_history() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure_variant, variant_count};
+    let shape = CostShape::Filter {
+        field: "endTime",
+        op: Op::Gte,
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for table in [&JOBS, &JOBS_COLD] {
+                assert_eq!(variant_count(table, &shape), 2, "the presence floor");
+                let v = measure_variant(c, table, &shape, HISTORY, 1).unwrap();
+                assert!(v.is_flat(), "{}: {v:?}", table.name);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// An existing store opened by a build without the #3994 admitted-shape
 /// indexes gains them on reopen (indexes apply at every open, so no schema
 /// version bump), and the reopened store serves every admitted shape, hot
@@ -1124,4 +1150,193 @@ fn created_job_aggregates_ungrouped_read_does_not_sort() {
             }
         }
     }
+}
+
+/// #4577: a closed `state` plus a one-sided time range (`endTime`,
+/// `lastUpdateTime`, `creationTime`; each of `>`, `>=`, `<`, `<=`) costs
+/// work proportional to its matches, page and count, on `jobs` and
+/// `jobs_cold`: neither the closed jobs outside the range nor the other
+/// states' jobs inside it are walked.
+#[test]
+fn closed_state_with_a_time_range_does_not_scale_with_history() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, RANGE_OPS, guard_sides, measure_variant};
+    // The guard fixture matches the first guard's first code: lead with the
+    // closed guard, so the matching side is a closed state and the history
+    // is open jobs, another closed state and an unguarded code.
+    let closed_first = |r: ResourceDecl| ResourceDecl {
+        guards: &[CLOSED_GUARD, OPEN_GUARD, RETRIES_LEFT_GUARD],
+        ..r
+    };
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let mut grows = Vec::new();
+            for table in [closed_first(JOBS), closed_first(JOBS_COLD)] {
+                for range in ["endTime", "lastUpdateTime", "creationTime"] {
+                    for op in RANGE_OPS {
+                        let shape = CostShape::EqRange {
+                            eq: "state",
+                            range,
+                            op: *op,
+                        };
+                        // Only the orientations matching a closed state.
+                        let mut closed = 0;
+                        for (i, (code, history)) in
+                            guard_sides(&table, "state").into_iter().enumerate()
+                        {
+                            if !CLOSED_STATES.contains(&code) {
+                                continue;
+                            }
+                            closed += 1;
+                            let v = measure_variant(c, &table, &shape, HISTORY, i).unwrap();
+                            if !v.is_flat() {
+                                grows.push(format!(
+                                    "{} {} ({code} over {history}): {v:?}",
+                                    table.name,
+                                    shape.id()
+                                ));
+                            }
+                        }
+                        assert!(closed >= 3, "{closed} closed orientations");
+                    }
+                }
+            }
+            assert!(grows.is_empty(), "{grows:#?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4577: [`END_TIME`] reads [`END_TIME_ABSENT`] for a job with no end and
+/// the clamped end otherwise, exactly as [`end_time_value`] projects the
+/// mapped row (the cursor position), so SQL order, index and cursor agree.
+#[test]
+fn end_time_column_reads_the_absent_sentinel() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for (stored, want) in [
+                (None, END_TIME_ABSENT),
+                (Some(-3), 0),
+                (Some(0), 0),
+                (Some(7), 7),
+            ] {
+                let got: i64 = c.query_row(
+                    &format!("SELECT {END_TIME} FROM (SELECT ?1 AS end_ms)"),
+                    [stored],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(got, want, "{stored:?}");
+                let mapped = stored.map(|v: i64| v.max(0) as u64);
+                assert_eq!(end_time_value(mapped), want, "{stored:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4577: a closed-`state` search sorted by `endTime`, ascending or
+/// descending, forwards or backwards, with or without a one-sided `endTime`
+/// range, reads one page through a closed-state index on `jobs` and
+/// `jobs_cold`: no temp B-tree, no table scan.
+#[test]
+fn closed_state_sorted_by_end_time_reads_one_page_through_an_index() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed(c)?;
+            for table in [&JOBS, &JOBS_COLD] {
+                for code in CLOSED_STATES {
+                    for range in [None, Some(Op::Gte), Some(Op::Lt)] {
+                        for descending in [false, true] {
+                            for direction in [PageDirection::After, PageDirection::Before] {
+                                let mut predicates =
+                                    vec![Predicate::new("state", Op::Eq, vec![Value::Int(*code)])];
+                                if let Some(op) = range {
+                                    predicates.push(Predicate::new(
+                                        "endTime",
+                                        op,
+                                        vec![Value::Int(1_000)],
+                                    ));
+                                }
+                                let spec = QuerySpec {
+                                    predicates,
+                                    sort: vec![Sort {
+                                        field: "endTime".to_owned(),
+                                        descending,
+                                    }],
+                                    cursor: None,
+                                    direction,
+                                    limit: 10,
+                                };
+                                let plan = explain_spec(c, table, &spec)?;
+                                let what = format!(
+                                    "{} state={code} {range:?} desc={descending} {direction:?}",
+                                    table.name
+                                );
+                                assert!(plan_is_page_bounded(&plan), "{what}: {plan:?}");
+                                let index = format!(
+                                    "qx_{}_closed_end{}",
+                                    table.table,
+                                    if descending { "_desc" } else { "" }
+                                );
+                                assert!(plan_uses_index(&plan, &index), "{what}: {plan:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An existing store opened by a build without the #4577 indexes (or with
+/// the older `MAX(end_ms, 0)` shape of `qx_jobs_end`) gains them on reopen,
+/// hot and cold, and the reopened store sorts closed jobs by `endTime`
+/// through them.
+#[test]
+fn reopening_an_older_store_adds_the_closed_time_indexes() {
+    let new = [
+        "qx_jobs_end",
+        "qx_jobs_end_desc",
+        "qx_jobs_closed_end",
+        "qx_jobs_closed_end_desc",
+        "qx_jobs_closed_last_update",
+        "qx_jobs_closed_created",
+    ];
+    for n in new {
+        assert!(INDEXES.iter().any(|i| i.name == n), "{n} is declared");
+    }
+    let mut dropped: Vec<String> = new.iter().map(|n| (*n).to_owned()).collect();
+    dropped.extend(
+        new.iter()
+            .map(|n| n.replacen("qx_jobs_", "qx_jobs_cold_", 1)),
+    );
+    let dropped: Vec<&str> = dropped.iter().map(String::as_str).collect();
+    let (store, dir) = super::super::tests::reopen_without_indexes("4577", &dropped);
+    store
+        .with_read_conn(|c| {
+            for table in [&JOBS, &JOBS_COLD] {
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "state",
+                        Op::Eq,
+                        vec![Value::Int(state_code(JobState::Completed))],
+                    )],
+                    sort: vec![Sort {
+                        field: "endTime".to_owned(),
+                        descending: true,
+                    }],
+                    limit: 10,
+                    ..Default::default()
+                };
+                let plan = explain_spec(c, table, &spec)?;
+                assert!(plan_is_page_bounded(&plan), "{}: {plan:?}", table.name);
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

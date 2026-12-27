@@ -110,6 +110,8 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
+  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
+  measured peak RSS in the README fails a required check (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production
@@ -776,6 +778,7 @@ merges it:
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (windows data-worker runtime test)", "reason": "Not yet promoted: new windows-latest runtime lane for the data-worker Job Object teardown (#2611); promote once it has a green track record on the Windows runner." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },

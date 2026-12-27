@@ -5405,6 +5405,7 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
+        let usage_armed = self.arm_local_usage_metrics_activation();
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -5428,13 +5429,17 @@ impl Journal {
         // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
         // every apply, so a replaced or restored engine cannot miss it.
         self.engine.set_inline_drain_finalize(false);
-        let records = match self.engine.apply_command_records_attributed_at(
+        let records = self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
             caller,
-        ) {
+        );
+        // The latch armed for THIS timed apply ends with it, landed or not,
+        // so a rejected command never lends it to a later untimed apply.
+        self.disarm_local_usage_metrics_activation(usage_armed);
+        let records = match records {
             Ok(records) => records,
             Err(e) => {
                 if let Some(rejection) = audited {
@@ -5705,15 +5710,19 @@ impl Journal {
         self.held = false;
     }
 
-    /// The live state's [`HandoverDigest`](nanobpmn_engine_core::digest::HandoverDigest),
-    /// instances held off-heap included; `None` when one cannot be read. It
+    /// The live engine's [`HandoverDigests`](nanobpmn_engine_core::digest::HandoverDigests)
+    /// with the job locks held past `locks_at`, instances held off-heap
+    /// included; `None` when one cannot be read. It
     /// reads those one at a time and no spilled variables, which it does not
     /// cover, so its memory does not grow with the backlog.
-    pub fn handover_digest(&self) -> Option<u128> {
-        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::default();
+    pub fn handover_digests(
+        &self,
+        locks_at: u64,
+    ) -> Option<nanobpmn_engine_core::digest::HandoverDigests> {
+        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::new(locks_at);
         let cold = self.cold.as_ref();
         let held = |key| cold.is_some_and(|c| c.index.contains(key));
-        digest.add_state(self.engine.state(), &held).ok()?;
+        digest.add_engine(&self.engine, &held).ok()?;
         if let Some(cold) = cold {
             for key in cold.index.keys() {
                 match cold.store.try_get_cold(key) {
@@ -6641,7 +6650,9 @@ impl Journal {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
         self.arm_local_start_admission(&Command::TriggerTimers { now });
+        let usage_armed = self.arm_local_usage_metrics_activation();
         let events = Arc::new(self.engine.trigger_timers(now));
+        self.disarm_local_usage_metrics_activation(usage_armed);
         let commit = self.persist(&events)?;
         // Fired timers can release waiters into spill candidates without
         // instance growth: charge the backstop window like any applied
@@ -7160,6 +7171,49 @@ impl Journal {
         let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
             && self.disk_pressure.degraded();
         self.engine.set_start_admission_shed(shed);
+    }
+
+    /// Arms the `usage-metrics-v1` activation latch (#4441) on a
+    /// NON-replicated journal whose partition has not journalled it yet:
+    /// with no Raft log the local apply is the only arbiter, so the next
+    /// local command records `CapabilitiesActivated` at its logical instant.
+    /// That bounds the usage ledger's coverage after a pre-ledger restore,
+    /// exactly as the Raft latch does on a cluster (#4426). Armed only while
+    /// coverage is unknown: a ledger that saw its whole history needs no
+    /// bound, and the latch raises the snapshot format, so a fresh node
+    /// stays restartable by the previous release. Called only from the
+    /// explicitly TIMED local applies (`apply_command_attributed_at`,
+    /// `trigger_timers`): the untimed `apply_command` runs on the engine's
+    /// last clock, which after a snapshot restore is the snapshot's instant,
+    /// so latching there would date coverage before writes the ledger
+    /// never saw.
+    ///
+    /// Returns whether it armed; the caller passes that to
+    /// [`disarm_local_usage_metrics_activation`](Self::disarm_local_usage_metrics_activation)
+    /// right after the engine call, so the arming is scoped to that one apply.
+    fn arm_local_usage_metrics_activation(&mut self) -> bool {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return false;
+        }
+        let usage = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
+        let unknown =
+            self.engine.state().usage.coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN;
+        if unknown && !self.engine.capability_activated(usage) {
+            self.engine
+                .set_capability_activation_envelope(vec![usage.to_string()]);
+            return true;
+        }
+        false
+    }
+
+    /// Ends a local usage-latch arming (#4441) after its one apply, whether
+    /// the engine accepted or rejected the command. Clears only what
+    /// [`arm_local_usage_metrics_activation`](Self::arm_local_usage_metrics_activation)
+    /// armed, so Raft-entry scoping is untouched.
+    fn disarm_local_usage_metrics_activation(&mut self, armed: bool) {
+        if armed {
+            self.engine.set_capability_activation_envelope(Vec::new());
+        }
     }
 
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
@@ -9542,7 +9596,7 @@ mod tests {
         deploy_and_create(&mut journal);
         let soft = journal.activate_jobs("demo-work", "soft", 1, 60_000, 0);
         assert_eq!(soft.len(), 1);
-        let before = journal.handover_digest();
+        let before = journal.handover_digests(0);
         assert!(journal.hold_for_handover().unwrap().wait_durable().await);
         assert!(journal.refuses_writes() && !journal.is_fenced());
         assert!(matches!(
@@ -9550,7 +9604,7 @@ mod tests {
             Err(EngineError::PartitionFenced { .. })
         ));
         assert!(journal.activate_jobs("demo-work", "x", 1, 10, 0).is_empty());
-        assert_eq!(journal.handover_digest(), before);
+        assert_eq!(journal.handover_digests(0), before);
         assert!(journal.barrier().wait_durable().await);
         journal.release_handover_hold();
         let _ = journal
@@ -9570,25 +9624,25 @@ mod tests {
                 .apply_synced(Command::create_instance("demo"))
                 .unwrap();
         }
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         assert_eq!(journal.force_cold_spill_all(), 4);
         assert!(journal.state().instances.is_empty());
-        assert_eq!(journal.handover_digest(), Some(resident));
+        assert_eq!(journal.handover_digests(0).as_ref(), Some(&resident));
 
         let path = restart_store_path("handover-digest");
         let (mut journal, keys) = spilled_journal(&path, 2);
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         let cold = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
         journal.set_cold_spill(cold, 1, 0);
         let _ = journal
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
-        let all = journal.handover_digest().unwrap();
+        let all = journal.handover_digests(0).unwrap();
         assert_ne!(all, resident);
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = crate::varspill::VarSpillStore::open(Some(&path)).unwrap();
         store.forget(&keys).unwrap();
-        assert_eq!(journal.handover_digest(), Some(all));
+        assert_eq!(journal.handover_digests(0), Some(all));
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -9601,7 +9655,7 @@ mod tests {
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = Arc::clone(&journal.cold.as_ref().unwrap().store);
         store.forget(&[key]).unwrap();
-        assert_eq!(journal.handover_digest(), None);
+        assert_eq!(journal.handover_digests(0), None);
     }
 
     /// #4333: in `async` durability mode an ordinary barrier settles at the page
@@ -20008,6 +20062,99 @@ mod tests {
             .expect("create");
         assert!(records_a_capability_latch(&events));
         let _ = journal.commit_raft_entry(1, String::new()).expect("commit");
+    }
+
+    /// #4441: a standalone (non-Raft) journal restored from a pre-ledger
+    /// snapshot has no Raft log to carry the `usage-metrics-v1` activation
+    /// latch, so the local apply records it: the next command journals
+    /// `CapabilitiesActivated` at its instant and the ledger gets a
+    /// bucket-aligned coverage start, so new windows are complete again.
+    #[test]
+    fn a_standalone_journal_bounds_usage_coverage_after_a_pre_ledger_restore() {
+        use nanobpmn_engine_core::{COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY};
+        let m = USAGE_BUCKET_MS;
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(demo()), 3 * m)
+            .expect("deploy");
+        let _ = journal
+            .apply_command_at(Command::create_instance("demo"), 3 * m + 1)
+            .expect("create");
+        // A fresh ledger knows its coverage: no latch, so the snapshot stays
+        // restartable by the previous release.
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+        // The snapshot a pre-ledger release wrote: no ledger, no latches.
+        let mut snapshot = journal.engine().snapshot();
+        let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+        let obj = state.as_object_mut().expect("state is an object");
+        obj.remove("usage");
+        obj.remove("activated_capabilities");
+        snapshot.state = serde_json::from_value(state).expect("state decodes");
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
+        assert_eq!(
+            journal.engine().state().usage.coverage_starts_at,
+            COVERAGE_UNKNOWN
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // An untimed apply runs on the restored snapshot's clock, so it must
+        // not latch: coverage would start before writes the ledger missed.
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "an untimed apply never latches: {events:?}"
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // A REJECTED timed apply arms the latch but never lands it; the
+        // envelope must not survive into a later untimed apply (review of
+        // #4642), which would latch on the stale snapshot clock.
+        assert!(
+            journal
+                .apply_command_at(Command::create_instance("no-such-process"), 4 * m)
+                .is_err()
+        );
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create after a rejection");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "a rejected timed apply lends no latch to a later untimed one: {events:?}"
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 7 * m + 5)
+            .expect("create");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::CapabilitiesActivated { features, activated_at: Some(at), .. }
+                    if *at == 7 * m + 5 && features.iter().any(|f| f == USAGE_METRICS_CAPABILITY)
+            )),
+            "the local apply journals the usage latch: {events:?}"
+        );
+        let ledger = &journal.engine().state().usage;
+        assert_eq!(ledger.coverage_starts_at, 8 * m, "bucket-aligned start");
+        assert!(ledger.totals(0, u64::MAX - 1).incomplete);
+        assert!(!ledger.totals(8 * m, u64::MAX - 1).incomplete);
+        // One-way: later commands never journal it again.
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 9 * m)
+            .expect("create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. }))
+        );
     }
 
     /// #2054 (defect class): the envelopes are scoped to the Raft entry that

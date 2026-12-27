@@ -30,8 +30,8 @@
 
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::query::resources::jobs::{
-    CreatedJobAgg, CreatedJobGrouping, JOBS, JOBS_COLD, created_job_aggregates, job_on, jobs_on,
-    state_code,
+    CreatedJobAgg, CreatedJobGrouping, END_TIME_ABSENT, JOBS, JOBS_COLD, created_job_aggregates,
+    end_time_value, job_on, jobs_on, state_code,
 };
 use nanobpmn_read_model::query::{
     Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
@@ -83,6 +83,8 @@ const INDEXED_SORTS: &[&str] = &[
     "elementId",
     "processDefinitionId",
     "creationTime",
+    // NOT NULL in SQL, an absent end below every present one (#4577).
+    "endTime",
 ];
 
 /// The pushed-down form of a job filter.
@@ -357,14 +359,24 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
         ));
     }
     // `creationTime` is stored NOT NULL, `0` meaning absent.
-    push_time(&mut out, "creationTime", f.creation_time.as_ref(), true);
+    push_time(
+        &mut out,
+        "creationTime",
+        f.creation_time.as_ref(),
+        Absent::Zero,
+    );
     push_time(
         &mut out,
         "lastUpdateTime",
         f.last_update_time.as_ref(),
-        false,
+        Absent::Null,
     );
-    push_time(&mut out, "endTime", f.end_time.as_ref(), false);
+    push_time(
+        &mut out,
+        "endTime",
+        f.end_time.as_ref(),
+        Absent::Sentinel(END_TIME_ABSENT),
+    );
     if !push_integer(&mut out, "priority", f.priority.as_ref()) {
         return None;
     }
@@ -375,7 +387,7 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
             out.predicates
                 .push(Predicate::new("deadline", Op::IsNull, Vec::new()))
         }
-        Some(types::Nullable::Present(d)) => push_time(&mut out, "deadline", Some(d), false),
+        Some(types::Nullable::Present(d)) => push_time(&mut out, "deadline", Some(d), Absent::Null),
     }
     cap_bind_params(&mut out, MAX_FILTER_PARAMS);
     Some(out)
@@ -544,16 +556,28 @@ fn push_like_prefix(out: &mut JobPushdown, field: &str, like: Option<&str>) {
         .push(Predicate::new(field, Op::Gte, vec![Value::Text(prefix)]));
 }
 
+/// How a time field's column reads an absent value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Absent {
+    /// NULL: a value operator already fails it.
+    Null,
+    /// `0` (NOT NULL, the matcher's `creationTime`): present is `> 0`.
+    Zero,
+    /// A negative sentinel below every (clamped, non-negative) present
+    /// value (`endTime`, #4577): present is `>= 0`.
+    Sentinel(i64),
+}
+
 /// Pushes a date-time filter on `field` exactly as `match_date_time_ms`
 /// decides it (epoch milliseconds; a value operator never matches an absent
-/// value). `zero_absent`: the column is NOT NULL and `0` means absent (the
-/// matcher's `creationTime`), so every value operator also requires `> 0`
-/// and `$exists` reads `= 0` / `> 0`; otherwise absent is NULL.
+/// value). A column that reads absent as a value ([`Absent::Zero`],
+/// [`Absent::Sentinel`]) has every value operator also require presence,
+/// and `$exists` reads `= absent` / presence; otherwise absent is NULL.
 fn push_time(
     out: &mut JobPushdown,
     field: &str,
     prop: Option<&models::DateTimeFilterProperty>,
-    zero_absent: bool,
+    absent: Absent,
 ) {
     let ms = |d: &chrono::DateTime<chrono::Utc>| Value::Int(d.timestamp_millis());
     let mut preds: Vec<Predicate> = Vec::new();
@@ -586,23 +610,25 @@ fn push_time(
             }
         }
     }
-    let present = |out: &mut Vec<Predicate>| {
-        if zero_absent {
-            out.push(Predicate::new(field, Op::Gt, vec![Value::Int(0)]));
-        } else {
-            out.push(Predicate::new(field, Op::IsNotNull, Vec::new()));
-        }
+    let present = |out: &mut Vec<Predicate>| match absent {
+        Absent::Zero => out.push(Predicate::new(field, Op::Gt, vec![Value::Int(0)])),
+        Absent::Sentinel(_) => out.push(Predicate::new(field, Op::Gte, vec![Value::Int(0)])),
+        Absent::Null => out.push(Predicate::new(field, Op::IsNotNull, Vec::new())),
     };
-    match exists {
-        Some(true) => present(&mut preds),
-        Some(false) if zero_absent => {
+    match (exists, absent) {
+        (Some(true), _) => present(&mut preds),
+        (Some(false), Absent::Zero) => {
             preds.push(Predicate::new(field, Op::Eq, vec![Value::Int(0)]))
         }
-        Some(false) => preds.push(Predicate::new(field, Op::IsNull, Vec::new())),
-        None => {}
+        (Some(false), Absent::Sentinel(v)) => {
+            preds.push(Predicate::new(field, Op::Eq, vec![Value::Int(v)]))
+        }
+        (Some(false), Absent::Null) => preds.push(Predicate::new(field, Op::IsNull, Vec::new())),
+        (None, _) => {}
     }
-    // A NULL already fails every value operator; a stored `0` does not.
-    if valued && zero_absent {
+    // A NULL already fails every value operator; a stored absent value
+    // does not.
+    if valued && absent != Absent::Null {
         present(&mut preds);
     }
     out.predicates.extend(preds);
@@ -845,6 +871,7 @@ fn sort_value(job: &readstore::JobRow, sort: Option<&Sort>) -> Value {
         Some("elementId") => Value::Text(job.element_id.clone()),
         Some("processDefinitionId") => Value::Text(job.process_definition_id.clone()),
         Some("creationTime") => int(job.created_at_ms),
+        Some("endTime") => Value::Int(end_time_value(job.end_ms)),
         _ => int(job.key),
     }
 }
