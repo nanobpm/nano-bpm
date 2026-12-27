@@ -1918,14 +1918,144 @@ pub fn encode_cursor(key: u64) -> String {
 
 /// Decodes a cursor produced by [`encode_cursor`] back into an entity key,
 /// returning `None` if it is malformed.
+///
+/// A [`PinnedCursor`] decodes to its key too, so every key-cursor reader
+/// (including the in-memory reference pipeline a keyset route falls back to)
+/// accepts the cursors a keyset route issues.
 pub fn decode_cursor(cursor: &str) -> Option<u64> {
     let bytes = base64_decode(cursor)?;
     if bytes.len() != 9 {
-        return None;
+        return PinnedCursor::decode(cursor).map(|c| c.key);
     }
     let mut key = [0u8; 8];
     key.copy_from_slice(&bytes[1..]);
     Some(u64::from_be_bytes(key))
+}
+
+const PINNED_CURSOR_VERSION: u8 = 3;
+
+/// A key cursor that also carries its boundary row's sort value as it was
+/// read when the page was served (#4235).
+///
+/// A key-only cursor makes a keyset route re-read the boundary row and seek
+/// from its *current* sort value: if that value changed between pages (an
+/// incident toggling `hasIncident`, a job changing `state`), the seek starts
+/// from the row's new position and skips or repeats the unchanged rows in
+/// between. Seeking from the pinned value keeps the walk where the previous
+/// page ended, as the read-model keyset walk does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnedCursor {
+    pub key: u64,
+    /// The sort value as read; `None` for a legacy key-only cursor.
+    pub sort_value: Option<nanobpmn_read_model::query::field::Value>,
+}
+
+impl PinnedCursor {
+    /// Version byte, the key, the value (tag + payload), then zero padding to
+    /// a multiple of three bytes (no base64 `=` padding, as the spec charset
+    /// requires).
+    pub fn encode(key: u64, sort_value: &nanobpmn_read_model::query::field::Value) -> String {
+        use nanobpmn_read_model::query::field::Value;
+        let mut out = vec![PINNED_CURSOR_VERSION];
+        out.extend_from_slice(&key.to_be_bytes());
+        match sort_value {
+            Value::Null => out.push(0),
+            Value::Int(n) => {
+                out.push(1);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            Value::Text(s) => {
+                out.push(2);
+                push_bytes(&mut out, s.as_bytes());
+            }
+        }
+        while out.len() % 3 != 0 {
+            out.push(0);
+        }
+        base64_encode(&out)
+    }
+
+    /// Decodes a pinned cursor, or a legacy key-only one (with no value);
+    /// `None` on any malformed input.
+    pub fn decode(cursor: &str) -> Option<Self> {
+        use nanobpmn_read_model::query::field::Value;
+        let bytes = base64_decode(cursor)?;
+        if bytes.len() == 9 {
+            let mut key = [0u8; 8];
+            key.copy_from_slice(&bytes[1..]);
+            return Some(Self {
+                key: u64::from_be_bytes(key),
+                sort_value: None,
+            });
+        }
+        if bytes.len() % 3 != 0 || bytes.first() != Some(&PINNED_CURSOR_VERSION) {
+            return None;
+        }
+        let mut pos = 1usize;
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            Some(s)
+        };
+        let mut key = [0u8; 8];
+        key.copy_from_slice(take(&mut pos, 8)?);
+        let value = match *take(&mut pos, 1)?.first()? {
+            0 => Value::Null,
+            1 => {
+                let mut n = [0u8; 8];
+                n.copy_from_slice(take(&mut pos, 8)?);
+                Value::Int(i64::from_be_bytes(n))
+            }
+            2 => {
+                let mut len = [0u8; 4];
+                len.copy_from_slice(take(&mut pos, 4)?);
+                let n = u32::from_be_bytes(len) as usize;
+                Value::Text(String::from_utf8(take(&mut pos, n)?.to_vec()).ok()?)
+            }
+            _ => return None,
+        };
+        let rest = bytes.get(pos..)?;
+        if rest.len() >= 3 || rest.iter().any(|b| *b != 0) {
+            return None;
+        }
+        Some(Self {
+            key: u64::from_be_bytes(key),
+            sort_value: Some(value),
+        })
+    }
+}
+
+/// The sort value pinned in a request's `after` / `before` cursor, if the
+/// cursor carries one (see [`PinnedCursor`]).
+pub fn pinned_sort_value(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Option<nanobpmn_read_model::query::field::Value> {
+    let cursor = match page? {
+        models::SearchQueryPageRequest::CursorForwardPagination(p) => p.after.as_deref(),
+        models::SearchQueryPageRequest::CursorBackwardPagination(p) => p.before.as_deref(),
+        _ => None,
+    }?;
+    PinnedCursor::decode(cursor)?.sort_value
+}
+
+/// [`page_response`] whose cursors pin each boundary row's sort value as
+/// read (see [`PinnedCursor`]).
+pub fn pinned_page_response(
+    total: i64,
+    first: Option<(u64, &nanobpmn_read_model::query::field::Value)>,
+    last: Option<(u64, &nanobpmn_read_model::query::field::Value)>,
+) -> models::SearchQueryPageResponse {
+    let cursor = |b: Option<(u64, &nanobpmn_read_model::query::field::Value)>| {
+        b.map(|(k, v)| types::Nullable::Present(PinnedCursor::encode(k, v)))
+            .unwrap_or(types::Nullable::Null)
+    };
+    models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(first),
+        end_cursor: cursor(last),
+    }
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2120,6 +2250,38 @@ mod tests {
     /// value among others; positive operators remain existential.
     /// #3756: a keyset window is a first page or a forward cursor page;
     /// an offset or a backward cursor falls back to `paginate`.
+    #[test]
+    fn pinned_cursors_round_trip_and_stay_key_cursors() {
+        use nanobpmn_read_model::query::field::Value;
+        for v in [
+            Value::Null,
+            Value::Int(0),
+            Value::Int(i64::MIN),
+            Value::Text(String::new()),
+            Value::Text("a".into()),
+            Value::Text("ACTIVE".into()),
+        ] {
+            let c = PinnedCursor::encode(u64::MAX - 3, &v);
+            assert_eq!(c.len() % 4, 0, "{c}");
+            assert!(!c.contains('='));
+            let d = PinnedCursor::decode(&c).expect("decodes");
+            assert_eq!(d.key, u64::MAX - 3);
+            assert_eq!(d.sort_value, Some(v));
+            assert_eq!(decode_cursor(&c), Some(u64::MAX - 3));
+        }
+        // A legacy key cursor still decodes, with no pinned value.
+        let legacy = PinnedCursor::decode(&encode_cursor(42)).expect("legacy");
+        assert_eq!((legacy.key, legacy.sort_value), (42, None));
+        // Another shape (a seek cursor) is not a pinned cursor.
+        let seek = SeekCursor {
+            vals: vec![SortVal::Null],
+            id: "x".into(),
+        }
+        .encode();
+        assert_eq!(PinnedCursor::decode(&seek), None);
+        assert_eq!(decode_cursor(&seek), None);
+    }
+
     #[test]
     fn keyset_window_classifies_page_requests() {
         let req = |v: serde_json::Value| -> models::SearchQueryPageRequest {

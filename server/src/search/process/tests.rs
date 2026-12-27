@@ -725,3 +725,96 @@ fn a_count_only_unfiltered_page_skips_scan_admission_at_any_offset() {
         1_000_000
     ))));
 }
+
+/// #4235: an incident created or resolved on a page's boundary row between
+/// page reads must not move the REST walk. The REST cursor pins the boundary
+/// row's sort value as read, so under a `hasIncident` sort every other
+/// instance is still returned exactly once (the toggled one at most twice),
+/// walking forward from an `endCursor` and backward from a `startCursor`.
+#[tokio::test]
+async fn boundary_row_toggled_between_pages_never_skips_or_repeats_other_rows() {
+    for descending in [false, true] {
+        for backward in [false, true] {
+            let server = seeded().await;
+            let all: Vec<u64> = server
+                .store
+                .process_instances()
+                .iter()
+                .map(|r| r.key)
+                .collect();
+            let sort: Vec<models::ProcessInstanceSearchQuerySortRequest> = vec![
+                serde_json::from_value(serde_json::json!({
+                    "field": "hasIncident",
+                    "order": if descending { "DESC" } else { "ASC" },
+                }))
+                .unwrap(),
+            ];
+            let query = |after: Option<String>, before: Option<String>| {
+                models::ProcessInstanceSearchQuery {
+                    filter: None,
+                    sort: Some(sort.clone()),
+                    page: Some(cursor_page(after, before, 5)),
+                }
+            };
+            let keys = |r: &models::ProcessInstanceSearchQueryResult| -> Vec<u64> {
+                r.items
+                    .iter()
+                    .map(|i| i.process_instance_key.0.parse().unwrap())
+                    .collect()
+            };
+            // Backward: start from the last page (the reverse walk of the
+            // forward one), then page towards the front.
+            let mut first = instances(&server, query(None, None)).await;
+            if backward {
+                loop {
+                    let next =
+                        instances(&server, query(cursor_str(&first.page.end_cursor), None)).await;
+                    if next.items.is_empty() {
+                        break;
+                    }
+                    first = next;
+                }
+            }
+            let mut walked = keys(&first);
+            let boundary = if backward {
+                *walked.first().unwrap()
+            } else {
+                *walked.last().unwrap()
+            };
+            // Toggle the boundary row's sort value before the next page.
+            server.store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute(
+                        "UPDATE process_instances SET has_incident = 1 - has_incident \
+                         WHERE key = ?1",
+                        [boundary as i64],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut page = first;
+            for _ in 0..100 {
+                let r = if backward {
+                    instances(&server, query(None, cursor_str(&page.page.start_cursor))).await
+                } else {
+                    instances(&server, query(cursor_str(&page.page.end_cursor), None)).await
+                };
+                if r.items.is_empty() {
+                    break;
+                }
+                walked.extend(keys(&r));
+                page = r;
+            }
+            let ctx = format!("descending={descending} backward={backward} toggled {boundary}");
+            for k in &all {
+                let n = walked.iter().filter(|w| *w == k).count();
+                if *k == boundary {
+                    assert!((1..=2).contains(&n), "{ctx}: toggled row seen {n} times");
+                } else {
+                    assert_eq!(n, 1, "{ctx}: row {k} seen {n} times; walked {walked:?}");
+                }
+            }
+        }
+    }
+}
