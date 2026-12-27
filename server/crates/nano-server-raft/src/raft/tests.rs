@@ -13705,8 +13705,8 @@ async fn state_machine_handles_share_recovery_and_digest_state() {
     assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }
 
-// Unix only: off Unix the identity is (len, mtime), which a same-size
-// replacement written within one timestamp tick cannot be told apart by.
+// Unix only: the swap unlinks the received path while its handle is open,
+// which Windows refuses for a handle opened without FILE_SHARE_DELETE.
 #[cfg(unix)]
 #[tokio::test]
 async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
@@ -13758,8 +13758,9 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     assert!(!installed, "no installed snapshot file was promoted");
 }
 
-// Unix only: off Unix the identity falls back to (len, mtime), and this
-// same-size replacement can share a timestamp tick (#4059).
+// Unix only: the test unlinks a path while a handle to it is open, which
+// Windows refuses for a handle opened without FILE_SHARE_DELETE. The identity
+// itself is handle-based on every platform (#4059).
 #[cfg(unix)]
 #[test]
 fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
@@ -13772,20 +13773,77 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     let path = dir.join("body.tmp");
     std::fs::write(&path, b"a").expect("write");
     let f = std::fs::File::open(&path).expect("open");
-    let id = FileIdentity::of(&f.metadata().expect("meta"));
+    let id = FileIdentity::of(&f).expect("identity");
     ensure_path_names_handle(&path, id).expect("same file accepted");
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
     std::fs::remove_file(&path).expect("unlink");
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
         "missing path refused"
     );
+    // #4059: a replacement with the SAME size and the SAME mtime is still a
+    // different file: identity never falls back to (len, mtime).
     std::fs::write(&path, b"b").expect("replace");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open replacement")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let replaced = std::fs::metadata(&path).expect("replacement meta");
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced.modified().expect("mtime"), mtime);
     assert!(
         ensure_path_names_handle(&path, id).is_err(),
-        "replacement refused"
+        "same-size, same-mtime replacement refused"
+    );
+    // A symlink to the original is not the original's path.
+    let link = dir.join("link.tmp");
+    std::os::unix::fs::symlink(&path, &link).expect("symlink");
+    assert!(
+        ensure_path_names_handle(
+            &link,
+            FileIdentity::of(&std::fs::File::open(&path).expect("open")).expect("id")
+        )
+        .is_err(),
+        "a symlink is refused"
     );
     drop(f);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4059: a failed directory sync (the barrier that makes the promotion
+/// rename and the pointer durable) must not report a successful install:
+/// openraft purges the log below an installed snapshot, so a reported
+/// success without a crash-durable recovery point could lose history.
+#[tokio::test]
+async fn install_fails_when_the_snapshot_dir_sync_fails() {
+    let (sm, dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let published_before = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    let ptr_before = std::fs::read(dir.join("current-snapshot.json")).ok();
+    let result = {
+        let _fault = super::snapshot_files::sync_fault::arm(&dir);
+        sm.install_snapshot_skip_adoption_for_test(&donor_meta, received)
+            .await
+    };
+    assert!(result.is_err(), "a failed sync must fail the install");
+    let published_after = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    assert_eq!(published_before, published_after, "nothing was published");
+    assert_eq!(
+        ptr_before,
+        std::fs::read(dir.join("current-snapshot.json")).ok(),
+        "the on-disk pointer is unchanged"
+    );
 }
 
 /// #4303 review: the member-directory barrier syncs the directory and its
@@ -13801,8 +13859,8 @@ fn member_dir_barrier_syncs_dir_and_parent_and_fails_closed() {
 }
 
 /// The pointer's directory barrier propagates its failure instead of
-/// reporting a non-durable publication as durable.
-#[cfg(unix)]
+/// reporting a non-durable publication as durable (on every platform: the
+/// Windows barrier is a real flush, not a no-op, #4059).
 #[test]
 fn sync_dir_propagates_failure() {
     let dir = DirGuard(unique_log_dir("syncbarrier"));
