@@ -32,6 +32,8 @@
 )]
 
 mod common;
+#[cfg(unix)]
+mod server_guard;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -123,33 +125,7 @@ impl Guard {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::process::ExitStatusExt;
-            // SAFETY: `info` is a plain-old-data out-parameter; WNOWAIT leaves
-            // the child waitable, so `kill` still reaps it later.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: valid to read after a successful WEXITED waitid; pid 0
-            // means "not exited yet".
-            let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
-            if pid == 0 {
-                return Ok(None);
-            }
-            let raw = if info.si_code == libc::CLD_EXITED {
-                (status & 0xff) << 8
-            } else {
-                status & 0x7f
-            };
-            Ok(Some(std::process::ExitStatus::from_raw(raw)))
+            server_guard::peek_exit(self.child.id())
         }
         #[cfg(not(unix))]
         {
@@ -748,6 +724,53 @@ fn exited_guard_still_kills_its_group() {
     rx.recv_timeout(Duration::from_secs(10))
         .expect("group survived: subprocess still holds the pipe")
         .unwrap();
+}
+
+/// A child frozen by SIGSTOP is alive, not exited (#4633). macOS `waitid`
+/// reports a stop under `WEXITED` alone, and reading it as an exit failed
+/// every harness that freezes a member with "node N exited unexpectedly".
+/// Covers both peeks: [`server_guard::peek_exit`] and the [`Guard`] above.
+#[cfg(unix)]
+#[test]
+fn stopped_child_is_not_reported_exited() {
+    let mut cmd = Command::new("sleep");
+    cmd.arg("30");
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut guard = server_guard::ServerGuard::new(cmd.spawn().unwrap());
+    let pid = libc::pid_t::try_from(guard.id()).unwrap();
+    // SAFETY: the guard has not reaped the child, so `pid` is still ours.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    // Give the kernel time to record the stop for `waitid`.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(guard.exited(), None, "a stopped child read as exited");
+    assert_eq!(server_guard::peek_exit(guard.id()).unwrap(), None);
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = guard.exited() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "never died");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+    let mut stopped = Command::new("sleep");
+    stopped.arg("30");
+    std::os::unix::process::CommandExt::process_group(&mut stopped, 0);
+    let mut own = Guard::new(stopped.spawn().unwrap());
+    let pid = libc::pid_t::try_from(own.child.id()).unwrap();
+    // SAFETY: `own` has not reaped the child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        own.try_wait().unwrap().is_none(),
+        "a stopped child read as exited"
+    );
+    own.kill();
 }
 
 /// The previous release's binary and its ref, from the environment.

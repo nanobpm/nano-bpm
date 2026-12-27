@@ -47,31 +47,7 @@ impl ServerGuard {
     pub fn exited(&mut self) -> Option<ExitStatus> {
         #[cfg(unix)]
         {
-            use std::os::unix::process::ExitStatusExt;
-            // SAFETY: `info` is a plain-old-data out-parameter; WNOWAIT leaves
-            // the child waitable, so `Child::wait` still reaps it later.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            assert_eq!(rc, 0, "waitid: {}", std::io::Error::last_os_error());
-            // SAFETY: `si_pid`/`si_status` are valid to read after a
-            // successful WEXITED waitid; pid 0 means "not exited yet".
-            let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
-            if pid == 0 {
-                return None;
-            }
-            let raw = if info.si_code == libc::CLD_EXITED {
-                (status & 0xff) << 8
-            } else {
-                status & 0x7f
-            };
-            Some(ExitStatus::from_raw(raw))
+            peek_exit(self.child.id()).unwrap_or_else(|e| panic!("waitid: {e}"))
         }
         #[cfg(not(unix))]
         {
@@ -96,6 +72,47 @@ impl ServerGuard {
     pub fn child_mut(&mut self) -> &mut Child {
         &mut self.child
     }
+}
+
+/// The exit status of child `pid` if it has TERMINATED, without reaping it
+/// (`waitid(WNOWAIT)`), so its pid (and process-group id) cannot be recycled
+/// before it is signalled and reaped.
+///
+/// Only an exit, a kill or a core dump counts. macOS `waitid` also reports a
+/// child STOPPED by SIGSTOP under `WEXITED` alone; read as an exit, it made
+/// every harness that freezes a member (`Cluster::pause`) fail with "node N
+/// exited unexpectedly" (#4633).
+#[cfg(unix)]
+pub fn peek_exit(pid: u32) -> std::io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    // SAFETY: `info` is a plain-old-data out-parameter; WNOWAIT leaves the
+    // child waitable, so `Child::wait` still reaps it later.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `si_pid`/`si_status` are valid to read after a successful
+    // waitid; pid 0 means "no state change".
+    let (child, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if child == 0 {
+        return Ok(None);
+    }
+    let raw = match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_KILLED => status & 0x7f,
+        libc::CLD_DUMPED => (status & 0x7f) | 0x80,
+        // CLD_STOPPED / CLD_CONTINUED / CLD_TRAPPED: alive.
+        _ => return Ok(None),
+    };
+    Ok(Some(ExitStatus::from_raw(raw)))
 }
 
 /// Whether any process is still in process group `pgid`.
