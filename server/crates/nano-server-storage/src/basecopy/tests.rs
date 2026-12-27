@@ -12,7 +12,7 @@ use super::*;
 use crate::journal::Journal;
 use crate::seglog::{compact, write_snapshot};
 
-fn demo() -> ProcessDefinition {
+pub(crate) fn demo() -> ProcessDefinition {
     ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -1050,6 +1050,7 @@ fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
     let binding = |dest: &Path| copied_binding(dest);
     let marker = serde_json::to_vec(&Adopting {
         source_history_archive_id: SOURCE_ARCHIVE,
+        partitions: 0,
     })
     .unwrap();
 

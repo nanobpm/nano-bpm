@@ -1,6 +1,6 @@
 //! `POST /debug/base-copy?dest=<dir>` (#4329, ADR 0074 step I2): writes a
-//! consistent offline base copy of this single node (every partition of it) into the local directory
-//! `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
+//! consistent offline base copy of this single node, with every partition, into
+//! the local directory `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
 //! it is an operator/test hook until the standby protocol of ADR 0074 drives
 //! it. The copy holds the journal's checkpoint permit, so no checkpoint and
 //! no compaction runs while it reads; see
@@ -112,7 +112,9 @@ pub(crate) fn local_document_store() -> bool {
 
 /// The copy's sources: the paths the running node uses (#4329 review), but
 /// for the documents, which [`take`] pins (#4454).
-fn sources(shards: &[(u64, Arc<nanobpmn_read_model::ReadStore>)]) -> Result<BaseCopySources, String> {
+fn sources(
+    shards: &[(u64, Arc<nanobpmn_read_model::ReadStore>)],
+) -> Result<BaseCopySources, String> {
     let mut sources = BaseCopySources::default();
     for (partition, shard) in shards {
         let Some(read_model) = shard.path() else {
@@ -240,7 +242,8 @@ fn stage(shards: &[(u64, Arc<nanobpmn_read_model::ReadStore>)], stage: CopyStage
                 return;
             };
             for (partition, shard) in shards {
-                let to = crate::shard_db_path(Some(Path::new(&path)), *partition, shards.len() == 1);
+                let to =
+                    crate::shard_db_path(Some(Path::new(&path)), *partition, shards.len() == 1);
                 if let (Some(from), Some(to)) = (shard.path(), to)
                     && let Err(e) = basecopy::reference_copy(from, &to)
                 {
@@ -398,9 +401,9 @@ pub(crate) async fn take(
             Some((_, shard)) if !partitioned => {
                 basecopy::create_base_copy(&shared, permit, shard, &dest, &sources, &stage)
             }
-            _ => basecopy::create_multi_base_copy(
-                &shared, permit, &shards, &dest, &sources, &stage,
-            ),
+            _ => {
+                basecopy::create_multi_base_copy(&shared, permit, &shards, &dest, &sources, &stage)
+            }
         }
     })
     .await;

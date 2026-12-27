@@ -944,7 +944,11 @@ fn pin(
             return Err(io::Error::other(format!(
                 "base copy refused: {name} belongs to a node with {} (the directory was run with \
                  another NANOBPMN_PARTITIONS)",
-                if partitioned { "one partition" } else { "several partitions" }
+                if partitioned {
+                    "one partition"
+                } else {
+                    "several partitions"
+                }
             )));
         }
         match kind {
@@ -1944,7 +1948,11 @@ pub fn recover_multi_base_copy(
     varstore: impl FnOnce(&Path) -> io::Result<Option<crate::varstore::VarStore>>,
 ) -> io::Result<(seglog::MultiSegRecovery, Manifest)> {
     let manifest = verify_base_copy(dir)?;
-    let bases: Vec<u64> = manifest.partitions.iter().map(|p| p.base_position).collect();
+    let bases: Vec<u64> = manifest
+        .partitions
+        .iter()
+        .map(|p| p.base_position)
+        .collect();
     if bases.is_empty() {
         return Err(invalid("the base copy has a single partition"));
     }
@@ -2230,5 +2238,7 @@ fn retire_startup_check(dir: &Path) -> io::Result<()> {
 
 pub mod history_digest;
 
+#[cfg(test)]
+mod multi_tests;
 #[cfg(test)]
 pub(crate) mod tests;

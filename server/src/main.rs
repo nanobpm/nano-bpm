@@ -43317,9 +43317,7 @@ async fn main() {
 
             if let Some((shared, _)) = multi_seg.clone() {
                 // A cluster node's copy would hold only its own partitions.
-                if single_node
-                    && let Some(engine) = server.engine.all().first().cloned()
-                {
+                if single_node && let Some(engine) = server.engine.all().first().cloned() {
                     let store = server.store.clone();
                     base_copy_trigger::register_partitions(Arc::clone(&shared), store, engine);
                 }

@@ -4575,8 +4575,8 @@ fn recover_multi_scoped_unchecked(
     let zeros = || vec![0u64; num_partitions];
     let pp_base: Vec<u64> = match first_sealed_start {
         Some(start) => read_pp_meta(&dir.join(pp_meta_name(start)))
-        .filter(|v| v.len() == num_partitions)
-        .unwrap_or_else(zeros),
+            .filter(|v| v.len() == num_partitions)
+            .unwrap_or_else(zeros),
         None => read_pphead(&dir.join(PPHEAD_NAME))
             .filter(|v| v.len() == num_partitions)
             .unwrap_or_else(zeros),
@@ -6985,6 +6985,40 @@ pub(crate) mod tests {
 
         drop(journal);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4343: a pause waits for the running write cycle and holds back the
+    /// next one, which first flushes what it must not leave waiting.
+    #[test]
+    fn a_write_pause_falls_between_two_cycles() {
+        let gate = WriteGate::default();
+        let written = AtomicU64::new(0);
+        let flushed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let cycle = gate.enter(|| panic!("nothing is paused"));
+            let pauser = scope.spawn(|| {
+                let pause = gate.pause();
+                assert_eq!(written.load(Ordering::Acquire), 1, "the cycle ended first");
+                pause
+            });
+            while gate.state.lock().unwrap().pauses == 0 {
+                std::thread::yield_now();
+            }
+            written.store(1, Ordering::Release);
+            drop(cycle);
+            let pause = pauser.join().unwrap();
+            let next = scope.spawn(|| {
+                let _cycle = gate.enter(|| flushed.store(1, Ordering::Release));
+                written.store(2, Ordering::Release);
+            });
+            while flushed.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(written.load(Ordering::Acquire), 1, "held back");
+            drop(pause);
+            next.join().unwrap();
+        });
+        assert_eq!(written.load(Ordering::Acquire), 2);
     }
 
     /// #4426: the boot path and `durable_engine_for` rebuild partitions from

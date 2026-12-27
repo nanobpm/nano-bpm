@@ -18,6 +18,7 @@ fn shared(dir: &std::path::Path, segment_bytes: u64) -> Arc<SegShared> {
         per_partition_active_start: Vec::new(),
         compress: false,
         checkpoint_gate: Arc::default(),
+        write_gate: Default::default(),
         chunk_cursor: Mutex::default(),
     })
 }
