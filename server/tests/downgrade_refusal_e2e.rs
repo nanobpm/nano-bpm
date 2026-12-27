@@ -34,7 +34,7 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::TcpStream,
@@ -53,6 +53,9 @@ const REFUSAL: Duration = Duration::from_secs(120);
 /// The administrator grant this build writes: the gateway's `loopback` caller,
 /// granted every AUTHORIZATION permission (enforcement needs one).
 const ADMIN_GRANT: &str = r#"{"ownerId":"loopback","ownerType":"CLIENT","resourceType":"AUTHORIZATION","resourceId":"*","permissionTypes":["CREATE","READ","UPDATE","DELETE"]}"#;
+/// The read-only search for [`ADMIN_GRANT`].
+const GRANT_SEARCH: &str =
+    r#"{"filter":{"ownerId":"loopback","ownerType":"CLIENT","resourceType":"AUTHORIZATION"}}"#;
 
 fn scratch() -> PathBuf {
     let nanos = SystemTime::now()
@@ -468,34 +471,125 @@ fn refusal_verdict(
     Ok(())
 }
 
-/// Pure verdict over the previous release's answer to repeating
-/// [`ADMIN_GRANT`] over this build's unfenced storage. `None` while it is not
-/// conclusive (no answer, or not accepting commands yet). Only a conflict
-/// naming the existing grant proves the engine recovered this build's state:
-/// accepting the grant again means it serves an older or empty one.
-fn replayed_verdict(answer: Option<&(u16, String)>) -> Option<Result<(), String>> {
-    match answer {
-        None | Some((503, _)) => None,
-        Some((409, body)) if body.contains("already exists") => Some(Ok(())),
-        Some((200..=299, _)) => Some(Err(
-            "it accepted the grant again, so it did not recover this build's state".into(),
-        )),
-        Some((status, body)) => Some(Err(format!("unexpected answer {status}: {body}"))),
+/// Whether an authorization search response lists the grant in [`ADMIN_GRANT`],
+/// with every permission. A truncated response lists nothing.
+fn lists_admin_grant(response: &str) -> bool {
+    let Some((_, body)) = response.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let grant: serde_json::Value = serde_json::from_str(ADMIN_GRANT).unwrap();
+    let permissions = |v: &serde_json::Value| -> BTreeSet<String> {
+        v["permissionTypes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect()
+    };
+    body["items"].as_array().into_iter().flatten().any(|item| {
+        ["ownerId", "ownerType", "resourceType", "resourceId"]
+            .iter()
+            .all(|field| item[field] == grant[field])
+            && permissions(item).is_superset(&permissions(&grant))
+    })
+}
+
+/// Waits until the server on `port` lists the grant in [`ADMIN_GRANT`], which
+/// this build wrote and only recovery can have given it. The probe only reads:
+/// it is safe to repeat after a lost answer, where repeating the grant itself
+/// could find one the probe had just created.
+fn await_recovered_grant(port: u16, within: Duration) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let answer = post(port, "/v2/authorizations/search", GRANT_SEARCH);
+        match &answer {
+            Some((200, response)) if lists_admin_grant(response) => return Ok(()),
+            // Not answered, not ready, or not (yet) holding the grant.
+            None | Some((200 | 503, _)) => {}
+            Some((status, response)) => {
+                return Err(format!("unexpected answer {status}: {response}"));
+            }
+        }
+        if started.elapsed() >= within {
+            return Err(format!(
+                "it does not hold this build's administrator grant, last: {answer:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
+/// A stand-in server holding the administrator grant or not. A create request
+/// stores the grant; the first one gets no answer, as when it is lost.
+/// Returns its port.
+fn grant_stub(mut held: bool) -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut answer_creates = false;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // Every request ends with its JSON body's closing brace.
+            while !request.ends_with(b"}") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let (status, body) = if request.starts_with(b"POST /v2/authorizations/search ") {
+                let items = if held { ADMIN_GRANT } else { "" };
+                ("200 OK", format!(r#"{{"items":[{items}]}}"#))
+            } else {
+                let existed = std::mem::replace(&mut held, true);
+                if !std::mem::replace(&mut answer_creates, true) {
+                    continue;
+                }
+                if existed {
+                    ("409 Conflict", "already exists".to_string())
+                } else {
+                    ("201 Created", String::new())
+                }
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\n\r\n{body}");
+        }
+    });
+    port
+}
+
+/// The probe must not create the grant it looks for, even when an answer to it
+/// is lost.
 #[test]
-fn replayed_verdict_accepts_only_the_existing_grant() {
-    let verdict = |status: u16, body: &str| replayed_verdict(Some(&(status, body.to_string())));
-    assert_eq!(replayed_verdict(None), None);
-    assert_eq!(verdict(503, "no leader yet"), None);
-    let exists = "an authorization for this resource identifier already exists";
-    assert_eq!(verdict(409, exists), Some(Ok(())));
-    // Served, but over an older or empty state.
-    assert!(matches!(verdict(201, ""), Some(Err(_))));
-    // A conflict or failure that does not name the grant proves nothing.
-    assert!(matches!(verdict(409, "invalid state"), Some(Err(_))));
-    assert!(matches!(verdict(500, exists), Some(Err(_))));
+fn recovered_grant_probe_never_accepts_its_own_grant() {
+    let within = Duration::from_secs(1);
+    assert_eq!(await_recovered_grant(grant_stub(true), within), Ok(()));
+    let lost = await_recovered_grant(grant_stub(false), within);
+    assert!(lost.is_err(), "accepted a server that lost the grant");
+}
+
+/// Writing the grant survives a lost answer: the retry finds it committed.
+#[test]
+fn administrator_grant_survives_a_lost_answer() {
+    write_admin_grant(grant_stub(false), Duration::from_secs(10));
+}
+
+#[test]
+fn only_the_whole_administrator_grant_is_listed() {
+    let list = |items: &str| format!("HTTP/1.1 200 OK\r\n\r\n{{\"items\":[{items}]}}");
+    assert!(lists_admin_grant(&list(ADMIN_GRANT)));
+    assert!(!lists_admin_grant(&list("")));
+    assert!(!lists_admin_grant(&list(
+        &ADMIN_GRANT.replace("loopback", "other")
+    )));
+    assert!(!lists_admin_grant(&list(
+        &ADMIN_GRANT.replace("\"CREATE\",", "")
+    )));
+    let truncated = list(ADMIN_GRANT);
+    assert!(!lists_admin_grant(&truncated[..truncated.len() - 1]));
 }
 
 #[cfg(unix)]
@@ -664,6 +758,26 @@ fn old_release() -> (PathBuf, String) {
     (PathBuf::from(bin), tag)
 }
 
+/// Creates the administrator grant on this build's server over fresh storage.
+/// "Already exists" counts as created: only an earlier attempt whose answer was
+/// lost can have written it.
+fn write_admin_grant(port: u16, within: Duration) {
+    let started = Instant::now();
+    loop {
+        let answer = post(port, "/v2/authorizations", ADMIN_GRANT);
+        match &answer {
+            Some((200..=299, _)) => return,
+            Some((409, response)) if response.contains("already exists") => return,
+            _ => {}
+        }
+        assert!(
+            started.elapsed() < within,
+            "the administrator grant never committed, last: {answer:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Runs this build over the fresh directory `root/data` with engine
 /// authorization enforcement on or off, then stops it and leaves snapshotted,
 /// compacted storage holding the administrator grant and, exactly when
@@ -678,16 +792,7 @@ fn write_storage(root: &Path, enforce: bool) -> PathBuf {
     let port = await_ready(&mut new, &new_log, READY)
         .unwrap_or_else(|why| panic!("this build never became ready: {why}\n{}", log()));
     eprintln!("[downgrade] this build ready on port {port}");
-    let started = Instant::now();
-    while !post(port, "/v2/authorizations", ADMIN_GRANT)
-        .is_some_and(|(status, _)| (200..300).contains(&status))
-    {
-        assert!(
-            started.elapsed() < READY,
-            "the administrator grant never committed"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    write_admin_grant(port, READY);
     // Enforcement on: the policy commits with the fence (#3958). Off: the
     // reconciler has read the policy and left it alone.
     let settled = if enforce {
@@ -792,19 +897,8 @@ fn assert_serves_unfenced_storage(root: &Path, replay: bool) {
         &old_log,
         true,
     ));
-    let served = await_ready(&mut old, &old_log, REFUSAL).and_then(|port| {
-        let started = Instant::now();
-        loop {
-            let answer = post(port, "/v2/authorizations", ADMIN_GRANT);
-            if let Some(verdict) = replayed_verdict(answer.as_ref()) {
-                return verdict;
-            }
-            if started.elapsed() >= READY {
-                return Err(format!("it never accepted commands, last: {answer:?}"));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    });
+    let served = await_ready(&mut old, &old_log, REFUSAL)
+        .and_then(|port| await_recovered_grant(port, READY));
     old.kill();
     drop(old);
     let log = fs::read_to_string(&old_log).unwrap_or_default();
