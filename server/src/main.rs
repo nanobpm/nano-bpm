@@ -42795,7 +42795,18 @@ async fn main() {
             } else {
                 None
             };
-            let (mut journals, recovered, store) = if topology.is_single_node() && partitions == 1 {
+            let single_partition = topology.is_single_node() && partitions == 1;
+            if !(single_partition && seglog::segmented_enabled()) {
+                // Only the single-partition segmented journal feeds a standby.
+                // Another mode writes this directory without that check of
+                // what survived, so no served position is vouched for (#4543).
+                standby::check_continuity_or_exit(
+                    nano_server_storage::basecopy::parent_dir(&journal_path),
+                    0,
+                    0,
+                );
+            }
+            let (mut journals, recovered, store) = if single_partition {
                 // Single partition: the bounded-disk segmented journal (snapshot
                 // + segment rotation + compaction) unless explicitly disabled, in
                 // which case the legacy single-file journal is used. Either way we
@@ -42812,6 +42823,14 @@ async fn main() {
                         panic!("failed to open segmented journal at {}: {e}", dir.display())
                     });
                     seg_shared = Some(Arc::clone(&recovery.shared));
+                    // Before the read model catches up: a loss of records or
+                    // projection times already sent to a standby shows only
+                    // now (#4543).
+                    standby::check_continuity_or_exit(
+                        &dir,
+                        recovery.shared.total_events.load(Ordering::Acquire),
+                        shard.exported_position() as u64,
+                    );
                     // Read-store catch-up over absolute event positions, via the
                     // canonical `catch_up_shard` decision. The surviving events
                     // span `[first_index, total_events)`; a store below

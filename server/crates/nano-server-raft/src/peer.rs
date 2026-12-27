@@ -27,7 +27,7 @@ use futures_util::SinkExt;
 use futures_util::stream::StreamExt;
 use nano_falcon_protocol::{ClientFrame, ReadKind, ServerFrame, UserTaskOp};
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::cluster::Topology;
@@ -2412,7 +2412,10 @@ pub struct PeerSet {
     /// Replicated-command features this node's replicated state depends on
     /// (#1661): every outbound dial is refused unless the peer advertises all
     /// of them. Monotonic — see [`require_feature`](Self::require_feature).
-    required_features: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// A watch, so a socket a peer dialled before the requirement existed is
+    /// closed when it appears (#4304): see
+    /// [`watch_required_features`](Self::watch_required_features).
+    required_features: Arc<watch::Sender<Vec<&'static str>>>,
 }
 
 /// Circuit-breaker state for one down peer.
@@ -2436,7 +2439,7 @@ impl PeerSet {
             breaker: Arc::new(Mutex::new(HashMap::new())),
             connect_locks: Arc::new(Mutex::new(HashMap::new())),
             retired_raft: Arc::new(Mutex::new(HashMap::new())),
-            required_features: Arc::default(),
+            required_features: Arc::new(watch::Sender::new(Vec::new())),
         }
     }
 
@@ -2446,15 +2449,15 @@ impl PeerSet {
     /// that did not advertise it is dropped so the next use redials (and is
     /// refused) instead of streaming entries the peer cannot decode.
     pub async fn require_feature(&self, feature: &'static str) {
-        {
-            let mut required = self
-                .required_features
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if required.contains(&feature) {
-                return;
+        let added = self.required_features.send_if_modified(|required| {
+            let new = !required.contains(&feature);
+            if new {
+                required.push(feature);
             }
-            required.push(feature);
+            new
+        });
+        if !added {
+            return;
         }
         self.links
             .lock()
@@ -2466,13 +2469,19 @@ impl PeerSet {
             .retain(|_, link| link.supports(feature));
     }
 
+    /// Follows the features recorded by [`require_feature`](Self::require_feature).
+    /// The `/cluster` server watches it to end a socket whose peer does not
+    /// advertise a feature that became required after its join (#4304).
+    pub fn watch_required_features(&self) -> watch::Receiver<Vec<&'static str>> {
+        self.required_features.subscribe()
+    }
+
     /// Whether `link`'s peer advertised every currently required feature.
     /// Checked on EVERY cache admission and publication, so a link can never
     /// be handed out against a stale requirement list (#1661).
     fn meets_requirements(&self, link: &PeerLink) -> bool {
         self.required_features
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .borrow()
             .iter()
             .all(|f| link.supports(f))
     }
@@ -2531,10 +2540,7 @@ impl PeerSet {
 
     /// Whether [`require_feature`](Self::require_feature) recorded `feature`.
     pub fn requires_feature(&self, feature: &str) -> bool {
-        self.required_features
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&feature)
+        self.required_features.borrow().contains(&feature)
     }
 
     /// Whether this node has any peers (false for a single-node cluster).
@@ -2673,11 +2679,7 @@ impl PeerSet {
             .topology
             .peer_addr(node_id)
             .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
-        let required = self
-            .required_features
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let required = self.required_features.borrow().clone();
         let dial = PeerLink::connect_member(
             addr,
             Some(self.topology.num_partitions),
@@ -2774,11 +2776,7 @@ impl PeerSet {
             .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
         // Onset-diagnosis instrument: count every dial to a peer, split by outcome.
         // A survivor's redial rate to a *dead* peer is the "wasted send work" signal.
-        let required = self
-            .required_features
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let required = self.required_features.borrow().clone();
         let dial = PeerLink::connect_member(
             addr,
             Some(self.topology.num_partitions),
@@ -4114,9 +4112,7 @@ mod tests {
             // by recording the requirement without pruning.
             peers
                 .required_features
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(F);
+                .send_modify(|required| required.push(F));
             assert!(
                 peers.raft_link(1).await.is_err(),
                 "raft_link must not admit a legacy link (retired={retired})"
