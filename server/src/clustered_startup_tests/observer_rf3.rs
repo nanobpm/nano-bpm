@@ -2861,11 +2861,9 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
         let p = r.partition;
         let marked = marker.epoch_of(p).expect("marked partition");
         assert_eq!(r.epoch, marked, "p{p}: the report names the marker's epoch");
-        let on_disk = crate::restart_safe_formed_epoch(
-            None,
-            observer.formed_epoch_marker(p).as_deref(),
-        )
-        .expect("readable watermark");
+        let on_disk =
+            crate::restart_safe_formed_epoch(None, observer.formed_epoch_marker(p).as_deref())
+                .expect("readable watermark");
         assert!(
             on_disk.is_none_or(|w| w <= marked),
             "p{p}: the persisted formed-epoch watermark {on_disk:?} is above the marker's \

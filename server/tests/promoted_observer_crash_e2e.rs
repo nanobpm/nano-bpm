@@ -120,6 +120,8 @@ impl Cluster {
             // Members share one disk on a runner; admission control is not
             // under test (see rf3_create_failover_e2e).
             .env("NANOBPMN_TIER1", "0")
+            // The host disk's free space is not under test either.
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("PORT", m.port.to_string())
             .env_remove("NANOBPM_CONFIG")
             .env_remove("NANOBPM_API_TOKEN")
@@ -248,7 +250,11 @@ fn raft_views(port: u16) -> Option<Vec<RaftView>> {
 fn wait_leaders(c: &Cluster, leader: Option<usize>, what: &str, limit: Duration) -> Vec<usize> {
     let mut out = Vec::new();
     wait_for(what, limit, || {
-        let views: Option<Vec<_>> = c.running().iter().map(|&id| raft_views(c.port(id))).collect();
+        let views: Option<Vec<_>> = c
+            .running()
+            .iter()
+            .map(|&id| raft_views(c.port(id)))
+            .collect();
         let Some(views) = views else { return false };
         let mut leaders = Vec::new();
         for p in 0..PARTITIONS as usize {
@@ -347,36 +353,52 @@ fn deploy_demo(c: &Cluster, via: usize) {
 
 /// Creates one `demo` instance through `port`: its key once acknowledged.
 fn try_create(port: u16) -> Option<u64> {
-    let (status, body) = request(
+    create_answer(port).0
+}
+
+/// Creates one `demo` instance through `port`: its key once acknowledged,
+/// and the raw answer (for a timeout's diagnostics).
+fn create_answer(port: u16) -> (Option<u64>, Option<(u16, String)>) {
+    let answer = request(
         port,
         "POST",
         "/v2/process-instances",
         Some(r#"{"processDefinitionId":"demo"}"#),
-    )?;
-    let key = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["processInstanceKey"].as_str()?.parse::<u64>().ok());
-    key.filter(|_| status == 200)
+    );
+    let key = answer.as_ref().and_then(|(status, body)| {
+        let key = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["processInstanceKey"].as_str()?.parse::<u64>().ok());
+        key.filter(|_| *status == 200)
+    });
+    (key, answer)
 }
 
 /// Acknowledges creates through `via` until every partition holds at least
 /// `per_partition` of them; appends their keys to `keys`.
 fn ack_creates(c: &Cluster, via: usize, per_partition: usize, step: &str, keys: &mut Vec<u64>) {
     let mut landed = vec![0usize; PARTITIONS as usize];
-    wait_for(
-        &format!("{step}: {per_partition} acknowledged creates on every partition"),
-        Duration::from_secs(60),
-        || {
-            if let Some(key) = try_create(c.port(via)) {
+    let mut last = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while landed.iter().any(|&n| n < per_partition) {
+        assert!(
+            Instant::now() < deadline,
+            "{step}: timed out waiting for {per_partition} acknowledged creates on every \
+             partition through node {via} (landed {landed:?}, last answer {last:?})"
+        );
+        let (key, answer) = create_answer(c.port(via));
+        last = answer;
+        match key {
+            Some(key) => {
                 let p = nanobpmn_engine_core::partition_of(key) as usize;
                 if p < landed.len() {
                     landed[p] += 1;
                 }
                 keys.push(key);
             }
-            landed.iter().all(|&n| n >= per_partition)
-        },
-    );
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// Every running member serves every acknowledged instance.
@@ -506,7 +528,10 @@ fn a_promoted_observer_killed_after_its_marker_commit_and_its_snapshots_keeps_ev
     // The disaster: every voter is lost; the operator promotes the observer.
     kill_every_voter(&mut c);
     promote(&c, OBS, 1);
-    assert!(c.marker(OBS).is_file(), "the promotion committed its marker");
+    assert!(
+        c.marker(OBS).is_file(),
+        "the promotion committed its marker"
+    );
 
     // Crash 1, the marker commit: SIGKILL as soon as the promotion is
     // acknowledged, before anything else runs, and restart on the same disk.
@@ -606,7 +631,10 @@ fn a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_l
     // The first returns with its committed marker and adopts the newer
     // lineage, which retires its marker. SIGKILL it as soon as it serves
     // (resuming its old lineage or adopting the new one) and restart it.
-    assert!(c.marker(FIRST).is_file(), "the first keeps its marker while down");
+    assert!(
+        c.marker(FIRST).is_file(),
+        "the first keeps its marker while down"
+    );
     c.start(FIRST);
     wait_for(
         "the returning observer to serve its raft view",

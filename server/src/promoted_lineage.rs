@@ -706,9 +706,18 @@ mod tests {
     fn a_rollback_restores_only_the_watermark_it_raised() {
         assert!(restores_formed_watermark(None, 5, Some(5)));
         assert!(restores_formed_watermark(Some(3), 5, Some(5)));
-        assert!(!restores_formed_watermark(Some(5), 5, Some(5)), "not raised");
-        assert!(!restores_formed_watermark(Some(7), 5, Some(7)), "not raised");
-        assert!(!restores_formed_watermark(Some(3), 5, Some(6)), "raised since");
+        assert!(
+            !restores_formed_watermark(Some(5), 5, Some(5)),
+            "not raised"
+        );
+        assert!(
+            !restores_formed_watermark(Some(7), 5, Some(7)),
+            "not raised"
+        );
+        assert!(
+            !restores_formed_watermark(Some(3), 5, Some(6)),
+            "raised since"
+        );
         assert!(!restores_formed_watermark(None, 5, None), "never raised");
     }
 
