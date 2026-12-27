@@ -52,6 +52,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long the standby asks for the fence before it gives up for this run.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
+/// How long a fenced node waits for the data-directory lock at its start.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 fn crash_point(at: &str) {
     handover::crash_point(at);
@@ -487,8 +489,19 @@ fn restart_fenced() -> ! {
 /// Locks `dir`, and reads its fence and makes it durable under the lock: a
 /// `rollback-resume` may have lifted the one seen before, and a fence that a
 /// power loss could take back must not be proven to the standby. `None`, with the lock released, when it did.
-fn lock_fenced(dir: &Path) -> io::Result<Option<(std::fs::File, Ticket, String)>> {
-    let lock = basecopy_transfer::lock_data_dir(dir)?;
+///
+/// Waits up to `wait` for the lock: after [`restart_fenced`], the kernel may
+/// release the replaced image's files only some milliseconds into this one.
+fn lock_fenced(dir: &Path, wait: Duration) -> io::Result<Option<(std::fs::File, Ticket, String)>> {
+    let started = Instant::now();
+    let lock = loop {
+        match basecopy_transfer::lock_data_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            locked => break locked?,
+        }
+    };
     Ok(match handover::load_settled(dir)? {
         Some(Record::Fenced {
             ticket, new_leader, ..
@@ -508,7 +521,7 @@ pub(crate) async fn serve_if_fenced(
     let Some(dir) = dirs.iter().find(is_fenced) else {
         return false;
     };
-    let fenced = lock_fenced(dir).unwrap_or_else(|e| refuse_boot(&e.to_string()));
+    let fenced = lock_fenced(dir, LOCK_WAIT).unwrap_or_else(|e| refuse_boot(&e.to_string()));
     let Some((_lock, ticket, new_leader)) = fenced else {
         return false;
     };
@@ -1324,15 +1337,46 @@ mod tests {
             took_over: false,
         };
         handover::store(&dir, &fenced).unwrap();
-        assert!(lock_fenced(&dir).unwrap().is_some());
+        assert!(lock_fenced(&dir, LOCK_WAIT).unwrap().is_some());
         let resumed = Record::Resumed {
             ticket,
             took_over: false,
         };
         handover::store(&dir, &resumed).unwrap();
-        assert!(lock_fenced(&dir).unwrap().is_none());
+        assert!(lock_fenced(&dir, LOCK_WAIT).unwrap().is_none());
         // The lock is free again for the ordinary start.
         assert!(basecopy_transfer::lock_data_dir_for_serving(&dir, || Ok(())).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The image that a fenced source replaces may still hold the lock for some
+    /// milliseconds after the exec: the new one waits, or the source stays down.
+    #[test]
+    fn a_fenced_restart_outwaits_the_old_images_lock() {
+        let dir = std::env::temp_dir().join(format!("nanobpmn-relock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fenced = Record::Fenced {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 7,
+                standby_id: "s".into(),
+            },
+            new_leader: "http://new.example.com".into(),
+            took_over: false,
+        };
+        handover::store(&dir, &fenced).unwrap();
+        let old = basecopy_transfer::lock_data_dir(&dir).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(old);
+        });
+        let locked = lock_fenced(&dir, Duration::from_secs(60)).map(|l| l.is_some());
+        holder.join().unwrap();
+        assert!(matches!(locked, Ok(true)), "{locked:?}");
+        // One that stays in use is still refused.
+        let _held = basecopy_transfer::lock_data_dir(&dir).unwrap();
+        let refused = lock_fenced(&dir, Duration::from_millis(50)).map(|l| l.is_some());
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

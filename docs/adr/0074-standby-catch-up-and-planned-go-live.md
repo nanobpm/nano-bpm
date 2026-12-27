@@ -423,7 +423,8 @@ behind the shared kernel, so there is one implementation and two triggers, not t
   `rolled_back` (final: that directory never leads again) and writes the release file. `standby rollback-resume` runs on the stopped old
   source and lifts the fence only when the release names the same handover. A crash before the
   release is durable leaves the new node leading. A crash after it leaves no node leading, and
-  running the two commands again ends with the old source leading. Both steps are in the takeover
+  running the two commands again ends with the old source leading. A crash after the fence is lifted
+  leaves the old source leading, and running them again changes nothing. Both steps are in the takeover
   kernel's model.
 - **After the standby has accepted writes:** going back means a new handover in the other direction.
   The old source becomes a standby of the new leader and must apply the new events. If the new leader
