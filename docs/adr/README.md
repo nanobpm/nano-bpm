@@ -84,6 +84,7 @@ New ADRs take the next free number and follow the house shape: a `# ADR NNNN —
 | [0073](0073-declarative-read-model-query-layer.md) | Declarative, pushdown-first read-model query layer | Accepted | 2026-12-18 |
 | [0074](0074-standby-catch-up-and-planned-go-live.md) | Standby catch-up with history, and planned go-live | Accepted | 2026-12-24 |
 | [0075](0075-hot-and-history-read-stores.md) | Split the read model into a hot store and a history store, with an external history sink | Accepted | 2026-12-27 |
+| [0076](0076-persisted-versioned-cluster-layout.md) | A persisted, versioned cluster layout for adding, removing and replacing nodes | Accepted | 2026-12-27 |
 
 ## Reading paths
 
