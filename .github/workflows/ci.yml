@@ -760,6 +760,8 @@ jobs:
         run: node --test scripts/docs-upgrading-index.test.mjs
       - name: Subscription process id upgrade note names no cluster version number (#4526)
         run: node --test scripts/docs-upgrading-subscription-process-id.test.mjs
+      - name: Cluster runbook's caught-up check fails on anything unverified (#4573)
+        run: node --test scripts/docs-runbook-cluster.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
         # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
