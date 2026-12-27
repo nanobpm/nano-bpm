@@ -283,16 +283,87 @@ struct DeferredHistoryCleanupRetry {
     not_before: std::time::Instant,
 }
 
-/// The term and leader partition `p`'s member currently follows, or `None`
-/// without a hosted, seeded, live member that knows its leader (#4517).
-fn partition_term_and_leader(raft: &crate::raft::RaftRegistry, p: u64) -> Option<(u64, u64)> {
-    let part = raft
-        .get(p)
-        .filter(|part| !part.is_recovering() && !part.is_retired())?;
-    let metrics = part.raft.metrics();
-    let metrics = metrics.borrow();
-    metrics.last_applied?;
-    Some((metrics.current_term, metrics.current_leader?))
+/// The adopted promotion register of one partition per entry: `(epoch, leader)`.
+type PromotionRegister = std::collections::HashMap<u64, (u64, u64)>;
+
+/// The promotion partition `p`'s log belongs to per the adopted register.
+fn promotion_lineage(
+    register: &PromotionRegister,
+    p: u64,
+) -> nano_falcon_protocol::PromotionLineage {
+    let (epoch, promoter) = register.get(&p).copied().unwrap_or((0, 0));
+    nano_falcon_protocol::PromotionLineage { epoch, promoter }
+}
+
+/// The log a projected index counts entries of (#4517): what a retirement mark
+/// is stamped with and validated against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarkOrigin {
+    term: u64,
+    leader: u64,
+    lineage: nano_falcon_protocol::PromotionLineage,
+}
+
+impl MarkOrigin {
+    fn mark(self, index: u64) -> nano_falcon_protocol::ProjectedThrough {
+        nano_falcon_protocol::ProjectedThrough {
+            index,
+            term: self.term,
+            leader: self.leader,
+            lineage: Some(self.lineage),
+        }
+    }
+
+    /// The index `mark` covers on this log; `None` for a mark of another log,
+    /// or one that does not name its lineage.
+    fn covered_index(self, mark: nano_falcon_protocol::ProjectedThrough) -> Option<u64> {
+        (self.mark(mark.index) == mark).then_some(mark.index)
+    }
+}
+
+/// Reads a partition's [`MarkOrigin`] from inside an engine actor turn.
+#[derive(Clone)]
+struct MarkOriginReader {
+    raft: Arc<crate::raft::RaftRegistry>,
+    promotion_epoch: Arc<std::sync::Mutex<PromotionRegister>>,
+    adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+}
+
+impl MarkOriginReader {
+    /// The log partition `p`'s member currently follows, or `None` without a
+    /// hosted, seeded, live member that knows its leader, or while an adopted
+    /// promotion is not installed yet: the register then already names the new
+    /// log while the member is still on the old one. Read under the register's
+    /// lock, which every adoption and self-promotion takes, so the member and
+    /// its lineage belong together.
+    fn read(&self, p: u64) -> Option<MarkOrigin> {
+        let register = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self
+            .adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p)
+        {
+            return None;
+        }
+        let part = self
+            .raft
+            .get(p)
+            .filter(|part| !part.is_recovering() && !part.is_retired())?;
+        let metrics = part.raft.metrics();
+        let metrics = metrics.borrow();
+        // Unset until the member applied an entry of its own log; the engine it
+        // inherited still counts the previous log's indices.
+        metrics.last_applied?;
+        Some(MarkOrigin {
+            term: metrics.current_term,
+            leader: metrics.current_leader?,
+            lineage: promotion_lineage(&register, p),
+        })
+    }
 }
 
 /// Backoff before re-driving a deferred cleanup after its `failures`-th
@@ -2778,7 +2849,7 @@ pub struct ServerImpl {
     /// multi-way split that produces two equal-epoch promotions still reconverges to
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
-    promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    promotion_epoch: Arc<std::sync::Mutex<PromotionRegister>>,
     /// Node-wide guard of a manual observer promotion (#3590). Held from the
     /// preflight through the announcement or rollback, so two overlapping
     /// requests can never interleave their per-partition rebuilds; holds the
@@ -12307,17 +12378,15 @@ impl ServerImpl {
     /// when the partition was never app-promoted).
     fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
         let term = part.raft.metrics().borrow().current_term;
-        let epoch = self
+        let register = self
             .promotion_epoch
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&p)
-            .copied()
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|e| e.into_inner());
+        let lineage = promotion_lineage(&register, p);
         ReadLineage {
             term,
-            epoch: epoch.0,
-            promoter: epoch.1,
+            epoch: lineage.epoch,
+            promoter: lineage.promoter,
         }
     }
 
@@ -30537,20 +30606,25 @@ impl ServerImpl {
         // Only the member that PROJECTS a partition sends it, leading or not
         // (#4517): an elected leader without the partition's read model cannot
         // know what the read model holds yet.
+        let origins = self.mark_origins();
         for p in self.projected_partitions() {
-            // Read before the engine turn, so the index is never attributed to
-            // a later term than it was read in.
-            let Some((term, leader)) = self.partition_term_and_leader(p) else {
+            // Read before the engine turn and again inside it, so the index is
+            // never attributed to a later term or log than it was read in.
+            let Some(origin) = origins.read(p) else {
                 continue;
             };
+            let origins = origins.clone();
             let handle = match self.engine_handle_for(p) {
                 Some(h) => h,
                 None => continue,
             };
             let (low_water, projected) = match tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                handle.try_with(|journal| {
-                    (journal.retirement_low_water(), journal.projected_through())
+                handle.try_with(move |journal| {
+                    let projected = journal
+                        .projected_through()
+                        .filter(|_| origins.read(p) == Some(origin));
+                    (journal.retirement_low_water(), projected)
                 }),
             )
             .await
@@ -30567,11 +30641,7 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
-            let projected = projected.map(|index| nano_falcon_protocol::ProjectedThrough {
-                index,
-                term,
-                leader,
-            });
+            let projected = projected.map(|index| origin.mark(index));
             // Every follower AND observer (ADR 0072): an observer replica
             // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
@@ -30631,10 +30701,12 @@ impl ServerImpl {
             .collect()
     }
 
-    /// The term and leader partition `p`'s member currently follows, or `None`
-    /// without a hosted, seeded member that knows its leader.
-    fn partition_term_and_leader(&self, p: u64) -> Option<(u64, u64)> {
-        partition_term_and_leader(&self.raft, p)
+    fn mark_origins(&self) -> MarkOriginReader {
+        MarkOriginReader {
+            raft: Arc::clone(&self.raft),
+            promotion_epoch: Arc::clone(&self.promotion_epoch),
+            adoption_pending: Arc::clone(&self.promotion_adoption_pending),
+        }
     }
 
     /// Applies a retirement low-water mark received from partition `p`'s owner: on
@@ -30647,8 +30719,9 @@ impl ServerImpl {
     /// the owner re-broadcasts the mark every tick, so the follower converges.
     ///
     /// An instance that still awaits projection is kept (#4517). `projected` is
-    /// ignored unless this member follows the same leader in the same term: a
-    /// member still on a superseded log counts other entries by the same index.
+    /// ignored unless this member follows the same leader in the same term on the
+    /// same promotion lineage: a member on another log counts other entries by the
+    /// same index.
     pub fn apply_retirement_watermark(
         &self,
         p: u64,
@@ -30677,15 +30750,13 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .cloned();
-        let raft = Arc::clone(&self.raft);
+        let origins = self.mark_origins();
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
                 // Validated inside the actor turn that retires (#4517 review): a
-                // snapshot adoption, rehost or new term between the receipt and
+                // snapshot adoption, rehost, promotion or new term between the receipt and
                 // this job would otherwise apply the mark to another log.
-                let projected = projected
-                    .filter(|m| partition_term_and_leader(&raft, p) == Some((m.term, m.leader)))
-                    .map(|m| m.index);
+                let projected = projected.and_then(|mark| origins.read(p)?.covered_index(mark));
                 journal.retire_projected(projected, low_water, max_remove);
             });
         }

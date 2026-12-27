@@ -128,15 +128,21 @@ Every replica now keeps the shell until the instance is projected:
   instance to the Raft index that ended it. On the projecting member, the exporter's
   `evict_instances` clears entries.
 - The projecting member, leading or not, broadcasts in `RetirementWatermark` the index up to which
-  nothing awaits projection, with the term and leader it follows. A replica following the same
-  term and leader reaps the ended instances that index covers. The mark is resent every tick, so a
-  lost one only delays reaping.
+  nothing awaits projection, with the term, the leader and the promotion lineage (epoch and
+  promoter) of the log it follows. A replica on the same log reaps the ended instances that index
+  covers. The lineage is needed because a repeated self-promotion restarts terms and indices under
+  the same leader. A mark with no lineage or another one reaps nothing. The mark is resent every
+  tick, so a lost one only delays reaping.
 - Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
   projects the partition.
 
 While the projecting member is down, the survivors hold one control-only shell (no variables) per
 instance that ends, and reap them once it is back and has projected them. During a rolling
 upgrade, a mark from an older member carries no index; its per-key digest still reaps.
+
+Two members can know different epochs for the same log: a leadership hand-off, for example,
+advances the epoch only on the two members taking part. Until they agree, a replica ignores the
+marks and reaps by the per-key digest alone, so it may keep some shells longer than needed.
 
 ### Admission backpressure triggers (unchanged intent, clarified)
 
