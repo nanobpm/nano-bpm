@@ -5,6 +5,8 @@
 //! generated `stub_impls` can still call them. `searchJobs` lives in
 //! `search/jobs.rs`.
 
+use nano_server_runtime::activation::activate_across;
+
 use crate::*;
 
 impl ServerImpl {
@@ -1704,10 +1706,9 @@ impl ServerImpl {
     /// one's definition identity — while the 50 KB variable encoding runs here,
     /// off the engine thread, in parallel across cores.
     ///
-    /// With multiple partitions the request fans out across them in turn,
-    /// accumulating up to `max_jobs` total (jobs of a type can live on any
-    /// partition). A single partition takes exactly one pass — identical to the
-    /// pre-partitioning path.
+    /// With multiple partitions the request fans out across them, accumulating
+    /// up to `max_jobs` total: it returns fewer only when no partition has more
+    /// (see [`activate_across`]). A single partition takes exactly one pass.
     pub(crate) async fn try_activate(
         &self,
         job_type: &str,
@@ -1726,103 +1727,47 @@ impl ServerImpl {
             self.drain_guard.note_activation_demand();
             self.drain_guard.begin_drain_work()
         });
-        let handles = self.engine.all();
-        let n = handles.len();
-        // Raft path: activation is a state mutation (it locks jobs), so when this
-        // node hosts Raft groups it MUST replicate through the leader's log — else
-        // the lock never reaches followers and a later replicated `CompleteJob`
-        // hits `JobNotActivated` on them, diverging the replica. We fan out the
-        // per-partition shares to `activate_on_raft`, which proposes `ActivateJobs`
-        // on partitions this node leads and skips the rest (their leader activates).
-        if self.raft_replicated() {
+        // Jobs of a type can live on any partition, so the demand is spread over
+        // all of them concurrently, in exact shares (a job leased here but not
+        // returned to the worker stays locked until its lease expires), and
+        // re-asked until it is met or every partition has run dry (#4585): with
+        // less demand than partitions, one fan-out would leave some unasked.
+        let activated = if self.raft_replicated() {
+            // Raft path: activation is a state mutation (it locks jobs), so when
+            // this node hosts Raft groups it MUST replicate through the leader's
+            // log — else the lock never reaches followers and a later replicated
+            // `CompleteJob` hits `JobNotActivated` on them, diverging the replica.
+            // `activate_on_raft` proposes `ActivateJobs` on the partitions this
+            // node leads; the rest are activated by their own leader.
             let led = self.led_partitions();
-            let ln = led.len();
-            if ln == 0 {
-                return Vec::new();
-            }
-            let start = self.engine.activate_start() % ln;
-            let base = max_jobs / ln;
-            let rem = max_jobs % ln;
-            let mut futures = Vec::with_capacity(ln);
-            for off in 0..ln {
-                let want = base + usize::from(off < rem);
-                if want == 0 {
-                    continue;
-                }
-                let p = led[(start + off) % ln];
-                futures.push(self.activate_on_raft(
-                    p,
+            let start = self.engine.activate_start(led.len());
+            activate_across(led.len(), start, max_jobs, |i, share| {
+                self.activate_on_raft(
+                    led[i],
                     job_type,
                     worker,
-                    want,
+                    share,
                     timeout,
                     fetch_variable,
                     with_lease,
-                ));
-            }
-            let activated: Vec<ActivatedJobWithIdentity> = futures_util::future::join_all(futures)
-                .await
-                .into_iter()
-                .flatten()
-                .collect();
-            let activated = self.resolve_activated_secrets(activated).await;
-            return activated
-                .into_iter()
-                .map(|activated| activated_job_result(activated, fetch_variable))
-                .collect();
-        }
-        let activated: Vec<ActivatedJobWithIdentity> = if n == 1 {
-            self.activate_on(
-                &handles[0],
-                job_type,
-                worker,
-                max_jobs,
-                timeout,
-                fetch_variable,
-                with_lease,
-            )
+                )
+            })
             .await
         } else {
-            // Fan out across partitions CONCURRENTLY so every partition's engine
-            // thread runs its activation pass in parallel, instead of one
-            // round-trip at a time (which serialized N engine threads behind the
-            // single dispatcher and added N× round-trip latency per activation —
-            // the chief reason partitioning did not lift dispatch throughput).
-            //
-            // Each partition is asked for an exact share of `max_jobs` (an even
-            // `base`, with the remainder handed to the first few in rotated
-            // order) so the shares sum to exactly `max_jobs` and NO partition
-            // ever leases more than its slice. Over-leasing would be worse than
-            // under-delivering: a job leased here but not returned to the worker
-            // is locked and cannot be redelivered until its lease expires.
-            // CreateInstance round-robins across partitions, so the pool is
-            // balanced and the even split rarely under-delivers; when it does,
-            // continuous dispatch tops it up on the next pass.
-            let start = self.engine.activate_start();
-            let base = max_jobs / n;
-            let rem = max_jobs % n;
-            let mut futures = Vec::with_capacity(n);
-            for off in 0..n {
-                let want = base + usize::from(off < rem);
-                if want == 0 {
-                    continue;
-                }
-                let handle = &handles[(start + off) % n];
-                futures.push(self.activate_on(
-                    handle,
+            let handles = self.engine.all();
+            let start = self.engine.activate_start(handles.len());
+            activate_across(handles.len(), start, max_jobs, |i, share| {
+                self.activate_on(
+                    &handles[i],
                     job_type,
                     worker,
-                    want,
+                    share,
                     timeout,
                     fetch_variable,
                     with_lease,
-                ));
-            }
-            futures_util::future::join_all(futures)
-                .await
-                .into_iter()
-                .flatten()
-                .collect()
+                )
+            })
+            .await
         };
 
         self.resolve_activated_secrets(activated)
