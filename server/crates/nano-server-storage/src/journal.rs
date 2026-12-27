@@ -8723,6 +8723,14 @@ impl Journal {
         Some((snap, covered, upserts, forgets))
     }
 
+    /// Puts back the delta of a [`snapshot_and_rotate_lean`](Self::snapshot_and_rotate_lean)
+    /// whose var-store commit failed (#4561). Without it the next checkpoint would
+    /// record a later position without these changes, which recovery cannot detect.
+    pub fn requeue_lean_delta(&mut self, upserts: &VarUpsertDelta, forgets: &[Key]) {
+        self.engine
+            .requeue_dirty_vars(upserts.iter().map(|(k, _)| *k), forgets);
+    }
+
     /// Builds the lean control-only snapshot together with the cold-instance
     /// variable upserts that must accompany it (see
     /// [`snapshot_and_rotate_lean`](Journal::snapshot_and_rotate_lean)). Folds
@@ -15679,7 +15687,8 @@ mod tests {
             let ups: Vec<(Key, &BTreeMap<String, Value>)> =
                 upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
             varstore.checkpoint(0, covered, &ups, &forgets).unwrap();
-            crate::seglog::write_multi_snapshot_lean(&dir, vec![(0, covered, snap)]).unwrap();
+            crate::seglog::write_multi_snapshot_lean(&dir, vec![(0, covered, snap)], &varstore)
+                .unwrap();
 
             // Apply a Raft entry that increments the counter, and spill the
             // instance mid-apply (as the per-command cap / pressure sweep does).
