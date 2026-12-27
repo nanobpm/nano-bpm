@@ -361,7 +361,9 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
 }
 
-/// Those of `acked` that the journal in `dir` does not recover.
+/// Those of `acked` that the journal in `dir` does not recover. Only the
+/// Linux power-loss tests ask.
+#[cfg(target_os = "linux")]
 fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
     let (engine, _) = seglog::recover(dir).unwrap();
     let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
