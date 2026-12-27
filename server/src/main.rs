@@ -43460,6 +43460,10 @@ async fn main() {
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
+                            // Never compact or prune after a failed write: a failed
+                            // post-rename dir sync leaves either the old or the new
+                            // msnapshot.bin after a crash, and replay from the old
+                            // one needs the prefix the new one covers (#4066).
                             continue;
                         }
                         let exported = store.exported_watermarks(num_partitions as usize);
