@@ -212,7 +212,7 @@ struct Node {
 }
 
 impl Node {
-    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+    fn command(data: &Path, env: &[(&str, &str)]) -> Command {
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
@@ -221,7 +221,12 @@ impl Node {
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .envs(env.iter().copied());
-        ServerGuard::new(command.spawn().expect("spawn the server"))
+        command
+    }
+
+    fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let child = Self::command(data, env).spawn();
+        ServerGuard::new(child.expect("spawn the server"))
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
@@ -358,13 +363,6 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     let found = searched(port);
     let distinct: BTreeSet<&String> = found.iter().collect();
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
-}
-
-/// Those of `acked` that the journal in `dir` does not recover.
-fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
-    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
-    acked.iter().filter(lost).cloned().collect()
 }
 
 /// The node on `port` holds every write in `acked`, then takes a new one. In

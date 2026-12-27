@@ -1794,7 +1794,8 @@ fn sync_dirs_under_propagates_an_intermediate_sync_failure() {
 }
 
 /// #4454: the copy holds the pinned documents as `settle` leaves them at
-/// `B`, whether or not the live store lies in the journal directory.
+/// `B`, whether or not the live store lies in the journal directory. The
+/// server pins them by hard links, which the copy must not inherit (#4382).
 #[test]
 fn the_copy_holds_the_documents_settled_at_its_position() {
     let node = Node::loaded("documents", 2);
@@ -1804,7 +1805,7 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     fs::write(store.join("live.bin"), b"live").unwrap();
     fs::write(pinned.join("a.bin"), b"a").unwrap();
     fs::write(pinned.join("a.json"), b"{}").unwrap();
-    let at = pinned.clone();
+    let (live, at) = (store.clone(), pinned.clone());
     let documents = |settle: SettleDocuments| BaseCopySources {
         documents: Some(DocumentsSource {
             store: store.clone(),
@@ -1817,7 +1818,8 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
     let settled = documents(std::sync::Arc::new(move |base| {
         fs::remove_file(at.join("a.bin"))?;
         fs::remove_file(at.join("a.json"))?;
-        fs::write(at.join("b.bin"), base.to_string())?;
+        fs::write(live.join("b.bin"), base.to_string())?;
+        fs::hard_link(live.join("b.bin"), at.join("b.bin"))?;
         Ok(42)
     }));
     let manifest = node.copy_with(&dest, &settled, &|_| {}).unwrap();
