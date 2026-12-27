@@ -68,6 +68,33 @@ struct DrainRequest {
     /// The standby's durable position, and the lag it calls ready.
     position: u64,
     max_lag_events: u64,
+    /// The last document change the standby applied; `None` without a local
+    /// document store, or from a standby that does not say.
+    #[serde(default)]
+    documents: Option<u64>,
+}
+
+impl DrainRequest {
+    /// Refuses a standby that the source, at `events` and `documents`, is too
+    /// far ahead of: writes would be paused until it caught up on both.
+    fn check_lag(&self, events: u64, documents: Option<u64>) -> Result<(), Refusal> {
+        let events = events.saturating_sub(self.position);
+        let documents = match (documents, self.documents) {
+            (Some(head), Some(applied)) => head.saturating_sub(applied),
+            _ => 0,
+        };
+        if events.saturating_add(documents) <= self.max_lag_events {
+            return Ok(());
+        }
+        Err((
+            StatusCode::TOO_EARLY,
+            format!(
+                "the standby is {events} events and {documents} document changes behind (at \
+                 most {} together)\n",
+                self.max_lag_events
+            ),
+        ))
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -226,17 +253,9 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
             .total_events
             .load(std::sync::atomic::Ordering::Acquire)
     };
-    let lag = events().saturating_sub(req.position);
-    if lag > req.max_lag_events {
-        // Nothing was paused: the standby follows on and asks again.
-        return Err((
-            StatusCode::TOO_EARLY,
-            format!(
-                "the standby is {lag} events behind (at most {})\n",
-                req.max_lag_events
-            ),
-        ));
-    }
+    // Nothing is paused yet: the standby follows on and asks again.
+    let documents = documents::store().tail().map(|t| t.head());
+    req.check_lag(events(), documents)?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     let commit = {
         let mut state = DRAIN.lock().await;
@@ -838,6 +857,9 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
                 .into(),
         ));
     }
+    handover::check_platform().map_err(failed)?;
+    // First of all, so that no attach changes what is checked below.
+    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     // The server that will lead, before the source is asked for anything: under
     // these settings it must open the stores this go-live hands over. One
     // started later is checked again when it locks the directory.
@@ -851,8 +873,6 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
         documents.as_deref(),
     )
     .map_err(|e| (2, format!("go-live refused: {e}")))?;
-    handover::check_platform().map_err(failed)?;
-    let _lock = basecopy_transfer::lock_data_dir(dir).map_err(failed)?;
     let record = handover::load_settled(dir).map_err(failed)?;
     if let Some(r @ (Record::Fenced { .. } | Record::RolledBack { .. } | Record::Resumed { .. })) =
         &record
@@ -991,6 +1011,7 @@ fn apply_through_fence(
                     new_leader: go.new_leader.clone(),
                     position: round.position,
                     max_lag_events: go.max_lag_events,
+                    documents: round.documents,
                 },
             );
             let raw = match drained {
@@ -1296,6 +1317,27 @@ mod tests {
         ] {
             assert!(parse_handover(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// #4548: the pause lasts until the standby applied what it lacks, and that
+    /// is documents too.
+    #[test]
+    fn a_drain_counts_the_documents_the_standby_lacks() {
+        let req = |documents: &str| -> DrainRequest {
+            let json = format!(
+                r#"{{"journal":"j","standby_id":"s","new_leader":"n","position":90,"max_lag_events":10{documents}}}"#
+            );
+            serde_json::from_str(&json).unwrap()
+        };
+        let at = req(r#","documents":5"#);
+        assert!(at.check_lag(100, Some(5)).is_ok());
+        assert!(at.check_lag(95, Some(10)).is_ok());
+        for (events, documents) in [(101, 5), (90, 16), (96, 10)] {
+            let (code, _) = at.check_lag(events, Some(documents)).unwrap_err();
+            assert_eq!(code, StatusCode::TOO_EARLY, "{events} {documents}");
+        }
+        assert!(at.check_lag(100, None).is_ok());
+        assert!(req("").check_lag(100, Some(50)).is_ok());
     }
 
     /// A `rollback-resume` between the first look at the record and the lock.

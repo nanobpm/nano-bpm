@@ -1562,6 +1562,9 @@ fn apply_documents(
                 change.seq
             )));
         }
+        last = change.seq;
+    }
+    let fetch = |change: &standby_tail::DocumentChange| {
         let mut content = Vec::new();
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
@@ -1579,9 +1582,9 @@ fn apply_documents(
             }
             content.extend_from_slice(&chunk);
         }
-        document_tail::apply(&to, change, &content).map_err(|e| other(&e))?;
-        last = change.seq;
-    }
+        Ok(content)
+    };
+    document_tail::apply_all(&to, changes, fetch, |e| other(&e))?;
     if !changes.is_empty() {
         document_tail::sync_dirs(&to, dir).map_err(|e| other(&e))?;
     }

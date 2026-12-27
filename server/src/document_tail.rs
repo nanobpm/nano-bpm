@@ -561,6 +561,29 @@ pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Applies the source's `changes`, in order, to the standby's documents in
+/// `dir`; `fetch` gets a stored document's content. Only the last change to
+/// each document is applied: a deletion that a later upload replaces would
+/// otherwise leave neither version for a while, and a follower that ends then
+/// has lost a document no takeover could miss (#4548). As it is, the old
+/// content stays until the new one is on disk.
+pub(crate) fn apply_all<E>(
+    dir: &Path,
+    changes: &[DocumentChange],
+    mut fetch: impl FnMut(&DocumentChange) -> Result<Vec<u8>, E>,
+    failed: impl Fn(io::Error) -> E,
+) -> Result<(), E> {
+    let last: std::collections::HashMap<&str, u64> =
+        changes.iter().map(|c| (c.id.as_str(), c.seq)).collect();
+    for change in changes {
+        if last.get(change.id.as_str()) == Some(&change.seq) {
+            let content = fetch(change)?;
+            apply(dir, change, &content).map_err(&failed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies one change of the source to the standby's documents in `dir`,
 /// durably except for the directory itself ([`sync_dirs`]). Applying it again
 /// after a crash ends at the same documents.
@@ -590,11 +613,15 @@ pub(crate) fn apply(dir: &Path, change: &DocumentChange, content: &[u8]) -> io::
 /// the data-directory lock); a crash leaves at most this one behind.
 fn write_durable(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(".tmp-standby");
-    let mut f = File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
+    write_synced(&tmp, bytes)?;
     fs::rename(&tmp, path)
+}
+
+/// Writes a file and syncs its content, not its name ([`sync_dir`]).
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Makes the applied changes durable up to the data directory `root`: the
@@ -616,14 +643,23 @@ pub(crate) fn sync_dirs_with(
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+/// Makes the names in `dir` durable. Only Unix can, and only there is a store
+/// handed over ([`nano_server_storage::handover::check_platform`]).
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        File::open(dir)?.sync_all()
-    }
+    sync_opened(&File::open(dir)?)?;
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+    let _ = dir;
+    Ok(())
+}
+
+/// Syncs a file or directory opened for reading, which only Unix allows.
+#[cfg(unix)]
+pub(crate) fn sync_opened(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_opened(_: &File) -> io::Result<()> {
+    Ok(())
 }

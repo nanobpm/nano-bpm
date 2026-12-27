@@ -263,12 +263,23 @@ impl DocumentStore {
         let Some(dir) = self.local_dir() else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "cannot create document store directory {}: {e}",
-                dir.display()
-            )
-        })
+        let missing = |d: &&Path| !d.as_os_str().is_empty() && !d.exists();
+        let created = dir.ancestors().take_while(missing).count();
+        std::fs::create_dir_all(dir)
+            .and_then(|()| {
+                // Each new directory's name is in its parent.
+                let parents = dir.ancestors().skip(1).take(created);
+                parents.into_iter().try_for_each(|d| {
+                    let here = d.as_os_str().is_empty();
+                    document_tail::sync_dir(if here { Path::new(".") } else { d })
+                })
+            })
+            .map_err(|e| {
+                format!(
+                    "cannot create document store directory {}: {e}",
+                    dir.display()
+                )
+            })
     }
 
     /// Refuses every change of the `local` store from now on, until
@@ -286,11 +297,17 @@ impl DocumentStore {
     /// While paused: waits for the changes under way, then returns the last
     /// one's number and the store's [`document_tail::inventory`]. `None` for
     /// the in-memory store, which is not handed over.
+    ///
+    /// All of it is durable then, as a rollback returns to these documents
+    /// also after a power loss: [`Self::pin_for_copy`] synced those from before
+    /// the standby, and [`Self::create`] each one since. The directory is
+    /// synced here for the expiry sweep, which does not wait for that.
     pub(crate) fn settle(&self) -> Result<Option<(u64, String)>, DocumentError> {
         let Some(dir) = self.local_dir() else {
             return Ok(None);
         };
         let _lock = Self::lock_local(dir, true)?;
+        document_tail::sync_dir(dir).map_err(Self::io)?;
         let digest = document_tail::inventory(dir).map_err(Self::io)?;
         Ok(Some((self.tail.head(), digest)))
     }
@@ -376,6 +393,7 @@ impl DocumentStore {
             };
             Self::pin_document(dir, &files, id)?;
         }
+        document_tail::sync_dir(dir).map_err(Self::io)?;
         Ok(Some(PinnedDocuments {
             store: dir.to_path_buf(),
             held,
@@ -386,16 +404,24 @@ impl DocumentStore {
     /// Links the current version of document `id` into `files`, its content
     /// and metadata together. One deleted since the listing is fine: the log
     /// has it. A listing may name a document twice when others come and go
-    /// meanwhile, so an earlier version's links are replaced.
+    /// meanwhile, so an earlier version's links are replaced. The document is
+    /// synced, since an earlier release stored it without that.
     pub(crate) fn pin_document(dir: &Path, files: &Path, id: &str) -> Result<(), DocumentError> {
         let (bin, json) = document_files(dir, id);
         let (to_bin, to_json) = document_files(files, id);
-        let _lock = Self::lock_local(dir, false)?;
+        let lock = Self::lock_local(dir, false)?;
         if json.exists() && bin.exists() {
             remove_if_present(&to_json).map_err(Self::io)?;
             remove_if_present(&to_bin).map_err(Self::io)?;
             document_tail::link_or_copy(&bin, &to_bin).map_err(Self::io)?;
             document_tail::link_or_copy(&json, &to_json).map_err(Self::io)?;
+            let open = |p: &Path| std::fs::File::open(p).map_err(Self::io);
+            let stored = [open(&bin)?, open(&json)?];
+            // Clients do not wait for the disk.
+            drop(lock);
+            for file in &stored {
+                document_tail::sync_opened(file).map_err(Self::io)?;
+            }
         }
         Ok(())
     }
@@ -473,6 +499,13 @@ impl DocumentStore {
                 let encoded = serde_json::to_vec(&doc.meta).map_err(Self::io)?;
                 self.note_change()?;
                 publish_local(&bin, &json, &doc.content, &encoded, write_atomic)
+                    .and_then(|()| {
+                        // Acknowledged only once a power loss keeps it.
+                        document_tail::sync_dir(dir).inspect_err(|_| {
+                            let _ = std::fs::remove_file(&json);
+                            let _ = std::fs::remove_file(&bin);
+                        })
+                    })
                     .map_err(Self::io)?;
                 let recorded = self.record(&doc.id, Some((&encoded, &bin)));
                 drop(lock);
@@ -586,10 +619,16 @@ impl DocumentStore {
                     );
                 }
                 let recorded = meta.is_some() && self.record(id, None);
+                // Acknowledged only once a power loss keeps it. The document is
+                // gone either way, so the standby gets the change either way.
+                let durable = match meta {
+                    Some(_) => document_tail::sync_dir(dir).map_err(Self::io),
+                    None => Ok(()),
+                };
                 drop(lock);
                 self.changed(recorded);
                 match meta {
-                    Some(m) if !m.expired(now) => Ok(()),
+                    Some(m) if !m.expired(now) => durable,
                     _ => Err(DocumentError::NotFound(id.to_string())),
                 }
             }
@@ -755,11 +794,13 @@ fn is_staging_file(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with(STAGING_PREFIX))
 }
 
+/// Replaces `path`. The content is durable then, the name only after a
+/// [`document_tail::sync_dir`].
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // The temporary name is independent of the target's (and so of the id's
     // length); its leading `.` keeps it out of the id namespace.
     let tmp = path.with_file_name(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
-    stage_and_publish(&tmp, path, |t| std::fs::write(t, bytes))
+    stage_and_publish(&tmp, path, |t| document_tail::write_synced(t, bytes))
 }
 
 /// Stages via `stage` at `tmp`, then renames onto `path`. On ANY failure

@@ -175,6 +175,7 @@ impl Hosts {
     fn both_lose_power(&self) {
         self.lose_power(&self.source_dir());
         self.lose_power(&self.root.join("outbox"));
+        self.lose_power(&self.root.join("documents"));
         self.lose_power(&self.standby_dir());
         // The operator's copy of the release is never synced.
         let _ = fs::remove_file(self.proof());
@@ -654,6 +655,39 @@ fn every_write_of_an_aborted_go_live_is_cut() {
     drop(source);
     assert_eq!(hosts.durable_changes(HANDOVER_NAME), 3, "settled, removed");
     assert_eq!(hosts.durable_changes(ABORTS_NAME), 1, "one abort");
+}
+
+/// A rollback returns to the source's own documents. Those it acknowledged
+/// right before the go-live are still as the clients left them after a power
+/// loss, and so are those from before the attach (#4548).
+#[test]
+fn a_rollback_after_a_power_loss_keeps_the_documents() {
+    let hosts = Hosts::new("documents");
+    let (ours, theirs) = stores(&hosts);
+    let mut source = hosts.source(&local(&ours));
+    let mut known = Known::new();
+    for id in ["kept", "deleted", "replaced"] {
+        put(source.port, &mut known, id, "before the attach");
+    }
+    hosts.attach();
+    remove(source.port, &mut known, "deleted");
+    remove(source.port, &mut known, "replaced");
+    put(source.port, &mut known, "replaced", "after the attach");
+    put(source.port, &mut known, "new", "after the attach");
+    let (code, _, err) = hosts.go_live(&local(&theirs));
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    source.kill();
+    hosts.both_lose_power();
+    for (sub, dir) in [
+        ("rollback-release", hosts.standby_dir()),
+        ("rollback-resume", hosts.source_dir()),
+    ] {
+        let (code, _, err) = hosts.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+    let source = hosts.source(&local(&ours));
+    serves_documents(source.port, &known);
 }
 
 /// The control for lost writes: a source whose journal never becomes durable

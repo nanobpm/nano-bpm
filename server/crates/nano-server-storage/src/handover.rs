@@ -83,11 +83,14 @@ pub enum Record {
         /// The operator confirmed the source is stopped; no fence was proved.
         source_unreachable: bool,
         /// It handed out a job under a soft lock, which the journal does not
-        /// show: a rollback would let the source hand it out again.
+        /// show: a rollback would let the source hand it out again. A document
+        /// change sets it too, see `documents_changed`.
         #[serde(default)]
         activated: bool,
         /// It stored, deleted or expired a document (#4548), which the journal
-        /// does not show either: a rollback would undo that.
+        /// does not show either: a rollback would undo that. A release from
+        /// before this field ignores and drops it, so `activated`, which that
+        /// release honours, is always set with it ([`note_document_change`]).
         #[serde(default)]
         documents_changed: bool,
     },
@@ -275,12 +278,19 @@ pub fn note_activation(dir: &Path) -> io::Result<()> {
 }
 
 /// Durably notes on a leader after a go-live that it changes a document, which
-/// is not journaled (#4548). A no-op on any other directory.
+/// is not journaled (#4548). A no-op on any other directory. `activated` is
+/// set too: it makes the rollback of an older release refuse as well.
 pub fn note_document_change(dir: &Path) -> io::Result<()> {
     note_on_leader(dir, |record| match record {
         Record::Leading {
-            documents_changed, ..
-        } => !std::mem::replace(documents_changed, true),
+            activated,
+            documents_changed,
+            ..
+        } => {
+            let noted = *activated && *documents_changed;
+            (*activated, *documents_changed) = (true, true);
+            !noted
+        }
         _ => false,
     })
 }
@@ -513,6 +523,52 @@ mod tests {
             } else {
                 assert_eq!(back, record);
             }
+        }
+    }
+
+    /// The rollback of a release that knows no document changes refuses after
+    /// one, also once it wrote the record again without the field (#4548).
+    #[test]
+    fn an_older_release_honours_a_document_change() {
+        /// `Record::Leading` as of https://github.com/nanobpm/nano-bpm/pull/4544.
+        /// Frozen: never update it with the current one.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum Older {
+            Leading {
+                ticket: OlderTicket,
+                source_unreachable: bool,
+                #[serde(default)]
+                activated: bool,
+            },
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct OlderTicket {
+            attempt: String,
+            position: u64,
+            standby_id: String,
+        }
+        let dir = temp_dir("older-reader");
+        fs::create_dir_all(&dir).unwrap();
+        let leading = Record::Leading {
+            ticket: Ticket {
+                attempt: "a".into(),
+                position: 7,
+                standby_id: "s".into(),
+                documents: Some(3),
+            },
+            source_unreachable: false,
+            activated: false,
+            documents_changed: false,
+        };
+        store(&dir, &leading).unwrap();
+        note_document_change(&dir).unwrap();
+        for read in ["as written", "rewritten by the older release"] {
+            let raw = fs::read(dir.join(HANDOVER_NAME)).unwrap();
+            let older: Older = serde_json::from_slice(&raw).unwrap();
+            let Older::Leading { activated, .. } = &older;
+            assert!(*activated, "{read}");
+            fs::write(dir.join(HANDOVER_NAME), serde_json::to_vec(&older).unwrap()).unwrap();
         }
     }
 

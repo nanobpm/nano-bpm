@@ -1771,7 +1771,8 @@ fn settling_waits_for_a_change_under_way() {
 #[test]
 fn a_new_leader_notes_its_first_document_change() {
     use nano_server_storage::handover::{HANDOVER_NAME, Record, Ticket, load, store as save};
-    let leading = |documents_changed| Record::Leading {
+    // The change is noted for older releases too, as `activated`.
+    let leading = |changed| Record::Leading {
         ticket: Ticket {
             attempt: "a".into(),
             position: 1,
@@ -1779,8 +1780,8 @@ fn a_new_leader_notes_its_first_document_change() {
             documents: Some(1),
         },
         source_unreachable: false,
-        activated: false,
-        documents_changed,
+        activated: changed,
+        documents_changed: changed,
     };
     let now = Utc::now();
     let later = now + TimeDelta::seconds(60);
@@ -1845,6 +1846,49 @@ fn a_takeover_refuses_content_without_metadata() {
     std::fs::remove_file(dir.path().join("a.json")).unwrap();
     let err = document_tail::check_complete(dir.path()).unwrap_err();
     assert!(err.to_string().contains("no metadata"), "{err}");
+}
+
+/// #4548: a follower that ends anywhere in a batch leaves a document that the
+/// batch deletes and stores again either whole or visibly cut off.
+#[test]
+fn a_replaced_document_is_never_silently_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(&dst).unwrap();
+    let store = local_store(&src);
+    let tail = store.tail().unwrap();
+    let from = tail.start(&src, journal_at(&Arc::default())).unwrap();
+    put(&store, "a", b"old");
+    put(&store, "gone", b"x");
+    let before = follow_into(tail, &dst, from);
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"new");
+    store.delete("gone", Utc::now()).unwrap();
+    let (_, changes) = tail.changes_after(before, usize::MAX).unwrap();
+    let content = |c: &nano_server_storage::standby_tail::DocumentChange| {
+        let mut buf = Vec::new();
+        if c.put.is_some() {
+            std::io::Read::read_to_end(&mut tail.open_content(c.seq)?, &mut buf)?;
+        }
+        Ok(buf)
+    };
+
+    // The source is gone before the new content arrives.
+    let old = document_dir(&dst);
+    let lost = |_: &_| Err(std::io::Error::other("the source is gone"));
+    document_tail::apply_all(&dst, &changes[..2], lost, |e| e).unwrap_err();
+    assert!(document_dir(&dst) == old);
+
+    // The new content cannot be staged: the old one is still seen.
+    std::fs::create_dir(dst.join(".tmp-standby")).unwrap();
+    document_tail::apply_all(&dst, &changes, content, |e| e).unwrap_err();
+    assert!(dst.join("a.bin").exists() && !dst.join("a.json").exists());
+    document_tail::check_complete(&dst).unwrap_err();
+    std::fs::remove_dir(dst.join(".tmp-standby")).unwrap();
+
+    // Applied again, it ends at the source's documents.
+    document_tail::apply_all(&dst, &changes, content, |e| e).unwrap();
+    assert!(document_dir(&dst) == document_dir(&src));
 }
 
 /// #4548: a check that reads a document's metadata, finds its content gone

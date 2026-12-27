@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
-use nano_server_storage::seglog;
+use nano_server_storage::{basecopy_transfer, seglog};
 use nanobpmn_engine_core::Event;
 use server_guard::ServerGuard;
 
@@ -1138,6 +1138,24 @@ fn a_go_live_with_another_store_layout_is_refused() {
         assert_eq!(code, 2, "{env:?}: {err}");
         assert_eq!(pair.record(&standby), None);
     }
+}
+
+/// An attach that still runs may change what the checks of a go-live read, so
+/// they come after the lock it holds (#4548).
+#[test]
+fn a_go_live_checks_nothing_while_an_attach_runs() {
+    let pair = Pair::new("locked");
+    let _source = pair.source(&[]);
+    pair.attach();
+    let attaching = basecopy_transfer::lock_data_dir(&pair.standby_dir()).unwrap();
+    let args = ["--new-leader", LEADER, "--ready-ms", "50"];
+    let go_live = || run_refused(pair.command("go-live", &args, OTHER_LAYOUTS[0]));
+    let (code, _, err) = go_live();
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("already in use"), "{err}");
+    drop(attaching);
+    assert_eq!(go_live().0, 2);
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 /// The server may start later, with other settings than the go-live had. One
