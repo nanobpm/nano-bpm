@@ -467,7 +467,7 @@ fn progress_diagnostics(c: &Cluster) -> String {
     for id in 0..NODES {
         for path in ["/debug/raft", "/debug/instances"] {
             out.push_str(&format!("\n  node {id} {path}:"));
-            match request(c.port(id), "GET", path, None) {
+            match request_within(DIAGNOSTIC_READ_LIMIT, c.port(id), "GET", path, None) {
                 Some((200, body)) => body
                     .lines()
                     .filter(|l| !l.trim_start().starts_with("inst="))
@@ -498,6 +498,11 @@ fn progress_diagnostics(c: &Cluster) -> String {
     }
     out
 }
+
+/// The read limit of each diagnostic request: short, so a stalled member
+/// cannot hold back the report of an already-failed wait (6 requests, at most
+/// 12 s, against the 15 s limit of a regular request each).
+const DIAGNOSTIC_READ_LIMIT: Duration = Duration::from_secs(2);
 
 /// The signal broadcast command as a Raft log entry names it.
 const SIGNAL_COMMAND: &str = "\"BroadcastSignal\"";
