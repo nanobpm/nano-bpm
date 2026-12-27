@@ -170,7 +170,10 @@ never promotes itself.
   never resumes the promoted lineage. All-or-nothing preflight: it is refused (409), with nothing
   changed, on a node that leads no promoted partition or while any promoted partition has no
   caught-up returning voter. A membership change that fails part-way returns 500 listing the
-  partitions already handed back; a retry hands back the rest.
+  partitions already handed back; a retry hands back the rest. A change that times out or errors
+  after it committed (this node no longer votes) counts as moved, and its marker entry is still
+  retired. A marker entry whose vote already moved (an earlier hand-back that failed to retire it)
+  is retired by the next hand-back even though the observer no longer leads that partition.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
