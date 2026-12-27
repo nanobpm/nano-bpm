@@ -10,15 +10,15 @@ use openraft::storage::RaftLogStorage;
 use super::*;
 use crate::raft_logstore::RaftLogStore;
 
-const LEADER: NodeId = 9;
+pub(super) const LEADER: NodeId = 9;
 
-fn lid(index: u64) -> LogId<NodeId> {
+pub(super) fn lid(index: u64) -> LogId<NodeId> {
     LogId::new(CommittedLeaderId::new(1, LEADER), index)
 }
 
 /// Entry 0 forms a two-voter group, so the member under test never elects
 /// itself and applies nothing beyond what its boot re-applies.
-fn entry(index: u64) -> Entry<RaftConfig> {
+pub(super) fn entry(index: u64) -> Entry<RaftConfig> {
     let payload = if index == 0 {
         let voters = BTreeSet::from([0, LEADER]);
         EntryPayload::Membership(openraft::Membership::new(vec![voters], None))
@@ -42,17 +42,17 @@ async fn write_log(dir: &Path, indices: &[u64], committed: u64) {
         .expect("save committed");
 }
 
-fn engine() -> DeepthiHandle {
+pub(super) fn engine() -> DeepthiHandle {
     DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None)
 }
 
-async fn boot_member(dir: &Path) -> anyhow::Result<RaftPartition> {
+pub(super) async fn boot_member(dir: &Path) -> anyhow::Result<RaftPartition> {
     let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
     RaftPartition::bootstrap_member(0, 0, engine(), transport, Some(dir.into()), false).await
 }
 
 /// Waits until the member's core reports the state it booted with.
-async fn assert_boot_state(member: &RaftPartition, applied: u64, purged: Option<u64>) {
+pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purged: Option<u64>) {
     let booted = || {
         let metrics = member.raft.metrics().borrow().clone();
         metrics.last_applied == Some(lid(applied)) && metrics.purged == purged.map(lid)
@@ -62,7 +62,7 @@ async fn assert_boot_state(member: &RaftPartition, applied: u64, purged: Option<
 }
 
 /// Builds a real snapshot covering `applied` in `snap_dir` and publishes it.
-async fn build_snapshot(snap_dir: &Path, applied: LogId<NodeId>) -> StoredSnapshot {
+pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId<NodeId>) -> StoredSnapshot {
     let mut sm = Arc::new(
         PartitionStateMachine::new(
             engine(),

@@ -8,7 +8,10 @@
 //   `"@typescript/old": "npm:typescript@^6"`, which npm hoists, and whose `tsc`
 //   bin then wins `node_modules/.bin/tsc` over TypeScript 7's — silently
 //   type-checking with 6. Such packages pin `@typescript/old` to TypeScript 7 at
-//   the top level, which keeps the 6.x copy nested and `tsc` on 7.
+//   the top level, which keeps the 6.x copy nested and `tsc` on 7. The alias is
+//   a second TypeScript 7 whose bin still wins, so it must resolve to the SAME
+//   version as `typescript`: a bump of `typescript` alone changes nothing `tsc`
+//   runs (https://github.com/nanobpm/nano-bpm/pull/4261).
 // - `@types/node` tracks the oldest Node runtime the package supports
 //   (`engines.node`), not the newest types, so code cannot use APIs the
 //   supported runtime lacks.
@@ -97,6 +100,13 @@ test("packages using @typescript/typescript6 keep `tsc` on TypeScript 7", () => 
     assert.ok(l, `${dir}: missing package-lock.json`);
     const hoisted = l.packages["node_modules/@typescript/old"]?.version;
     assert.equal(major(hoisted ?? ""), TS_MAJOR, `${dir}: hoisted @typescript/old is ${hoisted}`);
+    // scripts/ installs only the API package and has no `typescript` to shadow.
+    if (!deps(pkg).typescript) continue;
+    assert.equal(
+      hoisted,
+      l.packages["node_modules/typescript"]?.version,
+      `${dir}: @typescript/old and typescript resolve to different versions, and .bin/tsc runs @typescript/old; bump both together`,
+    );
   }
 });
 
