@@ -139,9 +139,19 @@ pub(super) fn join_keys(keys: &[u64]) -> String {
     texts.join(",")
 }
 
-/// Reads what [`join_keys`] wrote.
+/// Reads what [`join_keys`] wrote, and also what SQLite's
+/// `group_concat` of an INTEGER key column writes: keys at or above `2^63`
+/// are stored as negative `i64`, so both representations decode to the same
+/// `u64` (two's complement). A key in neither form is dropped.
 pub(super) fn split_keys(text: &str) -> Vec<u64> {
-    text.split(',').filter_map(|k| k.parse().ok()).collect()
+    text.split(',')
+        .filter_map(|k| {
+            let k = k.trim();
+            k.parse::<u64>()
+                .ok()
+                .or_else(|| k.parse::<i64>().ok().map(|v| v as u64))
+        })
+        .collect()
 }
 
 impl SqliteHistory {
@@ -839,5 +849,19 @@ impl HistoryView for SqliteView {
             }));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod split_keys_tests {
+    use super::{join_keys, split_keys};
+
+    #[test]
+    fn split_keys_accepts_signed_sqlite_integers() {
+        let big = (5000u64 << 51) | 7;
+        let signed = big as i64;
+        assert!(signed < 0, "partition 5000 keys are negative as i64");
+        assert_eq!(split_keys(&format!("1,{signed}")), vec![1, big]);
+        assert_eq!(split_keys(&join_keys(&[1, big])), vec![1, big]);
     }
 }
