@@ -339,6 +339,11 @@ struct Metrics {
     /// accumulated in memory, and which rail is doing the shedding.
     admission_shed_total: prometheus::IntCounterVec,
     admission_shed_probe_total: prometheus::IntCounterVec,
+    /// Active-backlog rail trips by the cap term that bound (#4353), labelled by
+    /// `reason` (`active_backlog`, `create_backlog`), `term` (`fixed`, `auto`,
+    /// `memory`, `recovery`) and `evaluation` (`enforce` = a rejected create,
+    /// `observe` = a load probe). A breakdown of the two counters above.
+    admission_backlog_shed_total: prometheus::IntCounterVec,
 
     // ---- Admission-ceiling input signals (the numbers behind the LED) ----
     /// Live depth of the submitted-but-not-yet-applied create queue — the
@@ -396,6 +401,11 @@ struct Metrics {
     /// `mem_watermark` — bytes; `0` = rail disabled). Reference lines so a dashboard
     /// can show each pressure signal's headroom to its shed point.
     admission_limit: prometheus::IntGaugeVec,
+    /// Which term binds each active-backlog cap (`1` = binding), labelled by `cap`
+    /// (`setpoint` = the credit servo's, `shed` / `create_shed` = the reject
+    /// thresholds for runnable jobs / queued creates) and `term`
+    /// (`fixed`, `auto`, `memory`, `recovery`). All `0` = that cap is off (#4353).
+    backlog_cap_term: prometheus::IntGaugeVec,
     /// Live state of the auto-mode active-backlog governor, labelled by `field`
     /// (`floor`/`ceiling` — the static AIMD cap bounds in runnable jobs;
     /// `baseline_latency_us`/`window_latency_us` — the self-calibrated baseline and
@@ -1120,6 +1130,15 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid counter vec");
 
+    let admission_backlog_shed_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_admission_backlog_shed_total",
+            "Active-backlog rail trips by the term that bound the cap (term=fixed|auto|memory|recovery; evaluation=enforce is a rejected create, observe a placement load probe). Breaks down the active_backlog/create_backlog reasons of nanobpm_admission_shed_total and nanobpm_admission_shed_probe_total (#4353).",
+        ),
+        &["reason", "term", "evaluation"],
+    )
+    .expect("valid counter vec");
+
     let pending_create_queue = IntGauge::new(
         "nanobpm_pending_create_queue",
         "Submitted-but-not-yet-applied create-queue depth: the create-apply backlog that holds resident memory under an arrival flood (the create_queue/create_backlog shed signal).",
@@ -1171,9 +1190,17 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let admission_limit = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_admission_limit",
-            "Configured admission shed thresholds (limit=backlog|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
+            "Configured admission shed thresholds (limit=backlog|backlog_effective|backlog_shed|create_backlog_shed|backlog_recovery|create_queue are counts; pipeline_bytes|mem_watermark are bytes; 0 = disabled). Reference lines for each pressure signal's headroom.",
         ),
         &["limit"],
+    )
+    .expect("valid gauge vec");
+    let backlog_cap_term = prometheus::IntGaugeVec::new(
+        Opts::new(
+            "nanobpm_backlog_cap_term",
+            "Which term binds each active-backlog cap (1 = binding; cap=setpoint is nanobpm_admission_limit{limit=\"backlog_effective\"}, cap=shed is limit=\"backlog_shed\" (runnable jobs), cap=create_shed is limit=\"create_backlog_shed\" (queued creates); term=fixed|auto|memory|recovery). All 0 = that cap is off (#4353).",
+        ),
+        &["cap", "term"],
     )
     .expect("valid gauge vec");
     let backlog_governor = prometheus::IntGaugeVec::new(
@@ -1316,6 +1343,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(actor_lo_depth.clone())))
         .and(registry.register(Box::new(admission_shed_total.clone())))
         .and(registry.register(Box::new(admission_shed_probe_total.clone())))
+        .and(registry.register(Box::new(admission_backlog_shed_total.clone())))
         .and(registry.register(Box::new(pending_create_queue.clone())))
         .and(registry.register(Box::new(mem_pressure_bytes.clone())))
         .and(registry.register(Box::new(runnable_backlog.clone())))
@@ -1326,6 +1354,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(drain_mint_permille.clone())))
         .and(registry.register(Box::new(drain_guard_paced_total.clone())))
         .and(registry.register(Box::new(admission_limit.clone())))
+        .and(registry.register(Box::new(backlog_cap_term.clone())))
         .and(registry.register(Box::new(backlog_governor.clone())))
         .and(registry.register(Box::new(tier2_pressure.clone())))
         .and(registry.register(Box::new(tier1_pressure.clone())))
@@ -1418,6 +1447,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         actor_lo_depth,
         admission_shed_total,
         admission_shed_probe_total,
+        admission_backlog_shed_total,
         pending_create_queue,
         mem_pressure_bytes,
         runnable_backlog,
@@ -1428,6 +1458,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         drain_mint_permille,
         drain_guard_paced_total,
         admission_limit,
+        backlog_cap_term,
         backlog_governor,
         tier2_pressure,
         tier1_pressure,
@@ -1805,6 +1836,14 @@ pub fn set_admission_limit(limit: &str, value: i64) {
         .set(value);
 }
 
+/// Publishes whether `term` binds the active-backlog `cap` (`setpoint`|`shed`).
+pub fn set_backlog_cap_term(cap: &str, term: &str, binding: bool) {
+    METRICS
+        .backlog_cap_term
+        .with_label_values(&[cap, term])
+        .set(i64::from(binding));
+}
+
 /// Publishes one field of the auto-mode active-backlog governor's live state,
 /// labelled by `field` (`floor`/`ceiling` = the static AIMD cap bounds in runnable
 /// jobs; `baseline_latency_us` = the self-calibrated uncongested per-command
@@ -2046,6 +2085,23 @@ pub fn record_admission_shed_probe(reason: &str) {
         .admission_shed_probe_total
         .with_label_values(&[reason])
         .inc();
+}
+
+/// Counts one trip of the active-backlog rail `reason` by the cap `term` that
+/// bound it (#4353); `evaluation` is `enforce` or `observe`.
+pub fn record_admission_backlog_shed(reason: &str, term: &str, evaluation: &str) {
+    METRICS
+        .admission_backlog_shed_total
+        .with_label_values(&[reason, term, evaluation])
+        .inc();
+}
+
+/// The `nanobpm_admission_backlog_shed_total` count for one label set (#4353).
+pub fn admission_backlog_shed_count(reason: &str, term: &str, evaluation: &str) -> u64 {
+    METRICS
+        .admission_backlog_shed_total
+        .with_label_values(&[reason, term, evaluation])
+        .get()
 }
 
 /// The `nanobpm_admission_shed_probe_total` count for `reason` (#2304).
