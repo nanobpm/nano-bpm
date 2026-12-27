@@ -192,6 +192,32 @@ pub(crate) fn moved_vote_register(
     Some((epoch.checked_add(1)?, voter))
 }
 
+/// One tick of a promoted lineage's step-down fence for a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceStep {
+    /// This node leads at the fence's epoch: re-add and announce.
+    Act,
+    /// This node holds the epoch and votes but has not won the election yet
+    /// (a hand-back's new voter is still a follower): keep it pending.
+    Wait,
+    /// This node no longer holds the epoch or no longer votes: stop.
+    Drop,
+}
+
+/// Pure decision for [`FenceStep`]: pending is kept on the promotion epoch,
+/// not on raft leadership, so a delayed election never ends the fence.
+pub(crate) fn promoted_fence_step(holds_epoch: bool, leads: bool, votes: bool) -> FenceStep {
+    if !holds_epoch {
+        FenceStep::Drop
+    } else if leads {
+        FenceStep::Act
+    } else if votes {
+        FenceStep::Wait
+    } else {
+        FenceStep::Drop
+    }
+}
+
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
 const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -414,6 +440,18 @@ impl ServerImpl {
 
 #[cfg(test)]
 mod tests {
+
+    /// A hand-back's new voter that has not won its election at the fence's
+    /// first check keeps the fence pending instead of dropping it.
+    #[test]
+    fn fence_waits_for_a_delayed_election() {
+        assert_eq!(promoted_fence_step(true, false, true), FenceStep::Wait);
+        assert_eq!(promoted_fence_step(true, true, true), FenceStep::Act);
+        assert_eq!(promoted_fence_step(false, false, true), FenceStep::Drop);
+        assert_eq!(promoted_fence_step(false, true, true), FenceStep::Drop);
+        assert_eq!(promoted_fence_step(true, false, false), FenceStep::Drop);
+    }
+
     use super::*;
 
     const MEM: (u64, bool) = (3, false);

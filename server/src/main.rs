@@ -27227,8 +27227,10 @@ impl ServerImpl {
     /// still leads partition `p` at its promotion `epoch`, any member that is
     /// not in the fresh group (a returning voter still hosting the lost
     /// lineage) is re-added through the step-down barrier, which makes it
-    /// adopt the higher epoch and rebuild as a receiver. A partition drops out
-    /// once this node no longer leads it at that epoch.
+    /// adopt the higher epoch and rebuild as a receiver. A partition stays
+    /// pending while this node holds its epoch and votes but has not yet won
+    /// the election (a hand-back's new voter), and drops out once this node no
+    /// longer holds that epoch ([`crate::observer_hand_back::promoted_fence_step`]).
     fn spawn_promoted_observer_fence(&self, mut partitions: Vec<(u64, u64)>) {
         if partitions.is_empty() {
             return;
@@ -27240,12 +27242,30 @@ impl ServerImpl {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let mut still = Vec::with_capacity(partitions.len());
                 for (p, epoch) in partitions {
-                    if server.i_lead_raft(p) && server.current_app_epoch(p) == epoch {
-                        server
-                            .reconcile_failover_learners(p, epoch, &topology)
-                            .await;
-                        server.announce_to_unmatched_members(p, epoch).await;
-                        still.push((p, epoch));
+                    let me = u64::from(topology.node_id);
+                    let votes = server.raft.get(p).is_some_and(|part| {
+                        part.raft
+                            .metrics()
+                            .borrow()
+                            .membership_config
+                            .membership()
+                            .voter_ids()
+                            .any(|v| v == me)
+                    });
+                    match crate::observer_hand_back::promoted_fence_step(
+                        server.current_app_epoch(p) == epoch,
+                        server.i_lead_raft(p),
+                        votes,
+                    ) {
+                        crate::observer_hand_back::FenceStep::Act => {
+                            server
+                                .reconcile_failover_learners(p, epoch, &topology)
+                                .await;
+                            server.announce_to_unmatched_members(p, epoch).await;
+                            still.push((p, epoch));
+                        }
+                        crate::observer_hand_back::FenceStep::Wait => still.push((p, epoch)),
+                        crate::observer_hand_back::FenceStep::Drop => {}
                     }
                 }
                 partitions = still;
