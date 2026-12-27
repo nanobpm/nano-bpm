@@ -95,6 +95,16 @@ impl OpenWait {
             Self::Event(r) => (r.element_instance_key, r.wait_key),
         }
     }
+
+    /// The process instance the row belongs to.
+    pub fn instance_key(&self) -> Key {
+        match self {
+            Self::Job(r) => r.instance_key,
+            Self::Message(r) => r.instance_key,
+            Self::UserTask(r) => r.instance_key,
+            Self::Event(r) => r.instance_key,
+        }
+    }
 }
 
 /// One keyset page request.

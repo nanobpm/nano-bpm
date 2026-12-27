@@ -98,7 +98,9 @@ fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, boo
 /// review). `fetch` receives the merged-row budget left as its third
 /// argument and bounds its own pre-merge read by it times its fan-out. The
 /// budget always covers one full page plus its look-ahead row, so the
-/// largest accepted page of an unfiltered read is never rejected.
+/// largest accepted page of an unfiltered read is never rejected. Only rows
+/// `charged` admits count against the budget (#4136): a restricted caller's
+/// scan-admitted read passes over hidden rows without spending it.
 fn keyset_wait_page<T>(
     after: Option<(u64, u64)>,
     limit: usize,
@@ -108,6 +110,7 @@ fn keyset_wait_page<T>(
         usize,
         usize,
     ) -> Result<Vec<readstore::OpenWait>, readstore::query::ReadModelError>,
+    mut charged: impl FnMut(&readstore::OpenWait) -> bool,
     mut accept: impl FnMut(readstore::OpenWait) -> Option<T>,
 ) -> Result<(Vec<T>, bool), readstore::query::ReadModelError> {
     let budget = budget.max(limit.saturating_add(1));
@@ -127,7 +130,7 @@ fn keyset_wait_page<T>(
             }
             e => e,
         })?;
-        read = read.saturating_add(rows.len());
+        read = read.saturating_add(rows.iter().filter(|r| charged(r)).count());
         let exhausted = rows.len() < ask;
         for row in rows {
             cursor = Some(row.order_key());
@@ -434,14 +437,30 @@ impl ServerImpl {
             .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
             .await;
         // A scope admitting no process reads no wait, so hidden waits never
-        // exhaust the page budget.
+        // exhaust the page budget. The cursor is the search's own composite one.
         if matches!(&visible, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
         {
             use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
             let page_request = body.as_ref().and_then(|q| q.page.as_ref());
-            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            let sorted = body
+                .as_ref()
+                .and_then(|q| q.sort.as_ref())
+                .is_some_and(|s| !s.is_empty());
+            // As the search below: an unsorted forward page resumes after any
+            // well-formed cursor, every other page looks its cursor up.
+            let keyset = !sorted
+                && page_or_400!(query::keyset_window::<(u64, u64)>(page_request), Resp).is_some();
+            let response = if keyset {
+                query::page_response::<(u64, u64)>(0, None, None)
+            } else {
+                page_or_400!(
+                    query::paginate(Vec::<((u64, u64), ())>::new(), page_request),
+                    Resp
+                )
+                .response
+            };
             return Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
-                models::ElementInstanceWaitStateQueryResult::new(page.response, Vec::new()),
+                models::ElementInstanceWaitStateQueryResult::new(response, Vec::new()),
             ));
         }
         // The search reads SQLite synchronously: never on a Tokio worker
@@ -485,7 +504,8 @@ impl ServerImpl {
 
     /// The wait-states search; call it only from a blocking worker. Without
     /// `scan_admitted` it returns `None` instead of reading every open wait
-    /// state, so the caller reruns it under scan admission (#4392).
+    /// state (or passing over more hidden ones than the row budget, #4136), so
+    /// the caller reruns it under scan admission (#4392).
     fn search_element_instance_wait_states_observed(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
@@ -666,10 +686,21 @@ impl ServerImpl {
                     scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
                     Ok(rows)
                 },
+                // #4136: once admitted as a scan, a restricted read passes
+                // over hidden waits for free, so they never fail the search.
+                |row| !scan_admitted || is_readable(row.instance_key()),
                 |row| self.wait_state_of(row, kinds).filter(|ws| matches(ws)),
             );
             let (items, more) = match page {
                 Ok(p) => p,
+                // Hidden waits may have spent the indexed attempt's budget:
+                // rerun under scan admission, charging only readable ones.
+                Err(readstore::query::ReadModelError::RowBudgetExceeded { .. })
+                    if !visible.is_all() && !scan_admitted =>
+                {
+                    needs_scan.set(true);
+                    return Err(());
+                }
                 Err(readstore::query::ReadModelError::RowBudgetExceeded { budget }) => {
                     return Ok(Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
                         crate::ProblemKind::InvalidArgument,
@@ -1473,6 +1504,7 @@ mod tests {
                 read += n;
                 Ok(rows)
             },
+            |_| true,
             |row| Some(row.order_key().0).filter(|k| accept(*k)),
         );
         (page, read)
@@ -1503,6 +1535,43 @@ mod tests {
         let (page, read) = page_of(&store, 3, 4, |_| true);
         assert_eq!(page.unwrap(), (vec![1, 2, 3], true));
         assert_eq!(read, 4);
+    }
+
+    /// #4136: rows a restricted caller may not read are passed over without
+    /// spending the budget; the ones it may read still do.
+    #[test]
+    fn only_charged_rows_spend_the_keyset_budget() {
+        use nanobpmn_read_model::query::ReadModelError;
+        let store = timers(300);
+        let page = |readable: fn(u64) -> bool, matches: fn(u64) -> bool| {
+            keyset_wait_page(
+                None,
+                2,
+                50,
+                |after, chunk, _| {
+                    let (rows, _) =
+                        store.open_waits_page_counted(&nanobpmn_read_model::OpenWaitQuery {
+                            instances: None,
+                            kinds: nanobpmn_read_model::OpenWaitKinds {
+                                timer: true,
+                                ..Default::default()
+                            },
+                            after,
+                            limit: chunk,
+                            max_read: usize::MAX,
+                        })?;
+                    Ok(rows)
+                },
+                |row| readable(row.order_key().0),
+                |row| Some(row.order_key().0).filter(|k| readable(*k) && matches(*k)),
+            )
+        };
+        assert_eq!(page(|k| k > 290, |_| true).unwrap(), (vec![291, 292], true));
+        assert_eq!(page(|k| k > 290, |_| false).unwrap(), (vec![], false));
+        assert!(matches!(
+            page(|k| k > 200, |_| false),
+            Err(ReadModelError::RowBudgetExceeded { budget: 50 })
+        ));
     }
 
     /// A page fanned out over several sources is charged on the merged rows
@@ -1550,6 +1619,7 @@ mod tests {
                 read += n;
                 Ok(rows)
             },
+            |_| true,
             |row| Some(row.order_key().0),
         );
         assert_eq!(page.unwrap(), ((1..=50).collect::<Vec<u64>>(), true));

@@ -4,6 +4,7 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::query::resources::message_subscriptions as layer;
 use nanobpmn_read_model::query::{Op, Predicate, ReadModelError, Value};
 
@@ -865,25 +866,23 @@ impl ServerImpl {
                 models::MessageSubscriptionSearchQueryResult::new(page.response, Vec::new()),
             ));
         }
-        let pushed = Pushed::open(filter);
-        // A sort every source can be walked in (#4142) reads only the page's
-        // candidates; any other sort (a joined attribute, `elementId`,
-        // `lastUpdatedDate`, several keys) keeps the bounded in-memory
-        // reference path. The walk is taken only where it never sorts a whole
-        // source: the index-served `messageSubscriptionKey` order, filtered or not;
-        // a keyed filter does not bound the candidates.
-        let read = match subscription_walk_order(&sort)
-            .filter(|(order, _)| subscription_walk_admitted(*order, &pushed))
-        {
-            Some(walk_order) => self.subscription_page_walked(
-                filter,
-                &pushed,
-                &sort,
-                walk_order,
-                page_request,
-                CANDIDATE_BUDGET,
-            ),
-            None => self.subscription_page_in_memory(filter, &sort, page_request),
+        let read = match self.subscription_page(filter, &sort, page_request, None) {
+            // Hidden rows may have spent the budget: read again under scan
+            // admission, charging only the rows the caller may read (#4136).
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
+                let server = self.clone();
+                let body = scoped.clone();
+                super::scan_blocking(move || {
+                    server.subscription_page(
+                        body.as_ref().and_then(|q| q.filter.as_ref()),
+                        &sort,
+                        body.as_ref().and_then(|q| q.page.as_ref()),
+                        Some(&visible),
+                    )
+                })
+                .await?
+            }
+            read => read,
         };
         let page = match read {
             Ok(page) => page,
@@ -1007,7 +1006,10 @@ impl ServerImpl {
         if filter.is_some_and(|f| {
             crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
         }) {
-            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            let page = page_or_400!(
+                query::paginate(Vec::<((u64, u64), ())>::new(), page_request),
+                Resp
+            );
             return Ok(
                 Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
                     models::CorrelatedMessageSubscriptionSearchQueryResult::new(
@@ -1017,28 +1019,23 @@ impl ServerImpl {
                 ),
             );
         }
-        let pushed = Pushed::correlated(filter);
-        // A sort the history can be walked in (#4126) reads only the page's
-        // candidates; any other sort (a joined attribute, several keys) keeps
-        // the bounded in-memory reference path. The walk is taken only where
-        // it never sorts the whole history: an order an existing index
-        // serves, or any native order under a keyed filter that bounds the
-        // candidates. Every other unfiltered order keeps the bounded path
-        // (and its 400 above the candidate budget).
-        // The walk's cursor seek binds extra parameters: a filter list that
-        // leaves no room for them keeps the reference path, which accepts it.
-        let read = match correlated_walk_order(&sort)
-            .filter(|(order, _)| walk_admitted(*order, &pushed))
-        {
-            Some(walk_order) => self.correlated_page_walked(
-                filter,
-                &pushed,
-                &sort,
-                walk_order,
-                page_request,
-                CANDIDATE_BUDGET,
-            ),
-            None => self.correlated_page_in_memory(filter, &pushed, &sort, page_request),
+        let read = match self.correlated_page(filter, &sort, page_request, None) {
+            // Hidden rows may have spent the budget: read again under scan
+            // admission, charging only the rows the caller may read (#4136).
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
+                let server = self.clone();
+                let body = scoped.clone();
+                super::scan_blocking(move || {
+                    server.correlated_page(
+                        body.as_ref().and_then(|q| q.filter.as_ref()),
+                        &sort,
+                        body.as_ref().and_then(|q| q.page.as_ref()),
+                        Some(&visible),
+                    )
+                })
+                .await?
+            }
+            read => read,
         };
         let page = match read {
             Ok(page) => page,
@@ -1241,6 +1238,22 @@ fn sort_corr_entries(entries: &mut [CorrEntry], sort: &[query::SortKey]) {
     query::sort_items(entries, sort, corr_sort_val, corr_key);
 }
 
+/// Sorts the `matched` correlations in the reference order and pages them.
+fn page_correlations(
+    mut matched: Vec<CorrEntry>,
+    sort: &[query::SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<CorrPage, CorrPageError> {
+    sort_corr_entries(&mut matched, sort);
+    let sorted: Vec<((u64, u64), CorrEntry)> =
+        matched.into_iter().map(|e| (corr_key(&e), e)).collect();
+    let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+    Ok(CorrPage {
+        items: page.items,
+        response: page.response,
+    })
+}
+
 /// The history order a correlated search sorted by `sort` can be walked in
 /// (#4126): unsorted (the reference order is then `(messageKey,
 /// subscriptionKey)`, exactly a `messageKey` walk) or one native column.
@@ -1301,6 +1314,9 @@ struct CorrWalk<'a> {
     backwards: bool,
     /// Rows read per shard at most (plus one probe row).
     budget: usize,
+    /// Set on a restricted caller's scan-admitted retry (#4136): only the
+    /// rows this scope admits count against `budget`.
+    scope: Option<&'a ReadScope>,
 }
 
 /// What a walk found on one shard.
@@ -1451,6 +1467,85 @@ impl ServerImpl {
             .collect())
     }
 
+    /// One page of `searchCorrelatedMessageSubscriptions`.
+    ///
+    /// `scope` is `None` on the first attempt, where every row read counts
+    /// against the candidate budget. A restricted caller's retry passes its
+    /// scope, under scan admission: only rows it may read count, so hidden
+    /// rows never fail the search (#4136).
+    fn correlated_page(
+        &self,
+        filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        page_request: Option<&models::SearchQueryPageRequest>,
+        scope: Option<&ReadScope>,
+    ) -> Result<CorrPage, CorrPageError> {
+        let pushed = Pushed::correlated(filter);
+        // A sort the history can be walked in (#4126) reads only the page's
+        // candidates; any other sort (a joined attribute, several keys) keeps
+        // the bounded in-memory reference path. The walk is taken only where
+        // it never sorts the whole history: an order an existing index
+        // serves, or any native order under a keyed filter that bounds the
+        // candidates. Every other unfiltered order keeps the bounded path
+        // (and its 400 above the candidate budget).
+        // The walk's cursor seek binds extra parameters: a filter list that
+        // leaves no room for them keeps the reference path, which accepts it.
+        match (
+            correlated_walk_order(sort).filter(|(order, _)| walk_admitted(*order, &pushed)),
+            scope,
+        ) {
+            (Some(walk_order), _) => self.correlated_page_walked(
+                filter,
+                &pushed,
+                sort,
+                walk_order,
+                page_request,
+                CANDIDATE_BUDGET,
+                scope,
+            ),
+            (None, None) => self.correlated_page_in_memory(filter, &pushed, sort, page_request),
+            (None, Some(scope)) => self.correlated_page_scoped(
+                filter,
+                &pushed,
+                sort,
+                page_request,
+                CANDIDATE_BUDGET,
+                scope,
+            ),
+        }
+    }
+
+    /// [`Self::correlated_page_in_memory`] for a restricted caller (#4136):
+    /// the candidates are walked in key order, so only the rows `scope`
+    /// admits are held and counted against `budget` (per shard).
+    fn correlated_page_scoped(
+        &self,
+        filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+        pushed: &Pushed,
+        sort: &[query::SortKey],
+        page: Option<&models::SearchQueryPageRequest>,
+        budget: usize,
+        scope: &ReadScope,
+    ) -> Result<CorrPage, CorrPageError> {
+        let mut matched = Vec::new();
+        if let Some(predicates) = pushed.predicates("subscriptionKey", true) {
+            let walk = CorrWalk {
+                filter,
+                predicates: &predicates,
+                order: layer::CorrelationOrder::MessageKey,
+                descending: false,
+                backwards: false,
+                budget,
+                scope: Some(scope),
+            };
+            for (_, shard) in self.store.shards() {
+                let out = self.walk_correlations(&shard, &walk, None, usize::MAX, usize::MAX)?;
+                matched.extend(out.kept);
+            }
+        }
+        page_correlations(matched, sort, page)
+    }
+
     /// The reference path: every candidate under the per-shard budget,
     /// joined, matched, sorted and paged in memory. Serves the sorts no
     /// history walk orders ([`correlated_walk_order`]).
@@ -1462,19 +1557,12 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
     ) -> Result<CorrPage, CorrPageError> {
         let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false)?;
-        let mut matched: Vec<CorrEntry> = self
+        let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
             .filter(|e| corr_matches(filter, e))
             .collect();
-        sort_corr_entries(&mut matched, sort);
-        let sorted: Vec<((u64, u64), CorrEntry)> =
-            matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
-        Ok(CorrPage {
-            items: page.items,
-            response: page.response,
-        })
+        page_correlations(matched, sort, page)
     }
 
     /// Walks `shard`'s history in `walk` order strictly after `from`, in
@@ -1505,7 +1593,12 @@ impl ServerImpl {
         // reference path serves it.
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            let n = chunk.min(reach.saturating_sub(scanned));
+            // A restricted walk's budget says nothing about how many hidden
+            // rows lie ahead, so it does not shorten the chunk.
+            let (n, group_budget) = match walk.scope {
+                None => (chunk.min(reach.saturating_sub(scanned)), walk.budget),
+                Some(_) => (chunk.min(reach.max(WALK_CHUNK)), usize::MAX),
+            };
             let mut rows = shard
                 .with_read_conn(|c| {
                     layer::correlations_in_order(
@@ -1515,23 +1608,35 @@ impl ServerImpl {
                         walk.descending,
                         walk.backwards,
                         pos.as_ref(),
-                        (n, walk.budget),
+                        (n, group_budget),
                     )
                 })
                 .map_err(narrow)?;
             let exhausted = rows.len() < n;
             let in_budget = walk.budget.saturating_sub(scanned);
-            let over = rows.len() > in_budget;
-            rows.truncate(in_budget);
-            scanned = scanned.saturating_add(rows.len());
-            pos = rows.last().cloned();
+            let mut over = walk.scope.is_none() && rows.len() > in_budget;
+            if walk.scope.is_none() {
+                rows.truncate(in_budget);
+                scanned = scanned.saturating_add(rows.len());
+            }
+            if let Some(last) = rows.last() {
+                pos = Some(last.clone());
+            }
             // Count-only chunks skip the definition hydration when the
             // filter cannot observe it (#4151).
-            let entries = if out.kept.len() >= keep && !filter_needs_definition(walk.filter) {
-                self.correlated_entries_unhydrated(rows)?
-            } else {
+            let hydrate = walk.scope.is_some()
+                || out.kept.len() < keep
+                || filter_needs_definition(walk.filter);
+            let mut entries = if hydrate {
                 self.correlated_entries(rows)?
+            } else {
+                self.correlated_entries_unhydrated(rows)?
             };
+            if let Some(scope) = walk.scope {
+                (entries, over) =
+                    charge_visible(entries, scope, in_budget, |e| &e.process_definition_id);
+                scanned = scanned.saturating_add(entries.len());
+            }
             for e in entries {
                 if !corr_matches(walk.filter, &e) {
                     continue;
@@ -1601,6 +1706,7 @@ impl ServerImpl {
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
         budget: usize,
+        scope: Option<&ReadScope>,
     ) -> Result<CorrPage, CorrPageError> {
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1644,6 +1750,7 @@ impl ServerImpl {
             descending,
             backwards,
             budget,
+            scope,
         };
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -1769,6 +1876,24 @@ struct MsgSubPage {
     response: models::SearchQueryPageResponse,
 }
 
+/// Sorts the `matched` subscriptions in the reference order and pages them.
+fn page_subscriptions(
+    mut matched: Vec<MsgSubEntry>,
+    sort: &[query::SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<MsgSubPage, CorrPageError> {
+    sort_msg_sub_entries(&mut matched, sort);
+    let sorted: Vec<(u64, MsgSubEntry)> = matched
+        .into_iter()
+        .map(|e| (e.subscription_key, e))
+        .collect();
+    let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+    Ok(MsgSubPage {
+        items: page.items,
+        response: page.response,
+    })
+}
+
 /// A walked `searchMessageSubscriptions` source read from SQL. Start
 /// subscriptions are a small table, read budgeted and merged in memory.
 #[derive(Clone, Copy)]
@@ -1795,6 +1920,27 @@ struct SubWalk<'a> {
     backwards: bool,
     /// Rows read per source and shard at most (plus one probe row).
     budget: usize,
+    /// As [`CorrWalk::scope`], over entries.
+    scope: Option<&'a ReadScope>,
+}
+
+/// The entries of one chunk of a restricted walk (#4136) that count against
+/// its budget: those `scope` admits, cut to the `in_budget` left. Returns
+/// them with whether one more existed. Hidden entries never match the filter
+/// (it carries the scope), so dropping them here changes no result.
+fn charge_visible<T>(
+    entries: Vec<T>,
+    scope: &ReadScope,
+    in_budget: usize,
+    process_id: impl Fn(&T) -> &str,
+) -> (Vec<T>, bool) {
+    let mut visible: Vec<T> = entries
+        .into_iter()
+        .filter(|e| scope.admits(process_id(e)))
+        .collect();
+    let over = visible.len() > in_budget;
+    visible.truncate(in_budget);
+    (visible, over)
 }
 
 /// One chunk a [`SubWalk`] read.
@@ -1810,6 +1956,120 @@ struct SubChunk {
 }
 
 impl ServerImpl {
+    /// One page of `searchMessageSubscriptions`.
+    ///
+    /// `scope` is `None` on the first attempt, where every row read counts
+    /// against the candidate budget. A restricted caller's retry passes its
+    /// scope, under scan admission: only rows it may read count, so hidden
+    /// rows never fail the search (#4136).
+    fn subscription_page(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        sort: &[query::SortKey],
+        page_request: Option<&models::SearchQueryPageRequest>,
+        scope: Option<&ReadScope>,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let pushed = Pushed::open(filter);
+        // A sort every source can be walked in (#4142) reads only the page's
+        // candidates; any other sort (a joined attribute, `elementId`,
+        // `lastUpdatedDate`, several keys) keeps the bounded in-memory
+        // reference path. The walk is taken only where it never sorts a whole
+        // source: the index-served `messageSubscriptionKey` order, filtered or not;
+        // a keyed filter does not bound the candidates.
+        match (
+            subscription_walk_order(sort)
+                .filter(|(order, _)| subscription_walk_admitted(*order, &pushed)),
+            scope,
+        ) {
+            (Some(walk_order), _) => self.subscription_page_walked(
+                filter,
+                &pushed,
+                sort,
+                walk_order,
+                page_request,
+                CANDIDATE_BUDGET,
+                scope,
+            ),
+            (None, None) => self.subscription_page_in_memory(filter, sort, page_request),
+            (None, Some(scope)) => self.subscription_page_scoped(
+                filter,
+                &pushed,
+                sort,
+                page_request,
+                CANDIDATE_BUDGET,
+                scope,
+            ),
+        }
+    }
+
+    /// The start subscriptions matching `filter`. A restricted retry (`scope`)
+    /// reads this small table whole and charges only the admitted entries.
+    fn start_matches(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        wants: &SourceWants,
+        pushed: &Pushed,
+        budget: usize,
+        scope: Option<&ReadScope>,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        if !wants.start {
+            return Ok(Vec::new());
+        }
+        let cap = if scope.is_some() { usize::MAX } else { budget };
+        let mut entries = self.start_entries(self.start_subscription_rows(pushed, cap)?)?;
+        if let Some(scope) = scope {
+            let (visible, over) =
+                charge_visible(entries, scope, budget, |e| &e.process_definition_id);
+            if over {
+                return Err(NarrowFilter::Budget(budget));
+            }
+            entries = visible;
+        }
+        entries.retain(|e| msg_sub_matches(filter, e));
+        Ok(entries)
+    }
+
+    /// [`Self::subscription_page_in_memory`] for a restricted caller (#4136):
+    /// each source is walked in key order, so only the rows `scope` admits
+    /// are held and counted against `budget` (per source and shard).
+    fn subscription_page_scoped(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        pushed: &Pushed,
+        sort: &[query::SortKey],
+        page: Option<&models::SearchQueryPageRequest>,
+        budget: usize,
+        scope: &ReadScope,
+    ) -> Result<MsgSubPage, CorrPageError> {
+        let wants = SourceWants::of(filter, SubscriptionHistory::Include);
+        let mut matched = self.start_matches(filter, &wants, pushed, budget, Some(scope))?;
+        let mut seen = std::collections::HashSet::new();
+        for (wanted, source, field) in [
+            (wants.open, SubSource::Open, "messageSubscriptionKey"),
+            (wants.settled, SubSource::Settled, "subscriptionKey"),
+        ] {
+            let Some(predicates) = wanted.then(|| pushed.predicates(field, false)).flatten() else {
+                continue;
+            };
+            let walk = SubWalk {
+                filter,
+                source,
+                predicates: &predicates,
+                order: layer::SubscriptionOrder::SubscriptionKey,
+                descending: false,
+                backwards: false,
+                budget,
+                scope: Some(scope),
+            };
+            for (_, shard) in self.store.shards() {
+                let all = (usize::MAX, usize::MAX);
+                let out = self.walk_subscriptions(&shard, &walk, None, all, &mut seen)?;
+                matched.extend(out.kept);
+            }
+        }
+        page_subscriptions(matched, sort, page)
+    }
+
     /// The reference path: every candidate under the per-shard budget,
     /// joined, matched, sorted and paged in memory. Serves the sorts no
     /// walk orders ([`subscription_walk_order`]).
@@ -1819,21 +2079,12 @@ impl ServerImpl {
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
     ) -> Result<MsgSubPage, CorrPageError> {
-        let mut matched = self.matched_message_subscriptions_within(
+        let matched = self.matched_message_subscriptions_within(
             filter,
             SubscriptionHistory::Include,
             CANDIDATE_BUDGET,
         )?;
-        sort_msg_sub_entries(&mut matched, sort);
-        let sorted: Vec<(u64, MsgSubEntry)> = matched
-            .into_iter()
-            .map(|e| (e.subscription_key, e))
-            .collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
-        Ok(MsgSubPage {
-            items: page.items,
-            response: page.response,
-        })
+        page_subscriptions(matched, sort, page)
     }
 
     /// Reads one chunk of `walk` on `shard`: at most `n` rows strictly after
@@ -1952,12 +2203,27 @@ impl ServerImpl {
         let mut chunk = WALK_CHUNK;
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            let n = chunk.min(reach.saturating_sub(scanned));
             let in_budget = walk.budget.saturating_sub(scanned);
-            let got = self.subscription_chunk(shard, walk, pos.as_ref(), n, in_budget)?;
+            // As in `walk_correlations`: hidden rows are read, not charged.
+            let (n, cut) = match walk.scope {
+                None => (chunk.min(reach.saturating_sub(scanned)), in_budget),
+                Some(_) => (chunk.min(reach.max(WALK_CHUNK)), usize::MAX),
+            };
+            let mut got = self.subscription_chunk(shard, walk, pos.as_ref(), n, cut)?;
             let exhausted = got.read < n;
-            let over = got.read > in_budget;
-            scanned = scanned.saturating_add(got.kept_rows);
+            let over = match walk.scope {
+                None => {
+                    scanned = scanned.saturating_add(got.kept_rows);
+                    got.read > in_budget
+                }
+                Some(scope) => {
+                    let (visible, over) =
+                        charge_visible(got.entries, scope, in_budget, |e| &e.process_definition_id);
+                    scanned = scanned.saturating_add(visible.len());
+                    got.entries = visible;
+                    over
+                }
+            };
             if got.last.is_some() {
                 pos = got.last;
             }
@@ -2063,6 +2329,7 @@ impl ServerImpl {
         (order, descending): (layer::SubscriptionOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
         budget: usize,
+        scope: Option<&ReadScope>,
     ) -> Result<MsgSubPage, CorrPageError> {
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
@@ -2074,14 +2341,7 @@ impl ServerImpl {
             .settled
             .then(|| pushed.predicates("subscriptionKey", false))
             .flatten();
-        let starts: Vec<MsgSubEntry> = if wants.start {
-            self.start_entries(self.start_subscription_rows(pushed, budget)?)?
-                .into_iter()
-                .filter(|e| msg_sub_matches(filter, e))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let starts = self.start_matches(filter, &wants, pushed, budget, scope)?;
         let cursor_entry = |key: u64, field: &'static str| {
             self.subscription_cursor_entry(
                 filter,
@@ -2160,6 +2420,7 @@ impl ServerImpl {
                         descending,
                         backwards,
                         budget,
+                        scope,
                     },
                     from.clone(),
                     (keep, count_upto),
@@ -2186,6 +2447,7 @@ impl ServerImpl {
                             descending,
                             backwards: false,
                             budget,
+                            scope,
                         },
                         None,
                         (0, budget.saturating_add(1)),
@@ -2470,6 +2732,7 @@ mod tests {
                                 (order, desc),
                                 page.as_ref(),
                                 CANDIDATE_BUDGET,
+                                None,
                             )
                             .ok()
                             .expect("walked page");
@@ -2551,6 +2814,7 @@ mod tests {
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
                 CANDIDATE_BUDGET,
+                None,
             );
             let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p));
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
@@ -2581,6 +2845,7 @@ mod tests {
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
                 budget,
+                None,
             )
         };
         let exact = page(None, &pushed, 90).ok().expect("exact budget");
@@ -2615,6 +2880,7 @@ mod tests {
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
                 89,
+                None,
             )
             .ok()
             .expect("bounded");
@@ -2700,6 +2966,7 @@ mod tests {
                             (order, desc),
                             Some(&page),
                             CANDIDATE_BUDGET,
+                            None,
                         )
                         .ok()
                         .expect("walked page");
@@ -2767,6 +3034,7 @@ mod tests {
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
                 400,
+                None,
             )
         };
         let in_budget = (0..400).filter(|i| i % 37 == 0).count();
@@ -2914,6 +3182,7 @@ mod tests {
                         descending: false,
                         backwards: false,
                         budget: CANDIDATE_BUDGET,
+                        scope: None,
                     },
                     None,
                     (usize::MAX, usize::MAX),
@@ -3021,7 +3290,7 @@ mod tests {
             .collect();
         let both = |page: Option<models::SearchQueryPageRequest>| {
             let walked = server
-                .subscription_page_walked(filter, &pushed, sort, order, page.as_ref(), budget)
+                .subscription_page_walked(filter, &pushed, sort, order, page.as_ref(), budget, None)
                 .ok()
                 .expect("walked page");
             let reference = server
@@ -3182,6 +3451,7 @@ mod tests {
                 (layer::SubscriptionOrder::SubscriptionKey, false),
                 Some(&p),
                 300,
+                None,
             )
         };
         let bounded = page(3).ok().expect("page satisfied within the budget");
@@ -3218,6 +3488,7 @@ mod tests {
                     (layer::SubscriptionOrder::SubscriptionKey, false),
                     Some(&p),
                     CANDIDATE_BUDGET,
+                    None,
                 );
                 let reference = server.subscription_page_in_memory(filter, &[], Some(&p));
                 assert!(matches!(walked, Err(CorrPageError::Cursor(_))));

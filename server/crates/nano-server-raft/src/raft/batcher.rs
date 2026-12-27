@@ -1332,6 +1332,7 @@ pub(super) fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedIt
                     .to_string(),
             ),
             deployment: None,
+            job_error: None,
         });
     }
     if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {

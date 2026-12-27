@@ -4952,6 +4952,7 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
         error: None,
         error_title: None,
         deployment: None,
+        job_error: None,
     };
     let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");
     assert_eq!(stripped.events, vec![other]);

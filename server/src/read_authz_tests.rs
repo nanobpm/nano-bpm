@@ -1995,3 +1995,190 @@ fn a_scope_admitting_nothing_is_detected_before_the_read() {
     assert!(category_filter_admits_nothing(&c));
     assert!(!category_filter_admits_nothing(&None));
 }
+
+/// More rows than the message-subscription searches read per source and shard
+/// (their candidate budget is 100 000).
+const HIDDEN_ROWS: i64 = 100_050;
+
+/// Inserts `rows` rows, numbered `n.i` from 1, by the `INSERT … SELECT`
+/// `sql`, whose `?1` is `instance`. Their keys sort before every real row.
+fn hide(f: &Fixture, rows: i64, sql: &str, instance: u64) {
+    f.server.store.shards()[0]
+        .1
+        .with_read_conn(|c| {
+            c.execute(
+                &format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+                     WHERE i < {rows}) {sql}"
+                ),
+                [instance as i64],
+            )?;
+            Ok(())
+        })
+        .expect("hidden rows");
+}
+
+fn sorted_by(field: &str) -> serde_json::Value {
+    serde_json::json!({ "sort": [{ "field": field }] })
+}
+
+/// #4136 review: rows a restricted caller may not read never fail its search,
+/// however many precede the ones it may read, in the walked (key order) and
+/// in the in-memory (any other sort) plans.
+#[tokio::test]
+async fn hidden_message_subscriptions_never_exhaust_a_restricted_search() {
+    use apis::message_subscription::{
+        SearchCorrelatedMessageSubscriptionsResponse as Correlated,
+        SearchMessageSubscriptionsResponse as Subscriptions,
+    };
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    hide(
+        &f,
+        HIDDEN_ROWS,
+        "INSERT INTO message_subscriptions (subscription_key, instance_key, \
+         element_instance_key, element_id, message_name, correlation_key, created_at_ms) \
+         SELECT i, ?1, 1, 'work', 'm', 'k', 0 FROM n",
+        f.instances["pb"],
+    );
+    hide(
+        &f,
+        HIDDEN_ROWS,
+        "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+         instance_key, element_instance_key, element_id, message_name, correlation_key, \
+         correlation_time_ms, partition_id) \
+         SELECT i, i + 1000000, ?1, 1, 'work', 'm', 'k', 0, 1 FROM n",
+        f.instances["pb"],
+    );
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in [serde_json::json!({}), sorted_by("messageName")] {
+        let q = Some(serde_json::from_value(body.clone()).expect("a query"));
+        let open = as_alice(async {
+            ok!(
+                s.search_message_subscriptions_impl(&q),
+                Subscriptions::Status200_TheMessageSubscriptionSearchResult
+            )
+        })
+        .await;
+        assert_eq!(total(&open), 2, "{body}");
+        assert_eq!(field_values(&open, "processDefinitionId"), ["pa"], "{body}");
+        let q = Some(serde_json::from_value(body.clone()).expect("a query"));
+        let correlated = as_alice(async {
+            ok!(
+                s.search_correlated_message_subscriptions_impl(&q),
+                Correlated::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+            )
+        })
+        .await;
+        assert_eq!(total(&correlated), 1, "{body}");
+        assert_eq!(
+            field_values(&correlated, "processDefinitionId"),
+            ["pa"],
+            "{body}"
+        );
+    }
+}
+
+/// #4136 review: as above, for open wait states.
+#[tokio::test]
+async fn hidden_wait_states_never_exhaust_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    hide(
+        &f,
+        nanobpmn_read_model::OPEN_WAITS_ROW_BUDGET as i64 + 50,
+        "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+         element_instance_key, element_id, detail) \
+         SELECT i, 'TIMER', ?1, i, 'e', 'd' FROM n",
+        f.instances["pb"],
+    );
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(
+        as_alice(wait_state_instances(s)).await,
+        [f.instances["pa"].to_string()]
+    );
+}
+
+/// #4136 review: a caller with no readable process gets the empty page for
+/// the cursor an earlier page of the same search returned, and the `400` for
+/// a malformed one.
+#[tokio::test]
+async fn an_empty_wait_state_scope_accepts_a_search_cursor() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let f = fixture().await;
+    let s = &f.server;
+    let body = |page: serde_json::Value| {
+        Some(serde_json::from_value(serde_json::json!({ "page": page })).expect("a query"))
+    };
+    let first = ok!(
+        s.search_element_instance_wait_states_impl(&body(serde_json::json!({ "limit": 1 }))),
+        Resp::Status200_TheElementInstanceWaitStateSearchResult
+    );
+    let cursor = first["page"]["endCursor"].as_str().expect("a cursor");
+    let next = body(serde_json::json!({ "limit": 1, "after": cursor }));
+    let empty = as_alice(async {
+        ok!(
+            s.search_element_instance_wait_states_impl(&next),
+            Resp::Status200_TheElementInstanceWaitStateSearchResult
+        )
+    })
+    .await;
+    assert_eq!(total(&empty), 0);
+    let malformed = body(serde_json::json!({ "limit": 1, "after": "AAAA" }));
+    let refused = as_alice(s.search_element_instance_wait_states_impl(&malformed)).await;
+    assert!(
+        matches!(refused, Ok(Resp::Status400_TheProvidedDataIsNotValid(_))),
+        "{refused:?}"
+    );
+}
+
+/// #4136 review: audit entries of ungranted categories never fail a
+/// restricted search, whether the query layer or the bounded in-memory
+/// fallback answers it. The fallback reads at most 200 000 rows of a shard.
+#[tokio::test]
+async fn hidden_audit_categories_never_exhaust_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    for (rows, base, category) in [(201_000, 0, "ADMIN"), (3, 1_000_000, "USER_TASKS")] {
+        hide(
+            &f,
+            rows,
+            &format!(
+                "INSERT INTO audit_logs (key, operation_type, entity_type, category, result, \
+                 actor_type, tenant_id, timestamp_ms, process_instance_key) \
+                 SELECT i + {base}, 'COMPLETE', 'USER_TASK', '{category}', 'SUCCESS', 'USER', \
+                 '<default>', i, ?1 FROM n"
+            ),
+            f.instances["pb"],
+        );
+    }
+    grant(
+        s,
+        AuthorizationResourceType::AuditLog,
+        ResourceMatcher::Id("USER_TASKS".into()),
+        PermissionType::Read,
+    )
+    .await;
+    for body in [
+        serde_json::json!({}),
+        sorted_by("timestamp"),
+        sorted_by("category"),
+        serde_json::json!({ "filter": { "result": "SUCCESS" } }),
+    ] {
+        let q = Some(serde_json::from_value(body.clone()).expect("a query"));
+        let page = as_alice(audit_page(s, q)).await;
+        assert_eq!(total(&page), 3, "{body}");
+        assert_eq!(field_values(&page, "category"), ["USER_TASKS"], "{body}");
+    }
+}

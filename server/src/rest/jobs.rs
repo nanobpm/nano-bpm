@@ -130,7 +130,7 @@ impl ServerImpl {
             // Settlement accounting + long-poll wake run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], _| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
                     if let Some((job_type, worker)) = metadata {
@@ -412,7 +412,7 @@ impl ServerImpl {
             // Settlement accounting + long-poll wakes run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], _| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
                     if let Some((job_type, worker)) = metadata {
@@ -643,14 +643,15 @@ impl ServerImpl {
         let stat_error_code = body_error_code.clone();
         let stat_error_message = error_message.clone();
         if self.raft_replicated() {
-            let metadata = self.job_error_metadata(job_key).await;
             // Settlement accounting + long-poll wake run once the write is
             // durable, even after a 503 reply timeout (#3270).
             let server = self.clone();
-            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+            let on_durable: JobEffects = Box::new(move |events: &[Event], job_error| {
                 if settles_a_job(events) {
                     server.note_job_completion("rest");
-                    if let Some(meta) = metadata {
+                    // Read by the apply itself, so a migration committed
+                    // meanwhile cannot misattribute the error (#4136).
+                    if let Some(meta) = job_error {
                         server.job_statistics.record_error(
                             meta,
                             stat_error_code,

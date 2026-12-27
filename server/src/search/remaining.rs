@@ -143,7 +143,18 @@ impl ServerImpl {
         }
         let body = &scoped;
         let started = std::time::Instant::now();
-        match audit_logs_layer::search(&self.read_source(), body.as_ref()) {
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let served = if audit_logs_layer::merges_categories(filter) {
+            let server = self.clone();
+            let body = body.clone();
+            super::scan_blocking(move || {
+                audit_logs_layer::search(&server.read_source(), body.as_ref())
+            })
+            .await?
+        } else {
+            audit_logs_layer::search(&self.read_source(), body.as_ref())
+        };
+        match served {
             Ok(Some((result, stats))) => {
                 super::observe_query("searchAuditLogs", &stats, started.elapsed());
                 Ok(Resp::Status200_TheAuditLogsSearchResult(result))
@@ -2499,14 +2510,14 @@ pub(crate) mod resources_layer {
 /// layer (#4138): the same shape as [`incidents_layer`] over the declared
 /// [`AUDIT_LOGS`](nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS)
 /// fields. Pushed: plain or `$eq` equality on `auditLogKey` and
-/// `processInstanceKey`, a plain `userTaskKey` (and the user-task route's
+/// `processInstanceKey`, `$eq` / `$in` on `category`, a plain `userTaskKey` (and the user-task route's
 /// path key), sorted by key or `timestamp`. Everything else (the other
 /// filters, other operators and sorts, offset or backward paging) yields
 /// `None` and the in-memory pipeline answers it.
 pub(crate) mod audit_logs_layer {
     use nanobpmn_read_model::AuditLogRow;
     use nanobpmn_read_model::query::resources::remaining::AUDIT_LOGS;
-    use nanobpmn_read_model::query::{Predicate, QueryStats, Sort, Value};
+    use nanobpmn_read_model::query::{Op, Predicate, QueryStats, Sort, Value};
     use nanobpmn_search::audit_log::{
         audit_log_result, match_audit_log_filter, match_user_task_audit_log_filter,
     };
@@ -2536,6 +2547,45 @@ pub(crate) mod audit_logs_layer {
             }
             canonical_key(&dollar_eq.as_ref()?.0)?
         }};
+    }
+
+    /// The category filter as one predicate: `$eq`, `$in` or both (a
+    /// restricted caller's scope is an `$in` of its granted categories,
+    /// #4136); any other operator defers. One category is an equality, which
+    /// the category indexes serve in page order.
+    fn category_predicate(c: &models::CategoryFilterProperty) -> Option<Predicate> {
+        let mut names: Vec<String> = match c {
+            models::CategoryFilterProperty::AuditLogCategoryEnum(c) => vec![c.to_string()],
+            models::CategoryFilterProperty::AdvancedCategoryFilter(a) => {
+                let models::AdvancedCategoryFilter {
+                    dollar_eq,
+                    dollar_neq,
+                    dollar_exists,
+                    dollar_in,
+                    dollar_like,
+                } = a;
+                if dollar_neq.is_some() || dollar_exists.is_some() || dollar_like.is_some() {
+                    return None;
+                }
+                match (dollar_eq, dollar_in) {
+                    (None, None) => return None,
+                    (Some(eq), None) => vec![eq.to_string()],
+                    (eq, Some(in_)) => in_
+                        .iter()
+                        .filter(|c| eq.as_ref().is_none_or(|eq| eq == *c))
+                        .map(ToString::to_string)
+                        .collect(),
+                }
+            }
+        };
+        names.sort_unstable();
+        names.dedup();
+        let op = if names.len() == 1 { Op::Eq } else { Op::In };
+        Some(Predicate::new(
+            "category",
+            op,
+            names.into_iter().map(Value::Text).collect(),
+        ))
     }
 
     /// The `searchAuditLogs` filter as layer predicates, or `None` when some
@@ -2585,7 +2635,6 @@ pub(crate) mod audit_logs_layer {
             || agent_element_id.is_some()
             || entity_key.is_some()
             || entity_type.is_some()
-            || category.is_some()
             || deployment_key.is_some()
             || form_key.is_some()
             || resource_key.is_some()
@@ -2611,6 +2660,9 @@ pub(crate) mod audit_logs_layer {
             // Every Nano entry belongs to the default tenant.
             Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
             Some(_) => return None,
+        }
+        if let Some(c) = category {
+            preds.push(category_predicate(c)?);
         }
         match audit_log_key {
             None => {}
@@ -2660,6 +2712,10 @@ pub(crate) mod audit_logs_layer {
                 user_task_key: f.user_task_key.clone(),
                 ..models::AuditLogFilter::new()
             },
+            models::AuditLogFilter {
+                category: f.category.clone(),
+                ..models::AuditLogFilter::new()
+            },
         ]
         .iter()
         .filter_map(predicates)
@@ -2674,6 +2730,16 @@ pub(crate) mod audit_logs_layer {
     /// Whether [`fallback_rows`] reads by an exact key rather than scanning.
     pub(crate) fn fallback_is_selective(filter: Option<&models::AuditLogFilter>) -> bool {
         filter.and_then(exact_key).is_some()
+    }
+
+    /// Whether [`search`] may have to sort the matches of several categories
+    /// (no index yields them in page order): it then runs under scan
+    /// admission, like a fallback (#4136).
+    pub(crate) fn merges_categories(filter: Option<&models::AuditLogFilter>) -> bool {
+        filter
+            .and_then(|f| f.category.as_ref())
+            .and_then(category_predicate)
+            .is_some_and(|p| p.values.len() > 1)
     }
 
     fn exact_key(f: &models::AuditLogFilter) -> Option<u64> {
@@ -4781,7 +4847,7 @@ mod audit_logs_layer_tests {
                 c.execute(
                     "INSERT INTO audit_logs (key, operation_type, entity_type, category, \
                      result, actor_type, tenant_id, timestamp_ms, process_instance_key, \
-                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', 'USER_TASKS', \
+                     user_task_key) VALUES (?1, 'COMPLETE', 'USER_TASK', ?6, \
                      ?2, 'USER', '<default>', ?3, ?4, ?5)",
                     nanobpmn_read_model::query::rusqlite::params![
                         key as i64,
@@ -4793,6 +4859,11 @@ mod audit_logs_layer_tests {
                         1_000 + (k % 5) as i64,
                         instance,
                         task,
+                        if k.is_multiple_of(4) {
+                            "ADMIN"
+                        } else {
+                            "USER_TASKS"
+                        },
                     ],
                 )?;
                 Ok(())
@@ -4883,6 +4954,10 @@ mod audit_logs_layer_tests {
             json!({ "tenantId": "<default>" }),
             json!({ "processInstanceKey": "100", "userTaskKey": "202" }),
             json!({ "auditLogKey": "4", "processInstanceKey": "101" }),
+            json!({ "category": "ADMIN" }),
+            json!({ "category": { "$in": ["ADMIN", "USER_TASKS"] } }),
+            json!({ "category": { "$eq": "ADMIN", "$in": ["USER_TASKS"] } }),
+            json!({ "category": { "$in": ["USER_TASKS"] }, "processInstanceKey": "101" }),
         ]
     }
 

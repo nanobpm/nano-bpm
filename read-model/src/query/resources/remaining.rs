@@ -287,6 +287,15 @@ pub const AUDIT_LOGS: ResourceDecl = ResourceDecl {
             ops: &[Op::Eq],
             sortable: false,
         },
+        // The category an `AUDIT_LOG` grant names (#4136): a restricted search
+        // is this equality, or an `$in` of the granted categories.
+        FieldDecl {
+            name: "category",
+            column: "category",
+            ty: ColumnType::Text,
+            ops: &[Op::Eq, Op::In],
+            sortable: false,
+        },
         FieldDecl {
             name: "timestamp",
             column: "timestamp_ms",
@@ -1043,6 +1052,39 @@ pub const INDEXES: &[IndexDecl] = &[
             "(key < 0)",
             "key",
         ],
+        where_clause: None,
+    },
+    // The entries of one category (#4136): the scope of a restricted caller.
+    IndexDecl {
+        name: "qx_audit_logs_category_key",
+        table: "audit_logs",
+        columns: &["category", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_category_time_key",
+        table: "audit_logs",
+        columns: &["category", "timestamp_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_category_time_key_desc",
+        table: "audit_logs",
+        columns: &["category", "timestamp_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // A key scope restricted to one category (#4136), so neither the scope's
+    // other categories nor the category's other scopes are read.
+    IndexDecl {
+        name: "qx_audit_logs_instance_category_key",
+        table: "audit_logs",
+        columns: &["process_instance_key", "category", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_audit_logs_user_task_category_key",
+        table: "audit_logs",
+        columns: &["user_task_key", "category", "(key < 0)", "key"],
         where_clause: None,
     },
     // A scope key sorted by a key column (#3884). The compiler orders key
@@ -2923,6 +2965,48 @@ mod tests {
         s
     }
 
+    fn category() -> Predicate {
+        Predicate::new("category", Op::Eq, vec![Value::Text("USER_TASKS".into())])
+    }
+
+    /// A restricted caller's category (#4136) never displaces the far more
+    /// selective key scope: the page still seeks an index led by the scope.
+    #[test]
+    fn audit_log_category_keeps_the_key_scope_index() {
+        let s = audit_store(60);
+        for (field, value, index) in [
+            ("processInstanceKey", 101, "qx_audit_logs_instance_"),
+            ("userTaskKey", 201, "qx_audit_logs_user_task_"),
+        ] {
+            for sort in [None, Some(false), Some(true)] {
+                let spec = QuerySpec {
+                    predicates: vec![
+                        category(),
+                        Predicate::new(field, Op::Eq, vec![Value::Int(value)]),
+                    ],
+                    sort: sort
+                        .map(|descending| Sort {
+                            field: "timestamp".into(),
+                            descending,
+                        })
+                        .into_iter()
+                        .collect(),
+                    limit: 10,
+                    ..QuerySpec::default()
+                };
+                let plan = s
+                    .with_read_conn(|c| explain_spec(c, &AUDIT_LOGS, &spec))
+                    .unwrap();
+                let text = format!("{plan:?}");
+                assert!(text.contains(index), "{field} {sort:?}: {text}");
+                assert!(
+                    !text.contains("qx_audit_logs_category_"),
+                    "{field} {sort:?}: {text}"
+                );
+            }
+        }
+    }
+
     fn audit_filters() -> Vec<Vec<Predicate>> {
         let key = |f: &str, v: i64| Predicate::new(f, Op::Eq, vec![Value::Int(v)]);
         vec![
@@ -2931,6 +3015,9 @@ mod tests {
             vec![key("processInstanceKey", 101)],
             vec![key("userTaskKey", 201)],
             vec![key("processInstanceKey", 101), key("userTaskKey", 201)],
+            vec![category()],
+            vec![category(), key("processInstanceKey", 101)],
+            vec![category(), key("userTaskKey", 201)],
         ]
     }
 
@@ -3027,7 +3114,7 @@ mod tests {
             .filter(|i| i.table == "audit_logs")
             .map(|i| i.name)
             .collect();
-        assert_eq!(new.len(), 12, "{new:?}");
+        assert_eq!(new.len(), 17, "{new:?}");
         drop(ReadStore::open(Some(&path)).unwrap());
         {
             let c = Connection::open(&path).unwrap();

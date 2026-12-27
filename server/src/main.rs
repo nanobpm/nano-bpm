@@ -160,6 +160,7 @@ use axum::body::Body;
 use axum::extract::Multipart;
 use axum::response::Response;
 use http::StatusCode;
+use nano_server_raft::job_error::JobErrorMeta;
 // The runtime/engine-glue and raft/consensus layers were extracted into the
 // `nano-server-runtime` and `nano-server-raft` library crates (ADR 0064,
 // Phase 2). Re-export their modules at this crate's root so every existing
@@ -1920,30 +1921,6 @@ impl JobErrorEntry {
                 .process_id
                 .as_deref()
                 .is_some_and(|p| scope.admits(p))
-    }
-}
-
-/// What a thrown business error records about its job, read before the
-/// command drops the job.
-#[derive(Clone)]
-struct JobErrorMeta {
-    job_type: String,
-    worker: Option<String>,
-    /// The BPMN process id the job ran under.
-    process_id: Option<String>,
-}
-
-impl JobErrorMeta {
-    fn of(state: &nanobpmn_engine_core::State, job_key: Key) -> Option<Self> {
-        let job = state.jobs.get(&job_key)?;
-        Some(Self {
-            job_type: job.job_type.clone(),
-            worker: job.worker.clone(),
-            process_id: state
-                .instances
-                .get(&job.instance_key)
-                .map(|i| i.process_id.clone()),
-        })
     }
 }
 
@@ -7422,9 +7399,19 @@ const JOB_COMMAND_ROUND_TRIP_FAILED: &str = "The job command's apply did not com
 
 /// The post-durability effects of a REST job command (#3270): settlement
 /// accounting and activation / long-poll notifications, given the command's
-/// events. They run on a continuation of the writer's ack, never on the
+/// events and, for a thrown error under Raft, the job it settled as read by
+/// the apply itself (#4136). They run on a continuation of the writer's ack, never on the
 /// request future.
-type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
+type JobEffects = Box<dyn FnOnce(&[Event], Option<JobErrorMeta>) + Send + 'static>;
+
+/// What the state machine read in the engine turn that applied a proposed
+/// command, returned next to the command's events.
+struct ApplyReads {
+    /// A deployment's requested resources (#2244).
+    deployment: Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+    /// The job a thrown error settled (#4136).
+    job_error: Option<JobErrorMeta>,
+}
 
 /// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
 /// detached task, when — and only when — the write behind `commit` becomes
@@ -7452,6 +7439,7 @@ fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) ->
 /// strand its effects, so the output must never carry one.
 async fn settle_job_proposal(
     outcome: JobStreamOutcome,
+    job_error: Option<JobErrorMeta>,
     on_durable: Option<JobEffects>,
 ) -> JobStreamOutcome {
     let (events, commit) = outcome?;
@@ -7459,7 +7447,7 @@ async fn settle_job_proposal(
         return Err((503, crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string()));
     }
     if let Some(effects) = on_durable {
-        effects(&events);
+        effects(&events, job_error);
     }
     Ok((events, Commit::ready()))
 }
@@ -33486,17 +33474,12 @@ impl ServerImpl {
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
         let server = self.clone();
         let proposal = nano_server_storage::caller_scope::spawn(async move {
-            let outcome = server
-                .propose_partition_command_ref(
-                    key,
-                    command,
-                    record_stream_outcome,
-                    operation_reference,
-                )
-                .await;
+            let (events, reads) = server
+                .propose_partition_outcome(key, command, record_stream_outcome, operation_reference)
+                .await?;
             // The effects ride on the detached proposal, so they still run when
             // the caller's bounded wait gave up first (#3270).
-            settle_job_proposal(outcome, on_durable).await
+            settle_job_proposal(Ok((events, Commit::ready())), reads.job_error, on_durable).await
         });
         bound_job_proposal(proposal, crate::falcon::job_ack_timeout()).await
     }
@@ -33550,25 +33533,20 @@ impl ServerImpl {
     > {
         self.propose_partition_outcome(0, command, false, None)
             .await
+            .map(|(events, reads)| (events, reads.deployment))
     }
 
     /// The shared Raft propose funnel behind
     /// [`propose_partition_command_ref`](Self::propose_partition_command_ref)
     /// and [`propose_deployment`](Self::propose_deployment): the committed
-    /// events plus any apply-time deployment resolution.
+    /// events plus what the apply's own engine turn read.
     async fn propose_partition_outcome(
         &self,
         key: Key,
         command: Command,
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
-    ) -> Result<
-        (
-            Arc<Vec<Event>>,
-            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
-        ),
-        (u16, String),
-    > {
+    ) -> Result<(Arc<Vec<Event>>, ApplyReads), (u16, String)> {
         self.propose_partition_outcome_kinded(
             key,
             command,
@@ -33587,13 +33565,7 @@ impl ServerImpl {
         command: Command,
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
-    ) -> Result<
-        (
-            Arc<Vec<Event>>,
-            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
-        ),
-        Refusal,
-    > {
+    ) -> Result<(Arc<Vec<Event>>, ApplyReads), Refusal> {
         let p = partition_of(key);
         // Bounded completion write-pause (ADR 0019): while this node is handing
         // `p` back to its returning owner, pause job-mutation writes so the raft
@@ -33668,7 +33640,13 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((Arc::new(response.events), response.deployment))
+        Ok((
+            Arc::new(response.events),
+            ApplyReads {
+                deployment: response.deployment,
+                job_error: response.job_error,
+            },
+        ))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
@@ -33680,13 +33658,6 @@ impl ServerImpl {
                     .get(&job_key)
                     .map(|job| (job.job_type.clone(), job.worker.clone()))
             })
-            .await
-    }
-
-    /// [`JobErrorMeta`] of a job, read on its partition's engine actor.
-    async fn job_error_metadata(&self, job_key: Key) -> Option<JobErrorMeta> {
-        self.engine_handle_for(partition_of(job_key))?
-            .with(move |journal| JobErrorMeta::of(journal.state(), job_key))
             .await
     }
 
@@ -33777,7 +33748,7 @@ impl ServerImpl {
     /// durable after a 503 timeout still settles; [`crate::falcon`] runs none.
     fn stream_job_effects(&self) -> JobEffects {
         let server = self.clone();
-        Box::new(move |events: &[Event]| {
+        Box::new(move |events: &[Event], _| {
             if settles_a_job(events) {
                 server.note_job_completion("stream");
             }
@@ -33811,7 +33782,7 @@ impl ServerImpl {
                     }
                     let effects = server.stream_job_effects();
                     let applied = Arc::clone(&events);
-                    let commit = run_after_durable(commit, move || effects(&applied));
+                    let commit = run_after_durable(commit, move || effects(&applied, None));
                     (events, commit)
                 })
             })
