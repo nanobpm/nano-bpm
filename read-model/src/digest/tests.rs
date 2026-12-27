@@ -230,8 +230,7 @@ fn latest_data_migration() -> MigrationChange {
 
 /// Turns a current store into the shape of the version before the newest
 /// data-changing migration: the column that migration added is dropped and
-/// the version rewound to just below it (the later additive `export_clock`
-/// table, #4331, is dropped too). Independent of how many additive
+/// the version rewound to just below it. Independent of how many additive
 /// versions follow it; returns the rewound version.
 fn downgrade_to_previous_version(path: &Path) -> i64 {
     // The drift guard ties this helper to the migration it undoes: a newer
@@ -239,9 +238,9 @@ fn downgrade_to_previous_version(path: &Path) -> i64 {
     let latest = latest_data_migration();
     assert_eq!(
         latest.scope,
-        ChangeScope::Column("process_definitions", "is_latest"),
+        ChangeScope::Column("jobs", "priority"),
         "the newest data-changing migration (v{}) is no longer \
-         process_definitions.is_latest: extend downgrade_to_previous_version \
+         jobs.priority: extend downgrade_to_previous_version \
          (read-model/src/digest/tests.rs) to undo {:?}",
         latest.version,
         latest.scope
@@ -250,7 +249,7 @@ fn downgrade_to_previous_version(path: &Path) -> i64 {
     let indexes: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_master WHERE type = 'index' \
-             AND tbl_name = 'process_definitions' AND sql LIKE '%is_latest%'",
+             AND tbl_name = 'jobs' AND sql LIKE '%priority%'",
         )
         .unwrap()
         .query_map([], |r| r.get(0))
@@ -262,8 +261,7 @@ fn downgrade_to_previous_version(path: &Path) -> i64 {
     }
     let rewound = latest.version - 1;
     conn.execute_batch(&format!(
-        "ALTER TABLE process_definitions DROP COLUMN is_latest; \
-         DROP TABLE IF EXISTS export_clock; \
+        "ALTER TABLE jobs DROP COLUMN priority; \
          UPDATE meta SET v = {rewound} WHERE k = 'schema_version';"
     ))
     .unwrap();
@@ -286,7 +284,7 @@ fn digests_match_across_a_read_model_migration() {
     seed_definitions(&old);
     let rewound = downgrade_to_previous_version(&old);
     // The standby runs the newer release: its copy of the older store is
-    // migrated (and `is_latest` backfilled) when it opens.
+    // migrated (and `priority` added) when it opens.
     copy_store(&old, &copy);
     drop(ReadStore::open(Some(&copy)).unwrap());
     let (co, cc) = (
@@ -302,18 +300,18 @@ fn digests_match_across_a_read_model_migration() {
         DigestPlan::between(&sc, &so).unwrap(),
         "the plan is symmetric"
     );
-    assert!(!plan.tables["process_definitions"].contains("is_latest"));
-    assert!(plan.tables["process_definitions"].contains("version"));
+    assert!(!plan.tables["jobs"].contains("priority"));
+    assert!(plan.tables["jobs"].contains("retries"));
     let (a, b) = (digest(&co, &plan).unwrap(), digest(&cc, &plan).unwrap());
     assert!(
         a.mismatches(&b).is_empty(),
         "mismatches: {:?}",
         a.mismatches(&b)
     );
-    // Agreement is not a full pass: the result names the backfilled column.
-    let is_latest = NotCompared::Column("process_definitions".into(), "is_latest".into());
-    assert_eq!(is_latest.to_string(), "process_definitions.is_latest");
-    let mut not_compared = BTreeSet::from([is_latest]);
+    // Agreement is not a full pass: the result names the added column.
+    let priority = NotCompared::Column("jobs".into(), "priority".into());
+    assert_eq!(priority.to_string(), "jobs.priority");
+    let mut not_compared = BTreeSet::from([priority]);
     not_compared.extend(
         UNGATED_REPAIRS
             .iter()

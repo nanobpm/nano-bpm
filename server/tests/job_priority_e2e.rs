@@ -26,7 +26,7 @@ use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use raft_cluster::{Cluster, request, wait_for};
+use raft_cluster::{Cluster, partition_of, request, wait_for};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -377,64 +377,78 @@ fn the_push_stream_serves_the_highest_priority_first() {
     assert_eq!(served, expected);
 }
 
-/// RF 3: an update sent to any member reaches the job's partition, survives a
-/// member loss, and is served in order by the members that remain.
+/// RF 3: an update sent to any member reaches the job's partition and survives
+/// the loss of its leader. Each partition serves its own jobs in order.
 #[test]
 fn rf3_members_agree_on_updated_priorities_after_a_member_loss() {
+    const NODES: usize = 3;
+    const PARTITIONS: usize = 3;
     let scenario = scenario();
-    let mut c = Cluster::new::<3>(1, &[]);
-    for id in 0..3 {
+    let mut c = Cluster::new::<NODES>(PARTITIONS as u64, &[]);
+    for id in 0..NODES {
         c.start(id);
     }
-    let leader = usize::try_from(c.wait_converged("the cluster to elect a leader")[0]).unwrap();
-    let follower = (leader + 1) % 3;
+    let leaders = c.wait_converged("the cluster to elect leaders");
+    let victim = usize::try_from(leaders[0]).unwrap();
+    let survivor = (victim + 1) % NODES;
     let api = Api {
-        port: c.port(follower),
+        port: c.port(survivor),
     };
     api.deploy_scenario(&scenario);
     // Until every member is known to support the rules, a job that declares no
     // priority gets the previous release's 50; from then on it gets 0.
-    wait_for(
-        "the job priority rules to activate",
-        Duration::from_secs(60),
-        || {
-            let probe = api.create(&scenario, "unset");
-            let (instance, priority, _) = api.next();
-            assert_eq!(instance, probe);
-            assert!(priority == 0 || priority == 50, "priority {priority}");
-            priority == 0
-        },
-    );
-    let created = api.create_all(&scenario);
-    let mut expected = expected_order(&scenario, &created);
+    let mut activated = [false; PARTITIONS];
+    wait_for("the rules to activate", Duration::from_secs(60), || {
+        let probe = api.create(&scenario, "unset");
+        let (instance, priority, _) = api.next();
+        assert_eq!(instance, probe);
+        assert!(priority == 0 || priority == 50, "priority {priority}");
+        activated[partition_of(probe.parse().unwrap())] |= priority == 0;
+        activated == [true; PARTITIONS]
+    });
 
-    // The lowest job becomes the highest, through a follower.
-    let (last, _) = expected.pop().unwrap();
+    // The scenario's jobs, spread over every partition.
+    let priority_of = |id: &Value| {
+        let processes = scenario["processes"].as_array().unwrap();
+        let process = processes.iter().find(|p| p["id"] == *id).unwrap();
+        process["priority"].as_i64().unwrap()
+    };
+    let mut expected: [Vec<(i64, u64)>; PARTITIONS] = Default::default();
+    for _ in 0..PARTITIONS {
+        for id in scenario["createOrder"].as_array().unwrap() {
+            let key: u64 = api.create(&scenario, id.as_str().unwrap()).parse().unwrap();
+            expected[partition_of(key)].push((priority_of(id), key));
+        }
+    }
+
+    // A lowest-priority job of the partition the victim leads moves up.
+    let moved = expected[0].iter_mut().min_by_key(|j| j.0).expect("jobs");
+    moved.0 = 1000;
+    let filter = json!({ "filter": { "processInstanceKey": format!("{}", moved.1) } });
     let mut job_key = String::new();
+    // A member's search covers the partitions it exports.
     wait_for("the job to be searchable", Duration::from_secs(30), || {
-        let found = api.ok(
-            "POST",
-            "/v2/jobs/search",
-            &json!({ "filter": { "processInstanceKey": last } }),
-        );
-        job_key = found["items"][0]["jobKey"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        !job_key.is_empty()
+        (0..NODES).any(|id| {
+            let member = Api { port: c.port(id) };
+            let found = member.ok("POST", "/v2/jobs/search", &filter);
+            let key = found["items"][0]["jobKey"].as_str().unwrap_or_default();
+            job_key = String::from(key);
+            !job_key.is_empty()
+        })
     });
     assert_eq!(api.update(&job_key, &json!({ "priority": 1000 })), 204);
-    // Only the 2147483647 job is still ahead of it.
-    expected.insert(1, (last, 1000));
 
-    c.stop(leader);
-    c.wait_converged("a new leader");
-    let served: Vec<_> = created
-        .iter()
-        .map(|_| {
-            let (instance, priority, _) = api.next();
-            (instance, priority)
-        })
-        .collect();
+    c.stop(victim);
+    c.wait_converged("new leaders");
+    let total = expected.iter().map(Vec::len).sum();
+    let mut served: [Vec<(i64, u64)>; PARTITIONS] = Default::default();
+    for _ in 0..total {
+        let (instance, priority, _) = api.next();
+        let key: u64 = instance.parse().unwrap();
+        served[partition_of(key)].push((priority, key));
+    }
+    for jobs in &mut expected {
+        jobs.sort_by_key(|&(priority, key)| (std::cmp::Reverse(priority), key));
+    }
     assert_eq!(served, expected);
 }

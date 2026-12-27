@@ -6,6 +6,7 @@ mod engine_enforcement_rf3;
 mod exporting_pause_rf3;
 mod exporting_replica_rf3;
 mod instance_less_forward_rf3;
+mod job_priority_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
 mod mixed_version_active_read_rf3;
@@ -26061,19 +26062,13 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
         "an empty changeset must be rejected"
     );
 
-    // Out-of-range values are 400s: priority outside 0..=100, and — since the
-    // upstream schema types them as signed — negative retries/timeout.
-    let mut bad_priority = models::JobChangeset::new();
-    bad_priority.priority = Some(types::Nullable::Present(200));
+    // Out-of-range values are 400s: negative retries/timeout, which the
+    // upstream schema types as signed. Any 32-bit priority is valid (#4663).
     let mut bad_retries = models::JobChangeset::new();
     bad_retries.retries = Some(types::Nullable::Present(-1));
     let mut bad_timeout = models::JobChangeset::new();
     bad_timeout.timeout = Some(types::Nullable::Present(-1));
-    for (what, changeset) in [
-        ("priority", bad_priority),
-        ("retries", bad_retries),
-        ("timeout", bad_timeout),
-    ] {
+    for (what, changeset) in [("retries", bad_retries), ("timeout", bad_timeout)] {
         assert!(
             rejected(
                 server
@@ -26083,6 +26078,15 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
             ),
             "an out-of-range {what} must be rejected"
         );
+    }
+    for priority in [i32::MIN, -1, 101, i32::MAX] {
+        let mut changeset = models::JobChangeset::new();
+        changeset.priority = Some(types::Nullable::Present(priority));
+        let answer = server
+            .update_jobs_batch_operation_impl(&request(changeset))
+            .await
+            .unwrap();
+        assert!(!rejected(answer), "priority {priority} is valid");
     }
 }
 
@@ -26129,7 +26133,6 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
         ("worker", serde_json::json!("w")),
         ("processDefinitionId", serde_json::json!("p")),
         ("tenantId", serde_json::json!("<default>")),
-        ("priority", serde_json::json!(0)),
         ("deniedReason", serde_json::json!("x")),
         ("isDenied", serde_json::json!(true)),
     ] {
@@ -26152,6 +26155,14 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
             Resp::Status200_TheBatchOperationWasCreated(_)
         ),
         "an evaluated dimension is accepted"
+    );
+    // So is the priority (#4663).
+    assert!(
+        matches!(
+            run(serde_json::json!({ "priority": 0 })).await,
+            Resp::Status200_TheBatchOperationWasCreated(_)
+        ),
+        "`priority` is an evaluated dimension"
     );
     // An explicit `deadline: null` is a real (evaluated) dimension.
     assert!(
