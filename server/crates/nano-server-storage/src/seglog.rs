@@ -248,6 +248,15 @@ struct SegRecord {
     intact: bool,
 }
 
+impl SegRecord {
+    /// Whether the record counts as content. A damaged (non-intact) frame does
+    /// even when its bytes are blank: it must be classified, never skipped
+    /// past as padding.
+    fn carries(&self) -> bool {
+        !self.intact || has_content(&self.bytes)
+    }
+}
+
 /// Walks `raw` record-by-record: a [`FRAME_MAGIC`] byte begins a frame,
 /// anything else begins a legacy plaintext line, so a segment may freely
 /// interleave the two. A torn trailing frame header/body or an unterminated
@@ -262,114 +271,156 @@ struct SegRecord {
 /// history, never a crash mid-append (#1405).
 fn decode_segment_records(raw: &[u8]) -> io::Result<(Vec<SegRecord>, bool)> {
     let mut out = Vec::new();
-    let mut incomplete = false;
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == FRAME_MAGIC {
-            if i + FRAME_HEADER_LEN > raw.len() {
-                incomplete = true;
-                break; // torn header tail — nothing durable past here
+    let mut at = 0;
+    while at < raw.len() {
+        let Some(mut record) = decode_first_record(&raw[at..])? else {
+            return Ok((out, true));
+        };
+        record.end += at;
+        at = record.end;
+        out.push(record);
+    }
+    Ok((out, false))
+}
+
+/// Decodes the physical record at the start of `raw` (its `end` is relative
+/// to `raw`), or `None` when that record is incomplete.
+fn decode_first_record(raw: &[u8]) -> io::Result<Option<SegRecord>> {
+    #[cfg(test)]
+    chunk_decode_count::bump_physical();
+    if raw.first() != Some(&FRAME_MAGIC) {
+        // Legacy plaintext record: through the next newline (inclusive). An
+        // unterminated trailing line was never newline-terminated — hence
+        // never fsynced/acked — so it is dropped; copying it through would
+        // hand a truncated JSON record to the segment reader.
+        return Ok(raw.iter().position(|&b| b == b'\n').map(|nl| SegRecord {
+            bytes: raw[..=nl].to_vec(),
+            end: nl + 1,
+            intact: true,
+        }));
+    }
+    let Some((header_len, comp_len)) = frame_lengths(raw) else {
+        return Ok(None); // torn header tail — nothing durable past here
+    };
+    // Total: `frame_lengths` read the whole fixed header.
+    let codec = raw[1];
+    let raw_len = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+    let Some(payload) = header_len
+        .checked_add(comp_len)
+        .and_then(|end| raw.get(header_len..end))
+    else {
+        return Ok(None); // torn checksum or frame body
+    };
+    let crc = raw[FRAME_HEADER_LEN..header_len]
+        .try_into()
+        .ok()
+        .map(u32::from_le_bytes);
+    let bytes = match codec {
+        CODEC_RAW | CODEC_RAW_CRC => {
+            // A RAW frame's two lengths are written identically; any
+            // disagreement is a damaged header that could shorten the
+            // frame and split off its marker (#1405) — fail closed.
+            if raw_len != comp_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal RAW frame header lengths disagree",
+                ));
             }
-            let codec = raw[i + 1];
-            // Total: the `i + FRAME_HEADER_LEN <= raw.len()` guard above
-            // guarantees both 4-byte windows are in bounds.
-            let raw_len =
-                u32::from_le_bytes([raw[i + 2], raw[i + 3], raw[i + 4], raw[i + 5]]) as usize;
-            let comp_len =
-                u32::from_le_bytes([raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]]) as usize;
-            let mut start = i + FRAME_HEADER_LEN;
-            let crc = if codec_has_crc(codec) {
-                if start + FRAME_CRC_LEN > raw.len() {
-                    incomplete = true;
-                    break; // torn checksum tail
-                }
-                let c = u32::from_le_bytes([
-                    raw[start],
-                    raw[start + 1],
-                    raw[start + 2],
-                    raw[start + 3],
-                ]);
-                start += FRAME_CRC_LEN;
-                Some(c)
-            } else {
-                None
-            };
-            let Some(end) = start.checked_add(comp_len).filter(|e| *e <= raw.len()) else {
-                incomplete = true;
-                break; // torn frame body
-            };
-            let payload = &raw[start..end];
-            let bytes = match codec {
-                CODEC_RAW | CODEC_RAW_CRC => {
-                    // A RAW frame's two lengths are written identically; any
-                    // disagreement is a damaged header that could shorten the
-                    // frame and split off its marker (#1405) — fail closed.
-                    if raw_len != comp_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "journal RAW frame header lengths disagree",
-                        ));
-                    }
-                    payload.to_vec()
-                }
-                CODEC_DEFLATE_CRC => {
-                    use std::io::Read;
+            payload.to_vec()
+        }
+        CODEC_DEFLATE_CRC => {
+            use std::io::Read;
 
-                    use flate2::read::DeflateDecoder;
-                    // A torn checksummed deflate body is a damaged record, not
-                    // an I/O failure: hand it to the reader as non-intact.
-                    let mut buf = Vec::with_capacity(raw_len);
-                    match DeflateDecoder::new(payload).read_to_end(&mut buf) {
-                        Ok(_) if buf.len() == raw_len => buf,
-                        _ => Vec::new(),
-                    }
-                }
-                CODEC_DEFLATE => {
-                    use std::io::Read;
-
-                    use flate2::read::DeflateDecoder;
-                    let mut buf = Vec::with_capacity(raw_len);
-                    DeflateDecoder::new(payload).read_to_end(&mut buf)?;
-                    if buf.len() != raw_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "journal frame inflated to unexpected length",
-                        ));
-                    }
-                    buf
-                }
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unknown journal frame codec {other}"),
-                    ));
-                }
-            };
-            let intact = crc.is_none_or(|c| bytes.len() == raw_len && crc32fast::hash(&bytes) == c);
-            out.push(SegRecord { bytes, end, intact });
-            i = end;
-        } else {
-            // Legacy plaintext record: through the next newline (inclusive). An
-            // unterminated trailing line was never newline-terminated — hence
-            // never fsynced/acked — so it is dropped; copying it through would
-            // hand a truncated JSON record to the segment reader.
-            match raw[i..].iter().position(|&b| b == b'\n') {
-                Some(nl) => {
-                    out.push(SegRecord {
-                        bytes: raw[i..=i + nl].to_vec(),
-                        end: i + nl + 1,
-                        intact: true,
-                    });
-                    i += nl + 1;
-                }
-                None => {
-                    incomplete = true;
-                    break;
-                }
+            use flate2::read::DeflateDecoder;
+            // A torn checksummed deflate body is a damaged record, not
+            // an I/O failure: hand it to the reader as non-intact.
+            let mut buf = Vec::with_capacity(raw_len);
+            match DeflateDecoder::new(payload).read_to_end(&mut buf) {
+                Ok(_) if buf.len() == raw_len => buf,
+                _ => Vec::new(),
             }
         }
-    }
-    Ok((out, incomplete))
+        CODEC_DEFLATE => {
+            use std::io::Read;
+
+            use flate2::read::DeflateDecoder;
+            let mut buf = Vec::with_capacity(raw_len);
+            DeflateDecoder::new(payload).read_to_end(&mut buf)?;
+            if buf.len() != raw_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal frame inflated to unexpected length",
+                ));
+            }
+            buf
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown journal frame codec {other}"),
+            ));
+        }
+    };
+    let intact = crc.is_none_or(|c| bytes.len() == raw_len && crc32fast::hash(&bytes) == c);
+    Ok(Some(SegRecord {
+        bytes,
+        end: header_len + comp_len,
+        intact,
+    }))
+}
+
+/// The header length (checksum included) and body length of the frame at the
+/// start of `raw`, or `None` when `raw` is shorter than the fixed header.
+fn frame_lengths(raw: &[u8]) -> Option<(usize, usize)> {
+    let header = raw.get(..FRAME_HEADER_LEN)?;
+    let header_len = if codec_has_crc(header[1]) {
+        FRAME_HEADER_LEN + FRAME_CRC_LEN
+    } else {
+        FRAME_HEADER_LEN
+    };
+    let comp_len = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    Some((header_len, comp_len))
+}
+
+/// What [`next_raw_record`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RawRecord {
+    /// A whole physical record.
+    Whole,
+    /// `src` ended inside a record.
+    Incomplete,
+    /// `src` ended at a record boundary.
+    End,
+}
+
+/// Reads the next physical record of `src` (a frame or a plaintext line) into
+/// `raw`, undecoded, and nothing past it: THE streaming counterpart of
+/// [`decode_segment_records`]' walk.
+fn next_raw_record(src: &mut impl io::BufRead, raw: &mut Vec<u8>) -> io::Result<RawRecord> {
+    raw.clear();
+    let Some(&first) = src.fill_buf()?.first() else {
+        return Ok(RawRecord::End);
+    };
+    let whole = if first == FRAME_MAGIC {
+        src.by_ref()
+            .take(FRAME_HEADER_LEN as u64)
+            .read_to_end(raw)?;
+        match frame_lengths(raw) {
+            Some((header_len, comp_len)) => {
+                let rest = (header_len - FRAME_HEADER_LEN) as u64 + comp_len as u64;
+                src.by_ref().take(rest).read_to_end(raw)? as u64 == rest
+            }
+            None => false,
+        }
+    } else {
+        src.read_until(b'\n', raw)?;
+        raw.last() == Some(&b'\n')
+    };
+    Ok(if whole {
+        RawRecord::Whole
+    } else {
+        RawRecord::Incomplete
+    })
 }
 
 /// Decodes a segment file into its logical plaintext bytes — the concatenated
@@ -408,55 +459,17 @@ pub(crate) fn copy_segment_prefix(
     want: u64,
 ) -> io::Result<u64> {
     let mut copied = 0u64;
+    let mut raw = Vec::new();
     while copied < want {
-        let Some(&first) = src.fill_buf()?.first() else {
+        if next_raw_record(src, &mut raw)? != RawRecord::Whole {
             break;
-        };
-        let mut raw = Vec::new();
-        if first == FRAME_MAGIC {
-            let mut header = [0u8; FRAME_HEADER_LEN + FRAME_CRC_LEN];
-            let header_len = {
-                if src
-                    .by_ref()
-                    .take(FRAME_HEADER_LEN as u64)
-                    .read_to_end(&mut raw)?
-                    < FRAME_HEADER_LEN
-                {
-                    break;
-                }
-                header[..FRAME_HEADER_LEN].copy_from_slice(&raw[..FRAME_HEADER_LEN]);
-                if codec_has_crc(header[1]) {
-                    FRAME_HEADER_LEN + FRAME_CRC_LEN
-                } else {
-                    FRAME_HEADER_LEN
-                }
-            };
-            let rest = (header_len - FRAME_HEADER_LEN) as u64
-                + u64::from(u32::from_le_bytes([
-                    header[6], header[7], header[8], header[9],
-                ]));
-            if src.by_ref().take(rest).read_to_end(&mut raw)? as u64 != rest {
-                break;
-            }
-        } else {
-            src.read_until(b'\n', &mut raw)?;
-            if raw.last() != Some(&b'\n') {
-                break;
-            }
         }
-        let (records, incomplete) = decode_segment_records(&raw)?;
-        let [record] = records.as_slice() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal record could not be decoded during the base copy",
-            ));
-        };
-        if incomplete || !record.intact {
+        let Some(record) = decode_first_record(&raw)?.filter(|r| r.intact) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "damaged journal record during the base copy",
             ));
-        }
+        };
         if !has_content(&record.bytes) {
             dst.write_all(&raw)?;
             continue;
@@ -517,7 +530,7 @@ fn read_segment_with<T>(
     tail: TailPolicy,
     parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
 ) -> io::Result<(Vec<T>, u64)> {
-    read_segment_span(path, SegmentSpan::WHOLE, tail, parse)
+    read_segment_span(path, SegmentSpan::WHOLE, tail, parse).map(|(v, end)| (v, end.byte))
 }
 
 /// The part of a segment file a [`read_segment_span`] reads.
@@ -525,51 +538,60 @@ fn read_segment_with<T>(
 struct SegmentSpan {
     /// The byte offset to start at: 0, or an end a previous read returned.
     from: u64,
-    /// Stop before the physical record that would exceed this many events.
+    /// Read this many events, and no physical record past them.
     limit: u64,
+    /// Whether the physical record that straddles `limit` is read (whole) or
+    /// left out.
+    straddling: bool,
+}
+
+/// The last record boundary of a [`SegmentSpan`] read at or before its limit,
+/// from which a later read can go on: how many of the returned events precede
+/// it, and its byte offset in the file. Only a straddling record lies past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanEnd {
+    events: u64,
+    byte: u64,
 }
 
 impl SegmentSpan {
     const WHOLE: Self = Self {
         from: 0,
         limit: u64::MAX,
+        straddling: false,
     };
 }
 
-/// [`read_segment_with`] over one `span` of the file. The returned end is an
-/// offset into the whole file.
+/// [`read_segment_with`] over one `span` of the file, streaming: it reads no
+/// physical record past the span (#4481), except to tell a torn tail from
+/// mid-file corruption once a record fails.
 fn read_segment_span<T>(
     path: &Path,
     span: SegmentSpan,
     tail: TailPolicy,
     mut parse: impl FnMut(&str) -> Result<T, EventDecodeError>,
-) -> io::Result<(Vec<T>, u64)> {
+) -> io::Result<(Vec<T>, SpanEnd)> {
     let mut out = Vec::new();
-    let mut valid_end = span.from;
+    let mut end = SpanEnd {
+        events: 0,
+        byte: span.from,
+    };
     if !path.exists() {
-        return Ok((out, valid_end));
+        return Ok((out, end));
     }
-    let mut raw = Vec::new();
     let mut file = File::open(path)?;
     file.seek(io::SeekFrom::Start(span.from))?;
-    file.read_to_end(&mut raw)?;
-    let (records, incomplete) = decode_segment_records(&raw)?;
-    drop(raw);
-    if incomplete && tail == TailPolicy::Strict {
-        return Err(incomplete_sealed_record(path));
-    }
-    // A damaged (non-intact) frame is content even when its bytes are blank:
-    // it must be classified, never skipped past as padding.
-    let carries = |r: &SegRecord| !r.intact || has_content(&r.bytes);
-    let last = records.iter().rposition(carries);
-    for (idx, record) in records.iter().enumerate() {
-        if !carries(record) {
+    let mut src = BufReader::new(file);
+    let mut raw = Vec::new();
+    let mut at = span.from;
+    while (out.len() as u64) < span.limit {
+        let Some(record) = next_record(&mut src, &mut raw, path, tail)? else {
+            break;
+        };
+        at += record.end as u64;
+        if !record.carries() {
             continue;
         }
-        if out.len() as u64 >= span.limit {
-            break;
-        }
-        let torn_tail = tail == TailPolicy::DropTorn && Some(idx) == last;
         let mut parsed = Vec::new();
         let mut failure: Option<(bool, io::Error)> = if record.intact {
             None
@@ -605,13 +627,23 @@ fn read_segment_span<T>(
         }
         match failure {
             None => {
-                if (out.len() + parsed.len()) as u64 > span.limit {
+                let events = (out.len() + parsed.len()) as u64;
+                let straddles = events > span.limit;
+                if !straddles || span.straddling {
+                    out.extend(parsed);
+                }
+                if straddles {
                     break;
                 }
-                out.extend(parsed);
-                valid_end = span.from + record.end as u64;
+                end = SpanEnd { events, byte: at };
             }
-            Some((true, e)) if torn_tail => {
+            Some((true, e)) if tail == TailPolicy::DropTorn => {
+                // Torn only when no content-carrying record follows.
+                while let Some(later) = next_record(&mut src, &mut raw, path, tail)? {
+                    if later.carries() {
+                        return Err(e);
+                    }
+                }
                 tracing::warn!(
                     "dropping torn journal tail record in {}: {e}",
                     path.display()
@@ -621,7 +653,27 @@ fn read_segment_span<T>(
             Some((_, e)) => return Err(e),
         }
     }
-    Ok((out, valid_end))
+    Ok((out, end))
+}
+
+/// Reads and decodes the next physical record of the segment `path`, open as
+/// `src`; `None` at its end. An incomplete final record is that end under
+/// [`TailPolicy::DropTorn`] and an error under [`TailPolicy::Strict`].
+fn next_record(
+    src: &mut impl io::BufRead,
+    raw: &mut Vec<u8>,
+    path: &Path,
+    tail: TailPolicy,
+) -> io::Result<Option<SegRecord>> {
+    let record = match next_raw_record(src, raw)? {
+        RawRecord::End => return Ok(None),
+        RawRecord::Whole => decode_first_record(raw)?,
+        RawRecord::Incomplete => None,
+    };
+    if record.is_none() && tail == TailPolicy::Strict {
+        return Err(incomplete_sealed_record(path));
+    }
+    Ok(record)
 }
 
 /// How [`read_segment_with`] treats a damaged/incomplete FINAL record (#1405).
@@ -756,6 +808,25 @@ pub struct SegShared {
     /// never be published OVER a newer adopted base. Acquire it BEFORE entering
     /// the engine actor (never on it) so the two paths cannot deadlock.
     pub checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Where the last single-partition chunk read stopped (#4481), so the
+    /// next read of the same segment resumes at that byte offset instead of
+    /// decoding the segment from its start: a standby tail poll then costs
+    /// O(records returned), not O(segment).
+    pub chunk_cursor: Mutex<Option<ChunkCursor>>,
+}
+
+/// A resume point inside one segment file for [`read_chunk_with`] (#4481):
+/// the byte offset just past a record boundary and the absolute position of
+/// the first event at that offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkCursor {
+    path: PathBuf,
+    /// Absolute position of the segment's first event; tells a reopened
+    /// active segment (after a seal) apart from the one the cursor was in.
+    seg_start: u64,
+    /// Absolute position of the first event at `byte`.
+    position: u64,
+    byte: u64,
 }
 
 /// Proof of holding a journal directory's
@@ -818,6 +889,7 @@ impl SegShared {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         })
     }
 
@@ -2231,7 +2303,7 @@ fn read_segment_tagged_by<T: From<Event>>(
     num_partitions: usize,
     tail: TailPolicy,
     decode: impl Fn(&str) -> Result<T, EventDecodeError>,
-) -> io::Result<(Vec<(u64, T)>, u64)> {
+) -> io::Result<(Vec<(u64, T)>, SpanEnd)> {
     // The attribution check runs after the read so a fail-closed rejection is
     // never mistaken for (and dropped as) a torn tail by `read_segment_with`.
     let mut unattributed: Option<io::Error> = None;
@@ -2734,6 +2806,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
         per_partition_active_start: Vec::new(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok((
@@ -3281,12 +3354,12 @@ pub fn read_partition_chunk(
     to: u64,
 ) -> io::Result<Vec<Event>> {
     let tagged = shared.partitions();
-    read_chunk_with(shared, partition, from, to, |path, tail| {
+    read_chunk_with(shared, partition, from, to, |path, span, tail| {
         if tagged == 0 {
-            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+            read_segment_span(path, span, tail, decode_journal_event)
         } else {
-            read_segment_events_tagged_with(path, tagged, tail)
-                .map(|t| only_partition(t, partition))
+            read_segment_tagged_by(path, span, tagged, tail, decode_journal_event)
+                .map(|(t, end)| (only_partition(t, partition), end))
         }
     })
 }
@@ -3305,19 +3378,63 @@ pub fn read_records_chunk(
             "the record tail reads the single-partition log only",
         ));
     }
-    read_chunk_with(shared, 0, from, to, |path, tail| {
-        read_segment_with(path, tail, decode_record_json).map(|(records, _)| records)
+    read_chunk_with(shared, 0, from, to, |path, span, tail| {
+        read_segment_span(path, span, tail, |line| {
+            #[cfg(test)]
+            chunk_decode_count::bump();
+            decode_record_json(line)
+        })
     })
 }
 
+/// Counts the lines the record chunk reader parses, and the physical records
+/// any segment reader decodes (and inflates), on this thread, so a test can
+/// bound the read work of a chunk (#4481).
+#[cfg(test)]
+pub(crate) mod chunk_decode_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DECODED: Cell<u64> = const { Cell::new(0) };
+        static PHYSICAL: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump_physical() {
+        PHYSICAL.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn bump() {
+        DECODED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Returns the (lines, physical records) counted since the last call and
+    /// resets both.
+    pub(crate) fn take() -> (u64, u64) {
+        (
+            DECODED.with(|c| c.replace(0)),
+            PHYSICAL.with(|c| c.replace(0)),
+        )
+    }
+}
+
 /// The one chunk reader behind [`read_partition_chunk`] and
-/// [`read_records_chunk`]: `read` decodes one segment file.
+/// [`read_records_chunk`]: `read` decodes one span of a segment file and
+/// returns the values and the boundary a later read can resume from.
+///
+/// On the single-partition log, positions are line indices, so the read
+/// resumes from [`SegShared::chunk_cursor`] when it points into the same
+/// segment at or before `from`, and stops with the physical record that holds
+/// `to - 1` (#4481): a tail read of a few records reads and decodes a few
+/// records, not the whole active segment. When that record is a frame that
+/// goes on past `to`, the cursor stays in front of it, so the next read
+/// decodes that one frame again. The tagged multi-partition log counts per
+/// partition, so it reads whole segments.
 fn read_chunk_with<T>(
     shared: &SegShared,
     partition: u64,
     from: u64,
     to: u64,
-    read: impl Fn(&Path, TailPolicy) -> io::Result<Vec<T>>,
+    read: impl Fn(&Path, SegmentSpan, TailPolicy) -> io::Result<(Vec<T>, SpanEnd)>,
 ) -> io::Result<Vec<T>> {
     if from >= to {
         return Ok(Vec::new());
@@ -3347,47 +3464,82 @@ fn read_chunk_with<T>(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let active_start = active_start_now();
-    let (seg_start, events) = if from >= active_start {
-        let events = read(&shared.active_path, TailPolicy::DropTorn)?;
-        // A seal between the load and the read swapped the active file.
-        if active_start_now() != active_start {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the active segment was sealed during the read",
-            ));
-        }
-        (active_start, events)
-    } else {
-        let seg_end = |s: &SealedSeg| {
-            if single {
-                Some(s.end)
-            } else {
-                s.per_partition_end.get(slot).copied()
+    if !single {
+        let (seg_start, events) = if from >= active_start {
+            let (events, _) = read(
+                &shared.active_path,
+                SegmentSpan::WHOLE,
+                TailPolicy::DropTorn,
+            )?;
+            if active_start_now() != active_start {
+                return Err(sealed_during_read());
             }
+            (active_start, events)
+        } else {
+            let Some((seg, end)) = sealed
+                .iter()
+                .filter_map(|s| s.per_partition_end.get(slot).map(|end| (s, *end)))
+                .find(|(_, end)| *end > from)
+            else {
+                return Err(not_yet_held(from, partition));
+            };
+            let (events, _) = read(&seg.path, SegmentSpan::WHOLE, TailPolicy::Strict)?;
+            (end.saturating_sub(events.len() as u64), events)
         };
-        let Some((seg, end)) = sealed
-            .iter()
-            .filter_map(|s| seg_end(s).map(|end| (s, end)))
-            .find(|(_, end)| *end > from)
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("no segment holds position {from} of partition {partition} yet"),
-            ));
+        return slice_chunk(events, seg_start, from, to, partition);
+    }
+    let (path, seg_start, tail) = if from >= active_start {
+        (&shared.active_path, active_start, TailPolicy::DropTorn)
+    } else {
+        let Some(seg) = sealed.iter().find(|s| s.end > from) else {
+            return Err(not_yet_held(from, partition));
         };
-        let events = read(&seg.path, TailPolicy::Strict)?;
-        (end.saturating_sub(events.len() as u64), events)
+        (&seg.path, seg.start, TailPolicy::Strict)
     };
     if from < seg_start {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "position {from} of partition {partition} is below the retained log \
-                 (segment starts at {seg_start})"
-            ),
-        ));
+        return Err(below_retained(from, partition, seg_start));
     }
-    let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
+    let resume = shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|c| c.path == *path && c.seg_start == seg_start && c.position <= from)
+        .map_or((seg_start, 0), |c| (c.position, c.byte));
+    let (first, byte) = resume;
+    let span = SegmentSpan {
+        from: byte,
+        limit: to - first,
+        straddling: true,
+    };
+    let (events, end) = read(path, span, tail)?;
+    if tail == TailPolicy::DropTorn && active_start_now() != active_start {
+        return Err(sealed_during_read());
+    }
+    *shared
+        .chunk_cursor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(ChunkCursor {
+        path: path.clone(),
+        seg_start,
+        position: first.saturating_add(end.events),
+        byte: end.byte,
+    });
+    slice_chunk(events, first, from, to, partition)
+}
+
+/// `[from, to)` of `events`, whose first value sits at position `first`.
+fn slice_chunk<T>(
+    events: Vec<T>,
+    first: u64,
+    from: u64,
+    to: u64,
+    partition: u64,
+) -> io::Result<Vec<T>> {
+    if from < first {
+        return Err(below_retained(from, partition, first));
+    }
+    let skip = usize::try_from(from - first).unwrap_or(usize::MAX);
     let take = usize::try_from(to - from).unwrap_or(usize::MAX);
     let chunk: Vec<T> = events.into_iter().skip(skip).take(take).collect();
     if chunk.is_empty() {
@@ -3397,6 +3549,30 @@ fn read_chunk_with<T>(
         ));
     }
     Ok(chunk)
+}
+
+fn sealed_during_read() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the active segment was sealed during the read",
+    )
+}
+
+fn not_yet_held(from: u64, partition: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        format!("no segment holds position {from} of partition {partition} yet"),
+    )
+}
+
+fn below_retained(from: u64, partition: u64, seg_start: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "position {from} of partition {partition} is below the retained log \
+             (segment starts at {seg_start})"
+        ),
+    )
 }
 
 /// Keeps only `partition`'s events of a tagged (shared-writer) read.
@@ -3505,10 +3681,11 @@ impl LossHistory {
         let span = SegmentSpan {
             from: bytes,
             limit: end.saturating_sub(first),
+            straddling: false,
         };
         let tail = TailPolicy::DropTorn;
         // Every record keeps its slot, so the floor counts records.
-        let (slots, read_to): (Vec<LossSlot>, u64) = match self.tag {
+        let (slots, read_to): (Vec<LossSlot>, SpanEnd) = match self.tag {
             None => read_segment_span(path, span, tail, decode_loss_lifecycle)?,
             Some((partition, num_partitions)) => {
                 let (tagged, read_to) = read_segment_tagged_by(
@@ -3528,7 +3705,7 @@ impl LossHistory {
                 (tagged.into_iter().map(own).collect(), read_to)
             }
         };
-        self.read = (records + slots.len() as u64, read_to);
+        self.read = (records + read_to.events, read_to.byte);
         self.events.extend(
             slots
                 .into_iter()
@@ -4736,6 +4913,7 @@ fn recover_multi_scoped_unchecked(
             .collect(),
         compress: journal_compress_from_env(),
         checkpoint_gate: Arc::default(),
+        chunk_cursor: Mutex::default(),
     });
 
     Ok(MultiSegRecovery {
@@ -9001,6 +9179,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -15154,6 +15333,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let entry = |i: u64| {
             let (ev, marker) = entry_lines(i);
@@ -15221,6 +15401,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: true,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         {
             let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
@@ -16272,6 +16453,7 @@ pub(crate) mod tests {
             per_partition_active_start: Vec::new(),
             compress: false,
             checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
         });
         let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
         seg.write_all(b"{}\n", 1).unwrap();
