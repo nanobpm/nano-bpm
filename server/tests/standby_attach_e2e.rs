@@ -465,6 +465,342 @@ fn an_interrupted_pull_resumes_without_corruption() {
     matches_outbox(&dest, &stdout);
 }
 
+/// The read-model backfills a read-model upgrade leaves pending, as their
+/// `meta` keys; the attach runs them on the copy, then clears the keys.
+const BACKFILL_KEYS: [&str; 3] = [
+    "definition_versions_backfill_pending",
+    "event_waits_backfill_pending",
+    "message_start_subscriptions_backfill_pending",
+];
+
+/// The crash points of `standby attach` once the pull has every byte, in
+/// the order it passes them: the end of the pull, the adoption of the copy
+/// (with its history archive), the recovery (snapshot format migration
+/// included), opening the read model (its migrations), each backfill, and
+/// removing the recovery record.
+const RECOVERY_POINTS: [&str; 13] = [
+    "recovery record",
+    "pull state removed",
+    "pull marker removed",
+    "adoption marker staged",
+    "adoption marker",
+    "manifest retired",
+    "archive provenance translated",
+    "adoption marker removed",
+    "copy recovered",
+    "read model opened",
+    "definition versions backfilled",
+    "event waits backfilled",
+    "recovery record removed",
+];
+
+/// The `meta` key of the history archive a read model's rows were archived
+/// to; adopting a copy translates it to the standby's own archive (#4329).
+const ARCHIVE_ID_KEY: &str = "instance_history_tombstone_archive_id";
+
+fn archive_id(db: &Path) -> Option<i64> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [ARCHIVE_ID_KEY], |r| {
+        r.get(0)
+    })
+    .ok()
+}
+
+/// The `meta` rows naming a pending backfill.
+fn pending_backfills(db: &Path) -> Vec<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    BACKFILL_KEYS
+        .iter()
+        .filter(|k| {
+            conn.query_row("SELECT 1 FROM meta WHERE k = ?1", [k], |_| Ok(()))
+                .is_ok()
+        })
+        .map(|k| (*k).to_string())
+        .collect()
+}
+
+/// Deploys one resource (multipart) to the source.
+fn deploy(port: u16, filename: &str, content: &str) {
+    let boundary = "----nanoStandbyBoundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
+         --{boundary}--\r\n"
+    );
+    let raw = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(BUDGET)).unwrap();
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "deploy {filename}: {resp}"
+    );
+}
+
+/// A process parked on a one-hour timer: an open event wait.
+const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="d-waits" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="waits" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="t"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f2" sourceRef="wait" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg-waits"><bpmndi:BPMNPlane id="pl-waits" bpmnElement="waits">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="wait"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="end"><dc:Bounds x="280" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="226" y="118" /><di:waypoint x="280" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// A process started by a message: a message start subscription.
+const MESSAGE_START_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="d-msg" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:message id="m" name="standby-probe" />
+  <bpmn:process id="by-message" isExecutable="true">
+    <bpmn:startEvent id="ms"><bpmn:outgoing>f1</bpmn:outgoing><bpmn:messageEventDefinition id="ms_def" messageRef="m" /></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="ms" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg-msg"><bpmndi:BPMNPlane id="pl-msg" bpmnElement="by-message">
+    <bpmndi:BPMNShape id="ms_di" bpmnElement="ms"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="190" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// The projected tables each backfill rebuilds from the engine state; a
+/// store upgraded across their schema versions lacks their rows.
+const BACKFILLED_TABLES: [&str; 4] = [
+    "decision_requirements_versions",
+    "decision_definition_versions",
+    "event_waits",
+    "message_start_subscriptions",
+];
+
+/// The row count of each of [`BACKFILLED_TABLES`].
+fn backfilled_rows(db: &Path) -> Vec<(&'static str, i64)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    BACKFILLED_TABLES
+        .iter()
+        .map(|t| {
+            let n = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            (*t, n)
+        })
+        .collect()
+}
+
+/// #4424: `standby attach` killed at every crash point after its pull, then
+/// run again, ends as an uninterrupted attach does: no byte moves again, the
+/// engine state and the history equal the source's at `B`, the backfills ran
+/// and the recovery record is gone. The source keeps an external history
+/// archive, and its read model has every backfill pending, so the copy
+/// carries both and each point is reached.
+#[test]
+fn an_attach_killed_during_its_recovery_resumes() {
+    let scratch = Scratch::new("recovery-kill");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    let archive = scratch.0.join("source-archive");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(
+        &data,
+        &outbox,
+        &[("NANOBPMN_HISTORY_ARCHIVE_DIR", archive.to_str().unwrap())],
+    );
+    load(source.port, 20, 10);
+    // Something for each backfill to restore: decision versions, an open
+    // event wait and a message start subscription.
+    deploy(
+        source.port,
+        "decision.dmn",
+        include_str!("../conformance/conformance-decision.dmn"),
+    );
+    deploy(source.port, "waits.bpmn", TIMER_BPMN);
+    deploy(source.port, "by-message.bpmn", MESSAGE_START_BPMN);
+    let (status, body) = request(
+        source.port,
+        "POST",
+        "/v2/process-instances",
+        Some(r#"{"processDefinitionId":"waits"}"#),
+    )
+    .expect("create");
+    assert_eq!(status, 200, "create: {body}");
+    let db = data.join("read-model.sqlite");
+    let started = Instant::now();
+    while backfilled_rows(&db).iter().any(|(_, n)| *n == 0) {
+        assert!(
+            started.elapsed() < BUDGET,
+            "the source projects every backfilled table: {:?}",
+            backfilled_rows(&db)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    {
+        // As a read-model upgrade leaves them: every backfill pending and
+        // the rows they restore missing. The running source does not look
+        // again, so its copy carries them.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        for t in BACKFILLED_TABLES {
+            conn.execute(&format!("DELETE FROM {t}"), []).unwrap();
+        }
+        for k in BACKFILL_KEYS {
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?1, 1) ON CONFLICT(k) DO UPDATE SET v = 1",
+                [k],
+            )
+            .unwrap();
+        }
+    }
+
+    // A reference attach, never interrupted.
+    let attach = |dest: &Path, crash: &str| {
+        let standby_archive = dest.join("external").join(basecopy::HISTORY_ARCHIVE_LABEL);
+        let env = [
+            (
+                "NANOBPMN_HISTORY_ARCHIVE_DIR",
+                standby_archive.to_str().unwrap().to_string(),
+            ),
+            ("NANOBPMN_DEBUG_BASE_COPY", "1".to_string()),
+            ("NANOBPMN_DEBUG_HANDOVER_CRASH", crash.to_string()),
+        ];
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        run(standby(&source.standby_url, dest, &[], &env))
+    };
+    let reference = scratch.0.join("standby-reference");
+    let (code, stdout, stderr) = attach(&reference, "");
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let b = base_position(&stdout);
+    let manifest = basecopy::verify_base_copy(&outbox).unwrap();
+    assert!(
+        manifest.source_history_archive_id.is_some(),
+        "the copy carries the history archive"
+    );
+    assert_eq!(
+        pending_backfills(&outbox.join("read-model.sqlite")).len(),
+        BACKFILL_KEYS.len(),
+        "the copy has its backfills pending"
+    );
+    assert!(
+        backfilled_rows(&outbox.join("read-model.sqlite"))
+            .iter()
+            .all(|(_, n)| *n == 0),
+        "the copy lacks the backfilled rows"
+    );
+    assert!(pending_backfills(&reference.join("read-model.sqlite")).is_empty());
+    let restored = backfilled_rows(&reference.join("read-model.sqlite"));
+    assert!(
+        restored.iter().all(|(_, n)| *n > 0),
+        "the attach restores every backfilled table: {restored:?}"
+    );
+    // Each standby names its own archive: the copied archive's id is
+    // translated from the source's to the standby's, so it is compared apart.
+    let source_archive_id = archive_id(&outbox.join("read-model.sqlite"));
+    assert!(
+        source_archive_id.is_some(),
+        "the copy names the source archive"
+    );
+    let history_at_b = |db: &Path| {
+        let id = archive_id(db);
+        assert!(
+            id.is_some() && id != source_archive_id,
+            "{}: the archive is the standby's own",
+            db.display()
+        );
+        let mut tables = dump(db);
+        if let Some(meta) = tables.get_mut("meta") {
+            meta.retain(|row| !row.contains(ARCHIVE_ID_KEY));
+        }
+        tables
+    };
+    let history = history_at_b(&reference.join("read-model.sqlite"));
+    let (engine, recovery) = seglog::recover(&reference).unwrap();
+    assert_eq!(recovery.total_events, b);
+    let state = serde_json::to_value(engine.snapshot()).unwrap();
+
+    for point in RECOVERY_POINTS {
+        let dest = scratch
+            .0
+            .join(format!("standby-{}", point.replace(' ', "-")));
+        let (code, _, stderr) = attach(&dest, point);
+        assert_ne!(code, 0, "{point}: the attach was killed: {stderr}");
+        assert!(
+            stderr.contains(&format!("NANOBPMN_DEBUG_HANDOVER_CRASH={point}")),
+            "{point}: killed at the point: {stderr}"
+        );
+        if point == "recovery record removed" {
+            // The last durable step: the attach is done, nothing resumes.
+            assert!(!dest.join(basecopy::RECOVERING_NAME).exists(), "{point}");
+        } else {
+            assert!(
+                dest.join(basecopy::RECOVERING_NAME).exists(),
+                "{point}: the recovery record outlives the kill"
+            );
+            let (code, stdout, stderr) = attach(&dest, "");
+            assert_eq!(code, 0, "{point}: the attach again: {stderr}");
+            assert!(
+                stderr.contains("pulled (0 bytes this run"),
+                "{point}: no byte moves again: {stderr}"
+            );
+            assert_eq!(base_position(&stdout), b, "{point}");
+        }
+        assert!(
+            !dest.join(basecopy::RECOVERING_NAME).exists(),
+            "{point}: the recovery record is gone"
+        );
+        basecopy_transfer::check_attached(&dest, &source.standby_url)
+            .unwrap_or_else(|e| panic!("{point}: attached: {e}"));
+        let db = dest.join("read-model.sqlite");
+        assert!(pending_backfills(&db).is_empty(), "{point}: backfilled");
+        let tables = history_at_b(&db);
+        let differ: Vec<_> = history
+            .keys()
+            .chain(tables.keys())
+            .filter(|t| history.get(*t) != tables.get(*t))
+            .map(|t| (t, history.get(t), tables.get(t)))
+            .collect();
+        assert!(differ.is_empty(), "{point}: the history at B: {differ:?}");
+        let (engine, recovery) = seglog::recover(&dest).unwrap();
+        assert_eq!(recovery.total_events, b, "{point}");
+        assert_eq!(
+            serde_json::to_value(engine.snapshot()).unwrap(),
+            state,
+            "{point}: the engine state at B"
+        );
+    }
+
+    source.kill();
+    let (_, all) = seglog::recover(&data).unwrap();
+    let at_b = Engine::replay(all.events[..b as usize].iter().cloned());
+    assert_eq!(
+        serde_json::to_value(at_b.snapshot()).unwrap(),
+        state,
+        "the engine state of the source at B"
+    );
+}
+
 /// A missing or wrong secret, a source without a secret, a newer source and
 /// mismatched settings are each refused, with a message naming the reason,
 /// before anything is written. The HTTP secret gate is exercised with cluster

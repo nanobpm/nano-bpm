@@ -37,6 +37,21 @@ pub fn hooked(at: &str) -> bool {
     debug_enabled() && std::env::var(CRASH_ENV).is_ok_and(|v| v == at)
 }
 
+/// Kills this process, as a crash would, when the test hook names `at`
+/// ([`hooked`]): the real-process tests stop the node or `standby attach` at a
+/// deterministic point, then run it again. Does nothing otherwise.
+pub fn crash_point(at: &str) {
+    if hooked(at) {
+        eprintln!("nanobpm: {CRASH_ENV}={at}");
+        #[cfg(unix)]
+        // SAFETY: signals this process only; no memory is involved.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        std::process::abort();
+    }
+}
+
 /// What both sides name when they speak of one drain: a random id that no
 /// other drain reuses, the fence position `F`, and the standby it is for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

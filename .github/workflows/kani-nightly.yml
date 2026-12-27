@@ -62,25 +62,31 @@ jobs:
     timeout-minutes: 5
     outputs:
       list: ${{ steps.list.outputs.list }}
+      guard: ${{ steps.guard.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # A harness joins check.sh only with a measured peak RSS under the cap
-      # recorded in formal/kani/README.md (#3764).
-      - name: Harness cost guard
-        run: |
-          formal/kani/cost-guard-selftest.sh
-          # Name-check the grandfather list against main's: it only shrinks.
-          git fetch --depth=1 origin main
-          KANI_COST_BASE=FETCH_HEAD formal/kani/cost-guard.sh
       - id: list
         run: |
           list="$(formal/kani/check.sh --list | jq -Rnc '[inputs | select(length > 0)]')"
           [[ "$(jq length <<<"$list")" -gt 0 ]] || { echo "::error::no Kani harnesses listed"; exit 1; }
           echo "list=$list" >> "$GITHUB_OUTPUT"
+      # A harness joins check.sh only with a measured peak RSS under the cap
+      # recorded in formal/kani/README.md (#3764).
+      # ci.yml gates merges on the same guard. It runs after the list step, so a
+      # violation fails this job but never stops the proofs (#4228).
+      - name: Harness cost guard
+        id: guard
+        run: |
+          formal/kani/cost-guard-selftest.sh
+          # Name-check the grandfather list against main's: it only shrinks.
+          git fetch --depth=1 origin main
+          KANI_COST_BASE=FETCH_HEAD formal/kani/cost-guard.sh
 
   kani:
     name: kani (${{ matrix.harness }})
     needs: harnesses
+    # Prove every listed harness even when the cost guard failed the list job.
+    if: ${{ !cancelled() && needs.harnesses.outputs.list != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -173,22 +179,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           HARNESSES_JSON: ${{ needs.harnesses.outputs.list }}
+          GUARD_OUTCOME: ${{ needs.harnesses.outputs.guard }}
           EVENT: ${{ github.event_name }}
         run: |
           failures=0
-          # Fail closed: if the harness list itself could not be derived, file
-          # that as a failure rather than reporting nothing.
-          HARNESSES="$(jq -r '.[]' <<<"${HARNESSES_JSON:-[]}" 2>/dev/null || true)"
-          [[ -n "$HARNESSES" ]] || HARNESSES="harness-list-unavailable"
-          for h in $HARNESSES; do
-            rec="$RUNNER_TEMP/outcomes/kani-outcome-$h/record"
-            if [[ -s "$rec" ]]; then
-              read -r class harness detail < "$rec" || true
-            else
-              class=error; harness="$h"; detail=timeout-or-lost
-            fi
-            [[ "$class" == pass ]] && continue
-            harness="${harness:-$h}"; detail="${detail:-unknown}"
+          # What failed (the cost guard, the list, or a proof) is decided by
+          # report-entries.sh; a missing record or list fails closed there.
+          entries="$(formal/kani/report-entries.sh "$RUNNER_TEMP/outcomes")"
+          while read -r class harness detail; do
+            [[ -n "$class" ]] || continue
             failures=$((failures + 1))
             echo "- kani \`$harness\`: **$class** (\`$detail\`)" >> "$GITHUB_STEP_SUMMARY"
             if [[ "$EVENT" == pull_request ]]; then
@@ -205,6 +204,6 @@ jobs:
             else
               gh issue create --title "kani: ${harness} ${class} (signature ${sig})" --body "$body"
             fi
-          done
+          done <<<"$entries"
           # A PR preview never files issues, so it must at least go red.
           if [[ "$EVENT" == pull_request && $failures -gt 0 ]]; then exit 1; fi

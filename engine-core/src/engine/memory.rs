@@ -299,6 +299,14 @@ impl Engine {
         (upserts, forgets)
     }
 
+    /// Marks a drained delta dirty again after the host failed to store it, so
+    /// the next [`drain_dirty_vars`](Engine::drain_dirty_vars) returns it with the
+    /// then-current maps.
+    pub fn requeue_dirty_vars(&mut self, upserts: impl IntoIterator<Item = Key>, forgets: &[Key]) {
+        self.dirty_vars.extend(upserts);
+        self.forgotten_vars.extend(forgets);
+    }
+
     /// A control-only clone of this engine's state for a lean snapshot: identical
     /// to [`snapshot`](Engine::snapshot) but with every instance's variables
     /// replaced by an empty placeholder, so the serialized snapshot carries no

@@ -57,7 +57,7 @@ jq -r "$filter" "${fixture}/$f.json"
   chmodSync(join(bin, 'gh'), 0o755);
 }
 
-function verify(files, attempts) {
+function verify(files, attempts, extraArgs = []) {
   const tmp = mkdtempSync(join(tmpdir(), 'verify-artifacts-'));
   try {
     const bin = join(tmp, 'bin');
@@ -65,7 +65,7 @@ function verify(files, attempts) {
     const dist = join(tmp, 'dist');
     mkdirSync(dist);
     for (const f of files) writeFileSync(join(dist, f), 'x');
-    return spawnSync('bash', [join(root, 'scripts', 'verify-release-artifacts.sh'), dist], {
+    return spawnSync('bash', [join(root, 'scripts', 'verify-release-artifacts.sh'), dist, ...extraArgs], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2' },
     });
@@ -93,6 +93,21 @@ for (const [name, attempts] of [['failed-jobs', PARTIAL], ['publish-only', PUBLI
     assert.notEqual(verify(['app-darwin-arm64'], attempts).status, 0, 'an earlier-attempt leg missing still fails');
   });
 }
+
+// Companion binaries (#4599): nano-exporter ships with every server leg, and
+// its asset set is derived from the same Build legs.
+test('verify-release-artifacts requires the companion asset of every leg', () => {
+  const map = ['app-=exp-'];
+  const all = ['app-darwin-arm64', 'app-linux-x64', 'exp-darwin-arm64', 'exp-linux-x64'];
+  const ok = verify(all, undefined, map);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /verified 4 artifacts/);
+  const missing = verify(all.filter((f) => f !== 'exp-linux-x64'), undefined, map);
+  assert.notEqual(missing.status, 0, 'a missing companion fails');
+  assert.match(missing.stderr, /do not match the build matrix/);
+  assert.notEqual(verify(all, undefined, ['nope-=exp-']).status, 0, 'a mapping matching no leg fails');
+  assert.notEqual(verify(all, undefined, ['app-']).status, 0, 'a malformed mapping fails');
+});
 
 /** Run ensure_openapi_generator_jar against a scripted `curl` (one response per call). */
 function fetchJar(responses, { header = 'retry-after: ' } = {}) {

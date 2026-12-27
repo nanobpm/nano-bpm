@@ -49,6 +49,14 @@ queue_rules:
       min: 1
       max: 5
     batch_max_wait_time: 5 min
+    # Two-step CI (#4660). The upgrade harness runs only on merge batches, so a
+    # PR's own checks are not the full signal. A merge condition that is not a
+    # queue condition tells Mergify that; without it, Mergify merges a PR that is
+    # already up to date directly, with no batch, and the harness never runs
+    # (https://docs.mergify.com/merge-queue/direct-merge/). In a batch this
+    # check fails when the harness, or any required job, fails.
+    merge_conditions:
+      - check-success=merge-gates (CI job classification)
     # Explicit checks timeout. Without this, Mergify AUTO-DERIVES the timeout
     # from the queue's *recent* CI runtime — and because CI is aggressively
     # change-gated (see `.github/workflows/ci.yml`), most recent batches only run
@@ -118,8 +126,9 @@ merge_protections:
       - or:
           - check-success=spec-app (Urban App manifest)
           - check-skipped=spec-app (Urban App manifest)
-      # Added by #3307: the guard that every pull-request workflow job is
-      # required or explicitly optional. It runs on every PR (no path filter).
+      # The last job of a full CI run (#4660): fails when any required job, the
+      # workflow guards (#3307) or the upgrade harness failed. A draft's quick
+      # run does not post this name, so its skipped results cannot pass here.
       - or:
           - check-success=merge-gates (CI job classification)
           - check-skipped=merge-gates (CI job classification)

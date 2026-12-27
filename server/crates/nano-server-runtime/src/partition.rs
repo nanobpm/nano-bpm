@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 
 use nanobpmn_engine_core::{Key, partition_of};
 
+use crate::activation::RotationCursor;
 use crate::cluster::Topology;
 use crate::deepthi::DeepthiHandle;
 
@@ -212,14 +213,12 @@ pub struct Partitions {
     /// Round-robin cursor for balancing `createProcessInstance` across
     /// partitions. Relaxed is fine: it only needs to spread load, not be exact.
     next_create: Arc<AtomicUsize>,
-    /// Round-robin cursor for the partition at which a job-activation pass begins
-    /// its probe. Without it every activation starts at partition 0, so under
-    /// load all workers hammer partition 0's engine thread while the others idle
-    /// for activation. Rotating the start spreads activation evenly across every
-    /// partition's writer; a pass still probes onward when its start partition is
-    /// empty, so no job is ever left unactivated (no starvation). Relaxed: it
-    /// only needs to spread load, not be exact.
-    next_activate: Arc<AtomicUsize>,
+    /// Cursor for the partition at which a job-activation pass begins. Without
+    /// it every activation starts at the first partition, so under load all
+    /// workers hammer that partition's engine thread while the others idle.
+    /// It only spreads load: that no partition's jobs are missed is
+    /// [`activate_across`](crate::activation::activate_across)'s guarantee.
+    next_activate: Arc<RotationCursor>,
     /// Round-robin cursor for cluster-wide create *placement*: it cycles over
     /// every partition in the cluster (local and remote), so a single gateway
     /// spreads creates across the whole cluster instead of only its own
@@ -248,7 +247,7 @@ impl Partitions {
         Self {
             router: Arc::new(PartitionRouter::single_node(handles)),
             next_create: Arc::new(AtomicUsize::new(0)),
-            next_activate: Arc::new(AtomicUsize::new(0)),
+            next_activate: Arc::new(RotationCursor::new()),
             next_place: Arc::new(AtomicUsize::new(0)),
             next_fallback: Arc::new(AtomicUsize::new(0)),
             exporter_bp: Arc::new(OnceLock::new()),
@@ -263,7 +262,7 @@ impl Partitions {
         Self {
             router: Arc::new(PartitionRouter::from_topology(topology, local_handles)),
             next_create: Arc::new(AtomicUsize::new(0)),
-            next_activate: Arc::new(AtomicUsize::new(0)),
+            next_activate: Arc::new(RotationCursor::new()),
             next_place: Arc::new(AtomicUsize::new(0)),
             next_fallback: Arc::new(AtomicUsize::new(0)),
             exporter_bp: Arc::new(OnceLock::new()),
@@ -582,17 +581,13 @@ impl Partitions {
         None
     }
 
-    /// The local-partition index at which the next job-activation pass should
-    /// begin probing, chosen round-robin. A pass probes this node's owned
-    /// partitions in wrap-around order from here, so activation load spreads
-    /// evenly across every local engine thread instead of concentrating on the
-    /// first. Returns 0 for a single owned partition (the probe order is trivial).
-    pub fn activate_start(&self) -> usize {
-        let n = self.router.local_handles().len();
-        if n <= 1 {
-            return 0;
-        }
-        self.next_activate.fetch_add(1, Ordering::Relaxed) % n
+    /// The index, among the `n` partitions a job-activation pass may ask, at
+    /// which it should begin. Spreads activation load over every partition
+    /// instead of concentrating on the first. `n` is the caller's candidate
+    /// count: the partitions this node *leads*, which after a failover differs
+    /// from the ones it statically owns.
+    pub fn activate_start(&self, n: usize) -> usize {
+        self.next_activate.next(n)
     }
 
     /// Like [`for_create`](Self::for_create) but restricted to an explicit
@@ -896,7 +891,7 @@ mod tests {
         let parts = spawn_partitions(1);
         assert!(parts.is_single());
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts.activate_start(), 0);
+        assert_eq!(parts.activate_start(1), 0);
     }
 
     #[test]
