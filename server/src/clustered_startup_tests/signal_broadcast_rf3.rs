@@ -560,3 +560,72 @@ async fn rf3_peer_continuation_retries_internally_once_accepted() {
 
     shutdown(nodes, handles).await;
 }
+
+/// #4575 (R9335): while strict engine enforcement waits, a peer holds every
+/// forwarded broadcast that is not an explicit continuation: unscoped work, a
+/// client's command, and a bare spawn that lost the client's scope. The rest
+/// of a broadcast some partition accepted is marked, so it completes, both
+/// within the request and in the background after a slow first partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_strict_mode_holds_all_but_a_broadcasts_continuation() {
+    use nano_server_storage::caller_scope::ingress;
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+    assert_eq!(leader_view(&n0, 1), Some(1), "node 1 leads partition 1");
+    for node in nodes {
+        node.engine_enforcement
+            .configure(crate::engine_enforcement::Setting {
+                desired: Some(true),
+                strict: true,
+            });
+        assert!(!node.refresh_engine_enforcement_effective().await);
+    }
+
+    let link = n0.peers.link(1).await.expect("node 0 reaches node 1");
+    let send = || {
+        let link = link.clone();
+        async move {
+            link.broadcast_signal(SIGNAL.into(), None, vec![1], None, Some(7))
+                .await
+                .expect("node 1 answers")
+        }
+    };
+    let bare = ingress(None, async { tokio::spawn(send()).await }).await;
+    for (kind, reply) in [
+        ("unscoped", send().await),
+        ("client command", ingress(None, send()).await),
+        ("bare spawn from a client path", bare.expect("no panic")),
+    ] {
+        assert_eq!(reply.status, 503, "{kind}: {:?}", reply.body);
+        let body = reply.body.unwrap_or_default().to_string();
+        assert!(
+            body.contains(crate::engine_enforcement::STRICT_REFUSAL),
+            "{kind}: {body}"
+        );
+    }
+    applied_barrier(&nodes).await;
+    await_deliveries(&nodes, &probes, &[0, 0, 0]).await;
+
+    assert_broadcast_200(&ingress(None, broadcast(&n0)).await);
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+
+    let (held, release) = hold_next_proposal(&n0);
+    let resp = ingress(None, broadcast(&n0)).await;
+    assert_eq!(held.await, Ok(true), "the first apply is the client's");
+    assert!(
+        matches!(
+            resp,
+            apis::signal::BroadcastSignalResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "no partition is known to have applied it: {resp:?}"
+    );
+    release.send(()).expect("the proposal is still held back");
+    await_deliveries(&nodes, &probes, &[2, 2, 2]).await;
+    assert_replicas_identical(nodes).await;
+    for node in nodes {
+        assert!(!node.engine_enforcement.effective(), "still waiting");
+    }
+
+    shutdown(nodes, handles).await;
+}

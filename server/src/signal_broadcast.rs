@@ -17,6 +17,20 @@ pub(crate) fn classify_broadcast(
     }
 }
 
+/// [`continue_if_accepted`] for a signal broadcast (#4575): once accepted, the
+/// rest runs as an explicit continuation, so a peer it is sent to neither
+/// sheds it nor holds it while strict engine enforcement waits.
+pub(crate) async fn continue_broadcast_if_accepted<F: std::future::Future>(
+    accepted: bool,
+    fut: F,
+) -> F::Output {
+    if accepted {
+        nano_server_storage::caller_scope::continuation(fut).await
+    } else {
+        fut.await
+    }
+}
+
 impl ServerImpl {
     /// The rest of a broadcast a peer asked this node to apply (#4575). The
     /// originator never re-sends a partition whose outcome this node reported
@@ -123,7 +137,7 @@ impl ServerImpl {
     /// Up to `max_attempts` rounds of the cluster fan-out of
     /// [`Self::broadcast_signal_cluster`], `pause` apart. Each delivery runs
     /// as the client's command only until some partition accepted the
-    /// broadcast (see [`continue_if_accepted`]), which may happen midway.
+    /// broadcast (see [`continue_broadcast_if_accepted`]), which may happen midway.
     pub(crate) async fn signal_fanout_rounds(
         &self,
         fanout: &mut SignalFanout,
@@ -156,7 +170,7 @@ impl ServerImpl {
                     break;
                 }
                 match self.peers.link(*node).await {
-                    Ok(link) => match continue_if_accepted(
+                    Ok(link) => match continue_broadcast_if_accepted(
                         fanout.accepted,
                         link.broadcast_signal(
                             fanout.signal_name.clone(),
@@ -230,7 +244,7 @@ impl ServerImpl {
                 .filter(|p| self.partition_write_node(*p) == topology.node_id)
                 .collect();
             if !local.is_empty() && publish_fanout_may_send(fanout.signal_key, ambiguous) {
-                let out = continue_if_accepted(
+                let out = continue_broadcast_if_accepted(
                     fanout.accepted,
                     self.broadcast_signal_local(
                         fanout.signal_name.clone(),
@@ -257,7 +271,7 @@ pub(crate) struct SignalFanout {
     pub(crate) signal_key: Option<u64>,
     /// Whether any partition, here or on a peer, provably applied it during
     /// this request (never inferred from a supplied key), so the rest
-    /// continues an accepted request (see [`continue_if_accepted`]).
+    /// continues an accepted request (see [`continue_broadcast_if_accepted`]).
     pub(crate) accepted: bool,
     /// The partitions that provably applied: never re-sent.
     pub(crate) completed: std::collections::BTreeSet<u64>,

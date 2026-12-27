@@ -286,10 +286,11 @@ fn encode_outbound(frame: &ClientFrame) -> String {
     // #4092: a trusted operator action keeps its strict-mode exemption
     // on the owner it is forwarded to.
     let operator = crate::caller::is_operator_origin();
-    // #4575: work that is not a client's inbound command (the
-    // continuation of an already-accepted request) stays internal on the
-    // owner, outside its client admission.
-    let internal = !nano_server_storage::caller_scope::is_client_command();
+    // #4575: only an explicit continuation of an already-accepted request
+    // stays internal on the owner, outside its client admission. Unscoped
+    // work is sent unmarked, so a client path that lost its scope is held
+    // there like any client command.
+    let internal = nano_server_storage::caller_scope::is_continuation();
     #[allow(
         clippy::expect_used,
         reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
@@ -3364,10 +3365,12 @@ mod tests {
     /// install completes.
     #[tokio::test]
     async fn install_size_preflight_measures_the_frame_as_sent() {
-        let (link, seen) = recording_link();
-        // Engine work outside a client command: the marker is added.
-        assert!(!nano_server_storage::caller_scope::is_client_command());
+        // A continuation's frames carry the marker.
+        nano_server_storage::caller_scope::continuation(assert_install_size_preflight()).await;
+    }
 
+    async fn assert_install_size_preflight() {
+        let (link, seen) = recording_link();
         let exact = next_whole_frame(&link);
         assert!(nano_falcon_protocol::decode_frame_internal_work(&exact));
         let reply = link
@@ -3418,6 +3421,30 @@ mod tests {
             joined.push_str(v["bytes"].as_str().unwrap());
         }
         assert_eq!(joined, serde_json::to_string(&install_events()).unwrap());
+    }
+
+    /// #4575 (R9335): the internal-work mark is opt-in. Unscoped work, a
+    /// client's command, a bare spawn that lost the client's scope and
+    /// cleared internal work are all sent unmarked; only an explicit
+    /// continuation is marked.
+    #[tokio::test]
+    async fn only_an_explicit_continuation_is_sent_marked() {
+        use nano_server_storage::caller_scope::{continuation, ingress, internal};
+        async fn marked() -> bool {
+            let (link, seen) = recording_link();
+            link.broadcast_signal("go".into(), None, vec![1], None, Some(7))
+                .await
+                .unwrap();
+            let frames = seen.lock().unwrap();
+            assert_eq!(frames.len(), 1);
+            nano_falcon_protocol::decode_frame_internal_work(&frames[0])
+        }
+        assert!(!marked().await, "unscoped");
+        assert!(!ingress(None, marked()).await, "client command");
+        let bare = ingress(None, async { tokio::spawn(marked()).await.unwrap() }).await;
+        assert!(!bare, "bare spawn from a client path");
+        assert!(!ingress(None, internal(marked())).await, "internal work");
+        assert!(ingress(None, continuation(marked())).await, "continuation");
     }
 
     /// #1582: dropping an in-flight `request_on` future (a caller-side timeout,

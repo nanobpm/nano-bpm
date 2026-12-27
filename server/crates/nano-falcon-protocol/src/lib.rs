@@ -2753,7 +2753,8 @@ pub fn encode_forwarded_frame(
 /// Marks a forwarded frame as internal work of the forwarding node (#4575:
 /// the continuation of a request some partition already accepted), never a
 /// client's inbound command, so the receiving owner runs it outside client
-/// admission exactly as the forwarding node did. Additive like
+/// admission exactly as the forwarding node did. Opt-in: set only inside an
+/// explicit continuation scope, never for unscoped work. Additive like
 /// [`OPERATOR_MEMBER`]: an older peer ignores it, and it is honoured ONLY on
 /// the authenticated cluster channel; a client-supplied member is ignored.
 pub const INTERNAL_WORK_MEMBER: &str = "internalWork";
