@@ -163,7 +163,7 @@ pub fn classify(name: &str) -> Option<Disposition> {
     {
         return Some(Copied);
     }
-    if name.starts_with(RESEED_PENDING_PREFIX) {
+    if name.starts_with(RESEED_PENDING_PREFIX) || name.starts_with(seglog::STAGED_BASE_PREFIX) {
         return Some(Refused);
     }
     if name == MULTI_SNAP_NAME

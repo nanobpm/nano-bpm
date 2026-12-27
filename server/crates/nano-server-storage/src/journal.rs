@@ -1992,9 +1992,35 @@ impl AuditedRejection<'_> {
 #[cfg(test)]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
-    /// after the rebase floor is published, before any authoritative state is
-    /// touched (#1405).
-    pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// after this durable step (#1405).
+    pub(crate) static FAIL_AFTER_BASE_STEP: std::cell::Cell<Option<BaseStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The durable steps of [`Journal::checkpoint_base`], in order, short of the
+/// final one (the base snapshot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BaseStep {
+    /// The whole base is staged ([`crate::seglog::stage_base`]).
+    Staged,
+    /// The rebase floor names it.
+    Floor,
+    /// Its variable delta is in the var store.
+    Varstore,
+}
+
+/// Fails after `step` when a test armed the injection there.
+#[cfg(test)]
+fn injected_base_crash(step: BaseStep) -> io::Result<()> {
+    if FAIL_AFTER_BASE_STEP.with(|f| f.get()) == Some(step) {
+        return Err(io::Error::other(format!("injected crash after {step:?}")));
+    }
+    Ok(())
+}
+#[cfg(not(test))]
+fn injected_base_crash(_step: BaseStep) -> io::Result<()> {
+    if _step == BaseStep::Floor && std::env::var_os("TMP_SLOW").is_some() { std::thread::sleep(std::time::Duration::from_millis(1500)); }
+    Ok(())
 }
 
 /// Arms the fan-out semantics a journal runs by default (#3558): the #3049
@@ -2406,7 +2432,7 @@ impl Journal {
         // state; until then that state predates the marker, and reconciling
         // it would terminate the adoption's still-active elements.
         let published = self
-            .checkpoint_base(permit)
+            .checkpoint_adopted_base(permit, marker.as_deref())
             .and_then(|()| self.fence_diverged_history())
             .and_then(|()| match &marker {
                 Some(path) => crate::seglog::confirm_reseed_based(path),
@@ -8321,10 +8347,23 @@ impl Journal {
     /// checkpoint, so an older periodic capture cannot be published over the
     /// adopted base. A durable REBASE FLOOR is recorded before the base snapshot
     /// is published, so recovery fails closed (never replays a history lacking
-    /// the adopted state) if that snapshot is later missing or unreadable.
+    /// the adopted state) if that snapshot is later missing or unreadable. The
+    /// base is staged before the floor, so a crash between the two is finished
+    /// by the next recovery instead of leaving a member that cannot boot.
     pub fn checkpoint_base(
         &mut self,
         permit: Option<&crate::seglog::CheckpointPermit>,
+    ) -> io::Result<()> {
+        self.checkpoint_adopted_base(permit, None)
+    }
+
+    /// [`checkpoint_base`](Self::checkpoint_base) of an adoption whose
+    /// read-model reconcile is pending at `marker`, which a recovery that
+    /// finishes an interrupted checkpoint then confirms.
+    fn checkpoint_adopted_base(
+        &mut self,
+        permit: Option<&crate::seglog::CheckpointPermit>,
+        marker: Option<&Path>,
     ) -> io::Result<()> {
         if self.writer.is_none() {
             return Ok(());
@@ -8344,33 +8383,28 @@ impl Journal {
         }
         let refused = || io::Error::other("journal checkpoint refused (fenced or incomplete)");
         let floor_partition = self.floor_partition();
-        // Publish the rebase floor BEFORE touching any authoritative state (the
-        // var store, then the snapshot): a crash at any later boundary leaves a
-        // floor no older snapshot satisfies, so recovery fails closed instead of
-        // mixing newly adopted variables with the old control state (#1405).
-        let snap = if let Some(vs) = self.varstore.clone() {
-            let (snap, covered, upserts, forgets) =
-                self.snapshot_and_rotate_lean().ok_or_else(refused)?;
-            crate::seglog::write_rebase_floor(&seg.dir, floor_partition, covered)?;
-            #[cfg(test)]
-            if FAIL_AFTER_FLOOR.with(|f| f.get()) {
-                return Err(io::Error::other("injected crash after the floor"));
-            }
-            let ups: Vec<(Key, &BTreeMap<String, Value>)> =
-                upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
-            vs.checkpoint(self.partition_id, covered, &ups, &forgets)
-                .map_err(io::Error::other)?;
-            (snap, covered)
+        let varstore = self.varstore.clone();
+        let (snap, covered, upserts, forgets) = if varstore.is_some() {
+            self.snapshot_and_rotate_lean().ok_or_else(refused)?
         } else {
             let (snap, covered) = self.snapshot_and_rotate().ok_or_else(refused)?;
-            crate::seglog::write_rebase_floor(&seg.dir, floor_partition, covered)?;
-            (snap, covered)
+            (snap, covered, Vec::new(), Vec::new())
         };
-        let (snap, covered) = snap;
-        match floor_partition {
-            None => crate::seglog::write_snapshot(&seg.dir, snap, covered),
-            Some(p) => crate::seglog::upsert_multi_snapshot_entry(&seg.dir, p, covered, snap),
-        }
+        let base = crate::seglog::StagedBase::new(covered, varstore.is_some(), snap, marker)
+            .with_vars(upserts, forgets);
+        // Stage the whole base, THEN publish the rebase floor naming it, and
+        // only then touch any authoritative state (the var store, then the
+        // snapshot). A crash before the floor leaves the old state whole; a
+        // crash after it leaves a floor no older snapshot satisfies, so
+        // recovery never mixes newly adopted variables with the old control
+        // state (#1405) but finishes the staged base instead.
+        crate::seglog::stage_base(&seg.dir, floor_partition, &base)?;
+        injected_base_crash(BaseStep::Staged)?;
+        crate::seglog::publish_rebase_floor(&seg.dir, floor_partition, covered, base.id())?;
+        injected_base_crash(BaseStep::Floor)?;
+        crate::seglog::publish_base(&seg.dir, floor_partition, base, varstore.as_deref(), || {
+            injected_base_crash(BaseStep::Varstore)
+        })
     }
 
     /// This journal's segmented seal state, if segmented — the source of the

@@ -120,6 +120,17 @@ impl Cluster {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
+        if let Some(d) = std::env::var_os("TMP_TRACE_DIR") {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::Path::new(&d).join(format!("server{id}.log")))
+                .unwrap();
+            cmd.stderr(f.try_clone().unwrap())
+                .stdout(f)
+                .env("RUST_LOG", "info")
+                .env("RUST_BACKTRACE", "0");
+        }
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
     }
 
@@ -210,7 +221,28 @@ impl Cluster {
     pub fn wait_converged(&self, what: &str) -> Vec<i64> {
         let running = self.running();
         let mut agreed = Vec::new();
+        let t0 = Instant::now();
+        let mut dumps = 0;
         wait_for(what, Duration::from_secs(90), || {
+            if t0.elapsed() > Duration::from_secs(20 + 20 * dumps) {
+                dumps += 1;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                println!("STUCK {what} at {now}");
+                for &id in &running {
+                    println!(
+                        "STUCK node{id} port {} view {:?}",
+                        self.port(id),
+                        self.leaders(id)
+                    );
+                }
+                let me = std::process::id();
+                let o = std::process::Command::new("sh").arg("-c").arg(format!(
+                    "for p in $(cat /proc/{me}/task/*/children); do echo \"PROC $p $(cut -d' ' -f3 /proc/$p/stat) $(tr '\\0' '\\n' </proc/$p/environ | grep NODE_ID)\"; for t in /proc/$p/task/*; do echo \"  $(basename $t) $(cat $t/comm) $(cut -d')' -f2 $t/stat | cut -d' ' -f2,13,14) wchan=$(cat $t/wchan) sc=$(cut -d' ' -f1-4 $t/syscall)\"; done; done; ss -tlnp 2>/dev/null | head -20")).output().unwrap();
+                println!("{}", String::from_utf8_lossy(&o.stdout));
+            }
             let views: Option<Vec<_>> = running.iter().map(|&id| self.leaders(id)).collect();
             let Some(v) = views else { return false };
             let ok = v[0]

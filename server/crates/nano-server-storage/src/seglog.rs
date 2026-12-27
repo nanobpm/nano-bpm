@@ -1253,23 +1253,238 @@ fn fresh_rebase_id() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 40) ^ SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// [`publish_rebase_floor`] under a fresh identity no staged base carries.
+#[cfg(test)]
+pub(crate) fn write_rebase_floor(
+    dir: &Path,
+    partition: Option<u64>,
+    covered: u64,
+) -> io::Result<()> {
+    publish_rebase_floor(dir, partition, covered, fresh_rebase_id())
+}
+
 /// Durably records the rebase floor (see [`rebase_floor_path`]) BEFORE the
 /// adopted base snapshot is published, so there is no crash window in which
 /// the base is relied on but unprotected: a crash between the two leaves a
 /// floor no snapshot satisfies — not even an older checkpoint at the same
-/// boundary, which lacks this floor's fresh identity — and recovery fails
-/// closed instead of replaying a history that lacks the adopted state.
-pub fn write_rebase_floor(dir: &Path, partition: Option<u64>, covered: u64) -> io::Result<()> {
+/// boundary, which lacks this floor's fresh identity. Recovery then finishes
+/// the base staged under `id` ([`resume_staged_base`]), or fails closed when
+/// it cannot, and never replays a history that lacks the adopted state.
+pub(crate) fn publish_rebase_floor(
+    dir: &Path,
+    partition: Option<u64>,
+    covered: u64,
+    id: u64,
+) -> io::Result<()> {
     let path = rebase_floor_path(dir, partition);
     let tmp = unique_tmp_path(&path);
     {
         let mut f = File::create(&tmp)?;
-        f.write_all(format!("{covered} {}", fresh_rebase_id()).as_bytes())?;
+        f.write_all(format!("{covered} {id}").as_bytes())?;
         f.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
     fsync_dir(dir);
     Ok(())
+}
+
+/// The filename prefix of a staged base (see [`StagedBase`]).
+pub(crate) const STAGED_BASE_PREFIX: &str = "journal.rebase-base";
+
+/// The staged-base filename prefix of `partition` (`None`: single-partition
+/// layout); the base's identity follows it.
+fn staged_base_prefix(partition: Option<u64>) -> String {
+    match partition {
+        None => format!("{STAGED_BASE_PREFIX}."),
+        Some(p) => format!("{STAGED_BASE_PREFIX}.p{p}."),
+    }
+}
+
+/// An adopted recovery base, written whole and durably BEFORE the rebase floor
+/// that names it (#4500): the redo record of the adoption. Once the floor is
+/// down, nothing older may be recovered from, while the base itself still has
+/// to reach the var store and the snapshot file. A member killed in between
+/// could otherwise never boot again; with this file recovery finishes the job
+/// ([`resume_staged_base`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct StagedBase {
+    /// The [`SNAPSHOT_FORMAT_VERSION`] `snapshot` was written at.
+    format_version: u32,
+    /// The identity the rebase floor will carry.
+    id: u64,
+    covered: u64,
+    /// Whether `snapshot` is control-only, its variables being in the var
+    /// store plus `upserts`/`forgets`.
+    lean: bool,
+    /// The adoption's read-model reconcile marker ([`mark_reseed_pending`]), a
+    /// file name in the journal directory.
+    marker: Option<String>,
+    snapshot: EngineSnapshot,
+    upserts: Vec<(
+        nanobpmn_engine_core::Key,
+        Arc<std::collections::BTreeMap<String, nanobpmn_engine_core::Value>>,
+    )>,
+    forgets: Vec<nanobpmn_engine_core::Key>,
+}
+
+impl StagedBase {
+    pub(crate) fn new(
+        covered: u64,
+        lean: bool,
+        snapshot: EngineSnapshot,
+        marker: Option<&Path>,
+    ) -> Self {
+        Self {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            id: fresh_rebase_id(),
+            covered,
+            lean,
+            marker: marker
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            snapshot,
+            upserts: Vec::new(),
+            forgets: Vec::new(),
+        }
+    }
+
+    /// Adds a lean checkpoint's variable delta.
+    pub(crate) fn with_vars(
+        mut self,
+        upserts: Vec<(
+            nanobpmn_engine_core::Key,
+            Arc<std::collections::BTreeMap<String, nanobpmn_engine_core::Value>>,
+        )>,
+        forgets: Vec<nanobpmn_engine_core::Key>,
+    ) -> Self {
+        self.upserts = upserts;
+        self.forgets = forgets;
+        self
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Durably stages `base` (see [`StagedBase`]). Named by its identity, so a
+/// later adoption never overwrites the one an earlier floor still needs.
+pub(crate) fn stage_base(dir: &Path, partition: Option<u64>, base: &StagedBase) -> io::Result<()> {
+    let path = dir.join(format!("{}{}", staged_base_prefix(partition), base.id));
+    let tmp = unique_tmp_path(&path);
+    let mut out = io::BufWriter::new(File::create(&tmp)?);
+    serde_json::to_writer(&mut out, base).map_err(io::Error::other)?;
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    fs::rename(&tmp, &path)?;
+    fsync_dir(dir);
+    Ok(())
+}
+
+/// Publishes a staged base whose floor is already durable: its variable delta
+/// goes to the var store, then its snapshot becomes the recovery base, then the
+/// staged file is dropped. Every step is idempotent, so a crash at any point is
+/// finished by running it again. `after_varstore` is the crash-injection seam.
+pub(crate) fn publish_base(
+    dir: &Path,
+    partition: Option<u64>,
+    base: StagedBase,
+    varstore: Option<&crate::varstore::VarStore>,
+    after_varstore: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if base.lean {
+        let vs = varstore.ok_or_else(|| {
+            io::Error::other("a control-only adopted base needs the var store it was staged for")
+        })?;
+        let upserts: Vec<_> = base.upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        vs.checkpoint(
+            partition.unwrap_or(0),
+            base.covered,
+            &upserts,
+            &base.forgets,
+        )
+        .map_err(io::Error::other)?;
+    }
+    after_varstore()?;
+    match partition {
+        None => write_snapshot(dir, base.snapshot, base.covered)?,
+        Some(p) => upsert_multi_snapshot_entry(dir, p, base.covered, base.snapshot)?,
+    }
+    sweep_staged_bases(dir, partition);
+    Ok(())
+}
+
+/// Removes `partition`'s staged bases. Best-effort: only the one the floor
+/// names is ever read, and only while no snapshot satisfies the floor.
+fn sweep_staged_bases(dir: &Path, partition: Option<u64>) {
+    let prefix = staged_base_prefix(partition);
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let id = name.to_string_lossy();
+        if id
+            .strip_prefix(&prefix)
+            .is_some_and(|id| id.parse::<u64>().is_ok())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Recovery's first step for `partition`: finishes an adoption that crashed
+/// after its rebase floor but before its base snapshot was published (#4500).
+/// `loaded` is the published snapshot's `(covered, base_id)`. Returns whether a
+/// base was published, i.e. whether the snapshot must be loaded again.
+///
+/// Leaves the floor unsatisfied, so [`enforce_rebase_floor`] still fails
+/// closed, when no staged base carries the floor's identity.
+fn resume_staged_base(
+    dir: &Path,
+    partition: Option<u64>,
+    loaded: Option<(u64, Option<u64>)>,
+    varstore: Option<&crate::varstore::VarStore>,
+) -> io::Result<bool> {
+    if std::env::var_os("TMP_RED").is_some() { return Ok(false); }
+    let floor = read_rebase_floor(dir, partition)?;
+    let unsatisfied =
+        floor.filter(|f| !loaded.is_some_and(|(covered, id)| f.satisfied_by(covered, id)));
+    let Some(RebaseFloor { id: Some(id), .. }) = unsatisfied else {
+        // Nothing to finish: a staged base here never got its floor (the
+        // adoption never happened) or was published and not yet removed.
+        sweep_staged_bases(dir, partition);
+        return Ok(false);
+    };
+    let path = dir.join(format!("{}{id}", staged_base_prefix(partition)));
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let unreadable = |what: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("staged Raft snapshot base {}: {what}", path.display()),
+        )
+    };
+    let base: StagedBase =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|e| unreadable(e.to_string()))?;
+    if base.format_version != SNAPSHOT_FORMAT_VERSION {
+        return Err(unreadable(format!(
+            "written at snapshot format {}, but this build reads {SNAPSHOT_FORMAT_VERSION}; boot \
+             the version that wrote it once",
+            base.format_version
+        )));
+    }
+    tracing::warn!(
+        partition = partition.unwrap_or(0),
+        covered = base.covered,
+        "finishing a Raft snapshot adoption that was interrupted before its base was published"
+    );
+    let marker = base.marker.as_ref().map(|name| dir.join(name));
+    publish_base(dir, partition, base, varstore, || Ok(()))?;
+    if let Some(marker) = marker {
+        confirm_reseed_based(&marker)?;
+    }
+    Ok(true)
 }
 
 /// Filename of the durable BACKFILL FLOOR (#1608 review) for the
@@ -2132,7 +2347,14 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     // when the history cannot fully reconstruct the engine (a pruned gap, or an
     // unreadable event frame — both snapshot AND journal gone).
     sweep_unique_tmp(dir);
-    let loaded = load_latest_snapshot_based(dir);
+    let mut loaded = load_latest_snapshot_based(dir);
+    let found = loaded
+        .as_ref()
+        .ok()
+        .and_then(|o| o.as_ref().map(|(_, c, id)| (*c, *id)));
+    if resume_staged_base(dir, None, found, None)? {
+        loaded = load_latest_snapshot_based(dir);
+    }
     // #2003: an unmigratable typed load error (a legacy event-gateway race)
     // carries operator guidance; surface it BEFORE the rebase floor, whose
     // generic "re-seed" error would otherwise mask it.
@@ -3678,7 +3900,17 @@ fn recover_multi_scoped_unchecked(
     // floor). Populated only on the snapshot branch.
     let mut cold_backfill: Vec<(u64, (u64, Event))> = Vec::new();
     sweep_unique_tmp(dir);
-    let loaded = load_multi_snapshot_based(dir);
+    let mut loaded = load_multi_snapshot_based(dir);
+    for &p in owned {
+        let found = loaded
+            .as_ref()
+            .ok()
+            .and_then(|m| m.as_ref())
+            .and_then(|(_, bases)| bases.get(&p).copied());
+        if resume_staged_base(dir, Some(p), found, varstore)? {
+            loaded = load_multi_snapshot_based(dir);
+        }
+    }
     // #2003: an unmigratable typed load error (a legacy event-gateway race)
     // carries operator guidance; surface it BEFORE the rebase floor, whose
     // generic "re-seed" error would otherwise mask it.
@@ -14473,48 +14705,146 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #1405: a lean adoption that crashes right after publishing the floor —
-    /// before the authoritative var store or the snapshot is touched — must
-    /// fail recovery closed. Publishing the floor AFTER the var store would let
-    /// a crash in between pair the new variables with the old lean snapshot.
+    /// #4500: a member killed at ANY step of an adoption boots again, on one
+    /// whole state: the old one until the rebase floor is durable, the adopted
+    /// one from then on. It never pairs adopted variables with the old control
+    /// state (#1405), in both the lean and the full multi-partition layout.
     #[test]
-    fn lean_adoption_crash_after_floor_fails_closed() {
-        let dir = temp_dir("lean-adopt-crash");
-        let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
-        let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("open var store"));
-        let (snap, _) = donor_snapshot("lean-adopt-crash-donor");
-        {
-            let (writer, recovery) =
-                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, Some(&varstore))
-                    .expect("open multi");
-            let mut engines: std::collections::BTreeMap<u64, Engine> =
-                recovery.engines.into_iter().collect();
-            let mut j0 = crate::journal::Journal::from_engine_shared(
-                0,
-                engines.remove(&0).unwrap(),
-                true,
-                &writer,
-            );
-            j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
-            j0.set_varstore(Arc::clone(&varstore));
-            let _ = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            let (base, covered, _, _) = j0.snapshot_and_rotate_lean().expect("lean base");
-            let engine1 = engines.remove(&1).unwrap().snapshot();
-            write_multi_snapshot(&dir, vec![(0, covered, base), (1, 0, engine1)])
-                .expect("old lean snapshot");
-
-            j0.restore_engine_from_snapshot(snap).expect("restore");
-            let seg = j0.seg_shared().expect("segmented");
-            let permit = seg.try_checkpoint_permit().expect("gate free");
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(true));
-            let res = j0.checkpoint_base(Some(&permit));
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(false));
-            assert!(res.is_err(), "injected crash");
+    fn an_adoption_killed_at_any_step_recovers_one_whole_state() {
+        use crate::journal::{BaseStep, FAIL_AFTER_BASE_STEP};
+        for lean in [true, false] {
+            for step in [BaseStep::Staged, BaseStep::Floor, BaseStep::Varstore] {
+                // The first adoption has no published snapshot under it; a
+                // later one has an older checkpoint at the same boundary.
+                for checkpointed in [false, true] {
+                    let case = format!("lean={lean} {step:?} checkpointed={checkpointed}");
+                    let dir = temp_dir("adopt-kill");
+                    let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+                    let varstore = lean.then(|| {
+                        Arc::new(crate::varstore::VarStore::open(None).expect("open var store"))
+                    });
+                    let (snap, donor_key) = donor_snapshot("adopt-kill-donor");
+                    let donor_vars = snap.state.instances[&donor_key].variables.clone();
+                    let old_key;
+                    {
+                        let (writer, recovery) = crate::journal::SharedWriter::open_segmented(
+                            &dir,
+                            &[0, 1],
+                            2,
+                            varstore.as_deref(),
+                        )
+                        .expect("open multi");
+                        let mut engines: std::collections::BTreeMap<u64, Engine> =
+                            recovery.engines.into_iter().collect();
+                        let mut j0 = crate::journal::Journal::from_engine_shared(
+                            0,
+                            engines.remove(&0).unwrap(),
+                            true,
+                            &writer,
+                        );
+                        j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+                        if let Some(vs) = &varstore {
+                            j0.set_varstore(Arc::clone(vs));
+                        }
+                        let _ = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+                        // Past the donor's three keys, so the old state's
+                        // instance is not in the adopted one.
+                        old_key = (0..4)
+                            .map(|_| {
+                                j0.apply_synced(Command::create_instance("demo"))
+                                    .unwrap()
+                                    .iter()
+                                    .find_map(|e| e.instance_key())
+                                    .unwrap()
+                            })
+                            .last()
+                            .unwrap();
+                        if checkpointed {
+                            let seg = j0.seg_shared().expect("segmented");
+                            let permit = seg.try_checkpoint_permit().expect("gate free");
+                            j0.checkpoint_base(Some(&permit)).expect("old base");
+                        }
+                        let seg = j0.seg_shared().expect("segmented");
+                        let permit = seg.try_checkpoint_permit().expect("gate free");
+                        FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(step)));
+                        let res = j0.adopt_snapshot_as_base(snap, Some(&permit));
+                        FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
+                        assert!(res.is_err(), "{case}: injected crash");
+                        assert_eq!(pending_reseeds(&dir, 0).unwrap().len(), 1, "{case}");
+                    }
+                    // The second pass proves the finished base is itself durable.
+                    for boot in 1..=2 {
+                        let recovery = recover_multi(&dir, &[0, 1], 2, varstore.as_deref())
+                            .unwrap_or_else(|e| panic!("{case}: boot {boot}: {e}"));
+                        let engine = &recovery.engines.iter().find(|(p, _)| *p == 0).unwrap().1;
+                        assert_eq!(
+                            engine.instance(old_key).is_some(),
+                            step == BaseStep::Staged,
+                            "{case}: boot {boot}: the old state is whole or gone"
+                        );
+                        if step != BaseStep::Staged {
+                            assert_eq!(
+                                engine.instance(donor_key).map(|i| i.variables.clone()),
+                                Some(donor_vars.clone()),
+                                "{case}: boot {boot}: the adopted state is whole"
+                            );
+                        }
+                        for marker in pending_reseeds(&dir, 0).unwrap() {
+                            assert_eq!(
+                                reseed_is_based(&marker),
+                                step != BaseStep::Staged,
+                                "{case}: boot {boot}: the read model may reconcile against \
+                                 the adopted state only"
+                            );
+                        }
+                        let staged = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(STAGED_BASE_PREFIX)
+                        });
+                        assert!(!staged, "{case}: boot {boot}: no staged base is left");
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
         }
+    }
+
+    /// #4500: the single-partition layout finishes an interrupted adoption too,
+    /// and a staged base that does not carry the floor's identity is never used.
+    #[test]
+    fn only_the_base_the_floor_names_is_finished() {
+        let dir = temp_dir("staged-single");
+        fs::create_dir_all(&dir).unwrap();
+        let (snap, donor_key) = donor_snapshot("staged-single-donor");
+        let base = StagedBase::new(0, false, snap.clone(), None);
+        let id = base.id();
+        stage_base(&dir, None, &base).unwrap();
+        write_rebase_floor(&dir, None, 0).unwrap();
+        let err = recover(&dir).err().expect("another adoption's base");
         assert!(
-            recover_multi(&dir, &[0, 1], 2, Some(&varstore)).is_err(),
-            "the old lean snapshot must not satisfy the newly published floor"
+            err.to_string()
+                .contains("rebased onto an adopted Raft snapshot"),
+            "{err}"
         );
+        publish_rebase_floor(&dir, None, 0, id).unwrap();
+        let (engine, _) = recover(&dir).expect("the floor's own base");
+        assert!(engine.instance(donor_key).is_some());
+
+        // A base of another format, or a torn one, still fails closed.
+        for (from, to) in [("\"format_version\":", "\"format_version\":9"), ("{", "")] {
+            let base = StagedBase::new(1, false, snap.clone(), None);
+            stage_base(&dir, None, &base).unwrap();
+            publish_rebase_floor(&dir, None, 1, base.id()).unwrap();
+            let path = dir.join(format!("{}{}", staged_base_prefix(None), base.id()));
+            let text = fs::read_to_string(&path).unwrap().replacen(from, to, 1);
+            fs::write(&path, text).unwrap();
+            let err = recover(&dir).err().expect("unreadable base");
+            assert!(
+                err.to_string().contains("staged Raft snapshot base"),
+                "{err}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -14547,9 +14877,10 @@ pub(crate) mod tests {
         let seg = j0.seg_shared().expect("segmented");
         {
             let permit = seg.try_checkpoint_permit().expect("gate free");
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(true));
+            crate::journal::FAIL_AFTER_BASE_STEP
+                .with(|f| f.set(Some(crate::journal::BaseStep::Floor)));
             let res = j0.adopt_snapshot_as_base(snap.clone(), Some(&permit));
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(false));
+            crate::journal::FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
             assert!(res.is_err(), "injected checkpoint failure");
         }
         assert!(
@@ -14571,9 +14902,10 @@ pub(crate) mod tests {
         j1.set_varstore(Arc::clone(&varstore));
         {
             let permit = seg.try_checkpoint_permit().expect("gate free");
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(true));
+            crate::journal::FAIL_AFTER_BASE_STEP
+                .with(|f| f.set(Some(crate::journal::BaseStep::Floor)));
             let res = j1.adopt_snapshot_as_base(snap.clone(), Some(&permit));
-            crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(false));
+            crate::journal::FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
             assert!(res.is_err(), "injected checkpoint failure");
         }
         assert!(
