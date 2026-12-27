@@ -240,7 +240,7 @@ impl Hosts {
         if !on_b {
             self.standby_refuses_to_serve();
         }
-        finish_go_live(self, &mut source, acked, at, on_a);
+        finish_go_live(self, &mut source, &[], acked, &Known::new(), at, on_a);
     }
 
     fn standby_refuses_to_serve(&self) {
@@ -564,7 +564,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     } else {
         // The source still knows the standby, which goes on from its journal.
         hosts.standby_refuses_to_serve();
-        finish_go_live(&hosts, &mut source, acked, &at, false);
+        finish_go_live(&hosts, &mut source, &[], acked, &Known::new(), &at, false);
     }
 }
 
