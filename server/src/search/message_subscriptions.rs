@@ -861,9 +861,9 @@ impl ServerImpl {
         if filter.is_some_and(|f| {
             crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
         }) {
-            let page = page_or_400!(query::paginate(Vec::<(u64, ())>::new(), page_request), Resp);
+            let response = page_or_400!(empty_page::<u64>(page_request), Resp);
             return Ok(Resp::Status200_TheMessageSubscriptionSearchResult(
-                models::MessageSubscriptionSearchQueryResult::new(page.response, Vec::new()),
+                models::MessageSubscriptionSearchQueryResult::new(response, Vec::new()),
             ));
         }
         let read = match self.subscription_page(filter, &sort, page_request, None) {
@@ -1006,14 +1006,11 @@ impl ServerImpl {
         if filter.is_some_and(|f| {
             crate::read_authz::string_filter_admits_nothing(&f.process_definition_id)
         }) {
-            let page = page_or_400!(
-                query::paginate(Vec::<((u64, u64), ())>::new(), page_request),
-                Resp
-            );
+            let response = page_or_400!(empty_page::<(u64, u64)>(page_request), Resp);
             return Ok(
                 Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
                     models::CorrelatedMessageSubscriptionSearchQueryResult::new(
-                        page.response,
+                        response,
                         Vec::new(),
                     ),
                 ),
@@ -1500,8 +1497,7 @@ impl ServerImpl {
                 sort,
                 walk_order,
                 page_request,
-                CANDIDATE_BUDGET,
-                scope,
+                (CANDIDATE_BUDGET, scope),
             ),
             (None, None) => self.correlated_page_in_memory(filter, &pushed, sort, page_request),
             (None, Some(scope)) => self.correlated_page_scoped(
@@ -1705,8 +1701,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        budget: usize,
-        scope: Option<&ReadScope>,
+        (budget, scope): (usize, Option<&ReadScope>),
     ) -> Result<CorrPage, CorrPageError> {
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
@@ -1876,6 +1871,14 @@ struct MsgSubPage {
     response: models::SearchQueryPageResponse,
 }
 
+/// The page of a search whose scope admits no process (#4136): no row, after
+/// checking the cursor against the search's own key type `K`.
+fn empty_page<K: query::CursorKey>(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<models::SearchQueryPageResponse, query::InvalidCursor> {
+    query::paginate(Vec::<(K, ())>::new(), page).map(|p| p.response)
+}
+
 /// Sorts the `matched` subscriptions in the reference order and pages them.
 fn page_subscriptions(
     mut matched: Vec<MsgSubEntry>,
@@ -1987,8 +1990,7 @@ impl ServerImpl {
                 sort,
                 walk_order,
                 page_request,
-                CANDIDATE_BUDGET,
-                scope,
+                (CANDIDATE_BUDGET, scope),
             ),
             (None, None) => self.subscription_page_in_memory(filter, sort, page_request),
             (None, Some(scope)) => self.subscription_page_scoped(
@@ -2328,8 +2330,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::SubscriptionOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        budget: usize,
-        scope: Option<&ReadScope>,
+        (budget, scope): (usize, Option<&ReadScope>),
     ) -> Result<MsgSubPage, CorrPageError> {
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
@@ -2731,8 +2732,7 @@ mod tests {
                                 &sort,
                                 (order, desc),
                                 page.as_ref(),
-                                CANDIDATE_BUDGET,
-                                None,
+                                (CANDIDATE_BUDGET, None),
                             )
                             .ok()
                             .expect("walked page");
@@ -2813,8 +2813,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                CANDIDATE_BUDGET,
-                None,
+                (CANDIDATE_BUDGET, None),
             );
             let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p));
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
@@ -2844,8 +2843,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                budget,
-                None,
+                (budget, None),
             )
         };
         let exact = page(None, &pushed, 90).ok().expect("exact budget");
@@ -2879,8 +2877,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                89,
-                None,
+                (89, None),
             )
             .ok()
             .expect("bounded");
@@ -2965,8 +2962,7 @@ mod tests {
                             &sort,
                             (order, desc),
                             Some(&page),
-                            CANDIDATE_BUDGET,
-                            None,
+                            (CANDIDATE_BUDGET, None),
                         )
                         .ok()
                         .expect("walked page");
@@ -3033,8 +3029,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                400,
-                None,
+                (400, None),
             )
         };
         let in_budget = (0..400).filter(|i| i % 37 == 0).count();
@@ -3290,7 +3285,14 @@ mod tests {
             .collect();
         let both = |page: Option<models::SearchQueryPageRequest>| {
             let walked = server
-                .subscription_page_walked(filter, &pushed, sort, order, page.as_ref(), budget, None)
+                .subscription_page_walked(
+                    filter,
+                    &pushed,
+                    sort,
+                    order,
+                    page.as_ref(),
+                    (budget, None),
+                )
                 .ok()
                 .expect("walked page");
             let reference = server
@@ -3450,8 +3452,7 @@ mod tests {
                 &[],
                 (layer::SubscriptionOrder::SubscriptionKey, false),
                 Some(&p),
-                300,
-                None,
+                (300, None),
             )
         };
         let bounded = page(3).ok().expect("page satisfied within the budget");
@@ -3487,8 +3488,7 @@ mod tests {
                     &[],
                     (layer::SubscriptionOrder::SubscriptionKey, false),
                     Some(&p),
-                    CANDIDATE_BUDGET,
-                    None,
+                    (CANDIDATE_BUDGET, None),
                 );
                 let reference = server.subscription_page_in_memory(filter, &[], Some(&p));
                 assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
