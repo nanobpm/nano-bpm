@@ -1,9 +1,13 @@
 //! Retention of the history (L2): whole segments, oldest first.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use nanobpmn_engine_core::Key;
+
+use super::split::is_visible;
 use super::split::{RetentionMode, Split, SplitView};
-use super::{HistoryError, PurgeReason, Scope, Segment, UnitId, hot};
+use super::{Expired, HistoryError, Scope, Segment, UnitId, hot};
 use crate::store::{ReadStore, archive_line};
 
 /// Takes archive records. What it returned `Ok` for is archived durably.
@@ -25,6 +29,49 @@ pub struct RetentionSummary {
     pub incomplete: u64,
 }
 
+/// A segment's number, last batch and last removals: together they say what is
+/// in it.
+type SegmentState = (u64, u64, u64);
+
+fn state(s: &Segment) -> SegmentState {
+    (s.id, s.last_seq, s.applied)
+}
+
+/// What a pass learned about the segments, so that the next one reads only
+/// those that changed.
+#[derive(Default)]
+pub(super) struct Live {
+    keys: BTreeMap<SegmentState, Vec<Key>>,
+    /// The segments `total` is for.
+    of: Vec<SegmentState>,
+    total: u64,
+    /// The segment that waits because the archive cannot take a correlation.
+    unarchivable: Option<SegmentState>,
+}
+
+impl Split {
+    /// How many process instances the history holds a unit of. An instance
+    /// counts once, however many correlations or replaced copies it has.
+    /// Removals must have been carried out in every segment.
+    fn live_instances(&self, segments: &[Segment], committed: u64) -> Result<u64, HistoryError> {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let of: Vec<SegmentState> = segments.iter().map(state).collect();
+        if live.of != of {
+            live.keys.retain(|k, _| of.contains(k));
+            for s in &of {
+                if !live.keys.contains_key(s) {
+                    let keys = self.store.instance_keys(s.0, committed)?;
+                    live.keys.insert(*s, keys);
+                }
+            }
+            let distinct: HashSet<Key> = live.keys.values().flatten().copied().collect();
+            live.total = distinct.len() as u64;
+            live.of = of;
+        }
+        Ok(live.total)
+    }
+}
+
 impl ReadStore {
     /// Archives what the mode asks for, then drops the oldest segments while
     /// the history exceeds its limits. In `Archive` mode a segment is dropped
@@ -39,21 +86,24 @@ impl ReadStore {
         let mut out = RetentionSummary::default();
         let config = split.limits();
         loop {
-            let (segments, busy) = {
+            if self.split_rebuilding()? {
+                return Ok(out);
+            }
+            // Void copies must not count as history.
+            self.apply_pending_removals(split)?;
+            let (segments, committed, busy) = {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                let recalled = hot::ownership(&conn, None)?
-                    .purges
-                    .iter()
-                    .any(|p| p.reason == PurgeReason::Recalled);
-                let busy = recalled || hot::control(&conn, "rebuilding")? != 0;
-                (hot::segments(&conn)?, busy)
+                (
+                    hot::segments(&conn)?,
+                    hot::control(&conn, "committed_seq")? as u64,
+                    hot::removals_pending(&conn)?,
+                )
             };
             let mut bytes = 0;
             for s in &segments {
                 // A missing file is an error to repair, not space that is free.
                 bytes += split.store.segment_bytes(s.id)?;
             }
-            let instances: u64 = segments.iter().map(|s| s.instances).sum();
             // Where history may be deleted without an archive, the incomplete
             // records count and go first. In the other modes nothing but a
             // user deletion removes them (L4).
@@ -61,6 +111,14 @@ impl ReadStore {
                 RetentionMode::Archive => (0, 0),
                 RetentionMode::Off if config.max_instances == 0 => (0, 0),
                 _ => self.incomplete_records()?,
+            };
+            // Never less than the instances, and known without reading a segment.
+            let units: u64 = segments.iter().map(|s| s.units).sum();
+            let instances = if config.max_instances == 0 || units + records <= config.max_instances
+            {
+                units
+            } else {
+                split.live_instances(&segments, committed)?
             };
             if record_bytes > 0
                 && ((config.mode == RetentionMode::Drop && bytes + record_bytes > config.max_bytes)
@@ -74,8 +132,9 @@ impl ReadStore {
             let Some(oldest) = segments.first().filter(|_| over_bytes || over_count) else {
                 return Ok(out);
             };
-            // The old copy of a recalled instance is what recovery needs. The
-            // mover hands the instance off again first.
+            // The old copy of a recalled instance is what recovery needs: the
+            // mover hands the instance off again first. A copy that could not
+            // be removed yet makes the counts too high.
             if busy || oldest.last_seq == 0 {
                 return Ok(out);
             }
@@ -86,12 +145,70 @@ impl ReadStore {
                 let Some(sink) = sink.as_mut() else {
                     return Ok(out);
                 };
+                if self.holds_unarchivable(split, oldest)? {
+                    return Ok(out);
+                }
                 out.archived += self.archive_segment(split, path, oldest, sink)?;
             }
-            self.drop_segment(split, oldest)?;
+            let Some(instances) = self.drop_segment(split, oldest)? else {
+                return Ok(out);
+            };
             out.segments += 1;
-            out.instances += oldest.instances;
+            out.instances += instances;
         }
+    }
+
+    /// Whether `segment` holds a remote correlation. The archive has records of
+    /// process instances only, so such a segment is not dropped in `Archive`
+    /// mode: its correlations would be gone without a copy.
+    fn holds_unarchivable(&self, split: &Split, segment: &Segment) -> Result<bool, HistoryError> {
+        let now = Some(state(segment));
+        if split
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unarchivable
+            == now
+        {
+            return Ok(true);
+        }
+        let found = self
+            .expiring(split, segment)?
+            .iter()
+            .any(|e| matches!(e.id, UnitId::Correlation(..)));
+        if found {
+            tracing::warn!(
+                segment = segment.id,
+                "history retention waits: the archive cannot take the remote message \
+                 correlations in this file"
+            );
+            split
+                .live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unarchivable = now;
+        }
+        Ok(found)
+    }
+
+    /// The units `segment` owns: what expires when it is dropped.
+    fn expiring(&self, split: &Split, segment: &Segment) -> Result<Vec<Expired>, HistoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut own = hot::ownership(&conn, None)?;
+        own.segments = vec![segment.clone()];
+        let mut out = Vec::new();
+        for h in split.store.view(&own, Scope::All)?.units()? {
+            if is_visible(&conn, &own, &h)? {
+                out.push(Expired {
+                    id: h.id,
+                    segment: segment.id,
+                    revision: h.revision,
+                    version: 0,
+                    revoked: false,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Archives the units of `segment` that were not acknowledged yet.
@@ -146,26 +263,41 @@ impl ReadStore {
 
     /// Unlists a segment in both records, then deletes its file. A reader that
     /// started before keeps its open file, or starts over and sees it expired.
-    fn drop_segment(&self, split: &Split, segment: &Segment) -> Result<(), HistoryError> {
-        split.store.announce_drop(segment.id)?;
+    /// Returns how many instances expired; `None` when a late change or a
+    /// deletion came first and the segment stays.
+    fn drop_segment(&self, split: &Split, segment: &Segment) -> Result<Option<u64>, HistoryError> {
+        let expired = self.expiring(split, segment)?;
+        split.store.announce_drop(segment.id, &expired)?;
         split.step("drop announced")?;
-        {
+        let dropped = {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
+                if hot::removals_pending(tx)? {
+                    return Ok(false);
+                }
                 tx.execute(
                     "DELETE FROM split_segments WHERE id = ?1",
                     [segment.id as i64],
                 )?;
-                let expired = hot::control(tx, "expired_key")?.max(segment.max_key);
-                hot::set(tx, "expired_key", expired)?;
-                hot::bump_version(tx)?;
-                Ok(())
-            })?;
-        }
+                let version = hot::bump_version(tx)?;
+                for e in &expired {
+                    hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;
+                }
+                Ok(true)
+            })?
+        };
         split.step("segment unlisted, file left")?;
+        // Also takes the announcement back when the segment stays.
         self.confirm_split(split)?;
+        if !dropped {
+            return Ok(None);
+        }
         split.store.drop_segment(segment.id)?;
-        split.step("segment file deleted")
+        split.step("segment file deleted")?;
+        let instances = expired
+            .iter()
+            .filter(|e| matches!(e.id, UnitId::Instance(_)));
+        Ok(Some(instances.count() as u64))
     }
 }

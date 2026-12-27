@@ -14,10 +14,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
-    Batch, CorrelationAnswer, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
+    Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
     Ownership, Purge, PurgeReason, Scope, Segment, Unit, UnitId, codec,
 };
 use crate::store::{create_fresh_schema, reconcile_to_schema};
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS split_units (
     created INTEGER NOT NULL, end_ms INTEGER NOT NULL, definition TEXT, body BLOB,
     PRIMARY KEY (kind, key, sub, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_split_units_instance ON split_units(instance_key);
+CREATE INDEX IF NOT EXISTS idx_split_units_instance ON split_units(instance_key, seq);
 CREATE INDEX IF NOT EXISTS idx_split_units_seq ON split_units(seq);
 CREATE TABLE IF NOT EXISTS split_unit_ancestors (
     instance_key INTEGER NOT NULL, ancestor INTEGER NOT NULL,
@@ -49,7 +50,7 @@ const LEDGER_DDL: &str = "
 CREATE TABLE IF NOT EXISTS ledger (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY, sealed INTEGER NOT NULL, opened_ms INTEGER NOT NULL,
-    instances INTEGER NOT NULL, bytes INTEGER NOT NULL, min_key INTEGER NOT NULL,
+    units INTEGER NOT NULL, bytes INTEGER NOT NULL, min_key INTEGER NOT NULL,
     max_key INTEGER NOT NULL, last_seq INTEGER NOT NULL, applied INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS dropping (id INTEGER PRIMARY KEY);
@@ -59,6 +60,11 @@ CREATE TABLE IF NOT EXISTS purges (
     PRIMARY KEY (kind, key, sub)
 );
 CREATE TABLE IF NOT EXISTS tombstones (key INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS expired (
+    kind INTEGER NOT NULL, key INTEGER NOT NULL, sub INTEGER NOT NULL, segment INTEGER NOT NULL,
+    revision INTEGER NOT NULL, version INTEGER NOT NULL, revoked INTEGER NOT NULL,
+    PRIMARY KEY (kind, key, sub)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS answers (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
@@ -152,6 +158,22 @@ impl SqliteHistory {
             free_space,
             writer: Mutex::new(()),
         }
+    }
+
+    /// A file with history that belongs to the read model at `hot`, if any.
+    pub(crate) fn left_beside(hot: &Path) -> Result<Option<PathBuf>, HistoryError> {
+        let history = Self::beside(hot, 0, Box::new(|| None));
+        let ledger = history.ledger_path();
+        if ledger.is_file() {
+            return Ok(Some(ledger));
+        }
+        if !history.dir.as_os_str().is_empty() && !history.dir.is_dir() {
+            return Ok(None);
+        }
+        Ok(history
+            .existing_segments()?
+            .first()
+            .map(|id| history.segment_path(*id)))
     }
 
     /// The file of segment `id`.
@@ -369,10 +391,15 @@ impl HistoryStore for SqliteHistory {
         Ok(())
     }
 
-    fn announce_drop(&self, id: u64) -> Result<(), HistoryError> {
+    fn announce_drop(&self, id: u64, expired: &[Expired]) -> Result<(), HistoryError> {
         let _w = self.lock();
-        if let Some(conn) = self.open_ledger(true)? {
-            conn.execute("INSERT OR IGNORE INTO dropping VALUES (?1)", [id as i64])?;
+        if let Some(mut conn) = self.open_ledger(true)? {
+            let tx = conn.transaction()?;
+            tx.execute("INSERT OR IGNORE INTO dropping VALUES (?1)", [id as i64])?;
+            for e in expired {
+                super::hot::put_expired(&tx, "expired", e)?;
+            }
+            tx.commit()?;
         }
         Ok(())
     }
@@ -394,6 +421,25 @@ impl HistoryStore for SqliteHistory {
         Ok(main.len() + std::fs::metadata(wal).map_or(0, |m| m.len()))
     }
 
+    fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError> {
+        let conn = self.open_segment(id)?;
+        let keys = conn
+            .prepare("SELECT DISTINCT instance_key FROM split_units WHERE seq <= ?1")?
+            .query_map([committed_seq as i64], |r| {
+                r.get::<_, i64>(0).map(|k| k as Key)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    fn confirmed_log_bound(&self) -> Result<u64, HistoryError> {
+        let _w = self.lock();
+        Ok(match self.open_ledger(false)? {
+            Some(conn) => get(&conn, "ledger", "log_bound")? as u64,
+            None => 0,
+        })
+    }
+
     fn confirm(&self, own: &Ownership) -> Result<(), HistoryError> {
         let _w = self.lock();
         let Some(mut conn) = self.open_ledger(true)? else {
@@ -411,21 +457,22 @@ impl HistoryStore for SqliteHistory {
             ("high_position", own.high_position as i64),
             ("safe_position", own.safe_position as i64),
             ("log_bound", own.log_bound as i64),
-            ("expired_key", own.expired_key),
         ] {
             put(&tx, "ledger", k, v)?;
         }
         tx.execute("DELETE FROM segments", [])?;
         for s in &own.segments {
             // Still listed: a drop that was announced did not happen.
-            tx.execute("DELETE FROM dropping WHERE id = ?1", [s.id as i64])?;
+            if tx.execute("DELETE FROM dropping WHERE id = ?1", [s.id as i64])? > 0 {
+                tx.execute("DELETE FROM expired WHERE segment = ?1", [s.id as i64])?;
+            }
             tx.execute(
                 "INSERT INTO segments VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     s.id as i64,
                     s.sealed,
                     s.opened_ms,
-                    s.instances as i64,
+                    s.units as i64,
                     s.bytes as i64,
                     s.min_key,
                     s.max_key,
@@ -454,6 +501,9 @@ impl HistoryStore for SqliteHistory {
                 "INSERT OR IGNORE INTO tombstones VALUES (?1, ?2)",
                 params![*k as i64, *v as i64],
             )?;
+        }
+        for e in &own.expired {
+            super::hot::put_expired(&tx, "expired", e)?;
         }
         tx.execute("DELETE FROM answers", [])?;
         for a in &own.answers {
@@ -500,7 +550,6 @@ impl HistoryStore for SqliteHistory {
             high_position: num("high_position")? as u64,
             safe_position: num("safe_position")? as u64,
             log_bound: num("log_bound")? as u64,
-            expired_key: num("expired_key")?,
             segments: segments
                 .into_iter()
                 .filter(|s| !dropping.contains(&(s.id as i64)))
@@ -514,6 +563,10 @@ impl HistoryStore for SqliteHistory {
                 .query_map([], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
                 })?
+                .collect::<rusqlite::Result<_>>()?,
+            expired: conn
+                .prepare("SELECT * FROM expired")?
+                .query_map([], expired_row)?
                 .collect::<rusqlite::Result<_>>()?,
             answers: conn
                 .prepare("SELECT * FROM answers")?
@@ -580,14 +633,14 @@ impl HistoryStore for SqliteHistory {
         // An older build made the file: bring its tables up to this schema.
         reconcile_to_schema(&conn)?;
         let mut s = conn.query_row(
-            "SELECT COALESCE(SUM(kind = 0), 0), COALESCE(MIN(instance_key), ?1), \
+            "SELECT COUNT(*), COALESCE(MIN(instance_key), ?1), \
              COALESCE(MAX(instance_key), ?2), \
              (SELECT COALESCE(MAX(seq), 0) FROM split_units) \
              FROM split_units WHERE body IS NULL",
             params![i64::MAX, i64::MIN],
             |r| {
                 Ok(Segment {
-                    instances: r.get::<_, i64>(0)? as u64,
+                    units: r.get::<_, i64>(0)? as u64,
                     min_key: r.get(1)?,
                     max_key: r.get(2)?,
                     last_seq: r.get::<_, i64>(3)? as u64,
@@ -646,7 +699,7 @@ pub(super) fn segment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Segment> {
         id: r.get::<_, i64>(0)? as u64,
         sealed: r.get(1)?,
         opened_ms: r.get(2)?,
-        instances: r.get::<_, i64>(3)? as u64,
+        units: r.get::<_, i64>(3)? as u64,
         bytes: r.get::<_, i64>(4)? as u64,
         min_key: r.get(5)?,
         max_key: r.get(6)?,
@@ -666,6 +719,17 @@ pub(super) fn purge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Purge> {
         } else {
             PurgeReason::Retracted
         },
+    })
+}
+
+/// An `expired` row, in the ledger and in the hot store.
+pub(super) fn expired_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Expired> {
+    Ok(Expired {
+        id: UnitId::from_parts(r.get(0)?, r.get(1)?, r.get(2)?),
+        segment: r.get::<_, i64>(3)? as u64,
+        revision: r.get::<_, i64>(4)? as u64,
+        version: r.get::<_, i64>(5)? as u64,
+        revoked: r.get(6)?,
     })
 }
 

@@ -895,6 +895,77 @@ fn a_remote_correlation_outlives_its_instance_but_not_its_deletion() {
     }
 }
 
+/// The message partition, holding `n` remote correlations in files of their own
+/// and no instance.
+fn only_correlations(config: SplitConfig, n: u64) -> Rig {
+    let mut messages = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..config
+    });
+    let mut instances = Rig::with(SplitConfig {
+        partition: 1,
+        ..SplitConfig::default()
+    });
+    for i in 0..n {
+        let key = compose_key(1, 10 * (i + 1));
+        let (sent, consumed) = remote(key, compose_key(0, 500 + i));
+        instances.push([created(key, None), consumed, completed(key)]);
+        messages.push([
+            Event::MessageSubscriptionCreated {
+                subscription_key: compose_key(0, 700),
+                instance_key: key,
+                element_instance_key: key + 1,
+                element_id: "e".into(),
+                message_name: "m".to_string(),
+                correlation_key: "c".to_string(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            },
+            sent,
+        ]);
+        exchange(&instances, &messages, 1);
+        messages.drain();
+    }
+    assert_eq!(correlations(&messages), n as usize);
+    messages
+}
+
+fn correlations(rig: &Rig) -> usize {
+    let view = rig.store().split_view(Scope::All).unwrap();
+    view.correlations().unwrap().len()
+}
+
+#[test]
+fn a_fixed_cap_counts_the_instances_of_correlations() {
+    let config = SplitConfig {
+        max_instances: 1,
+        ..SplitConfig::default()
+    };
+    let rig = only_correlations(config, 3);
+    let done = rig.store().enforce_retention(None).unwrap();
+    assert_eq!((done.segments, done.instances), (2, 0));
+    assert_eq!(correlations(&rig), 1);
+}
+
+#[test]
+fn archive_mode_keeps_correlations_the_archive_cannot_take() {
+    let config = SplitConfig {
+        retention: RetentionMode::Archive,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    };
+    let rig = only_correlations(config, 1);
+    let mut take = |_: &[String]| Ok(());
+    // The second pass answers from what the first one learned.
+    for _ in 0..2 {
+        let done = rig.store().enforce_retention(Some(&mut take)).unwrap();
+        assert_eq!((done.segments, done.archived), (0, 0));
+        assert_eq!(correlations(&rig), 1);
+    }
+}
+
 /// An archive with one instance the hot store also has, and a tree it has not.
 fn with_archive(config: SplitConfig) -> Rig {
     let mut rig = Rig::with(config);
@@ -1265,4 +1336,191 @@ fn the_cost_of_a_completion_does_not_grow_with_the_history() {
         written[late] <= written[early] + written[early] / 5,
         "bytes written to the hot store per round grew: {written:?}"
     );
+}
+
+#[test]
+fn a_deletion_in_a_batch_keeps_the_bookkeeping_of_the_others() {
+    let mut rig = Rig::new();
+    run(&mut rig, 2..=2);
+    // One batch.
+    rig.log.extend([
+        created(1, None),
+        completed(1),
+        created(3, Some(2)),
+        deleted(2),
+        created(4, None),
+        completed(4),
+    ]);
+    rig.catch_up();
+    let pins: Vec<(i64, Option<i64>)> = {
+        let conn = rig.store().conn.lock().unwrap();
+        conn.prepare("SELECT key, pin FROM split_instances ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(pins, [(1, Some(2)), (4, Some(6))]);
+    rig.drain();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [1, 4]);
+}
+
+#[test]
+fn a_missing_instance_is_no_expired_one() {
+    // The keys of the upper half of the partitions are negative in SQLite.
+    for partition in [0, 5_000] {
+        let key = |n| compose_key(partition, n);
+        let mut rig = Rig::with(SplitConfig {
+            partition,
+            segment_instances: 1,
+            batch_units: 1,
+            max_instances: 1,
+            ..SplitConfig::default()
+        });
+        // The younger one expires first; the older one still runs.
+        rig.push([created(key(1), None), created(key(2), None)]);
+        rig.push([completed(key(2))]);
+        rig.drain();
+        run(&mut rig, key(3)..=key(3));
+        rig.drain();
+        rig.store().enforce_retention(None).unwrap();
+        assert_eq!(
+            rig.places().keys().copied().collect::<Vec<_>>(),
+            [key(1), key(3)]
+        );
+        // A replay brings back neither the expired one nor its creation.
+        rig.lose_hot();
+        rig.open().unwrap();
+        assert_eq!(
+            rig.places().keys().copied().collect::<Vec<_>>(),
+            [key(1), key(3)]
+        );
+        // The log lost where the older one started: that is no expiry.
+        let check = |k| rig.store().check_split_replay([k].into_iter());
+        check(key(2)).unwrap();
+        {
+            let conn = rig.store().conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM process_instances WHERE key = ?1",
+                [key(1) as i64],
+            )
+            .unwrap();
+            hot::set(&conn, "recovering", 1).unwrap();
+        }
+        assert!(check(key(1)).is_err());
+    }
+}
+
+#[test]
+fn a_hot_store_from_before_a_deletion_is_refused() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.drain();
+    rig.crash();
+    rig.store = None;
+    let copy = rig.dir.join("backup");
+    let src = rusqlite::Connection::open(rig.path()).unwrap();
+    src.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    drop(src);
+    rig.open().unwrap();
+    // Nothing is handed off after it.
+    rig.push([deleted(1)]);
+    rig.drain();
+    rig.lose_hot();
+    std::fs::rename(&copy, rig.path()).unwrap();
+    let err = rig.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+}
+
+#[test]
+fn an_instance_that_moved_twice_counts_once() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        batch_units: 2,
+        max_instances: 2,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    rig.push([updated(1, 9)]);
+    rig.drain();
+    let done = rig.store().enforce_retention(None).unwrap();
+    assert_eq!(done.segments, 0);
+    rig.check("both are held");
+}
+
+#[test]
+fn a_schema_that_cannot_be_migrated_wipes_only_what_the_log_has() {
+    // The log still has everything, or lost the start of what is only in hot,
+    // or that moved already.
+    for (compacted, moved) in [(false, false), (true, false), (true, true)] {
+        let mut rig = Rig::new();
+        run(&mut rig, 1..=2);
+        if moved {
+            rig.drain();
+        }
+        rig.store = None;
+        let conn = rusqlite::Connection::open(rig.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE meta SET v = v - 1 WHERE k = 'schema_version';
+             DROP TABLE jobs;
+             CREATE TABLE jobs (key INTEGER PRIMARY KEY, job_type TEXT NOT NULL);
+             INSERT INTO jobs VALUES (1, 'stale');",
+        )
+        .unwrap();
+        if compacted {
+            rig.floor = 4;
+        }
+        let opened = rig.open();
+        if compacted && !moved {
+            let err = opened.unwrap_err().to_string();
+            assert!(err.contains("not wiped"), "{err}");
+            let left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 2);
+        } else {
+            opened.unwrap();
+            rig.check("rebuilt");
+        }
+    }
+}
+
+#[test]
+fn history_without_its_hot_store_is_refused_without_the_split() {
+    for ledger in [true, false] {
+        let mut rig = Rig::new();
+        run(&mut rig, 1..=1);
+        rig.drain();
+        rig.lose_hot();
+        if !ledger {
+            for f in rig.files("ledger") {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+        let err = ReadStore::open(Some(&rig.path()))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("holds history"), "{err}");
+        assert!(!rig.path().exists(), "no empty store was left behind");
+    }
+}
+
+#[test]
+fn a_change_of_an_unknown_instance_may_follow_a_completion_in_one_batch() {
+    for moved in [false, true] {
+        let mut rig = Rig::new();
+        run(&mut rig, 2..=2);
+        if moved {
+            rig.drain();
+        }
+        rig.log
+            .extend([created(1, None), completed(1), updated(2, 7), updated(9, 7)]);
+        rig.catch_up();
+        rig.drain();
+        assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [1, 2]);
+    }
 }

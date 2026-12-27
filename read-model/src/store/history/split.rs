@@ -94,6 +94,10 @@ pub struct Split {
     pub(super) confirmed: AtomicU64,
     pub(super) log: Mutex<LogRange>,
     limits: Mutex<RetentionLimits>,
+    pub(super) live: Mutex<super::retention::Live>,
+    /// The end of a rebuild that waits for the exporter to deliver the rest of
+    /// the log.
+    pub(super) deferred: Mutex<Option<super::recovery::ReplayEnd>>,
     /// This process began the rebuild that is under way.
     pub(super) replaying: AtomicBool,
     /// Test-only: called at every step of a move or removal.
@@ -116,6 +120,8 @@ impl Split {
             store,
             config,
             limits: Mutex::new(limits),
+            live: Mutex::default(),
+            deferred: Mutex::default(),
             replaying: AtomicBool::new(false),
             mover: Mutex::new(()),
             confirmed: AtomicU64::new(0),
@@ -441,9 +447,7 @@ impl ReadStore {
     pub fn split_log_bound(&self) -> Result<Option<u64>, HistoryError> {
         match &self.split {
             None => Ok(None),
-            Some(split) => Ok(Some(
-                split.store.confirmed()?.map_or(0, |own| own.log_bound),
-            )),
+            Some(split) => Ok(Some(split.store.confirmed_log_bound()?)),
         }
     }
 

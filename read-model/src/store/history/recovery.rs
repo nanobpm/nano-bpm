@@ -36,6 +36,14 @@ fn is_split_file(path: &Path) -> Result<bool, HistoryError> {
     Ok(hot::is_split(&Connection::open(path)?)?)
 }
 
+/// What ends a rebuild once the whole log was replayed.
+pub struct ReplayEnd {
+    /// The engine as of the end of that log.
+    pub state: Option<nanobpmn_engine_core::State>,
+    /// The instances the log completed.
+    pub completed: Vec<Key>,
+}
+
 impl ReadStore {
     /// Opens the store at `path` with the split and the embedded history next
     /// to it. `log` is the part of the log that exists.
@@ -61,9 +69,10 @@ impl ReadStore {
         if !is_split_file(path)? {
             incomplete::take_over_archive(path, &split)?;
         }
-        let mut store = Self::open_for_split(path)?;
-        store.join_history(&split)?;
-        store.split = Some(split);
+        // Attached first: opening may have to wipe the store, and then the split
+        // decides whether that loses anything.
+        let store = Self::open_for_split(path, split)?;
+        store.join_history(store.split_on()?.0)?;
         Ok(store)
     }
 
@@ -99,13 +108,18 @@ impl ReadStore {
                 return Err(unproven("the history belongs to another hot store"));
             }
             (_, Some(own)) => {
-                let committed = {
+                let (committed, version) = {
                     let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    hot::control(&conn, "committed_seq")? as u64
+                    (
+                        hot::control(&conn, "committed_seq")? as u64,
+                        hot::control(&conn, "version")? as u64,
+                    )
                 };
                 // An older copy of the hot store was put back: it would hide,
-                // and rebuild, what the history already owns.
-                if committed < own.committed_seq {
+                // and rebuild, what the history already owns, or show what was
+                // deleted since. The mirror never runs ahead of a durable hot
+                // record, so a crash cannot look like this.
+                if committed < own.committed_seq || version < own.version {
                     return Err(unproven("the hot store is older than the ownership record"));
                 }
                 split.confirmed.store(own.version, Ordering::Release);
@@ -231,6 +245,43 @@ impl ReadStore {
         )))
     }
 
+    /// [`Self::drain_before_wipe`] for the wipe a schema that cannot be migrated
+    /// needs while the store opens. Nothing can be moved out of such a store,
+    /// so it stays as it is unless the log can bring everything back.
+    pub(in crate::store) fn check_schema_wipe(
+        &self,
+        conn: &Connection,
+    ) -> Result<(), HistoryError> {
+        let Some(split) = &self.split else {
+            return Ok(());
+        };
+        let floor = split.log_range().floor;
+        if floor == 0 || split.config.accept_loss {
+            return Ok(());
+        }
+        let safe = if !hot::is_split(conn)? {
+            // From before the split: nothing says where its instances start.
+            !conn
+                .prepare(&format!(
+                    "SELECT 1 FROM process_instances WHERE {}",
+                    crate::store::terminal_state_predicate("state")
+                ))?
+                .exists([])?
+        } else {
+            hot::control(conn, "rebuilding")? != 0
+                || hot::ownership(conn, None)?.safe_position >= floor
+        };
+        if safe {
+            return Ok(());
+        }
+        Err(HistoryError::Blocked(
+            "the schema of the read model cannot be migrated, and it is not wiped: the log \
+             cannot rebuild completed instances that are not in the history yet. Start the \
+             version that wrote it until they moved, or accept the loss"
+                .to_string(),
+        ))
+    }
+
     /// Starts a rebuild of the read model from the log. Until
     /// [`Self::finish_split_rebuild`], reads of the split fail. Call it after
     /// the reset and before the replay, with the log range set.
@@ -252,6 +303,7 @@ impl ReadStore {
                     hot::set(tx, "epoch", hot::control(tx, "epoch")? + 1)?;
                     hot::set(tx, "high_position", log.end as i64)?;
                     retract_lost(tx, split, log)?;
+                    hot::revoke_lost_expiries(tx, log.end)?;
                 }
                 Ok(())
             })?;
@@ -290,6 +342,42 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Ends a rebuild whose log was replayed: takes from the engine what started
+    /// before the log's floor, and checks that nothing is missing.
+    pub fn end_split_replay(&self, end: &ReplayEnd) -> rusqlite::Result<()> {
+        if let Some(state) = &end.state {
+            self.reconcile_from_engine_state(state)?;
+            self.stamp_job_positions_to_cursor()?;
+        }
+        self.check_split_replay(end.completed.iter().copied())?;
+        self.finish_split_rebuild()?;
+        Ok(())
+    }
+
+    /// Leaves [`Self::end_split_replay`] to
+    /// [`Self::end_deferred_split_replay`]: the exporter delivers the rest of
+    /// the log, and may hold it behind a pause. Until then the split is not
+    /// readable and the log is not compacted.
+    pub fn defer_split_replay_end(&self, end: ReplayEnd) -> Result<(), HistoryError> {
+        let (split, _) = self.split_on()?;
+        *split.deferred.lock().unwrap_or_else(|e| e.into_inner()) = Some(end);
+        Ok(())
+    }
+
+    /// Runs the end of the rebuild that was put off, if any. Kept on an error.
+    pub fn end_deferred_split_replay(&self) -> rusqlite::Result<bool> {
+        let Some(split) = &self.split else {
+            return Ok(false);
+        };
+        let mut slot = split.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end) = slot.as_ref() else {
+            return Ok(false);
+        };
+        self.end_split_replay(end)?;
+        *slot = None;
+        Ok(true)
+    }
+
     /// Checks, before a rebuild ends, that every instance the replayed log
     /// completed is somewhere. One that started before the log's floor cannot
     /// be replayed; if the engine evicted it as well, it is lost. After the
@@ -306,7 +394,7 @@ impl ReadStore {
         for key in completed {
             // Another partition's, expired, or deleted.
             if partition_of(key) != split.config.partition
-                || key as i64 <= own.expired_key
+                || hot::expired(&conn, UnitId::Instance(key))?
                 || hot::tombstoned(&conn, key, &hot::ancestors(&conn, key)?)?
             {
                 continue;
@@ -413,7 +501,6 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         ("next_seq", next_seq as i64),
         ("next_segment", next_segment as i64),
         ("high_position", own.high_position as i64),
-        ("expired_key", own.expired_key),
         // Reads fail, and the log is kept, until the replay is complete.
         ("rebuilding", 1),
         ("recovering", 1),
@@ -432,6 +519,9 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
             "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) VALUES (?1, 0)",
             [*k as i64],
         )?;
+    }
+    for e in &own.expired {
+        hot::put_expired(tx, "split_expired", e)?;
     }
     for a in &own.answers {
         super::exchange::put_answer(tx, a)?;
@@ -571,6 +661,13 @@ pub(in crate::store) fn settle_seeded(tx: &Connection, split: &Split) -> Result<
     for (k, terminal) in hot_keys {
         let id = UnitId::Instance(k as Key);
         let mut doomed = hot::tombstoned(tx, k as Key, &hot::ancestors(tx, k as Key)?)?;
+        if hot::expired(tx, id)? {
+            if terminal {
+                doomed = true;
+            } else {
+                hot::revoke_expiry(tx, id)?;
+            }
+        }
         for h in view.find(id)? {
             if is_visible(tx, &own, &h)? {
                 if terminal {

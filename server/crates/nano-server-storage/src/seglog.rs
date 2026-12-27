@@ -4952,8 +4952,7 @@ pub fn catch_up_shard(
 ) -> rusqlite::Result<Vec<Event>> {
     prepare_split_catch_up(shard, floor, floor.saturating_add(surviving.len() as u64))?;
     if shard.split_rebuilding()? {
-        rebuild_split_shard(shard, floor, surviving, reseed_state)?;
-        return Ok(Vec::new());
+        return rebuild_split_shard(shard, floor, surviving, reseed_state, route);
     }
     let mut redeliver = Vec::new();
     let exported = shard.exported_position() as u64;
@@ -5795,13 +5794,16 @@ fn prepare_split_catch_up(
 }
 
 /// Ends the rebuild [`prepare_split_catch_up`] started: replays the journal,
-/// then takes from the engine `state` what started before the floor.
+/// then takes from the engine `state` what started before the floor. A tail
+/// that [`route_tail`] leaves to the exporter is returned instead, and the end
+/// of the rebuild waits for its delivery (`boot_redelivered`).
 fn rebuild_split_shard(
     shard: &crate::readstore::ReadStore,
     floor: u64,
     surviving: &[&Event],
     state: Option<&nanobpmn_engine_core::State>,
-) -> rusqlite::Result<()> {
+    route: TailRoute,
+) -> rusqlite::Result<Vec<Event>> {
     if floor > 0 && state.is_none() && !read_model_lossy_rebuild_enabled() {
         return Err(nanobpmn_read_model::history::HistoryError::Blocked(format!(
             "the journal starts at event {floor} and there is no engine snapshot to rebuild \
@@ -5810,13 +5812,15 @@ fn rebuild_split_shard(
         .into());
     }
     let done = (shard.exported_position() as u64).saturating_sub(floor) as usize;
-    if let Some(rest) = surviving.get(done..).filter(|r| !r.is_empty()) {
-        shard.export(rest)?;
-    }
-    if let Some(state) = state {
-        shard.reconcile_from_engine_state(state)?;
-        shard.stamp_job_positions_to_cursor()?;
-        // As in `reseed_from_engine_state`: the wipe took the recorded phase.
+    let rest = surviving.get(done..).unwrap_or(&[]);
+    // As in `reseed_from_engine_state`: the wipe took the recorded phase. It
+    // comes first, because it may hold the tail. A phase change in the tail
+    // supersedes it: the gate takes the phase from there.
+    if let Some(state) = state
+        && !rest
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+    {
         let phase = state.exporting_phase;
         shard.record_exporting_state(
             phase,
@@ -5824,9 +5828,24 @@ fn rebuild_split_shard(
             state.exporting_revision,
         )?;
     }
-    shard.check_split_replay(surviving.iter().filter_map(|e| e.terminal_instance_key()))?;
-    shard.finish_split_rebuild()?;
-    Ok(())
+    let end = crate::split_history::ReplayEnd {
+        state: state.cloned(),
+        completed: surviving
+            .iter()
+            .filter_map(|e| e.terminal_instance_key())
+            .collect(),
+    };
+    let routed = if rest.is_empty() {
+        Vec::new()
+    } else {
+        route_tail(shard, rest, route)?
+    };
+    if routed.is_empty() {
+        shard.end_split_replay(&end)?;
+    } else {
+        shard.defer_split_replay_end(end)?;
+    }
+    Ok(routed)
 }
 
 /// Resets a shard and rebuilds it from just the surviving tail. Because
@@ -15425,6 +15444,48 @@ pub(crate) mod tests {
             store.process_definition_by_key(42).is_none(),
             "the deferred reconcile runs once the whole boot tail was delivered"
         );
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rebuild of a split read model goes through the same gate: what
+    /// follows a hard pause is delivered by the exporter, and only then does
+    /// the rebuild end.
+    #[test]
+    fn a_split_rebuild_leaves_a_phase_gated_tail_to_the_exporter() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dir = temp_dir("split-rebuild-gated");
+        fs::create_dir_all(&dir).expect("temp dir");
+        let pause = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 1,
+        };
+        let events = [pi_created(7), pause, pi_created(8)];
+        let surviving: Vec<&Event> = events.iter().collect();
+        let store = ReadStore::open_split(
+            &dir.join("read-model.sqlite"),
+            crate::split_history::SplitConfig::default(),
+            crate::split_history::LogRange {
+                floor: 0,
+                end: events.len() as u64,
+            },
+            0,
+            Box::new(|| None),
+        )
+        .expect("open");
+        // The hot store ran ahead of the journal: it must be rebuilt.
+        store.advance_exported(9).expect("advance");
+        let tail = catch_up_shard(&store, 0, &surviving, None, TailRoute::Local).expect("catch up");
+        assert_eq!(tail.len(), 3, "the gated tail goes to the exporter");
+        assert_eq!(store.exported_position(), 0);
+        assert!(store.split_rebuilding().expect("state"));
+        store
+            .export(&tail.iter().collect::<Vec<_>>())
+            .expect("deliver");
+        assert!(store.split_rebuilding().expect("state"));
+        ProjectionSink::boot_redelivered(&store);
+        assert!(!store.split_rebuilding().expect("state"));
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

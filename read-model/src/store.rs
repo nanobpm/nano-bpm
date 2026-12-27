@@ -8081,13 +8081,26 @@ impl ReadStore {
                 .into());
             }
         }
-        Self::open_inner(path, true)
+        // The hot store may be gone or replaced while its history is still
+        // there: a store without the split would silently ignore that.
+        if let Some(p) = path
+            && let Some(left) = history::sqlite::SqliteHistory::left_beside(p)?
+        {
+            return Err(history::HistoryError::Blocked(format!(
+                "{} holds history of the read model {}; switch the split on again, or remove \
+                 the history files to give that history up (see docs/history-retention.md)",
+                left.display(),
+                p.display()
+            ))
+            .into());
+        }
+        Self::open_inner(path, true, None)
     }
 
     /// Opens the hot store of a split: without the terminal archive, whose
     /// place the history takes.
-    fn open_for_split(path: &Path) -> rusqlite::Result<Self> {
-        Self::open_inner(Some(path), false)
+    fn open_for_split(path: &Path, split: history::split::Split) -> rusqlite::Result<Self> {
+        Self::open_inner(Some(path), false, Some(split))
     }
 
     /// Co-located durable terminal-audit archive path for a read-model file:
@@ -8108,7 +8121,11 @@ impl ReadStore {
     /// co-located durable terminal-audit archive is opened once (creating/migrating
     /// its schema — it shares [`SCHEMA`], so it benefits from the same additive
     /// migrations and is never destructively wiped) and its path is retained.
-    fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
+    fn open_inner(
+        path: Option<&Path>,
+        with_archive: bool,
+        split: Option<history::split::Split>,
+    ) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
         let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
@@ -8116,7 +8133,7 @@ impl ReadStore {
                 let ap = Self::terminal_archive_path(p);
                 // Open once to create/migrate the archive schema and prove it is
                 // writable, then drop the connection — capture/replay re-attach it.
-                Self::open_inner(Some(&ap), false)?;
+                Self::open_inner(Some(&ap), false, None)?;
                 Some(ap)
             }
             _ => None,
@@ -8130,7 +8147,7 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
-            split: None,
+            split,
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
@@ -8363,7 +8380,9 @@ impl ReadStore {
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_schema_on(&conn, self.archive_path.as_deref())
+        Self::ensure_schema_guarded(&conn, self.archive_path.as_deref(), &|conn| {
+            Ok(self.check_schema_wipe(conn)?)
+        })
     }
 
     /// Brings the database at `conn` up to [`SCHEMA`] **non-destructively**
@@ -8381,7 +8400,13 @@ impl ReadStore {
     ///
     /// `archive` is the store's terminal archive, if it has one: the
     /// destructive fallback archives the queued captures into it first.
-    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+    ///
+    /// `may_wipe` can refuse that fallback, before anything is dropped.
+    fn ensure_schema_guarded(
+        conn: &Connection,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
         let user_tables = list_user_tables(conn)?;
         if user_tables.is_empty() {
             create_fresh_schema(conn)?;
@@ -8466,6 +8491,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
+            may_wipe(conn)?;
             // #4534 review: completed instances may still be queued for the
             // archive, and the compacted journal cannot replay them. Old
             // tables that cannot supply them must not keep the store from
@@ -8713,6 +8739,11 @@ impl ReadStore {
         )?;
         ensure_export_clock_meta(conn)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn ensure_schema_on(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+        Self::ensure_schema_guarded(conn, archive, &|_| Ok(()))
     }
 
     /// How many journal events have already been durably projected. A boot
@@ -44317,7 +44348,8 @@ mod agent_instance_search_tests {
     /// (a second, empty database that would return no rows).
     #[test]
     fn agent_search_on_a_memory_path_reads_the_same_database() {
-        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let store =
+            ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false, None).unwrap();
         let event = Event::AgentInstanceCreated {
             instance_key: 1_001,
             agent_instance: agent(1, 16),

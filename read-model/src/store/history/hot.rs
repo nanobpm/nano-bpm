@@ -4,14 +4,14 @@
 use nanobpmn_engine_core::{Key, LOCAL_BITS, MAX_PARTITION_ID};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::sqlite::{answer_row, purge_row, segment_row, split_keys};
-use super::{HistoryError, Ownership, PurgeReason, Segment, UnitId};
+use super::sqlite::{answer_row, expired_row, purge_row, segment_row, split_keys};
+use super::{Expired, HistoryError, Ownership, PurgeReason, Segment, UnitId};
 
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS split_control (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS split_segments (
     id INTEGER PRIMARY KEY, sealed INTEGER NOT NULL, opened_ms INTEGER NOT NULL,
-    instances INTEGER NOT NULL, bytes INTEGER NOT NULL, min_key INTEGER NOT NULL,
+    units INTEGER NOT NULL, bytes INTEGER NOT NULL, min_key INTEGER NOT NULL,
     max_key INTEGER NOT NULL, last_seq INTEGER NOT NULL, applied INTEGER NOT NULL
 );
 -- Per held instance: where the log created it, its last event, and the log
@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS split_ancestors (
 CREATE INDEX IF NOT EXISTS idx_split_ancestors ON split_ancestors(ancestor);
 CREATE TABLE IF NOT EXISTS split_tombstones (key INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_split_tombstones ON split_tombstones(version);
+-- One row per unit retention dropped. Never pruned: only this tells an expired
+-- instance from a lost one.
+CREATE TABLE IF NOT EXISTS split_expired (
+    kind INTEGER NOT NULL, key INTEGER NOT NULL, sub INTEGER NOT NULL, segment INTEGER NOT NULL,
+    revision INTEGER NOT NULL, version INTEGER NOT NULL, revoked INTEGER NOT NULL,
+    PRIMARY KEY (kind, key, sub)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_split_expired ON split_expired(version);
 CREATE TABLE IF NOT EXISTS split_purges (
     kind INTEGER NOT NULL, key INTEGER NOT NULL, sub INTEGER NOT NULL,
     upto_seq INTEGER NOT NULL, version INTEGER NOT NULL, recalled INTEGER NOT NULL,
@@ -239,9 +247,19 @@ pub(super) fn durably<T>(
     result
 }
 
+/// The smallest pin of a terminal row; `Some(None)` when one is unknown.
+fn first_pin(conn: &Connection) -> rusqlite::Result<Option<Option<i64>>> {
+    conn.prepare_cached(
+        "SELECT pin FROM split_instances INDEXED BY idx_split_instances_done \
+         WHERE done = 1 ORDER BY pin LIMIT 1",
+    )?
+    .query_row([], |r| r.get(0))
+    .optional()
+}
+
 /// Compares the indexed answer in [`ownership`] with the rows themselves.
 #[cfg(debug_assertions)]
-fn check_first_pin(conn: &Connection, first: Option<Option<i64>>) -> rusqlite::Result<()> {
+fn check_first_pin(conn: &Connection) -> rusqlite::Result<()> {
     let scanned: Option<Option<i64>> = conn
         .query_row(
             &format!(
@@ -253,27 +271,34 @@ fn check_first_pin(conn: &Connection, first: Option<Option<i64>>) -> rusqlite::R
             |r| r.get(0),
         )
         .optional()?;
-    debug_assert_eq!(first, scanned, "split_instances.done is out of date");
+    debug_assert_eq!(
+        first_pin(conn)?,
+        scanned,
+        "split_instances.done is out of date"
+    );
     Ok(())
 }
 
-/// The ownership record, with the tombstones newer than `since`; `None` for no
-/// tombstones at all.
+/// The ownership record, with the tombstones and expiries newer than `since`;
+/// `None` for none at all.
 pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
+    #[cfg(debug_assertions)]
+    check_first_pin(conn)?;
+    ownership_in_batch(conn, since)
+}
+
+/// [`ownership`] inside a batch, which records where its instances came from
+/// only at its end: the log bounds are those of before the batch.
+pub(super) fn ownership_in_batch(
+    conn: &Connection,
+    since: Option<u64>,
+) -> rusqlite::Result<Ownership> {
     let n = |k: &str| control(conn, k).map(|v| v as u64);
     let cursor = exported(conn)?;
     // Terminal rows only this store has. Unknown pins cannot hold the log.
     // NULL sorts first, so the first entry of the index answers both.
-    let first: Option<Option<i64>> = conn
-        .prepare_cached(
-            "SELECT pin FROM split_instances INDEXED BY idx_split_instances_done \
-             WHERE done = 1 ORDER BY pin LIMIT 1",
-        )?
-        .query_row([], |r| r.get(0))
-        .optional()?;
+    let first = first_pin(conn)?;
     let (unknown, pinned) = (first == Some(None), first.flatten());
-    #[cfg(debug_assertions)]
-    check_first_pin(conn, first)?;
     let queued: Option<i64> =
         conn.query_row("SELECT MIN(position) - 1 FROM split_changes", [], |r| {
             r.get(0)
@@ -304,7 +329,6 @@ pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Resu
         } else {
             log_bound
         },
-        expired_key: control(conn, "expired_key")?,
         segments: segments(conn)?,
         purges: conn
             .prepare_cached("SELECT * FROM split_purges")?
@@ -318,6 +342,13 @@ pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Resu
                 })?
                 .collect::<rusqlite::Result<_>>()?,
             None => Default::default(),
+        },
+        expired: match since {
+            Some(v) => conn
+                .prepare_cached("SELECT * FROM split_expired WHERE version > ?1")?
+                .query_map([v as i64], expired_row)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => Vec::new(),
         },
         answers: conn
             .prepare_cached("SELECT * FROM split_answers_in")?
@@ -339,7 +370,7 @@ pub(super) fn put_segment(conn: &Connection, s: &Segment) -> rusqlite::Result<()
             s.id as i64,
             s.sealed,
             s.opened_ms,
-            s.instances as i64,
+            s.units as i64,
             s.bytes as i64,
             s.min_key,
             s.max_key,
@@ -387,6 +418,69 @@ pub(super) fn tombstoned(conn: &Connection, key: Key, ancestors: &[Key]) -> rusq
     Ok(false)
 }
 
+/// Whether retention dropped `id`.
+pub(super) fn expired(conn: &Connection, id: UnitId) -> rusqlite::Result<bool> {
+    let (kind, key, sub) = id.parts();
+    conn.prepare_cached(
+        "SELECT 1 FROM split_expired WHERE kind = ?1 AND key = ?2 AND sub = ?3 AND revoked = 0",
+    )?
+    .exists([kind, key, sub])
+}
+
+pub(super) fn put_expired(conn: &Connection, table: &str, e: &Expired) -> rusqlite::Result<()> {
+    let (kind, key, sub) = e.id.parts();
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {table} VALUES (?1,?2,?3,?4,?5,?6,?7)"
+    ))?
+    .execute(params![
+        kind,
+        key,
+        sub,
+        e.segment as i64,
+        e.revision as i64,
+        e.version as i64,
+        e.revoked
+    ])?;
+    Ok(())
+}
+
+/// The engine runs `id` although it expired: the evidence is from a lost
+/// lineage.
+pub(super) fn revoke_expiry(conn: &Connection, id: UnitId) -> rusqlite::Result<()> {
+    if expired(conn, id)? {
+        let version = bump_version(conn)?;
+        let (kind, key, sub) = id.parts();
+        conn.execute(
+            "UPDATE split_expired SET revoked = 1, version = ?4 \
+             WHERE kind = ?1 AND key = ?2 AND sub = ?3",
+            [kind, key, sub, version as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// The log lost everything after `end`: what expired with an event from there
+/// may exist again, as the log now has it.
+pub(super) fn revoke_lost_expiries(conn: &Connection, end: u64) -> rusqlite::Result<()> {
+    let version = bump_version(conn)?;
+    conn.execute(
+        "UPDATE split_expired SET revoked = 1, version = ?2 WHERE revision > ?1 AND revoked = 0",
+        params![end as i64, version as i64],
+    )?;
+    Ok(())
+}
+
+/// Whether a segment may still hold copies that are void.
+pub(super) fn removals_pending(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
+           SELECT 1 FROM split_tombstones WHERE version > \
+           (SELECT COALESCE(MIN(applied), ?1) FROM split_segments))",
+        [i64::MAX],
+        |r| r.get(0),
+    )
+}
+
 /// Records the deletion of `key`; `false` when it was recorded before.
 pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
     if tombstoned(conn, key, &[])? {
@@ -401,8 +495,8 @@ pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
 }
 
 /// Removes the rows `key`'s deletion reaches here: its own, its descendants',
-/// and the remote correlations of all of them.
-pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+/// and the remote correlations of all of them. Returns the instances it reached.
+pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
     let mut doomed: Vec<Key> = vec![key];
     doomed.extend(
         conn.prepare_cached("SELECT key FROM split_ancestors WHERE ancestor = ?1")?
@@ -439,7 +533,7 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<()> {
         super::codec::delete_rows(conn, id)?;
         unpin_correlation(conn, id)?;
     }
-    for k in doomed {
+    for &k in &doomed {
         // The projection removed the root's rows, and then wrote the audit
         // entry of the deletion, which outlives them.
         if k != key {
@@ -447,7 +541,7 @@ pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<()> {
         }
         forget(conn, k)?;
     }
-    Ok(())
+    Ok(doomed)
 }
 
 /// The log need not bring `id` again.

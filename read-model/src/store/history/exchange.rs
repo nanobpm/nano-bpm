@@ -105,7 +105,7 @@ impl ReadStore {
                     if hot::tombstoned(tx, a.instance_key, &a.ancestors)? {
                         codec::delete_rows(tx, id)?;
                         hot::unpin_correlation(tx, id)?;
-                    } else if !holds_correlation(tx, split, id)? {
+                    } else if !hot::expired(tx, id)? && !holds_correlation(tx, split, id)? {
                         // It may come before the correlation itself.
                         put_answer(tx, a)?;
                     }

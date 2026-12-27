@@ -37,7 +37,6 @@ pub(in crate::store) struct SplitBatch<'a> {
     high: u64,
     /// The cursor before the batch.
     base: u64,
-    expired: i64,
     queued: bool,
     /// Instances known to be hot.
     hot: HashMap<Key, Track>,
@@ -58,7 +57,6 @@ impl<'a> SplitBatch<'a> {
             split,
             high: hot::control(conn, "high_position")? as u64,
             base: hot::exported(conn)?,
-            expired: hot::control(conn, "expired_key")?,
             queued: conn
                 .prepare_cached("SELECT 1 FROM split_changes")?
                 .exists([])?,
@@ -95,7 +93,7 @@ impl<'a> SplitBatch<'a> {
         // One view serves the batch when every segment is readable; otherwise
         // each lookup opens those it needs.
         if self.view.is_none() {
-            let own = hot::ownership(conn, None)?;
+            let own = hot::ownership_in_batch(conn, None)?;
             if own.segments.is_empty() {
                 return Ok(Held::No);
             }
@@ -136,7 +134,6 @@ impl<'a> SplitBatch<'a> {
         if let Event::ProcessInstanceHistoryDeleted { .. } = event {
             // Hides every copy, here and in the history, from this commit on.
             hot::tombstone(conn, key)?;
-            self.hot.clear();
             return Ok(Route::Project);
         }
         let created = matches!(event, Event::ProcessInstanceCreated { .. });
@@ -159,7 +156,10 @@ impl<'a> SplitBatch<'a> {
             return Ok(Route::Skip);
         }
         match self.find(conn, UnitId::Instance(key), key)? {
-            Held::Yes(h) if position <= h.revision => Ok(Route::Skip),
+            Held::Yes(h) if position <= h.revision => {
+                note_lineage(conn, event)?;
+                Ok(Route::Skip)
+            }
             Held::Yes(h) => {
                 self.recall(conn, &h)?;
                 self.track(key, position, false);
@@ -171,8 +171,11 @@ impl<'a> SplitBatch<'a> {
                 self.queued = true;
                 Ok(Route::Skip)
             }
-            // Expired. Its key is no higher than the highest that expired.
-            Held::No if !created && (key as i64) <= self.expired => Ok(Route::Skip),
+            // Also its creation, when a replay brings that again.
+            Held::No if hot::expired(conn, UnitId::Instance(key))? => {
+                note_lineage(conn, event)?;
+                Ok(Route::Skip)
+            }
             Held::No => {
                 self.track(key, position, created);
                 Ok(Route::Project)
@@ -187,7 +190,7 @@ impl<'a> SplitBatch<'a> {
         let unit = match &self.view {
             Some((_, v)) => v.read(h.id, h.seq)?,
             None => {
-                let own = hot::ownership(conn, None)?;
+                let own = hot::ownership_in_batch(conn, None)?;
                 self.split
                     .store
                     .view(&own, Scope::Instance(h.instance_key))?
@@ -225,7 +228,9 @@ impl<'a> SplitBatch<'a> {
                  (SELECT key FROM split_ancestors WHERE ancestor = ?1)",
                 [*instance_key as i64],
             )?;
-            hot::delete_tree(conn, *instance_key)?;
+            for k in hot::delete_tree(conn, *instance_key)? {
+                self.hot.remove(&k);
+            }
         }
         Ok(())
     }
@@ -279,6 +284,7 @@ impl<'a> SplitBatch<'a> {
             )?
             .execute(params![m, s, self.base as i64])?;
             let gone = hot::tombstoned(conn, instance as Key, &[])?
+                || hot::expired(conn, id)?
                 || match self.find(conn, id, instance as Key)? {
                     Held::Yes(_) => true,
                     Held::No => false,
@@ -294,13 +300,31 @@ impl<'a> SplitBatch<'a> {
     }
 }
 
+/// Keeps the lineage of an instance whose creation is not projected again: a
+/// deletion of its ancestor must still reach the descendants replayed after it.
+fn note_lineage(conn: &Connection, event: &Event) -> rusqlite::Result<()> {
+    if let Event::ProcessInstanceCreated {
+        instance_key,
+        parent_process_instance_key: Some(parent),
+        ..
+    } = event
+    {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO split_ancestors SELECT ?1, ?2 \
+             UNION SELECT ?1, ancestor FROM split_ancestors WHERE key = ?2",
+        )?
+        .execute([*instance_key as i64, *parent as i64])?;
+    }
+    Ok(())
+}
+
 /// Whether the history owns correlation `id`.
 pub(super) fn holds_correlation(
     conn: &Connection,
     split: &Split,
     id: UnitId,
 ) -> Result<bool, HistoryError> {
-    let own = hot::ownership(conn, None)?;
+    let own = hot::ownership_in_batch(conn, None)?;
     let view = split.store.view(&own, Scope::All)?;
     Ok(matches!(pick(conn, &own, view.as_ref(), id)?, Held::Yes(_)))
 }

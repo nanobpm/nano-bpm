@@ -189,7 +189,6 @@ impl ReadStore {
                 match u.id {
                     UnitId::Instance(k) => {
                         hot::forget(tx, k)?;
-                        segment.instances += 1;
                     }
                     UnitId::Correlation(m, s) => {
                         tx.execute(
@@ -200,6 +199,7 @@ impl ReadStore {
                         hot::unpin_correlation(tx, u.id)?;
                     }
                 }
+                segment.units += 1;
                 segment.min_key = segment.min_key.min(u.instance_key as i64);
                 segment.max_key = segment.max_key.max(u.instance_key as i64);
             }
@@ -219,7 +219,7 @@ impl ReadStore {
         if let Some(s) = newest.filter(|s| !s.sealed) {
             // Fails when the file is missing: it is never recreated empty.
             let bytes = split.store.segment_bytes(s.id)?;
-            if bytes < split.config.segment_bytes && s.instances < split.config.segment_instances {
+            if bytes < split.config.segment_bytes && s.units < split.config.segment_instances {
                 return Ok(s);
             }
         }
@@ -283,13 +283,7 @@ impl ReadStore {
         self.delete_incomplete(split)?;
         let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
-                   SELECT 1 FROM split_tombstones WHERE version > \
-                   (SELECT COALESCE(MIN(applied), ?1) FROM split_segments))",
-                [i64::MAX],
-                |r| r.get::<_, bool>(0),
-            )?
+            hot::removals_pending(&conn)?
         };
         if !pending {
             return Ok(());

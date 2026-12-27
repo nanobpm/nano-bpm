@@ -109,7 +109,11 @@ catalogue in the hot store lists the buckets and the ranges they cover.
 Retention removes the oldest sealed bucket. The modes keep their meaning, and the budget covers the hot store and all
 history. `off` never drops a bucket. `archive` drops one when over budget **and** the archive target has acknowledged
 everything in it (L2). `drop` drops one when over budget. A fixed cap drops one when the newer buckets alone hold at
-least the configured number of instances.
+least the configured number of instances. An instance counts once, also when only remote correlations of it are held.
+
+Each unit that expires leaves a record of its key in the catalogue and in its mirror. Keys expire out of order, so no
+"highest expired key" can prove an expiry. Today's archive has no record for a remote correlation, so until slice 3 a
+bucket that holds one is not dropped in `archive` mode (L2).
 
 **Why not Parquet locally:**
 

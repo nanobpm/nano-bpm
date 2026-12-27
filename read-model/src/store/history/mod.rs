@@ -27,6 +27,7 @@ mod incomplete;
 mod mover;
 pub(super) mod projection;
 pub(super) mod recovery;
+pub use recovery::ReplayEnd;
 mod retention;
 pub mod split;
 pub mod sqlite;
@@ -148,8 +149,9 @@ pub struct Segment {
     pub sealed: bool,
     /// When it was opened.
     pub opened_ms: i64,
-    /// Process instances handed to it. Remote correlations do not count.
-    pub instances: u64,
+    /// Units handed to it. Copies removed since still count, so this only says
+    /// when the segment is full, never how much history is held.
+    pub units: u64,
     /// Bytes it takes.
     pub bytes: u64,
     /// Lowest and highest process instance key in it (`min > max` when empty).
@@ -185,6 +187,22 @@ pub struct Purge {
     pub reason: PurgeReason,
 }
 
+/// The evidence that retention dropped a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expired {
+    /// Which unit.
+    pub id: UnitId,
+    /// The segment it was dropped with.
+    pub segment: u64,
+    /// See [`Unit::revision`].
+    pub revision: u64,
+    /// The removal version of the drop, or of the revocation.
+    pub version: u64,
+    /// The log lost events the unit contained, or the engine runs it again:
+    /// its key is free for another instance, and this proves nothing.
+    pub revoked: bool,
+}
+
 /// The ownership record: what the hot store says about the history. Held in
 /// the hot store, and mirrored by [`HistoryStore::confirm`] so that ownership
 /// can be proven after the hot store is lost (H5).
@@ -212,14 +230,14 @@ pub struct Ownership {
     pub safe_position: u64,
     /// The log may be compacted up to here.
     pub log_bound: u64,
-    /// The highest process instance key that expired.
-    pub expired_key: i64,
     /// The catalogue. Only it proves that a segment expired (L1).
     pub segments: Vec<Segment>,
     /// Voided copies not yet removed everywhere.
     pub purges: Vec<Purge>,
     /// Deleted instances, with the version of the deletion.
     pub tombstones: BTreeMap<Key, u64>,
+    /// Units that expired: the proof that a missing one is not lost.
+    pub expired: Vec<Expired>,
     /// Definitions received for remote correlations not yet handed off (H7).
     pub answers: Vec<CorrelationAnswer>,
 }
@@ -301,14 +319,22 @@ pub trait HistoryStore: Send + Sync {
     fn create_segment(&self, id: u64, store_id: i64, now_ms: i64) -> Result<(), HistoryError>;
 
     /// Announces durably that segment `id` is about to be dropped, so that a
-    /// drop interrupted by the loss of the hot store is not undone.
-    fn announce_drop(&self, id: u64) -> Result<(), HistoryError>;
+    /// drop interrupted by the loss of the hot store is not undone. `expired`
+    /// is what expires with it.
+    fn announce_drop(&self, id: u64, expired: &[Expired]) -> Result<(), HistoryError>;
 
     /// Deletes segment `id`, which the hot store no longer lists.
     fn drop_segment(&self, id: u64) -> Result<(), HistoryError>;
 
     /// Size of segment `id` in bytes.
     fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError>;
+
+    /// The process instances segment `id` holds a unit of, by the batches up
+    /// to `committed_seq`: its own, and those of its remote correlations.
+    fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError>;
+
+    /// [`Ownership::log_bound`] of the mirrored record, `0` if there is none.
+    fn confirmed_log_bound(&self) -> Result<u64, HistoryError>;
 
     /// Mirrors a durable ownership record.
     fn confirm(&self, own: &Ownership) -> Result<(), HistoryError>;

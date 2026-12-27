@@ -128,13 +128,25 @@ leaves the search results once it has moved.
 
 - The modes above keep their meaning, but retention is less precise: it drops
   one whole sealed file at a time.
+- A fixed cap counts process instances. On a partition that only holds messages
+  it counts the instances its message correlations belong to.
+- In `archive` mode a file that holds message correlations of instances on
+  another partition is kept: the archive has no record for them yet, so such
+  files can exceed the budget. A warning names the file.
+- The read model keeps one small row for each instance that expired. It tells an
+  expired instance from a lost one after the read model's file was lost.
 - Existing completed instances move in the background. This needs disk space
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one.
 - There is no way back in place. A build or a configuration without the split
-  refuses a read model that has been split. Take a backup first.
+  refuses a read model that has been split, and also refuses to start when only
+  its history files are left. Remove those files only to give that history up.
+  Take a backup first.
+- If an upgrade cannot migrate the read model's schema, the node refuses to
+  start when the journal cannot rebuild completed instances that did not move
+  yet. Start the previous version until they moved, or accept the loss.
 
 ## Archive format (local or mounted directory)
 

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::history::HistoryError;
+pub use nanobpmn_read_model::history::ReplayEnd;
 pub use nanobpmn_read_model::history::split::{LogRange, SplitConfig};
 pub use nanobpmn_read_model::history::sqlite::FreeSpace;
 
