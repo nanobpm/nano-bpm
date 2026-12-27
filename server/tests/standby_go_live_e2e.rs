@@ -707,7 +707,15 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
         known.insert("later".into(), Some("after the crash".into()));
     }
 
-    finish_go_live(&pair, &mut source, &theirs, acked, &known, point, on_source && on_a);
+    finish_go_live(
+        &pair,
+        &mut source,
+        &theirs,
+        acked,
+        &known,
+        point,
+        on_source && on_a,
+    );
 }
 
 /// The documented recovery of an interrupted go-live, with the source running:
