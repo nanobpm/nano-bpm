@@ -145,6 +145,14 @@ harness nightly (and on `workflow_dispatch`, and on PRs that touch the harnesses
 as a non-required preview) on a GitHub-hosted `ubuntu-24.04` runner, one matrix
 leg per harness. It is never a required check.
 
+The **cost guard** (`formal/kani/cost-guard.sh`) does gate merges: it only reads
+text, and the required `engine-wasm-ffi (dist + verify)` CI job runs it. A new
+harness needs a row in the table above whose Bound column records its measured
+`<n> MiB peak RSS`. The nightly run repeats the guard after deriving the harness
+list, so a failed guard step is reported as `cost-guard guard-failed` and the
+proofs still run (#4228). A guard that was cancelled or never finished is
+reported as `guard-incomplete`: it establishes no violation, but is no pass.
+
 Each harness is boxed by `check.sh`:
 
 - **Wall time:** `KANI_HARNESS_TIMEOUT` seconds (default 420: a ~2 min cold
