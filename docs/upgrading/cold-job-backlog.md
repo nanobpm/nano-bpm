@@ -24,12 +24,16 @@ To estimate the drain time and the archiver's share of a shard's connection:
   jobs) per shard, then the archiver sleeps the full interval
   (`NANOBPMN_COLD_JOB_INTERVAL_SECS`, default 60 s) before the next pass.
   The sleep starts after the pass ends, so one pass cycle is the interval
-  plus the pass's own time. A backlog of `N` jobs per shard needs about
-  `N / 100,000` passes, so it drains in about
-  `N / 100,000 × (interval + pass time)`.
-- **Pass time.** Each batch is followed by a pause as long as the batch
-  took, at least 5 ms and at most 2 s. A pass therefore takes about twice the
-  time its batches spend writing, plus up to 99 pauses.
+  plus the pass's own time. The worker also sleeps one full interval before
+  its first pass. A backlog of `N` jobs per shard needs `ceil(N / 100,000)`
+  passes, so, counted from startup, it drains in about
+  `ceil(N / 100,000) × interval` plus the time of every pass.
+- **Pass time.** Each batch except the last in a pass is followed by one
+  pause as long as the batch took, at least 5 ms and at most 2 s. A pass
+  therefore takes its batches' writing time plus those pauses, counted once:
+  100 one-second batches take 100 s of writing plus 99 s of pauses, 199 s.
+  When every batch takes between 5 ms and 2 s this is just under twice the
+  writing time.
 - **The 2 s pause cap.** While a batch takes up to 2 s, the archiver holds
   the shard's connection about half the time. A batch slower than 2 s still
   pauses only 2 s, so the archiver's share grows above half: a 6 s batch
