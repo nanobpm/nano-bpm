@@ -291,6 +291,9 @@ async fn console_action(
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&gateway.engine_enforcement),
             crate::security_gate::strict_engine_enforcement,
+        ))
+        .layer(axum::middleware::from_fn(
+            crate::security_gate::scope_rest_caller,
         ));
     let req = http::Request::builder()
         .method(method)
@@ -385,8 +388,11 @@ async fn rf3_forwarded_console_changes_while_strict_mode_is_waiting() {
         assert!(!node.refresh_engine_enforcement_effective().await);
     }
 
-    // Control: the owner really is holding forwarded client writes.
-    match n1.cancel_instance_core(instance, None).await {
+    // Control: the owner really is holding forwarded client writes. Run as the
+    // REST ingress runs it: outside a client's scope the forward would be the
+    // cluster's own internal work (#4575), which strict mode does not hold.
+    let cancel = n1.cancel_instance_core(instance, None);
+    match nano_server_raft::caller::ingress(None, cancel).await {
         CancelInstanceOutcome::Unavailable(detail) => assert!(
             detail.contains(crate::engine_enforcement::STRICT_REFUSAL),
             "{detail}"
