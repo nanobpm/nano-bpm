@@ -11,7 +11,8 @@ name: Raft snapshot durability (native Windows)
 
 on:
   pull_request:
-    # Not `synchronize` (#3068): open, reopen and mark-ready cover it.
+    # `synchronize` is deliberate, unlike the suites of #3068: the evidence must
+    # be for the head commit, and the paths filter keeps other PRs out.
     types: [opened, reopened, ready_for_review, synchronize]
     paths:
       - '.github/workflows/raft-windows.yml'
@@ -21,8 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: raft-windows-${{ github.event.pull_request.number }}-${{ github.run_id }}
-  cancel-in-progress: false
+  group: raft-windows-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   raft-windows:

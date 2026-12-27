@@ -55,7 +55,7 @@ use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{Entry, LogId, OptionalSend, StorageError, StorageIOError, Vote};
 use serde::{Deserialize, Serialize};
 
-use crate::raft::{NodeId, RaftConfig};
+use crate::raft::{NodeId, RaftConfig, sync_dir};
 
 /// Durability mode for the Raft log store, mirroring the engine journal
 /// ([`crate::journal`]) so a node honours one `NANOBPMN_DURABILITY` setting for
@@ -618,7 +618,7 @@ impl Inner {
         let path = seg_path(&self.dir, start);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         // A fresh empty file needs the directory entry itself to be durable.
-        fsync_dir(&self.dir)?;
+        sync_dir(&self.dir)?;
         self.active_file = file;
         self.active_bytes = 0;
         self.segments.push(SegMeta { start, last: None });
@@ -856,11 +856,6 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId<NodeId>>, Option<L
     (state.committed, state.last_purged)
 }
 
-/// `fsync` the directory so a preceding `rename` is itself durable.
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
 /// `sync_all()` a Raft-log data file, timing the barrier into the
 /// `nanobpm_raft_fsync_seconds` histogram. This is the disk-saturation signal the
 /// recovery admission throttle reads: on a failover node carrying a down peer's
@@ -887,7 +882,7 @@ fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    fsync_dir(dir)
+    sync_dir(dir)
 }
 
 /// Migrates a pre-segmentation `log.ndjson` into a `seg-<start>.ndjson` segment so
@@ -922,7 +917,7 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
     match first {
         Some(start) => {
             fs::rename(&legacy, seg_path(dir, start))?;
-            fsync_dir(dir)?;
+            sync_dir(dir)?;
         }
         None => {
             let _ = fs::remove_file(&legacy);
@@ -1462,7 +1457,7 @@ impl RaftLogStore {
                 .open(&path)
                 .map_err(io_err)?;
             file.sync_all().map_err(io_err)?;
-            fsync_dir(&inner.dir).map_err(io_err)?;
+            sync_dir(&inner.dir).map_err(io_err)?;
             inner.active_file = file;
             inner.active_bytes = 0;
             inner.unsynced_bytes = 0;

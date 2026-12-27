@@ -515,6 +515,8 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 
 /// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
 /// swallowed directory fsync would report a non-durable fence as durable).
+/// The crate's one directory barrier: the Raft log store uses it too (a plain
+/// `File::open` of a directory fails on Windows).
 ///
 /// Unix: `fsync` on a directory handle. Windows (#4059): `FlushFileBuffers`
 /// on a writable directory handle opened with `FILE_FLAG_BACKUP_SEMANTICS`,
@@ -524,7 +526,7 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 /// exFAT, network shares, ...) is refused with an error: the log is never
 /// purged on an unproven publication. Supported: Unix filesystems honouring
 /// directory `fsync`, and NTFS on Windows. Never a silent no-op.
-pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if sync_fault::armed(dir) {
         return Err(std::io::Error::other(format!(
