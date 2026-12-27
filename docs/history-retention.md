@@ -409,7 +409,13 @@ stay hot (they can still be retried). Cold jobs are deleted and archived with
 their instance like every other history row.
 
 The archiver pauses between batches for at least as long as each batch took,
-so reads on the shard get its connection between batches. After an upgrade
+so reads on the shard get its connection between batches. The pause is
+capped at 2 s, so a batch that takes longer than 2 s gives the archiver more
+than half of the shard's connection. A pass moves at most 100 batches
+(100,000 jobs) per shard and the next pass starts one interval after it ends,
+so a backlog drains at less than 100,000 jobs per shard per interval; see
+[the cold-job backlog guide](upgrading/cold-job-backlog.md) for the
+estimate. After an upgrade
 that adds `jobs_cold` to a store with a large job history, the first move can
 take many passes and reads may be slower until it ends; the log has one line
 when such a backlog move starts and one, with the row count, when it ends.

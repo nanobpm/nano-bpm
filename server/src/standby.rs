@@ -53,6 +53,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod retention;
 mod source_state;
 pub(crate) use handover::serve_if_fenced;
 

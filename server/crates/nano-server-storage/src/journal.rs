@@ -2014,9 +2014,57 @@ impl AuditedRejection<'_> {
 #[cfg(test)]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
-    /// after the rebase floor is published, before any authoritative state is
-    /// touched (#1405).
-    pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// after this durable step (#1405).
+    pub(crate) static FAIL_AFTER_BASE_STEP: std::cell::Cell<Option<BaseStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The variables of every instance spilled in `snap`, a base about to be staged
+/// (#4500 review). The dirty-var drain skips spilled instances, and a spill row
+/// is still pending until a checkpoint of this process promotes it: a recovery
+/// that finishes the base discards it. So the staged base must carry them.
+/// Empty for an adopted snapshot, which is fully resident. An instance without a
+/// row has already lost its variables, which its quarantine reports.
+fn spilled_variables(
+    snap: &nanobpmn_engine_core::EngineSnapshot,
+    store: &VarStore,
+) -> io::Result<VarUpsertDelta> {
+    let mut spilled = Vec::new();
+    for (key, instance) in snap.state.instances.iter() {
+        if instance.variables_spilled
+            && let Some(vars) = store.try_get(*key).map_err(io::Error::other)?
+        {
+            spilled.push((*key, Arc::new(vars)));
+        }
+    }
+    Ok(spilled)
+}
+
+/// The durable steps of [`Journal::checkpoint_base`], in order, short of the
+/// final one (confirming the read-model reconcile marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BaseStep {
+    /// The whole base is staged ([`crate::seglog::stage_base`]).
+    Staged,
+    /// The rebase floor names it.
+    Floor,
+    /// Its variable delta is in the var store.
+    Varstore,
+    /// Its snapshot is the recovery base.
+    Snapshot,
+}
+
+/// Fails after `step` when a test armed the injection there.
+#[cfg(test)]
+pub(crate) fn injected_base_crash(step: BaseStep) -> io::Result<()> {
+    if FAIL_AFTER_BASE_STEP.with(|f| f.get()) == Some(step) {
+        return Err(io::Error::other(format!("injected crash after {step:?}")));
+    }
+    Ok(())
+}
+#[cfg(not(test))]
+pub(crate) fn injected_base_crash(_step: BaseStep) -> io::Result<()> {
+    Ok(())
 }
 
 /// Arms the fan-out semantics a journal runs by default (#3558): the #3049
@@ -2445,40 +2493,23 @@ impl Journal {
         };
         self.raft_entry = None;
         self.fenced = false;
-        // #2589 review: only once the adopted state is the durable recovery
-        // base may boot reconcile the read model against the recovered engine
-        // state; until then that state predates the marker, and reconciling
-        // it would terminate the adoption's still-active elements.
-        let published = self
-            .checkpoint_base(permit)
-            .and_then(|()| self.fence_diverged_history())
-            .and_then(|()| match &marker {
-                Some(path) => crate::seglog::confirm_reseed_based(path),
-                None => Ok(()),
-            });
+        let published = self.checkpoint_adopted_base(permit, marker.as_deref());
         if published.is_err() {
             self.fenced = true;
         }
         published
     }
 
-    /// During divergence recovery, durably raises this partition's backfill
-    /// floor past the whole diverged pre-recovery journal (#1608 review), so
-    /// no LATER ordinary adoption or restart ever folds it into the
-    /// settlement backfill: checkpointing only rotates and compaction
-    /// archives, so the diverged events otherwise stay readable. Called right
-    /// after the adopted base is checkpointed — the rotation sealed every
-    /// diverged event below `active_start`. Runs before the Raft layer clears
-    /// the divergence marker, so a failure keeps the member in recovery.
-    fn fence_diverged_history(&self) -> io::Result<()> {
-        if !self.divergence_recovery {
-            return Ok(());
-        }
-        let Some(seg) = self.seg.as_ref() else {
-            return Ok(());
-        };
-        let boundary = seg.active_start.load(std::sync::atomic::Ordering::SeqCst);
-        crate::seglog::raise_backfill_floor(&seg.dir, self.floor_partition(), boundary)
+    /// The backfill floor an adoption must publish with its base: during
+    /// divergence recovery, the end of the whole diverged pre-recovery journal
+    /// (#1608 review), so no LATER ordinary adoption or restart ever folds it
+    /// into the settlement backfill: checkpointing only rotates and compaction
+    /// archives, so the diverged events otherwise stay readable. Read right
+    /// after the checkpoint's rotation, which sealed every diverged event below
+    /// `active_start`. `None` outside divergence recovery.
+    fn diverged_history_end(&self, seg: &crate::seglog::SegShared) -> Option<u64> {
+        self.divergence_recovery
+            .then(|| seg.active_start.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The per-partition key of this journal's durable floor files: `None`
@@ -5384,6 +5415,7 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
+        let usage_armed = self.arm_local_usage_metrics_activation();
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -5407,13 +5439,17 @@ impl Journal {
         // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
         // every apply, so a replaced or restored engine cannot miss it.
         self.engine.set_inline_drain_finalize(false);
-        let records = match self.engine.apply_command_records_attributed_at(
+        let records = self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
             caller,
-        ) {
+        );
+        // The latch armed for THIS timed apply ends with it, landed or not,
+        // so a rejected command never lends it to a later untimed apply.
+        self.disarm_local_usage_metrics_activation(usage_armed);
+        let records = match records {
             Ok(records) => records,
             Err(e) => {
                 if let Some(rejection) = audited {
@@ -5684,15 +5720,19 @@ impl Journal {
         self.held = false;
     }
 
-    /// The live state's [`HandoverDigest`](nanobpmn_engine_core::digest::HandoverDigest),
-    /// instances held off-heap included; `None` when one cannot be read. It
+    /// The live engine's [`HandoverDigests`](nanobpmn_engine_core::digest::HandoverDigests)
+    /// with the job locks held past `locks_at`, instances held off-heap
+    /// included; `None` when one cannot be read. It
     /// reads those one at a time and no spilled variables, which it does not
     /// cover, so its memory does not grow with the backlog.
-    pub fn handover_digest(&self) -> Option<u128> {
-        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::default();
+    pub fn handover_digests(
+        &self,
+        locks_at: u64,
+    ) -> Option<nanobpmn_engine_core::digest::HandoverDigests> {
+        let mut digest = nanobpmn_engine_core::digest::HandoverDigest::new(locks_at);
         let cold = self.cold.as_ref();
         let held = |key| cold.is_some_and(|c| c.index.contains(key));
-        digest.add_state(self.engine.state(), &held).ok()?;
+        digest.add_engine(&self.engine, &held).ok()?;
         if let Some(cold) = cold {
             for key in cold.index.keys() {
                 match cold.store.try_get_cold(key) {
@@ -6030,7 +6070,7 @@ impl Journal {
     /// resident spill-candidate count is back down to `target`. Returns how many
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
-    fn shed_variables(&mut self, target: usize) -> usize {
+    pub(crate) fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.spill_candidate_count();
         self.shed_variables_from(resident, target, Key::MIN).0
     }
@@ -6618,7 +6658,9 @@ impl Journal {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
         self.arm_local_start_admission(&Command::TriggerTimers { now });
+        let usage_armed = self.arm_local_usage_metrics_activation();
         let events = Arc::new(self.engine.trigger_timers(now));
+        self.disarm_local_usage_metrics_activation(usage_armed);
         let commit = self.persist(&events)?;
         // Fired timers can release waiters into spill candidates without
         // instance growth: charge the backstop window like any applied
@@ -7131,6 +7173,49 @@ impl Journal {
         let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
             && self.disk_pressure.degraded();
         self.engine.set_start_admission_shed(shed);
+    }
+
+    /// Arms the `usage-metrics-v1` activation latch (#4441) on a
+    /// NON-replicated journal whose partition has not journalled it yet:
+    /// with no Raft log the local apply is the only arbiter, so the next
+    /// local command records `CapabilitiesActivated` at its logical instant.
+    /// That bounds the usage ledger's coverage after a pre-ledger restore,
+    /// exactly as the Raft latch does on a cluster (#4426). Armed only while
+    /// coverage is unknown: a ledger that saw its whole history needs no
+    /// bound, and the latch raises the snapshot format, so a fresh node
+    /// stays restartable by the previous release. Called only from the
+    /// explicitly TIMED local applies (`apply_command_attributed_at`,
+    /// `trigger_timers`): the untimed `apply_command` runs on the engine's
+    /// last clock, which after a snapshot restore is the snapshot's instant,
+    /// so latching there would date coverage before writes the ledger
+    /// never saw.
+    ///
+    /// Returns whether it armed; the caller passes that to
+    /// [`disarm_local_usage_metrics_activation`](Self::disarm_local_usage_metrics_activation)
+    /// right after the engine call, so the arming is scoped to that one apply.
+    fn arm_local_usage_metrics_activation(&mut self) -> bool {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return false;
+        }
+        let usage = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
+        let unknown =
+            self.engine.state().usage.coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN;
+        if unknown && !self.engine.capability_activated(usage) {
+            self.engine
+                .set_capability_activation_envelope(vec![usage.to_string()]);
+            return true;
+        }
+        false
+    }
+
+    /// Ends a local usage-latch arming (#4441) after its one apply, whether
+    /// the engine accepted or rejected the command. Clears only what
+    /// [`arm_local_usage_metrics_activation`](Self::arm_local_usage_metrics_activation)
+    /// armed, so Raft-entry scoping is untouched.
+    fn disarm_local_usage_metrics_activation(&mut self, armed: bool) {
+        if armed {
+            self.engine.set_capability_activation_envelope(Vec::new());
+        }
     }
 
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
@@ -8481,10 +8566,23 @@ impl Journal {
     /// checkpoint, so an older periodic capture cannot be published over the
     /// adopted base. A durable REBASE FLOOR is recorded before the base snapshot
     /// is published, so recovery fails closed (never replays a history lacking
-    /// the adopted state) if that snapshot is later missing or unreadable.
+    /// the adopted state) if that snapshot is later missing or unreadable. The
+    /// base is staged before the floor, so a crash between the two is finished
+    /// by the next recovery instead of leaving a member that cannot boot.
     pub fn checkpoint_base(
         &mut self,
         permit: Option<&crate::seglog::CheckpointPermit>,
+    ) -> io::Result<()> {
+        self.checkpoint_adopted_base(permit, None)
+    }
+
+    /// [`checkpoint_base`](Self::checkpoint_base) of an adoption whose
+    /// read-model reconcile is pending at `marker`, which a recovery that
+    /// finishes an interrupted checkpoint then confirms.
+    fn checkpoint_adopted_base(
+        &mut self,
+        permit: Option<&crate::seglog::CheckpointPermit>,
+        marker: Option<&Path>,
     ) -> io::Result<()> {
         if self.writer.is_none() {
             return Ok(());
@@ -8504,33 +8602,29 @@ impl Journal {
         }
         let refused = || io::Error::other("journal checkpoint refused (fenced or incomplete)");
         let floor_partition = self.floor_partition();
-        // Publish the rebase floor BEFORE touching any authoritative state (the
-        // var store, then the snapshot): a crash at any later boundary leaves a
-        // floor no older snapshot satisfies, so recovery fails closed instead of
-        // mixing newly adopted variables with the old control state (#1405).
-        let snap = if let Some(vs) = self.varstore.clone() {
-            let (snap, covered, upserts, forgets) =
+        let varstore = self.varstore.clone();
+        let (snap, covered, upserts, forgets) = if let Some(vs) = varstore.as_ref() {
+            let (snap, covered, mut upserts, forgets) =
                 self.snapshot_and_rotate_lean().ok_or_else(refused)?;
-            crate::seglog::write_rebase_floor(&seg.dir, floor_partition, covered)?;
-            #[cfg(test)]
-            if FAIL_AFTER_FLOOR.with(|f| f.get()) {
-                return Err(io::Error::other("injected crash after the floor"));
-            }
-            let ups: Vec<(Key, &BTreeMap<String, Value>)> =
-                upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
-            vs.checkpoint(self.partition_id, covered, &ups, &forgets)
-                .map_err(io::Error::other)?;
-            (snap, covered)
+            upserts.extend(spilled_variables(&snap, vs)?);
+            (snap, covered, upserts, forgets)
         } else {
             let (snap, covered) = self.snapshot_and_rotate().ok_or_else(refused)?;
-            crate::seglog::write_rebase_floor(&seg.dir, floor_partition, covered)?;
-            (snap, covered)
+            (snap, covered, Vec::new(), Vec::new())
         };
-        let (snap, covered) = snap;
-        match floor_partition {
-            None => crate::seglog::write_snapshot(&seg.dir, snap, covered),
-            Some(p) => crate::seglog::upsert_multi_snapshot_entry(&seg.dir, p, covered, snap),
-        }
+        let base = crate::seglog::StagedBase::new(covered, varstore.is_some(), snap, marker)
+            .with_vars(upserts, forgets)
+            .with_backfill_floor(self.diverged_history_end(&seg));
+        // Stage the whole base, THEN publish the rebase floor naming it, and
+        // only then touch any authoritative state. A crash before the floor
+        // leaves the old state whole; a crash after it leaves a floor no older
+        // snapshot satisfies, so recovery never mixes newly adopted variables
+        // with the old control state (#1405) but finishes the staged base.
+        crate::seglog::stage_base(&seg.dir, floor_partition, &base)?;
+        injected_base_crash(BaseStep::Staged)?;
+        crate::seglog::publish_rebase_floor(&seg.dir, floor_partition, covered, base.id())?;
+        injected_base_crash(BaseStep::Floor)?;
+        crate::seglog::publish_base(&seg.dir, floor_partition, base, varstore.as_deref())
     }
 
     /// This journal's segmented seal state, if segmented — the source of the
@@ -9503,7 +9597,7 @@ mod tests {
         deploy_and_create(&mut journal);
         let soft = journal.activate_jobs("demo-work", "soft", 1, 60_000, 0);
         assert_eq!(soft.len(), 1);
-        let before = journal.handover_digest();
+        let before = journal.handover_digests(0);
         assert!(journal.hold_for_handover().unwrap().wait_durable().await);
         assert!(journal.refuses_writes() && !journal.is_fenced());
         assert!(matches!(
@@ -9511,7 +9605,7 @@ mod tests {
             Err(EngineError::PartitionFenced { .. })
         ));
         assert!(journal.activate_jobs("demo-work", "x", 1, 10, 0).is_empty());
-        assert_eq!(journal.handover_digest(), before);
+        assert_eq!(journal.handover_digests(0), before);
         assert!(journal.barrier().wait_durable().await);
         journal.release_handover_hold();
         let _ = journal
@@ -9531,25 +9625,25 @@ mod tests {
                 .apply_synced(Command::create_instance("demo"))
                 .unwrap();
         }
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         assert_eq!(journal.force_cold_spill_all(), 4);
         assert!(journal.state().instances.is_empty());
-        assert_eq!(journal.handover_digest(), Some(resident));
+        assert_eq!(journal.handover_digests(0).as_ref(), Some(&resident));
 
         let path = restart_store_path("handover-digest");
         let (mut journal, keys) = spilled_journal(&path, 2);
-        let resident = journal.handover_digest().unwrap();
+        let resident = journal.handover_digests(0).unwrap();
         let cold = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
         journal.set_cold_spill(cold, 1, 0);
         let _ = journal
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
-        let all = journal.handover_digest().unwrap();
+        let all = journal.handover_digests(0).unwrap();
         assert_ne!(all, resident);
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = crate::varspill::VarSpillStore::open(Some(&path)).unwrap();
         store.forget(&keys).unwrap();
-        assert_eq!(journal.handover_digest(), Some(all));
+        assert_eq!(journal.handover_digests(0), Some(all));
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -9562,7 +9656,7 @@ mod tests {
         assert_eq!(journal.force_cold_spill_all(), 1);
         let store = Arc::clone(&journal.cold.as_ref().unwrap().store);
         store.forget(&[key]).unwrap();
-        assert_eq!(journal.handover_digest(), None);
+        assert_eq!(journal.handover_digests(0), None);
     }
 
     /// #4333: in `async` durability mode an ordinary barrier settles at the page
@@ -14753,6 +14847,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A receiver's retained log holding a resolved loss episode the leader's
+    /// snapshot does not carry (stripped to the pre-#1608 shape, exactly as in
+    /// the ordinary-adoption test above). Returns the episode's instance.
+    fn diverged_receiver_log(dir: &std::path::Path) -> Key {
+        let (mut journal, _recovery) = Journal::open_segmented(dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let events = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let fresh = journal
+            .engine()
+            .orphan_incident_stamp(key, OrphanKind::Resident)
+            .expect("stamp the report");
+        let events = journal
+            .apply_synced(Command::QuarantineOffheapOrphan {
+                instance_key: key,
+                stamp: Some(fresh),
+            })
+            .unwrap();
+        let incident_key = events
+            .iter()
+            .find_map(|e| match e {
+                Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
+                _ => None,
+            })
+            .expect("quarantines");
+        let _ = journal
+            .apply_synced(Command::ResolveIncident { incident_key })
+            .unwrap();
+        key
+    }
+
     /// #1608 review (divergence-recovery arm): a recovery-only receiver's
     /// local journal is KNOWN-DIVERGED (#1701), so its retained prefix is not
     /// the verified committed prefix the leader snapshotted. Adoption must
@@ -14769,40 +14898,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // The diverged receiver's retained log holds a resolved loss episode
-        // the leader's snapshot does not carry (stripped to the pre-#1608
-        // shape, exactly as in the ordinary-adoption test above).
-        let key = {
-            let (mut journal, _recovery) = Journal::open_segmented(&dir).expect("open segmented");
-            let _ = journal
-                .apply_synced(Command::DeployProcess(demo()))
-                .unwrap();
-            let events = journal
-                .apply_synced(Command::create_instance("demo"))
-                .unwrap();
-            let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-            let fresh = journal
-                .engine()
-                .orphan_incident_stamp(key, OrphanKind::Resident)
-                .expect("stamp the report");
-            let events = journal
-                .apply_synced(Command::QuarantineOffheapOrphan {
-                    instance_key: key,
-                    stamp: Some(fresh),
-                })
-                .unwrap();
-            let incident_key = events
-                .iter()
-                .find_map(|e| match e {
-                    Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
-                    _ => None,
-                })
-                .expect("quarantines");
-            let _ = journal
-                .apply_synced(Command::ResolveIncident { incident_key })
-                .unwrap();
-            key
-        };
+        let key = diverged_receiver_log(&dir);
 
         // Reopen the receiver over the diverged retained log and adopt the
         // leader's authoritative snapshot with divergence-recovery mode set —
@@ -14847,40 +14943,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // The diverged receiver's retained log holds a resolved loss episode
-        // the leader's snapshot does not carry (stripped to the pre-#1608
-        // shape, exactly as in the ordinary-adoption test above).
-        let key = {
-            let (mut journal, _recovery) = Journal::open_segmented(&dir).expect("open segmented");
-            let _ = journal
-                .apply_synced(Command::DeployProcess(demo()))
-                .unwrap();
-            let events = journal
-                .apply_synced(Command::create_instance("demo"))
-                .unwrap();
-            let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-            let fresh = journal
-                .engine()
-                .orphan_incident_stamp(key, OrphanKind::Resident)
-                .expect("stamp the report");
-            let events = journal
-                .apply_synced(Command::QuarantineOffheapOrphan {
-                    instance_key: key,
-                    stamp: Some(fresh),
-                })
-                .unwrap();
-            let incident_key = events
-                .iter()
-                .find_map(|e| match e {
-                    Event::VariablesLostQuarantined { incident_key, .. } => Some(*incident_key),
-                    _ => None,
-                })
-                .expect("quarantines");
-            let _ = journal
-                .apply_synced(Command::ResolveIncident { incident_key })
-                .unwrap();
-            key
-        };
+        let key = diverged_receiver_log(&dir);
 
         // Reopen the receiver over the diverged retained log and adopt the
         // leader's authoritative snapshot with divergence-recovery mode set —
@@ -14947,6 +15010,48 @@ mod tests {
             "restart recovery never imports the diverged resolved episode"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4500 review: a divergence-recovery adoption killed after its rebase
+    /// floor is finished at boot WITH its backfill fence, so the diverged
+    /// history is not folded into the adopted state there either.
+    #[test]
+    fn an_interrupted_divergence_adoption_keeps_the_diverged_history_fenced() {
+        for step in [BaseStep::Floor, BaseStep::Varstore, BaseStep::Snapshot] {
+            let dir = std::env::temp_dir().join(format!(
+                "nanobpmn-adopt-diverged-kill-{step:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let key = diverged_receiver_log(&dir);
+            {
+                let (mut receiver, recovery) =
+                    Journal::open_segmented(&dir).expect("reopen receiver");
+                receiver.set_divergence_recovery(true);
+                let mut stripped = receiver.engine_snapshot();
+                stripped.state.settled_orphan_episodes.clear();
+                stripped.raft_applied = Some((42, "raft-state".to_string()));
+                let permit = recovery
+                    .shared
+                    .try_checkpoint_permit()
+                    .expect("checkpoint gate free");
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(step)));
+                let res = receiver.adopt_snapshot_as_base(stripped, Some(&permit));
+                FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
+                assert!(res.is_err(), "{step:?}: injected crash");
+            }
+            for boot in 1..=2 {
+                let (reopened, _recovery) = Journal::open_segmented(&dir).expect("restart");
+                let state = reopened.engine().state();
+                assert!(reopened.instance(key).is_some(), "{step:?}: boot {boot}");
+                assert!(
+                    state.settled_orphan_episodes.is_empty(),
+                    "{step:?}: boot {boot}: the diverged resolved episode was imported"
+                );
+                assert!(state.pending_orphan_supersedes.is_empty(), "{step:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A unique on-disk spill-store path, so a test can close and **reopen** the
@@ -19917,6 +20022,99 @@ mod tests {
             .expect("create");
         assert!(records_a_capability_latch(&events));
         let _ = journal.commit_raft_entry(1, String::new()).expect("commit");
+    }
+
+    /// #4441: a standalone (non-Raft) journal restored from a pre-ledger
+    /// snapshot has no Raft log to carry the `usage-metrics-v1` activation
+    /// latch, so the local apply records it: the next command journals
+    /// `CapabilitiesActivated` at its instant and the ledger gets a
+    /// bucket-aligned coverage start, so new windows are complete again.
+    #[test]
+    fn a_standalone_journal_bounds_usage_coverage_after_a_pre_ledger_restore() {
+        use nanobpmn_engine_core::{COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY};
+        let m = USAGE_BUCKET_MS;
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(demo()), 3 * m)
+            .expect("deploy");
+        let _ = journal
+            .apply_command_at(Command::create_instance("demo"), 3 * m + 1)
+            .expect("create");
+        // A fresh ledger knows its coverage: no latch, so the snapshot stays
+        // restartable by the previous release.
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+        // The snapshot a pre-ledger release wrote: no ledger, no latches.
+        let mut snapshot = journal.engine().snapshot();
+        let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+        let obj = state.as_object_mut().expect("state is an object");
+        obj.remove("usage");
+        obj.remove("activated_capabilities");
+        snapshot.state = serde_json::from_value(state).expect("state decodes");
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
+        assert_eq!(
+            journal.engine().state().usage.coverage_starts_at,
+            COVERAGE_UNKNOWN
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // An untimed apply runs on the restored snapshot's clock, so it must
+        // not latch: coverage would start before writes the ledger missed.
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "an untimed apply never latches: {events:?}"
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        // A REJECTED timed apply arms the latch but never lands it; the
+        // envelope must not survive into a later untimed apply (review of
+        // #4642), which would latch on the stale snapshot clock.
+        assert!(
+            journal
+                .apply_command_at(Command::create_instance("no-such-process"), 4 * m)
+                .is_err()
+        );
+        let (events, _) = journal
+            .apply_command(Command::create_instance("demo"))
+            .expect("untimed create after a rejection");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. })),
+            "a rejected timed apply lends no latch to a later untimed one: {events:?}"
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 7 * m + 5)
+            .expect("create");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::CapabilitiesActivated { features, activated_at: Some(at), .. }
+                    if *at == 7 * m + 5 && features.iter().any(|f| f == USAGE_METRICS_CAPABILITY)
+            )),
+            "the local apply journals the usage latch: {events:?}"
+        );
+        let ledger = &journal.engine().state().usage;
+        assert_eq!(ledger.coverage_starts_at, 8 * m, "bucket-aligned start");
+        assert!(ledger.totals(0, u64::MAX - 1).incomplete);
+        assert!(!ledger.totals(8 * m, u64::MAX - 1).incomplete);
+        // One-way: later commands never journal it again.
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 9 * m)
+            .expect("create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. }))
+        );
     }
 
     /// #2054 (defect class): the envelopes are scoped to the Raft entry that

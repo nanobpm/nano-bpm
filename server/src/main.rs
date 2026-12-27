@@ -8033,6 +8033,10 @@ pub(crate) struct RebuildDepthProbe {
     /// Test override of the data root a manual observer promotion persists
     /// its lineage under (#3703); in-process test nodes have no data dir.
     pub(crate) promotion_data_root: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Emulates a peer binary that predates the `PromotionLineages` frame
+    /// (#4443): its dispatcher cannot decode the frame and answers the way an
+    /// older binary does, with an uncorrelated `malformed frame` 400.
+    pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -9411,12 +9415,17 @@ mod retention_policy_tests;
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
 fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    configured_history_mb()
+        .map(|mb| mb * 1024 * 1024)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
+}
+
+/// `NANOBPMN_HISTORY_RETENTION_MB` when set (`> 0`).
+fn configured_history_mb() -> Option<u64> {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see
@@ -40296,6 +40305,7 @@ const ENFORCEMENT_METRICS_REFRESH_BOUND: std::time::Duration =
 async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
+    body.push_str(&metrics::active_backlog_text(server.active_backlog()));
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.
@@ -41897,7 +41907,31 @@ fn check_raft_journal_mode(raft: bool, segmented: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Constructs a test node as a process started with `NANOBPMN_RAFT=1` does,
+/// without touching the process-wide environment that parallel tests share:
+/// [`raft_enabled`] answers `true` on this thread while `build` runs.
+#[cfg(test)]
+fn build_in_raft_mode<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_RAFT_MODE.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_RAFT_MODE.replace(true));
+    build()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RAFT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn raft_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_RAFT_MODE.get() {
+        return true;
+    }
     std::env::var("NANOBPMN_RAFT")
         .map(|v| {
             matches!(
@@ -43478,6 +43512,10 @@ async fn main() {
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
+                            // Never compact or prune after a failed write: a failed
+                            // post-rename dir sync leaves either the old or the new
+                            // msnapshot.bin after a crash, and replay from the old
+                            // one needs the prefix the new one covers (#4066).
                             continue;
                         }
                         let exported = store.exported_watermarks(num_partitions as usize);
@@ -44555,7 +44593,6 @@ async fn main() {
                 // point (and how much headroom is left) rather than only a 0/1 LED.
                 crate::metrics::set_admission_signals(
                     monitor_server.engine.pending_create_queue() as i64,
-                    monitor_server.active_backlog(),
                     monitor_server.mem_pressure_bytes.load(Ordering::Relaxed) as i64,
                     monitor_server.runnable_backlog.load(Ordering::Relaxed) as i64,
                 );

@@ -10,11 +10,9 @@
 // in a browser):
 //
 //   1. Rendering the "Called Process Instances" table (`groupCalledInstances`).
-//   2. Resolving what a click on a diagram call-activity cell should do,
-//      matching Camunda Operate (`resolveCallActivitySelection`): a single child
-//      navigates straight to it; a multi-instance call activity reveals its
-//      children ("View all"); a call activity that has not spawned yet shows a
-//      "no called instance" affordance; a non-call-activity element is ignored.
+//   2. Resolving what a click on a diagram element does (`resolveElementClick`):
+//      a call activity's called instances are filtered to that cell, or a
+//      "no called instance" notice shows when it has not spawned one yet.
 //
 // `calling_element_id` matching is the single source of truth for "which child
 // belongs to which cell", so both the table grouping and the click resolution
@@ -28,7 +26,7 @@ import type { CalledInstance } from "./gen";
  * The viewer's `onElementSelect` (from #1114) surfaces only an element id, not
  * its type, so to tell a call-activity cell that simply has not spawned a child
  * yet (→ a "no called instance" affordance) apart from an ordinary
- * non-call-activity element (→ ignored, no navigation), we need the set of
+ * non-call-activity element (→ no notice), we need the set of
  * call-activity ids from the model. This is a deliberately dependency-free scan
  * (no DOMParser) so it runs identically in the browser and under node:test.
  * Matches both namespaced (`<bpmn:callActivity …>`) and bare (`<callActivity …>`)
@@ -102,45 +100,38 @@ export function groupCalledInstances(
   return groups;
 }
 
-/** The outcome of selecting an element on the diagram. */
-export type CallActivitySelection =
-  /** A non-call-activity element (or the same cell re-clicked with no data):
-   * do nothing, do not navigate. */
-  | { kind: "ignore" }
-  /** Exactly one child — navigate straight to it (Operate double-click parity). */
-  | { kind: "navigate"; instanceKey: string }
-  /** A multi-instance call activity — reveal/filter its rows ("View all"). */
-  | { kind: "reveal"; elementId: string }
-  /** A call activity that has not spawned a child yet — "no called instance". */
-  | { kind: "none"; elementId: string };
+/** What selecting an element on the diagram does besides selecting its
+ * variable scope, which every click does (#4583). */
+export interface ElementClick {
+  /** Open the element's agent session panel. */
+  openAgentSession: boolean;
+  /** `filter` the called instances to this cell's children, say that `none`
+   * was called yet, or null for an element that is no call activity. */
+  called: "filter" | "none" | null;
+}
 
 /**
- * Decide what selecting the diagram element `elementId` should do, given the
- * parent's `called_instances` and the set of call-activity ids in the model.
- *
- * - 1 matching child  → `navigate` to it.
- * - >1 matching child → `reveal` the section filtered to that cell.
- * - 0 matches, but the element IS a call activity → `none` (awaiting spawn).
- * - 0 matches and NOT a call activity → `ignore` (never navigate).
- *
- * `callActivityIds` is optional: when it is omitted/empty, a zero-match
- * selection can't be confirmed as a call activity and is treated as `ignore`
- * (fail safe — never navigate on an unknown element).
+ * Resolve a click on the diagram element `elementId`. A call activity never
+ * navigates: its children open from the "Called Process Instances" list, which
+ * the click filters to the cell. Without `callActivityIds` an element with no
+ * children can't be confirmed as a call activity and gets no notice.
  */
-export function resolveCallActivitySelection(
+export function resolveElementClick(
   elementId: string,
-  called: readonly CalledInstance[],
-  callActivityIds?: ReadonlySet<string>,
-): CallActivitySelection {
-  const matches = calledInstancesForElement(elementId, called);
-  if (matches.length === 1) {
-    return { kind: "navigate", instanceKey: matches[0].key };
-  }
-  if (matches.length > 1) {
-    return { kind: "reveal", elementId };
-  }
-  if (callActivityIds?.has(elementId)) {
-    return { kind: "none", elementId };
-  }
-  return { kind: "ignore" };
+  context: {
+    called: readonly CalledInstance[];
+    callActivityIds?: ReadonlySet<string>;
+    agentElementIds?: { has(elementId: string): boolean };
+  },
+): ElementClick {
+  const hasChildren =
+    calledInstancesForElement(elementId, context.called).length > 0;
+  return {
+    openAgentSession: context.agentElementIds?.has(elementId) ?? false,
+    called: hasChildren
+      ? "filter"
+      : context.callActivityIds?.has(elementId)
+        ? "none"
+        : null,
+  };
 }

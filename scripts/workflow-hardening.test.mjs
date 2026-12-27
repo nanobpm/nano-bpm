@@ -617,7 +617,6 @@ const SAFE_CANCEL = new Set(['false', "${{ github.event_name != 'pull_request' }
 // Heavy nightly/daily suites that intentionally queue per PR (one run at a time).
 export const PR_QUEUE_EXEMPT = new Set([
   '.github/workflows/kani-nightly.yml',
-  '.github/workflows/parity-camunda-daily.yml',
   '.github/workflows/parity-exhaustive-nightly.yml',
   '.github/workflows/parity-fuzz-nightly.yml',
   '.github/workflows/parity-identity-daily.yml',
