@@ -778,6 +778,7 @@ merges it:
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (windows data-worker runtime test)", "reason": "Not yet promoted: new windows-latest runtime lane for the data-worker Job Object teardown (#2611); promote once it has a green track record on the Windows runner." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },

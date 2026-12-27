@@ -363,18 +363,22 @@ pub enum CopyStage {
     Copying,
 }
 
-/// A persisted step of the copy or of the adoption: the point right after one
-/// durable change on disk. In tests, [`tests::crash_at`] makes the n-th step
-/// fail as a crash would (the step's change stays on disk, nothing after it
-/// runs), so one table-driven test stops at every step and restarts. In
-/// production it does nothing.
+/// A persisted step of the copy, the pull or the adoption: the point right
+/// after one durable change on disk. In unit tests, [`tests::crash_at`] makes
+/// the n-th step fail as a crash would (the step's change stays on disk,
+/// nothing after it runs), so one table-driven test stops at every step and
+/// restarts. In a built binary it is a [`crate::handover::crash_point`]: the
+/// real-process tests kill the process there
+/// (`NANOBPMN_DEBUG_HANDOVER_CRASH=<step>`, with the debug hooks on);
+/// otherwise it does nothing.
 #[cfg(not(test))]
-fn persisted(_step: &'static str) -> io::Result<()> {
+pub(crate) fn persisted(step: &'static str) -> io::Result<()> {
+    crate::handover::crash_point(step);
     Ok(())
 }
 
 #[cfg(test)]
-fn persisted(step: &'static str) -> io::Result<()> {
+pub(crate) fn persisted(step: &'static str) -> io::Result<()> {
     tests::persisted_step(step)
 }
 

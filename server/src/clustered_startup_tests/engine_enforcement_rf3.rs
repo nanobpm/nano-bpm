@@ -276,3 +276,145 @@ async fn rf3_strict_mode_holds_writes_until_enforcement_is_in_force() {
 
     shutdown(nodes, handles).await;
 }
+
+/// Sends one console operator action through `gateway`'s generated console
+/// router, behind the strict-mode middleware as in production.
+#[cfg(feature = "console")]
+async fn console_action(
+    gateway: &ServerImpl,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, String) {
+    use tower::ServiceExt;
+    let router = nanobpm_console_api::server::new::<ServerImpl, ServerImpl, ()>(gateway.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&gateway.engine_enforcement),
+            crate::security_gate::strict_engine_enforcement,
+        ));
+    let req = http::Request::builder()
+        .method(method)
+        .uri(format!("/console/api{path}"))
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(body.map_or_else(axum::body::Body::empty, |b| {
+            axum::body::Body::from(b.to_string())
+        }))
+        .expect("request");
+    let resp = router.oneshot(req).await.expect("infallible");
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parks an `intake` instance on an incident through `leader`, which owns its
+/// partition, and returns the instance, job and incident keys. Only the owner
+/// projects the partition, so the incident is read there.
+#[cfg(feature = "console")]
+async fn instance_with_incident(leader: &ServerImpl) -> (u64, u64, u64) {
+    let (instance, _) = leader
+        .create_for_stream(Some("intake".into()), None, Default::default())
+        .await
+        .expect("create commits");
+    let jobs = leader
+        .activate_for_stream("do-work", "w", 10, 60_000, None)
+        .await;
+    let job: u64 = jobs
+        .iter()
+        .find(|j| j.process_instance_key.0 == instance.to_string())
+        .expect("the instance's job is activated")
+        .job_key
+        .0
+        .parse()
+        .expect("numeric job key");
+    leader
+        .fail_job_for_stream(job, 0, "boom".to_string())
+        .await
+        .expect("fail the job")
+        .wait()
+        .await;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        let incidents = leader.store.incidents();
+        if let Some(i) = incidents.iter().find(|i| i.instance_key == instance) {
+            return (instance, job, i.key);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the incident never reached the owner's read model");
+}
+
+/// #4100: what a console change gets when it must be forwarded to the node
+/// leading the instance's partition while strict mode is waiting there. The
+/// owner holds a forwarded client cancellation (503), but every console
+/// change succeeds, exactly as on a node that leads the partition itself.
+#[cfg(feature = "console")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_forwarded_console_changes_while_strict_mode_is_waiting() {
+    let (n0, n1, n2, handles) = boot_rf3_intake_cluster_inner(
+        false,
+        false,
+        None,
+        None,
+        Vec::new(),
+        None,
+        Node2Binary::Current,
+    )
+    .await;
+    let nodes = [&n0, &n1, &n2];
+    await_agreed_leaders(&nodes).await;
+    applied_barrier(&nodes).await;
+
+    // Node 0 creates on a partition it leads; node 1 must forward to it.
+    let (instance, job, incident) = instance_with_incident(&n0).await;
+    assert_eq!(n0.route_by_leader(instance), None, "node 0 leads it");
+    assert_eq!(n1.route_by_leader(instance), Some(0), "node 1 forwards");
+
+    // The job has a retry again, so the incident can be resolved.
+    n0.update_job_retries_local(job, 1, None)
+        .await
+        .expect("retries update commits");
+
+    for node in nodes {
+        node.engine_enforcement
+            .configure(crate::engine_enforcement::Setting {
+                desired: Some(true),
+                strict: true,
+            });
+        assert!(!node.refresh_engine_enforcement_effective().await);
+    }
+
+    // Control: the owner really is holding forwarded client writes.
+    match n1.cancel_instance_core(instance, None).await {
+        CancelInstanceOutcome::Unavailable(detail) => assert!(
+            detail.contains(crate::engine_enforcement::STRICT_REFUSAL),
+            "{detail}"
+        ),
+        _ => panic!("a forwarded client cancellation is held with a 503"),
+    }
+
+    let at = |action: &str| format!("/instances/{instance}/{action}");
+    let variables = serde_json::json!({
+        "scopeKey": instance.to_string(), "variables": { "fixed": true }
+    });
+    for (method, path, body) in [
+        ("PUT", at("variables"), Some(variables)),
+        (
+            "POST",
+            at(&format!("incidents/{incident}/resolution")),
+            None,
+        ),
+        ("POST", at("suspension"), None),
+        ("POST", at("resumption"), None),
+        ("POST", at("cancellation"), None),
+    ] {
+        let answer = console_action(&n1, method, &path, body).await;
+        assert_eq!(answer, (204, String::new()), "{method} {path}");
+    }
+    for node in nodes {
+        assert!(!node.engine_enforcement.effective(), "still waiting");
+    }
+
+    shutdown(nodes, handles).await;
+}
