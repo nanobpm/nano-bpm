@@ -265,6 +265,9 @@ forgets the join's tokens instead of guessing. That happens:
 
 - on a legacy join event that names no flow scope, or a legacy migration that
   merged an element's joins across scopes;
+- on an arrival over a flow whose taking the read model did not record by flow
+  id: a legacy event, or a flow defined without an id, names only its
+  endpoints, which the target process may not have;
 - when the read model skipped events, for example when it was below the
   compaction floor (a flow replayed from the journal tail is not tracked
   either);
