@@ -2912,6 +2912,7 @@ async fn handle_client_frame_body(
                         variables,
                         operation_reference,
                         signal_key,
+                        !applied.is_empty(),
                         late,
                     );
                 }

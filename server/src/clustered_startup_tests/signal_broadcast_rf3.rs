@@ -414,11 +414,12 @@ async fn rf3_signal_broadcast_across_a_leader_change_during_fanout() {
 }
 
 /// Holds `node`'s next local broadcast proposal back, as a slow quorum does,
-/// until the returned sender fires. The receiver tells when it is held.
+/// until the returned sender fires. The receiver tells when it is held, and
+/// whether it runs as a client command (subject to admission control).
 fn hold_next_proposal(
     node: &ServerImpl,
 ) -> (
-    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Receiver<bool>,
     tokio::sync::oneshot::Sender<()>,
 ) {
     let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
@@ -518,6 +519,44 @@ async fn rf3_signal_broadcast_finishes_after_its_first_entry_was_replaced() {
     await_agreed_leaders(&nodes).await;
     await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
     assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4575: a peer continues a broadcast whose late proposal was refused by
+/// admission control. Once another of its partitions applied the broadcast,
+/// the retry is internal work a saturated lane cannot refuse again; until
+/// then it is still the client's command, even with a key supplied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_peer_continuation_retries_internally_once_accepted() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    for (delivered, accepted) in [(1, true), (2, false)] {
+        let (held, release) = hold_next_proposal(&n0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(tx.send(Err(crate::raft::ProposeError::Overloaded)).is_ok());
+        nano_server_storage::caller_scope::ingress(None, async {
+            n0.continue_peer_signal_broadcast(
+                SIGNAL.into(),
+                None,
+                None,
+                Some(7),
+                accepted,
+                vec![(0, LateApply(rx))],
+            );
+        })
+        .await;
+        let client = tokio::time::timeout(REPLY_BOUND, held)
+            .await
+            .expect("partition 0 is retried")
+            .expect("the retry reports its scope");
+        assert_eq!(client, !accepted, "accepted: {accepted}");
+        release.send(()).expect("the retry is held back");
+        // Only partition 0 is this node's to finish.
+        await_deliveries(&nodes, &probes, &[delivered, 0, 0]).await;
+    }
 
     shutdown(nodes, handles).await;
 }

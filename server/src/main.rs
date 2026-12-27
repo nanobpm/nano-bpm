@@ -1789,9 +1789,7 @@ impl LateApply {
     /// Waits for the proposal's outcome, however long the commit takes.
     async fn outcome(self) -> RoutedApply {
         match self.0.await {
-            // Admission refused it, so it never entered the log: owed again.
-            Ok(Err(crate::raft::ProposeError::Overloaded)) => RoutedApply::NotHere,
-            Ok(result) => ServerImpl::classify_proposal(result),
+            Ok(result) => signal_broadcast::classify_broadcast(result),
             Err(_) => RoutedApply::Failed(500, "raft proposal task ended".into()),
         }
     }
@@ -2320,10 +2318,10 @@ pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
 
 /// Test-only (#2181) rendezvous: (reached-notifier, release-waiter).
 #[cfg(test)]
-type BroadcastRoutingGate = Arc<
+type BroadcastRoutingGate<T = ()> = Arc<
     std::sync::Mutex<
         Option<(
-            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Sender<T>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
@@ -2957,10 +2955,11 @@ pub struct ServerImpl {
     #[cfg(test)]
     broadcast_routing_gate_for_test: BroadcastRoutingGate,
     /// Test-only (#4575): when set, the next observation-bounded signal
-    /// broadcast proposal on this node notifies, then waits for the release
-    /// before it is proposed, as if its quorum were slow.
+    /// broadcast proposal on this node reports whether it runs as a client
+    /// command, then waits for the release before it is proposed, as if its
+    /// quorum were slow.
     #[cfg(test)]
-    broadcast_proposal_gate_for_test: BroadcastRoutingGate,
+    broadcast_proposal_gate_for_test: BroadcastRoutingGate<bool>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// when set, the builder notifies the first `Notify` after it has read its
     /// deployment seed but BEFORE it registers the replica, then waits on the
@@ -14921,7 +14920,8 @@ impl ServerImpl {
                         .unwrap_or_else(|e| e.into_inner())
                         .take();
                     if let Some((reached, release)) = gate {
-                        let _ = reached.send(());
+                        let _ =
+                            reached.send(nano_server_storage::caller_scope::is_client_command());
                         let _ = release.await;
                     }
                 }
@@ -14943,7 +14943,11 @@ impl ServerImpl {
             });
             return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
-                    let applied = Self::classify_proposal(result);
+                    let applied = if wants_barrier {
+                        signal_broadcast::classify_broadcast(result)
+                    } else {
+                        Self::classify_proposal(result)
+                    };
                     if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
                         Self::await_routing_barrier(target, done_rx).await;
                     }

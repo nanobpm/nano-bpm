@@ -4,6 +4,19 @@
 
 use crate::*;
 
+/// Classifies a signal broadcast's proposal, observed in time or late. A
+/// broadcast is never re-sent to a partition whose outcome is unknown, so a
+/// proposal admission refused, which provably never entered the log, must not
+/// count as one: its partition is still owed (#4575).
+pub(crate) fn classify_broadcast(
+    result: Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>,
+) -> RoutedApply {
+    match result {
+        Err(crate::raft::ProposeError::Overloaded) => RoutedApply::NotHere,
+        result => ServerImpl::classify_proposal(result),
+    }
+}
+
 impl ServerImpl {
     /// The rest of a broadcast a peer asked this node to apply (#4575). The
     /// originator never re-sends a partition whose outcome this node reported
@@ -13,12 +26,16 @@ impl ServerImpl {
     /// originator stops at the first unknown outcome without a key, so every
     /// other partition is owed by this node too. With a key, the originator
     /// keeps delivering the others and only the late partitions are.
+    ///
+    /// `accepted` is whether this node applied any partition of the request.
+    /// A key alone does not prove that: it came with the request.
     pub(crate) fn continue_peer_signal_broadcast(
         &self,
         signal_name: String,
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
+        accepted: bool,
         late: Vec<(u64, LateApply)>,
     ) {
         let indeterminate: std::collections::BTreeSet<u64> = late.iter().map(|(p, _)| *p).collect();
@@ -33,7 +50,7 @@ impl ServerImpl {
             variables,
             operation_reference,
             signal_key,
-            accepted: false,
+            accepted,
             completed,
             indeterminate,
             rejected: None,
@@ -72,12 +89,9 @@ impl ServerImpl {
             let mut pending = futures_util::stream::FuturesUnordered::new();
             loop {
                 if fanout.rejected.is_none() && !fanout.owed(&all).is_empty() {
-                    let accepted = fanout.accepted;
-                    continue_if_accepted(
-                        accepted,
-                        server.signal_fanout_rounds(&mut fanout, ATTEMPTS, PAUSE),
-                    )
-                    .await;
+                    server
+                        .signal_fanout_rounds(&mut fanout, ATTEMPTS, PAUSE)
+                        .await;
                     server.signal_jobs_available();
                 }
                 for (p, late) in fanout.late.drain(..) {
@@ -107,7 +121,9 @@ impl ServerImpl {
     }
 
     /// Up to `max_attempts` rounds of the cluster fan-out of
-    /// [`Self::broadcast_signal_cluster`], `pause` apart.
+    /// [`Self::broadcast_signal_cluster`], `pause` apart. Each delivery runs
+    /// as the client's command only until some partition accepted the
+    /// broadcast (see [`continue_if_accepted`]), which may happen midway.
     pub(crate) async fn signal_fanout_rounds(
         &self,
         fanout: &mut SignalFanout,
@@ -140,26 +156,20 @@ impl ServerImpl {
                     break;
                 }
                 match self.peers.link(*node).await {
-                    Ok(link) => match link
-                        .broadcast_signal(
+                    Ok(link) => match continue_if_accepted(
+                        fanout.accepted,
+                        link.broadcast_signal(
                             fanout.signal_name.clone(),
                             fanout.variables.clone(),
                             partitions.clone(),
                             fanout.operation_reference,
                             fanout.signal_key,
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
                         Ok(res) => {
-                            if absorb_signal_fanout_reply(
-                                res.status,
-                                res.body.as_ref(),
-                                partitions,
-                                &mut fanout.signal_key,
-                                &mut fanout.completed,
-                                &mut fanout.indeterminate,
-                                &mut fanout.rejected,
-                            ) {
+                            if fanout.absorb_reply(res.status, res.body.as_ref(), partitions) {
                                 tracing::warn!(
                                     "signal fan-out to node {node}: status {}",
                                     res.status
@@ -220,15 +230,17 @@ impl ServerImpl {
                 .filter(|p| self.partition_write_node(*p) == topology.node_id)
                 .collect();
             if !local.is_empty() && publish_fanout_may_send(fanout.signal_key, ambiguous) {
-                let out = self
-                    .broadcast_signal_local(
+                let out = continue_if_accepted(
+                    fanout.accepted,
+                    self.broadcast_signal_local(
                         fanout.signal_name.clone(),
                         falcon::to_engine_vars(fanout.variables.clone()),
                         local,
                         fanout.operation_reference,
                         fanout.signal_key,
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 fanout.absorb_local(out);
             }
         }
@@ -243,7 +255,8 @@ pub(crate) struct SignalFanout {
     pub(crate) operation_reference: Option<i64>,
     /// The broadcast's one key, once any partition confirmed applying it.
     pub(crate) signal_key: Option<u64>,
-    /// Whether a partition of THIS node provably applied it, so the rest
+    /// Whether any partition, here or on a peer, provably applied it during
+    /// this request (never inferred from a supplied key), so the rest
     /// continues an accepted request (see [`continue_if_accepted`]).
     pub(crate) accepted: bool,
     /// The partitions that provably applied: never re-sent.
@@ -264,6 +277,28 @@ impl SignalFanout {
             .copied()
             .filter(|p| signal_partition_owed(*p, &self.completed, &self.indeterminate))
             .collect()
+    }
+
+    /// Folds in a peer's reply for the partitions `asked`. Returns whether
+    /// the peer left an outcome unknown.
+    pub(crate) fn absorb_reply(
+        &mut self,
+        status: u16,
+        body: Option<&serde_json::Value>,
+        asked: &[u64],
+    ) -> bool {
+        let unknown = absorb_signal_fanout_reply(
+            status,
+            body,
+            asked,
+            &mut self.signal_key,
+            &mut self.completed,
+            &mut self.indeterminate,
+            &mut self.rejected,
+        );
+        // Only owed partitions are asked for, so none was completed before.
+        self.accepted |= asked.iter().any(|p| self.completed.contains(p));
+        unknown
     }
 
     /// Folds in one local apply.
