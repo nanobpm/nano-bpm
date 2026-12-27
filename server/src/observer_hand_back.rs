@@ -171,22 +171,28 @@ pub(crate) fn admit_returning_voter(
 ///
 /// The identity goes to the new voter at the superseding epoch `epoch + 1`,
 /// as an automatic hand-off does. Every node derives the same value, since
-/// only the operator hand-back moves a promoted observer's vote. The old
-/// leader itself (`i_am_leader`) must see the change `committed`: until then
-/// its hand-back may still fail. On any other node a lone new voter in the
-/// log is proof enough, because Raft logs it only after the joint
-/// configuration, which already needs that voter, committed. Total.
+/// only the operator hand-back moves a promoted observer's vote. The new
+/// voter itself (`i_am_new_voter`) may move on its own appended entry: it is
+/// the only voter of that configuration, so its log holds the entry. Every
+/// other node must see the change `committed`. A lone new voter in its log
+/// only proves the joint configuration committed, not that the new voter
+/// holds the final entry: it may still self-promote a FRESH log at the same
+/// `epoch + 1`, and a bystander that had moved early would take that
+/// announcement for a duplicate and keep the abandoned log. A bystander that
+/// never learns of the commit keeps its old register, so the new voter's
+/// announcement wins and rebuilds it as a receiver. Total.
 pub(crate) fn moved_vote_register(
     register: (u64, u64),
     leader_is_observer: bool,
     sole_voter: Option<u64>,
     sole_is_observer: bool,
-    i_am_leader: bool,
+    i_am_new_voter: bool,
     committed: bool,
 ) -> Option<(u64, u64)> {
     let (epoch, leader) = register;
     let voter = sole_voter?;
-    if !leader_is_observer || sole_is_observer || voter == leader || (i_am_leader && !committed) {
+    if !leader_is_observer || sole_is_observer || voter == leader || (!i_am_new_voter && !committed)
+    {
         return None;
     }
     Some((epoch.checked_add(1)?, voter))
@@ -282,7 +288,7 @@ impl ServerImpl {
             true,
             sole_voter,
             sole_voter.is_some_and(is_observer),
-            register.1 == me,
+            sole_voter == Some(me),
             committed,
         ) else {
             return;
@@ -459,20 +465,20 @@ mod tests {
 
     #[test]
     fn the_promotion_identity_moves_with_the_vote() {
-        // On the new voter and on every other node.
+        // The new voter moves on its own appended entry.
         for committed in [false, true] {
             assert_eq!(
-                moved_vote_register((7, 3), true, Some(0), false, false, committed),
+                moved_vote_register((7, 3), true, Some(0), false, true, committed),
                 Some((8, 0))
             );
         }
-        // The old leader waits for the commit: its hand-back may still fail.
+        // Every other node (the old leader included) waits for the commit.
         assert_eq!(
-            moved_vote_register((7, 3), true, Some(0), false, true, false),
+            moved_vote_register((7, 3), true, Some(0), false, false, false),
             None
         );
         assert_eq!(
-            moved_vote_register((7, 3), true, Some(0), false, true, true),
+            moved_vote_register((7, 3), true, Some(0), false, false, true),
             Some((8, 0))
         );
     }

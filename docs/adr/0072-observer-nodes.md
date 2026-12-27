@@ -175,7 +175,11 @@ never promotes itself.
   The **promotion identity moves with the vote**: the partition's promotion register goes from the
   observer to the new voter at the next epoch. No message carries this. Every node derives it from
   the replicated membership (`moved_vote_register`), because nodes other than the two involved read
-  the register too. So, if the new voter is lost as well, another observer can be promoted while
+  the register too. Only the new voter moves it on its own appended entry (it is the only voter of
+  that configuration); every other node waits until the final membership is committed. A final
+  entry that is only appended does not prove the new voter holds it: it may still self-promote a
+  fresh log at the same epoch, and a bystander that never learns of the commit keeps its old
+  register, so that announcement rebuilds it as a receiver. So, if the new voter is lost as well, another observer can be promoted while
   the first one, now a learner, is still reachable. The new voter also takes over the step-down
   fence: a replica that missed the promotion or the hand-back steps down to its lineage when it
   returns, in both replication modes.

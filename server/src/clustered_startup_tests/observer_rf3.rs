@@ -2835,6 +2835,131 @@ async fn replicas_returning_after_a_hand_back_follow_the_new_voter_quorum() {
     replicas_returning_after_a_hand_back_follow_the_new_voter(ReplicationMode::Quorum).await;
 }
 
+/// Hands `node` the entries `entries` of observer `leader`'s log of `p`, as
+/// that leader would, with `commit` as its commit index. Deterministic: no
+/// network, no timing.
+async fn append_as(
+    node: &ServerImpl,
+    p: u64,
+    leader: &crate::raft::RaftPartition,
+    entries: Vec<openraft::Entry<crate::raft::RaftConfig>>,
+    commit: Option<openraft::LogId<u64>>,
+) {
+    let (vote, last) = {
+        let m = leader.raft.metrics();
+        let m = m.borrow();
+        (m.vote, m.last_log_index.and_then(|_| m.last_applied))
+    };
+    let part = node.raft_registry().get(p).expect("member");
+    part.raft
+        .append_entries(openraft::raft::AppendEntriesRequest {
+            vote,
+            prev_log_id: last,
+            entries,
+            leader_commit: commit,
+        })
+        .await
+        .expect("append accepted");
+}
+
+/// #4104 closer look: a bystander moves the promotion identity only once the
+/// final membership of a hand-back is committed. Voter 2 holds the final
+/// `[0]` entry appended but not committed, voter 0 only the joint
+/// configuration, and the promoted observer is lost. Voter 2 keeps its
+/// register, so voter 0's self-promotion of a fresh log of p0 at the next
+/// epoch rebuilds it. Red before the fix: voter 2 moved early to the same
+/// `(epoch, leader)` and took the announcement for a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bystander_waits_for_the_hand_back_to_commit() {
+    let mode = ReplicationMode::LeaderDurable;
+    let (nodes, _peers, handles) = boot_observer_cluster(mode).await;
+    lose_every_voter(&nodes).await;
+    let observer = &nodes[OBSERVER as usize];
+    let report = observer.promote_observer(1).await.expect("promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let promoted = registers_of(observer);
+    for v in [0, 2] {
+        set_link(&nodes, v, OBSERVER, true).await;
+    }
+    for v in [0usize, 2] {
+        assert!(
+            applies_every_log(&nodes[v], observer).await,
+            "voter {v} rejoins"
+        );
+    }
+    lose_every_voter(&nodes).await;
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        part.raft.shutdown().await.ok();
+        let (last, membership) = {
+            let m = part.raft.metrics();
+            let m = m.borrow();
+            (
+                m.last_applied.expect("applied"),
+                m.membership_config.membership().clone(),
+            )
+        };
+        let nodes_map: std::collections::BTreeMap<u64, _> =
+            membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
+        let entry = |index: u64, voters: Vec<std::collections::BTreeSet<u64>>| openraft::Entry::<
+            crate::raft::RaftConfig,
+        > {
+            log_id: openraft::LogId::new(last.leader_id, index),
+            payload: openraft::EntryPayload::Membership(openraft::Membership::new(
+                voters,
+                nodes_map.clone(),
+            )),
+        };
+        let set = |n: u64| std::collections::BTreeSet::from([n]);
+        let joint = entry(last.index + 1, vec![set(3), set(0)]);
+        let fin = entry(last.index + 2, vec![set(0)]);
+        let commit = Some(joint.log_id);
+        append_as(&nodes[2], p, &part, vec![joint.clone(), fin], commit).await;
+        append_as(&nodes[0], p, &part, vec![joint], commit).await;
+    }
+    nodes[2].follow_moved_votes();
+    assert_eq!(
+        registers_of(&nodes[2]),
+        promoted,
+        "an uncommitted final membership does not move the register"
+    );
+    nodes[0].follow_moved_votes();
+    assert_eq!(registers_of(&nodes[0]), promoted, "voter 0 is joint only");
+
+    set_link(&nodes, 0, 2, true).await;
+    let loops = spawn_scheduled_reconcile(&nodes[..1], mode);
+    let mut state = RecoveryState::default();
+    // Partition 0, which voter 0 owns, is the one it recovers.
+    let p0 = |n: &ServerImpl| registers_of(n)[0];
+    let moved = promoted[0].map(|(epoch, _)| (epoch + 1, 0));
+    assert!(moved.is_some());
+    // Drive the recovery by hand: the observer is dead and voter 0 is joint
+    // only, so it self-promotes a fresh log at the next epoch.
+    for _ in 0..10 {
+        if p0(&nodes[0]) == moved {
+            break;
+        }
+        nodes[0].leader_durable_recovery_tick(1, &mut state).await;
+    }
+    assert_eq!(p0(&nodes[0]), moved, "voter 0 self-promotes p0");
+    assert!(
+        eventually(|| {
+            let last = p0_part(&nodes[0]).raft.metrics().borrow().last_applied;
+            p0(&nodes[2]) == moved
+                && last.is_some()
+                && p0_part(&nodes[2]).raft.metrics().borrow().last_applied == last
+        })
+        .await,
+        "voter 2 rebuilds and applies voter 0's fresh log: {:?}",
+        registers_of(&nodes[2])
+    );
+    assert_replica_state_matches(&nodes[0], &nodes[2], 0).await;
+    for h in loops {
+        h.abort();
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
 /// naming the recovery path, and no membership, promotion marker or
 /// completed-promotion record changes.
