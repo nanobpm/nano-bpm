@@ -351,6 +351,8 @@ jobs:
               - 'engine-core/src/state/**'
               - 'engine-core/src/event.rs'
               - 'server/crates/nano-server-storage/src/**'
+              # Read-model schema migrations the standby-attach sweep checks.
+              - 'read-model/src/**'
               # /cluster TLS interop (#2742).
               - 'server/tests/cluster_tls_interop_e2e.rs'
               # Downgrade refusal with the previous release's binary (#4005).

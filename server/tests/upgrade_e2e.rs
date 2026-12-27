@@ -62,6 +62,7 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
 
@@ -94,7 +95,23 @@ fn feature() -> String {
 /// (`nano-server-raft` `raft.rs`). An unsupported capability name fails the
 /// test instead of silently checking another latch's bit.
 fn envelope_field() -> &'static str {
-    match feature().as_str() {
+    let feature = feature();
+    envelope_field_of(&feature)
+        .unwrap_or_else(|| panic!("unsupported NANO_UPGRADE_FEATURE {feature:?}"))
+}
+
+/// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
+/// latch, so the generic latch test skips them.
+const NOT_A_LATCH: [&str; 4] = [
+    ENFORCEMENT_FEATURE,
+    DELEGATION_FEATURE,
+    SEQUENCE_FLOW_IDS_FEATURE,
+    STANDBY_ATTACH_FEATURE,
+];
+
+/// [`envelope_field`] of `feature`; `None` when it is no supported latch.
+fn envelope_field_of(feature: &str) -> Option<&'static str> {
+    Some(match feature {
         "message-correlation-ack-v1" => "remote_buffered_delivery",
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
@@ -103,7 +120,30 @@ fn envelope_field() -> &'static str {
         "signal-output-staging-v1" => "signal_output_staging",
         "adhoc-container-outputs-v1" => "adhoc_container_outputs",
         ACTIVATION_FEATURE => "activate_capabilities",
-        other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
+        _ => return None,
+    })
+}
+
+/// Each workflow lane runs every test of this file, so a lane whose feature is
+/// neither a supported latch nor in [`NOT_A_LATCH`] fails in the generic latch
+/// test even when its own scenario passes.
+#[test]
+fn every_workflow_lane_selects_a_known_feature() {
+    let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../.github/workflows/upgrade-harness.yml");
+    let workflow = std::fs::read_to_string(workflow).expect("read upgrade-harness.yml");
+    let lanes: Vec<&str> = workflow
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- feature: "))
+        .map(str::trim)
+        .collect();
+    assert!(lanes.contains(&STANDBY_ATTACH_FEATURE), "lanes: {lanes:?}");
+    for lane in lanes {
+        assert!(
+            envelope_field_of(lane).is_some() != NOT_A_LATCH.contains(&lane),
+            "upgrade-harness.yml lane {lane:?} must be exactly one of: a latch with an \
+             envelope field, or listed in NOT_A_LATCH"
+        );
     }
 }
 
@@ -1936,13 +1976,7 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if [
-        ENFORCEMENT_FEATURE,
-        DELEGATION_FEATURE,
-        SEQUENCE_FLOW_IDS_FEATURE,
-    ]
-    .contains(&feature().as_str())
-    {
+    if NOT_A_LATCH.contains(&feature().as_str()) {
         eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
@@ -6611,7 +6645,9 @@ const STANDBY_SECRET: &str = "standby-upgrade-e2e-secret-0123456789abcdef";
 
 /// A single old-release node serving as a standby source.
 struct OldSource {
-    child: Child,
+    /// Guarded from the moment of spawn, so a panic while waiting for the
+    /// startup markers or readiness still kills and reaps the source.
+    _guard: server_guard::ServerGuard,
     port: u16,
     standby_url: String,
 }
@@ -6632,6 +6668,7 @@ impl OldSource {
             .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET);
         let mut child = command.spawn().expect("spawn the old source");
         let stdout = child.stdout.take().expect("piped stdout");
+        let guard = server_guard::ServerGuard::new(child);
         let (tx, rx) = std::sync::mpsc::channel();
         let log = log.to_path_buf();
         std::thread::spawn(move || {
@@ -6673,23 +6710,10 @@ impl OldSource {
             "the old source never became ready"
         );
         Self {
-            child,
+            _guard: guard,
             port,
             standby_url: format!("http://{}", standby.expect("standby address")),
         }
-    }
-}
-
-impl Drop for OldSource {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: the child leads its own process group (common::server_command_for).
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -6833,12 +6857,37 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
     let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &reference, "");
     assert_eq!(code, 0, "standby attach from the old release: {stderr}");
     let b = standby_base_position(&stdout);
-    let current_schema = read_model_schema(&reference);
-    let current_snapshot = snapshot_format(&reference);
+    // This build's schema, from a fresh database it creates: never from the
+    // migration result, so a no-op migration fails instead of skipping.
+    let fresh = c.root.join("fresh-read-model");
+    std::fs::create_dir_all(&fresh).expect("fresh dir");
+    drop(
+        nanobpmn_read_model::ReadStore::open(Some(&fresh.join("read-model.sqlite")))
+            .expect("open a fresh read model"),
+    );
+    let current_schema = read_model_schema(&fresh);
     let check_schema = migration_applies(
         "read-model schema",
         Some(read_model_schema(&outbox)),
         current_schema,
+    );
+    if check_schema {
+        assert_eq!(
+            read_model_schema(&reference),
+            current_schema,
+            "the read-model schema migration ran on the uninterrupted standby"
+        );
+    }
+    // This build's snapshot format: recovery rewrites any snapshot it cannot
+    // load, so an attach that left the migration undone changes it here.
+    let attached_snapshot = snapshot_format(&reference);
+    let (engine, recovery) = nano_server_storage::seglog::recover(&reference).expect("recover");
+    assert_eq!(recovery.total_events, b);
+    let state = serde_json::to_value(engine.snapshot()).expect("state");
+    let current_snapshot = snapshot_format(&reference);
+    assert_eq!(
+        attached_snapshot, current_snapshot,
+        "the attach left no snapshot format migration for the next recovery"
     );
     let check_snapshot = match current_snapshot {
         Some(current) => migration_applies("snapshot format", snapshot_format(&outbox), current),
@@ -6850,9 +6899,6 @@ fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
             false
         }
     };
-    let (engine, recovery) = nano_server_storage::seglog::recover(&reference).expect("recover");
-    assert_eq!(recovery.total_events, b);
-    let state = serde_json::to_value(engine.snapshot()).expect("state");
 
     for point in standby_attach::RECOVERY_POINTS {
         let dest = c.root.join(format!("standby-{}", point.replace(' ', "-")));
