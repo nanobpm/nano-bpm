@@ -372,10 +372,59 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
     commit("restored");
     assert.equal(ref(), "v0.2.10");
 
+    // HEAD's own release is not an older build (a nightly run of a tagged HEAD).
+    git("tag", "v0.2.12");
+    assert.equal(ref(), "v0.2.10");
+    git("tag", "-a", "-m", "annotated", "v0.2.13");
+    assert.equal(ref(), "v0.2.10");
+
     // A build without go-live is refused as the source before anything is built.
     const r = f.run(["go-live-run", resolve(f.dir, "out"), "v0.1.0"], "0.3.0");
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /cannot be the source/);
     assert.ok(!existsSync(resolve(f.dir, "out")));
+  } finally { f.cleanup(); }
+});
+
+test("go-live-ref never resolves to HEAD itself (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    mkdirSync(dirname(src), { recursive: true });
+    writeFileSync(src, "added");
+    git("add", "-A");
+    git("commit", "-qm", "added");
+    // HEAD is the commit that added go-live, tagged or not: no older build has it.
+    for (const tag of [null, "v0.2.1"]) {
+      if (tag) git("tag", tag);
+      const r = f.run(["go-live-ref"], "0.3.0");
+      assert.notEqual(r.status, 0, `resolved to ${r.stdout}`);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /no build older than HEAD/);
+    }
+
+    // A shallow clone hides HEAD's history, so nothing can be derived there.
+    writeFileSync(src, "changed");
+    git("commit", "-qam", "changed");
+    const shallow = resolve(f.dir, "shallow");
+    execFileSync("git", ["clone", "-q", "--depth", "1", `file://${f.dir}`, shallow]);
+    const r = spawnSync("bash", [resolve(shallow, "scripts/upgrade-harness.sh"), "go-live-ref"], {
+      env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "0.3.0" },
+      encoding: "utf8",
+    });
+    assert.notEqual(r.status, 0, `resolved to ${r.stdout}`);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /shallow/);
+  } finally { f.cleanup(); }
+});
+
+test("tls-ref skips a release tag on HEAD itself (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    // v0.2.0 is HEAD: linking it with this build would test one build only.
+    const r = f.run(["tls-ref"], "0.1.5");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.1.0");
   } finally { f.cleanup(); }
 });

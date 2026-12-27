@@ -283,8 +283,18 @@ cmd_run() {
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# Whether TAG is a release older than this build: in HEAD's history, but not
+# HEAD itself. A tag on HEAD would pair the build with itself.
+is_older_release() {
+  local commit head
+  git -C "$ROOT" merge-base --is-ancestor "$1" HEAD 2>/dev/null || return 1
+  commit=$(git -C "$ROOT" rev-parse "$1^{commit}") || exit 1
+  head=$(git -C "$ROOT" rev-parse HEAD) || exit 1
+  [ "$commit" != "$head" ]
+}
+
 # The previous release for the /cluster TLS interop scenarios (#2742): the
-# newest v* release tag in HEAD's history that can roll onto HEAD. Unlike a
+# newest v* release tag older than HEAD that can roll onto HEAD. Unlike a
 # capability latch there is no feature to predate: the interop contract is
 # "the release operators run today links with this build". Prints nothing
 # (with a notice) when the newest release cannot roll onto HEAD.
@@ -292,7 +302,7 @@ cmd_tls_ref() {
   local tag boundary rc
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    is_older_release "$tag" || continue
     rc=0
     boundary=$(check_straddle "$tag") || rc=$?
     case "$rc" in
@@ -302,7 +312,7 @@ cmd_tls_ref() {
     esac
     return 0
   done
-  echo "::error::no release tag in HEAD's history" >&2
+  echo "::error::no release tag older than HEAD in its history" >&2
   return 1
 }
 
@@ -378,7 +388,7 @@ cmd_downgrade_run() {
 }
 
 # The older source for the cross-release go-live (#4568): the newest v* release
-# tag in HEAD's history that has `standby go-live`. Until a release has it, the
+# tag older than HEAD that has `standby go-live`. Until a release has it, the
 # commit that added it, the oldest build that can take part, so the scenarios
 # are never skipped and move to a real release by themselves. A standby applies
 # events and never mixes into a cluster, so the upgrade-boundary ledger does
@@ -395,7 +405,14 @@ ref_has_go_live() {
   if [ -n "$listing" ]; then echo yes; else echo no; fi
 }
 cmd_go_live_ref() {
-  local tag has commits
+  local tag has shallow commits added
+  # A shallow checkout hides releases, and makes its oldest commit look like
+  # the one that added go-live.
+  shallow=$(git -C "$ROOT" rev-parse --is-shallow-repository) || return 1
+  if [ "$shallow" != false ]; then
+    echo "::error::this checkout is shallow, so the older source cannot be derived; fetch the full history (git fetch --unshallow) or pass REF" >&2
+    return 1
+  fi
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
   has=$(ref_has_go_live HEAD) || return 1
   if [ "$has" != yes ]; then
@@ -403,7 +420,7 @@ cmd_go_live_ref() {
     return 1
   fi
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    is_older_release "$tag" || continue
     has=$(ref_has_go_live "$tag") || return 1
     if [ "$has" = yes ]; then
       echo "$tag"
@@ -413,8 +430,13 @@ cmd_go_live_ref() {
     # backport, so keep scanning.
   done
   commits=$(git -C "$ROOT" rev-list --first-parent HEAD -- "$GO_LIVE_SRC") || return 1
+  added=$(tail -n1 <<<"$commits")
+  if [ "$added" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
+    echo "::error::no build older than HEAD has \`standby go-live\`" >&2
+    return 1
+  fi
   echo "::notice::no release has \`standby go-live\` yet; using the unreleased commit that added it" >&2
-  tail -n1 <<<"$commits"
+  echo "$added"
 }
 
 cmd_go_live_run() {

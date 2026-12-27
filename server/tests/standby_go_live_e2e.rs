@@ -25,10 +25,12 @@ mod server_guard;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
@@ -99,7 +101,7 @@ impl Pair {
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(common::server_bin());
+        let mut command = common::server_command();
         command
             .args(["standby", sub, "--source"])
             .arg(format!("http://127.0.0.1:{}", self.internal))
@@ -108,8 +110,7 @@ impl Pair {
             .args(extra)
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
-            .envs(env.iter().copied())
-            .stdin(Stdio::null());
+            .envs(env.iter().copied());
         command
     }
 
@@ -164,33 +165,55 @@ impl Drop for Pair {
 }
 
 fn run(mut command: Command) -> (i32, String, String) {
-    let out = command.output().expect("run a standby command");
-    outcome(out)
-}
-
-/// [`run`] for a command that must exit although `--serve` would keep it
-/// running: one that serves instead is killed and fails the test.
-fn run_refused(mut command: Command) -> (i32, String, String) {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().expect("run a standby command");
-    let started = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > BUDGET {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the command was not refused: {command:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    outcome(child.wait_with_output().unwrap())
-}
-
-fn outcome(out: std::process::Output) -> (i32, String, String) {
+    let out = command.output().expect("run a standby command");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// [`run`] for a command that must exit although `--serve` would keep it
+/// running: one that serves instead is killed and fails the test.
+fn run_refused(command: Command) -> (i32, String, String) {
+    run_refused_within(command, BUDGET)
+}
+
+fn run_refused_within(mut command: Command, budget: Duration) -> (i32, String, String) {
+    // Its own group, so the guard takes any descendants down with it.
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ServerGuard::new(command.spawn().expect("run a standby command"));
+    // Read while it runs: a full pipe would keep it from exiting.
+    let out = drain(child.child_mut().stdout.take().unwrap());
+    let err = drain(child.child_mut().stderr.take().unwrap());
+    let started = Instant::now();
+    let status = loop {
+        let status = child.exited();
+        if status.is_some() || started.elapsed() > budget {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Kills what is left of the group, so both pipes end.
+    drop(child);
+    let (out, err) = (out.join().unwrap(), err.join().unwrap());
+    let Some(status) = status else {
+        panic!("the command was not refused: {command:?}: {err}");
+    };
+    (status.code().unwrap_or(-1), out, err)
+}
+
+/// Reads `pipe` to its end in the background.
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        pipe.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    })
 }
 
 /// A server process. A source that fences itself restarts in place and
@@ -305,8 +328,12 @@ fn json(raw: &str) -> serde_json::Value {
 
 /// Creates one instance; its key when the server acknowledged it.
 fn create(port: u16) -> Option<String> {
-    let body = r#"{"processDefinitionId":"demo"}"#;
-    let (status, raw) = request(port, "POST", "/v2/process-instances", body)?;
+    create_of(port, "demo")
+}
+
+fn create_of(port: u16, process: &str) -> Option<String> {
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let (status, raw) = request(port, "POST", "/v2/process-instances", &body)?;
     (status == 200).then(|| {
         json(&raw)["processInstanceKey"]
             .as_str()
@@ -319,6 +346,61 @@ fn create_n(port: u16, n: usize) -> BTreeSet<String> {
     (0..n)
         .map(|_| create(port).expect("an acknowledged create"))
         .collect()
+}
+
+/// Background threads that create instances until they are stopped. A test that
+/// fails before it stops them does so on unwind, so none outlives its test.
+struct Writers {
+    stop: Arc<AtomicBool>,
+    created: Arc<AtomicU64>,
+    threads: Vec<JoinHandle<BTreeSet<String>>>,
+}
+
+impl Writers {
+    fn start(n: usize, port: u16, process: &'static str, pause: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let created = Arc::new(AtomicU64::new(0));
+        let threads = (0..n)
+            .map(|_| {
+                let (stop, created) = (Arc::clone(&stop), Arc::clone(&created));
+                std::thread::spawn(move || {
+                    let mut keys = BTreeSet::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        // No answer or a 503 is the pause, or the fence.
+                        if let Some(key) = create_of(port, process) {
+                            assert!(keys.insert(key));
+                            created.fetch_add(1, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(pause);
+                    }
+                    keys
+                })
+            })
+            .collect();
+        Self {
+            stop,
+            created,
+            threads,
+        }
+    }
+
+    /// Stops them, and returns the keys of every acknowledged create.
+    fn stop(mut self) -> BTreeSet<String> {
+        self.stop.store(true, Ordering::Relaxed);
+        std::mem::take(&mut self.threads)
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Activates up to `max` jobs and returns their keys.
@@ -387,6 +469,62 @@ fn refuses_to_serve_with(bin: Option<&Path>, dir: &Path, env: &[(&str, &str)]) -
     err
 }
 
+/// A refusal longer than a pipe buffer is still a refusal, not a timeout.
+#[test]
+fn a_refused_command_may_say_more_than_a_pipe_holds() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; exit 2",
+    ]);
+    let (code, out, err) = run_refused_within(command, Duration::from_secs(20));
+    assert_eq!((code, out.len(), err.len()), (2, 1_000_000, 1_000_000));
+}
+
+/// A command that serves instead leaves none of its descendants behind.
+#[test]
+fn a_command_that_is_not_refused_is_killed_with_its_descendants() {
+    let pair = Pair::new("descendants");
+    let pid_file = pair.root.join("pid");
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", r#"sleep 600 & echo $! > "$1"; wait"#, "sh"])
+        .arg(&pid_file);
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_refused_within(command, Duration::from_secs(2))
+    }));
+    assert!(served.is_err());
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        // SAFETY: `pid` is the live `sleep` started above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!alive, "descendant {pid} outlived the command");
+}
+
+/// A test that fails while the writers run does not leave them running.
+#[test]
+fn writers_end_with_a_failing_test() {
+    // A closed port: every create fails at once.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let writers = Writers::start(3, port, "demo", Duration::from_millis(5));
+    let stop = Arc::clone(&writers.stop);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _writers = writers;
+        panic!("the test fails");
+    }));
+    assert!(failed.is_err());
+    assert_eq!(Arc::strong_count(&stop), 1, "a writer still runs");
+}
+
 /// Under load: no acknowledged write is lost, jobs handed out before the
 /// switch stay locked and complete once on the new leader, keys do not
 /// collide, search results match, and the old source stays fenced.
@@ -405,29 +543,11 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let locked = activate(source.port, 10, 600_000);
     assert_eq!(locked.len(), 10);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let created = Arc::new(AtomicU64::new(0));
-    let writers: Vec<_> = (0..3)
-        .map(|_| {
-            let (port, stop, created) = (source.port, Arc::clone(&stop), Arc::clone(&created));
-            std::thread::spawn(move || {
-                let mut keys = BTreeSet::new();
-                while !stop.load(Ordering::Relaxed) {
-                    // No answer or a 503 is the pause, or the fence.
-                    if let Some(key) = create(port) {
-                        assert!(keys.insert(key));
-                        created.fetch_add(1, Ordering::Relaxed);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                keys
-            })
-        })
-        .collect();
+    let writers = Writers::start(3, source.port, "demo", Duration::from_millis(5));
     // The load is real: a background create is acknowledged after the attach
     // before the go-live starts, and the writers keep going through it.
     until("a background create is acknowledged", || {
-        created.load(Ordering::Relaxed) > 0
+        writers.created.load(Ordering::Relaxed) > 0
     });
     // The writers never let up, and on a slow machine they outrun the standby.
     // So the lag may not decide when the drain starts, only how long it takes.
@@ -440,10 +560,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         "100000000",
     ];
     let (code, out, err) = run(pair.command("go-live", &args, &[]));
-    stop.store(true, Ordering::Relaxed);
-    for w in writers {
-        acked.extend(w.join().unwrap());
-    }
+    acked.extend(writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -572,25 +689,12 @@ fn timers_around_a_go_live_fire_once() {
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     pair.attach();
 
-    let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
-    let stopped = Arc::clone(&stop);
-    let writer = std::thread::spawn(move || {
-        let mut n = 0;
-        while !stopped.load(Ordering::Relaxed) {
-            let body = r#"{"processDefinitionId":"waits"}"#;
-            if request(port, "POST", "/v2/process-instances", body).is_some_and(|(s, _)| s == 200) {
-                n += 1;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        n
-    });
+    let writers = Writers::start(1, source.port, "waits", Duration::from_millis(20));
     // Long enough for the first timers to fire on the source.
     std::thread::sleep(Duration::from_millis(3000));
     let (code, _, err) = pair.go_live(&[]);
-    stop.store(true, Ordering::Relaxed);
+    let acked = writers.stop().len();
     assert_eq!(code, 0, "{err}");
-    let acked: usize = writer.join().unwrap();
 
     let leader = Node::boot(&pair.standby_dir(), &[]);
     until("every instance completes on the new leader", || {
@@ -1446,6 +1550,7 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     // The older build's own record, before this build ever reads (and so
     // rewrites) it.
     let older_record = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
+    let older = record_json(&pair.source_dir());
     let mut source = pair.source(&[]);
     holds_all(source.port, &acked);
     acked.extend(create_n(source.port, 1));
@@ -1460,6 +1565,12 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
         restore_record(&pair.source_dir(), &older_record, strip);
         let source = Node::boot(&pair.source_dir(), &[]);
         holds_all(source.port, &acked);
+        // It read the record rather than ignoring it, which would also serve:
+        // what it settled names the same handover, with `took_over` explicit.
+        let settled = record_json(&pair.source_dir());
+        assert_eq!(settled["state"], "resumed", "strip {strip}: {settled}");
+        assert_eq!(settled["ticket"], older["ticket"], "strip {strip}");
+        assert_eq!(settled["took_over"], false, "strip {strip}: {settled}");
     }
 }
 
@@ -1489,6 +1600,11 @@ fn cross_release_fences_hold_for_the_other_build() {
             assert_eq!(pair.leaders(), (false, true));
         }
     }
+}
+
+/// The record in `dir` as it is on disk, without this build's defaults.
+fn record_json(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join(handover::HANDOVER_NAME)).unwrap()).unwrap()
 }
 
 /// Puts the record `raw` (as the other build wrote it) back in `dir`; with
