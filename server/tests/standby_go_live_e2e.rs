@@ -16,6 +16,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 mod server_guard;
 
 use std::collections::BTreeSet;
@@ -53,8 +55,7 @@ impl Pair {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("source")).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let internal = free.local_addr().unwrap().port();
+        let [internal] = ports::reserve_ports::<1>();
         Self { root, internal }
     }
 
@@ -348,6 +349,18 @@ fn refuses_to_serve(dir: &Path, env: &[(&str, &str)]) {
     let mut child = Node::spawn(dir, env);
     until("the server refuses to start", || child.exited().is_some());
     assert_eq!(child.exited().unwrap().code(), Some(2));
+}
+
+/// A source's port stays its own while the source is down: no other caller, and
+/// no socket on an ephemeral port, can take it before the restart binds it.
+#[test]
+fn a_reserved_port_is_not_given_out_again() {
+    let [a, b] = ports::reserve_ports::<2>();
+    let [c] = ports::reserve_ports::<1>();
+    assert!(a != b && b != c && a != c, "{a} {b} {c}");
+    assert!([a, b, c].iter().all(|p| ports::LEASED.contains(p)));
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
 }
 
 /// Under load: no acknowledged write is lost, jobs handed out before the
@@ -1132,8 +1145,9 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
 }
 
 /// The no-write rollback: the new node gives the lead up for good, then the
-/// old source serves again. Killed between its steps, it still ends that way.
-/// With a write on the new leader it is refused.
+/// old source serves again. Each command is killed before and after its durable
+/// step: at most one node can lead then, and running the commands again ends
+/// with exactly the old source leading.
 #[test]
 fn a_rollback_without_writes_returns_the_lead() {
     let pair = Pair::new("rollback");
@@ -1159,7 +1173,16 @@ fn a_rollback_without_writes_returns_the_lead() {
         1,
         "no release yet"
     );
-    rollback("rollback-release", &new, &[(CRASH, "rollback-released")]);
+    let killed = |sub: &str, dir: &Path, point: &str| {
+        let (code, out, err) = rollback(sub, dir, &[(CRASH, point)]);
+        assert_eq!(code, -1, "{sub} is killed at {point}: {out} {err}");
+        assert!(!out.contains("STANDBY_RE"), "{sub} at {point}: {out}");
+    };
+    // `handover-renamed` hits the first write of a command, which only settles
+    // the record it found: the step itself has not happened yet.
+    killed("rollback-release", &new, "handover-renamed");
+    assert_eq!(pair.leaders(), (false, true));
+    killed("rollback-release", &new, "rollback-released");
     assert_eq!(pair.leaders(), (false, false));
     // A release that may not be on disk is not proven to the source.
     let (code, ..) = rollback("rollback-release", &new, &[(CRASH, "handover-unsynced")]);
@@ -1167,9 +1190,25 @@ fn a_rollback_without_writes_returns_the_lead() {
     let (code, _, err) = rollback("rollback-release", &new, &[]);
     assert_eq!(code, 0, "{err}");
     refuses_to_serve(&new, &[]);
-    let (code, _, err) = rollback("rollback-resume", &old, &[]);
-    assert_eq!(code, 0, "{err}");
+    killed("rollback-resume", &old, "handover-renamed");
+    assert_eq!(pair.leaders(), (false, false));
+    // Killed once the fence is lifted: only the old source can lead, and the
+    // documented recovery, both commands again, succeeds and keeps it so.
+    killed("rollback-resume", &old, "rollback-resumed");
+    let resumed = pair.record(&old);
+    assert!(
+        matches!(resumed, Some(Record::Resumed { .. })),
+        "{resumed:?}"
+    );
     assert_eq!(pair.leaders(), (true, false));
+    refuses_to_serve(&new, &[]);
+    for (sub, dir) in [("rollback-release", &new), ("rollback-resume", &old)] {
+        let (code, _, err) = rollback(sub, dir, &[]);
+        assert_eq!(code, 0, "{sub} again: {err}");
+        assert_eq!(pair.leaders(), (true, false), "after {sub}");
+    }
+    assert_eq!(pair.record(&old), resumed);
+    refuses_to_serve(&new, &[]);
     let source = pair.source(&split);
     acked.extend(create_n(source.port, 1));
     holds_all(source.port, &acked);
