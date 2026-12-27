@@ -265,8 +265,29 @@ impl HandoverDigest {
             rest.record(3, t.timer_key, &t.due_at)?;
         }
         for m in state.buffered_messages.values() {
-            rest.record(4, m.key, &m.deadline)?;
+            // The message itself, not only its key: two buffers holding
+            // different payloads under one key must not agree. Only plain
+            // fields, so peers on different releases still agree.
+            rest.record(
+                4,
+                m.key,
+                &(
+                    &m.message_name,
+                    &m.correlation_key,
+                    &m.message_id,
+                    &m.business_id,
+                    m.deadline,
+                    m.time_to_live,
+                    m.seq,
+                    &m.variables,
+                    m.correlated_instances.iter().collect::<Vec<_>>(),
+                ),
+            )?;
         }
+        // Fan-outs and start dispatches carry release-specific enum payloads
+        // (an event, a continuation), so only their keys count: hashing the
+        // payload would refuse every cross-release go-live. Their payloads are
+        // written once, by the journaled command that issued the key.
         for key in state.pending_fanouts.keys() {
             rest.record(5, *key, &())?;
         }
@@ -592,6 +613,41 @@ mod tests {
             differs(&source, &Engine::from_snapshot(source.snapshot()), T0),
             None
         );
+    }
+
+    /// #4339 review: a buffered message counts with its payload, not only
+    /// its key and deadline.
+    #[test]
+    fn handover_digests_cover_a_buffered_message_payload() {
+        let what = "continuation metadata (key allocator, timers, buffered messages, fan-outs)";
+        let engine = engine_with(1);
+        let message = crate::state::BufferedMessage {
+            key: 9_000,
+            message_name: "paid".into(),
+            correlation_key: "order-1".into(),
+            deadline: T0 + 60_000,
+            message_id: None,
+            variables: Default::default(),
+            correlated_instances: Default::default(),
+            seq: 1,
+            time_to_live: 60_000,
+            business_id: None,
+        };
+        let with = |m: &crate::state::BufferedMessage| {
+            let mut state = engine.state().clone();
+            state.insert_buffered_message(m.clone());
+            of_state(&engine, &state)
+        };
+        let base = with(&message);
+        assert_eq!(base.difference(&with(&message)), None);
+        let mut other = message.clone();
+        other.correlation_key = "order-2".into();
+        assert_eq!(base.difference(&with(&other)), Some(what));
+        let mut other = message.clone();
+        other
+            .variables
+            .insert("amount".into(), crate::model::Value::Int(1));
+        assert_eq!(base.difference(&with(&other)), Some(what));
     }
 
     /// Completion keeps an active incident and eviction drops it, and each side
