@@ -245,6 +245,20 @@ The standby reports lag in events and bytes, and `ready` only when:
   The standby's readiness status (`STANDBY_READINESS=`) names what a cross-version comparison after
   the copy leaves out. **(open)** Values in those left-out columns for events applied after the
   copy are still not compared.
+- **The history is compared again at the fence position `F`**
+  (https://github.com/nanobpm/nano-bpm/issues/4542), so a difference that appears during the tail
+  stops the go-live. Reading the whole history does not fit in the write pause, so both sides read
+  it before the drain, in the background and from a pinned snapshot, and keep the totals current
+  with temporary triggers on the projection's connection
+  (`read-model/src/history_tracker.rs`). A row's hash is added when it is written and taken out when
+  it changes or goes, so the totals at `F` cost one small read whatever the size of the history.
+  The source's totals must equal the standby's before it writes the fence; otherwise it names the
+  tables that differ and serves on. The totals use the same columns as the digest above, so
+  a cross-version comparison leaves out the same ones. Two schemas that cannot be compared cannot
+  go live. The source evicts history by its own clock and the standby evicts nothing, so the source
+  pauses its retention for the comparison and tells the standby which of its terminal instances it
+  no longer has. Neither side counts those. The pause ends with the go-live, or 60 seconds after the
+  standby last asked.
 
 ### 5. Go-live state machine and the durable fence
 
@@ -267,8 +281,8 @@ replaces itself with a fresh one, which finds the fence at boot and serves nothi
 |---|---|---|---|
 | S0 | `Tailing` | serves | applies the tail, may be `ready` |
 | S1 | `Draining` | stops accepting writes (503 with `Retry-After`), finishes in-flight commands, stops ticking timers and lease expiry, records its final position `F` | keeps applying |
-| S2 | `Applied` | waits | has applied and fsynced through `F`, runs the consistency check at `F`, replies `applied(F, digest)` |
-| S3 | `Fenced` | writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
+| S2 | `Applied` | waits | has applied and fsynced through `F`, replies `applied(F, digests)`: the engine's and the history's |
+| S3 | `Fenced` | compares the digests with its own at `F`, writes `fenced(F, standby id)` durably, **the commit point**, then replies | waits for the fence acknowledgement |
 | S4 | `Leading` | refuses writes and redirects; never starts as a leader again | writes `leading(F)`, then starts ticking and accepting writes |
 
 What each side does after a crash, by the state it finds in its own file:
@@ -554,6 +568,7 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   Until then its history is the source's at the same position plus what the
   source's retention removed since the base copy. The ready check (https://github.com/nanobpm/nano-bpm/issues/4332)
   must compare history through the retention cutoff, not raw row counts.
+  Section 4 says how the check at the fence position does it.
 - **Continuation.** Everything the engine needs to go on after the last
   applied event (key allocators per partition, timers, subscriptions,
   in-flight jobs) is engine state, rebuilt by the snapshot at `B` plus

@@ -36,11 +36,17 @@ nanobpm-gateway-rest-server standby go-live --source <source URL> --data-dir <di
 ```
 
 `<source URL>` is the source's internal listener. `go-live` follows the source until its lag has been
-under 1,000 events for 2 seconds (`--max-lag-events`, `--ready-ms`). Then the source stops writes, the
-standby applies the rest and compares the engine state, the source fences itself durably, and the
-standby leads. Without `--serve`, start the server on `<dir>` yourself. Then move the client address.
+under 1,000 events for 2 seconds (`--max-lag-events`, `--ready-ms`) and both nodes have read their
+whole history once. Then the source stops writes, the standby applies the rest, both compare the
+engine state and the history, the source fences itself durably, and the standby leads. Without `--serve`, start the server on `<dir>` yourself. Then move the client address.
 
 The old source answers every request with 503 and an `x-nano-new-leader` header, also after a restart.
+Reading the history takes longer on a large data directory, but the source serves meanwhile. It
+deletes no old history until the go-live ends, so leave some free disk space. If the history or the
+engine state differs, the message names what differs, nothing is fenced, and the source serves on:
+remove `<dir>`, attach and go live again. If it differs again, restart the source first, so that it
+takes a new base copy.
+
 Writes paused on the source for up to `NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS` (30 s) resume if the
 go-live does not finish.
 

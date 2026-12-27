@@ -52,6 +52,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod history_check;
 pub(crate) use handover::serve_if_fenced;
 
 pub(crate) const SOURCE_ENV: &str = "NANOBPMN_STANDBY_SOURCE";
@@ -196,6 +197,7 @@ pub(crate) fn router() -> axum::Router {
         .route(TAIL_PATH, axum::routing::get(tail))
         .route(DOCUMENT_PATH, axum::routing::get(document))
         .merge(handover::source_router())
+        .merge(history_check::source_router())
 }
 
 /// [`serve_source`] at boot: a listener that cannot start refuses it (exit 2).
@@ -1399,7 +1401,7 @@ struct Round<'a> {
     /// This round received neither records nor document changes.
     idle: bool,
     engine: &'a nanobpmn_engine_core::Engine,
-    store: &'a nanobpmn_read_model::ReadStore,
+    store: &'a Arc<nanobpmn_read_model::ReadStore>,
 }
 
 /// Follows until `stop` says so. The caller holds the data-directory lock.
@@ -1423,6 +1425,7 @@ fn follow_blocking(
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
         .map_err(|e| other(&e))?;
+    let store = Arc::new(store);
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest
