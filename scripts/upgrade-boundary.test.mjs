@@ -337,7 +337,7 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const src = resolve(f.dir, "server/src/standby/retention.rs");
     const commit = (text) => {
       writeFileSync(src, text);
       git("add", "-A");
@@ -365,7 +365,7 @@ test("go-live-ref takes the newest release with go-live, else the commit that ad
     assert.equal(ref(), "v0.2.10");
 
     // A newer release cut without go-live does not hide an older one with it.
-    git("rm", "-q", "server/src/standby/handover.rs");
+    git("rm", "-q", "server/src/standby/retention.rs");
     git("commit", "-qm", "removed");
     git("tag", "v0.2.11");
     mkdirSync(dirname(src), { recursive: true });
@@ -390,7 +390,7 @@ test("go-live-ref never resolves to HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const src = resolve(f.dir, "server/src/standby/retention.rs");
     mkdirSync(dirname(src), { recursive: true });
     writeFileSync(src, "added");
     git("add", "-A");
@@ -419,6 +419,38 @@ test("go-live-ref never resolves to HEAD itself (#4568)", () => {
   } finally { f.cleanup(); }
 });
 
+test("go-live-ref skips builds that speak the older go-live messages, also after a merge of main (#4568)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" }).trim();
+    const commit = (file, text) => {
+      mkdirSync(dirname(resolve(f.dir, file)), { recursive: true });
+      writeFileSync(resolve(f.dir, file), text);
+      git("add", "-A");
+      git("commit", "-qm", text);
+      return git("rev-parse", "HEAD");
+    };
+    // Has go-live, but HEAD cannot read its drain reply (#4629).
+    const older = commit("server/src/standby/handover.rs", "first go-live");
+    git("tag", "v0.2.1");
+    git("branch", "feature");
+    const added = commit("server/src/standby/retention.rs", "new messages");
+    git("checkout", "-q", "feature");
+    commit("server/marker", "a change");
+    git("merge", "-q", "--no-edit", added);
+    commit("server/marker", "another change");
+
+    const r = f.run(["go-live-ref"], "0.3.0");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), added);
+    for (const ref of [older, "v0.2.1"]) {
+      const refused = f.run(["go-live-run", resolve(f.dir, "out"), ref], "0.3.0");
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /cannot be the source/);
+    }
+  } finally { f.cleanup(); }
+});
+
 test("tls-ref skips a release tag on HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
@@ -433,7 +465,7 @@ test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
   const f = harnessFixture();
   try {
     const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
-    const src = resolve(f.dir, "server/src/standby/handover.rs");
+    const src = resolve(f.dir, "server/src/standby/retention.rs");
     mkdirSync(dirname(src), { recursive: true });
     writeFileSync(src, "added");
     writeFileSync(resolve(f.dir, "server/Cargo.toml"), '[package]\nversion = "0.2.1"\n');

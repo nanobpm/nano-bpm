@@ -30,7 +30,7 @@
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
 #   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
-#   scripts/upgrade-harness.sh go-live-ref            # newest v* tag with `standby go-live`
+#   scripts/upgrade-harness.sh go-live-ref            # newest v* tag whose `standby go-live` HEAD can use
 #                                                     # (until one exists: the commit that added it)
 #   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # build REF + go-live from it to HEAD
 #                                                     # (server/tests/standby_go_live_e2e.rs, #4568)
@@ -408,13 +408,18 @@ cmd_downgrade_run() {
 }
 
 # The older source for the cross-release go-live (#4568): the newest v* release
-# tag older than HEAD that has `standby go-live`. Until a release has it, the
-# commit that added it, the oldest build that can take part, so the scenarios
+# tag older than HEAD whose `standby go-live` HEAD can take over from. Until a
+# release has it, the commit that added it, the oldest such build, so the scenarios
 # are never skipped and move to a real release by themselves. A standby applies
 # events and never mixes into a cluster, so the upgrade-boundary ledger does
 # not apply (ADR 0074 section 1).
-GO_LIVE_SRC=server/src/standby/handover.rs
-# Prints `yes` when REF has go-live, else `no`. A tree that cannot be listed is
+#
+# The marker is the file that came with the current drain and fence messages
+# (#4629, unreleased until then): HEAD cannot read the replies of an older
+# build. If the messages change again, these scenarios fail: keep a released
+# build's messages readable, or name a newer file here if none was released.
+GO_LIVE_SRC=server/src/standby/retention.rs
+# Prints `yes` when REF has that go-live, else `no`. A tree that cannot be listed is
 # an error, never proof of absence.
 ref_has_go_live() {
   local listing
@@ -449,13 +454,13 @@ cmd_go_live_ref() {
     # Version order is not history order: an older tag can still carry a
     # backport, so keep scanning.
   done
-  commits=$(git -C "$ROOT" rev-list --first-parent HEAD -- "$GO_LIVE_SRC") || return 1
+  commits=$(git -C "$ROOT" rev-list HEAD -- "$GO_LIVE_SRC") || return 1
   added=$(tail -n1 <<<"$commits")
   if [ "$added" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
     echo "::error::no build older than HEAD has \`standby go-live\`" >&2
     return 1
   fi
-  echo "::notice::no release has \`standby go-live\` yet; using the unreleased commit that added it" >&2
+  echo "::notice::no release has a \`standby go-live\` that HEAD can take over from yet; using the unreleased commit that added it" >&2
   echo "$added"
 }
 
@@ -464,7 +469,7 @@ cmd_go_live_run() {
   [ -n "$tag" ] || tag=$(cmd_go_live_ref)
   has=$(ref_has_go_live "$tag")
   if [ "$has" != yes ]; then
-    echo "::error::$tag has no \`standby go-live\`, so it cannot be the source" >&2
+    echo "::error::$tag has no \`standby go-live\` that HEAD can take over from, so it cannot be the source" >&2
     exit 1
   fi
   echo "older source for the cross-release go-live: $tag" >&2

@@ -271,8 +271,8 @@ jobs:
           retention-days: 7
 
   # Planned go-live and no-write rollback with an older source (#4568): the
-  # newest release that has `standby go-live` (until one exists, the commit that
-  # added it) hands over to HEAD under load, takes the lead back, and each build
+  # newest release whose `standby go-live` HEAD can take over from (until one
+  # exists, the commit that added it) hands over to HEAD under load, takes the lead back, and each build
   # respects the other's fence.
   standby-go-live:
     name: standby-go-live (older source -> HEAD, go-live and rollback)
