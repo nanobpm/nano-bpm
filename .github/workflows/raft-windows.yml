@@ -22,8 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: raft-windows-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: raft-windows-${{ github.event.pull_request.number }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   raft-windows:
