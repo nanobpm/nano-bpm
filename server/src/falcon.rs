@@ -2893,10 +2893,11 @@ async fn handle_client_frame_body(
                     applied,
                     failed: local_failed,
                     rejected,
+                    late,
                 } = server
                     .broadcast_signal_local(
-                        signal_name,
-                        to_engine_vars(variables),
+                        signal_name.clone(),
+                        to_engine_vars(variables.clone()),
                         only_partitions,
                         operation_reference,
                         signal_key,
@@ -2905,6 +2906,15 @@ async fn handle_client_frame_body(
                 let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
                 // Correlation may have advanced a token onto a service task.
                 server.signal_jobs_available();
+                if !late.is_empty() {
+                    server.continue_peer_signal_broadcast(
+                        signal_name,
+                        variables,
+                        operation_reference,
+                        signal_key,
+                        late,
+                    );
+                }
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see

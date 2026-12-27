@@ -1771,6 +1771,26 @@ enum RoutedApply {
     NotHere,
     /// The write path rejected or failed the command.
     Failed(u16, String),
+    /// A signal broadcast's local proposal was not observed in time (#4575).
+    /// Its outcome is unknown now but not lost: [`LateApply`] yields it.
+    Unobserved(String, LateApply),
+}
+
+/// The pending outcome of a proposal whose observation timed out (#4575).
+/// The detached proposer still owns the write and answers here.
+#[derive(Debug)]
+pub(crate) struct LateApply(
+    tokio::sync::oneshot::Receiver<Result<crate::raft::ReplicatedItem, crate::raft::ProposeError>>,
+);
+
+impl LateApply {
+    /// Waits for the proposal's outcome, however long the commit takes.
+    async fn outcome(self) -> RoutedApply {
+        match self.0.await {
+            Ok(result) => ServerImpl::classify_proposal(result),
+            Err(_) => RoutedApply::Failed(500, "raft proposal task ended".into()),
+        }
+    }
 }
 
 /// Why [`ServerImpl::route_with_redrive`] did not deliver a follow-up (#1866).
@@ -2929,6 +2949,11 @@ pub struct ServerImpl {
     /// cancel the submitter at exactly that point.
     #[cfg(test)]
     broadcast_routing_gate_for_test: BroadcastRoutingGate,
+    /// Test-only (#4575): when set, the next observation-bounded signal
+    /// broadcast proposal on this node notifies, then waits for the release
+    /// before it is proposed, as if its quorum were slow.
+    #[cfg(test)]
+    broadcast_proposal_gate_for_test: BroadcastRoutingGate,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// when set, the builder notifies the first `Notify` after it has read its
     /// deployment seed but BEFORE it registers the replica, then waits on the
@@ -3797,6 +3822,8 @@ impl ServerImpl {
             fail_routing_cascade_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            broadcast_proposal_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -13669,14 +13696,16 @@ impl ServerImpl {
     /// committed, and `BroadcastSignal` does not deduplicate by key, so it is
     /// never re-sent — not even after a leadership move. Returns the signal
     /// key and whether any partition's outcome is unknown.
+    ///
+    /// Partitions still owed when the bounded rounds end are not dropped
+    /// (#4575): see [`Self::continue_signal_broadcast`].
     async fn broadcast_signal_cluster(
         &self,
         signal_name: String,
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         operation_reference: Option<i64>,
     ) -> SignalBroadcastOutcome {
-        let topology = self.engine.topology();
-        let all: Vec<u64> = (0..topology.num_partitions).collect();
+        let all: Vec<u64> = (0..self.engine.topology().num_partitions).collect();
         let local = self
             .broadcast_signal_local(
                 signal_name.clone(),
@@ -13686,31 +13715,157 @@ impl ServerImpl {
                 None,
             )
             .await;
-        let mut signal_key = signal_key_of(&local.events);
-        let mut completed: std::collections::BTreeSet<u64> = local.applied.into_iter().collect();
-        let mut indeterminate: std::collections::BTreeSet<u64> = local.failed.into_iter().collect();
-        // The first definite refusal (a 4xx) anywhere (#2609): the same
-        // command would be refused on every partition, so the fan-out stops.
-        let mut rejected: Option<(u16, String)> = local.rejected;
-        if !self.peers.has_peers() || rejected.is_some() {
-            return SignalBroadcastOutcome {
-                signal_key,
-                indeterminate: !indeterminate.is_empty(),
-                rejected,
-            };
+        let mut fanout = SignalFanout {
+            signal_name,
+            variables,
+            operation_reference,
+            signal_key: None,
+            accepted: false,
+            completed: Default::default(),
+            indeterminate: Default::default(),
+            rejected: None,
+            late: Vec::new(),
+        };
+        fanout.absorb_local(local);
+        if self.peers.has_peers() {
+            const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
+            self.signal_fanout_rounds(
+                &mut fanout,
+                SIGNAL_FANOUT_ATTEMPTS,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
         }
+        let outcome = SignalBroadcastOutcome {
+            signal_key: fanout.signal_key,
+            indeterminate: !fanout.indeterminate.is_empty(),
+            rejected: fanout.rejected.clone(),
+        };
+        self.continue_signal_broadcast(fanout);
+        outcome
+    }
 
-        const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
+    /// The rest of a broadcast a peer asked this node to apply (#4575). The
+    /// originator never re-sends a partition whose outcome this node reported
+    /// as unknown, so this node owns finishing it.
+    ///
+    /// A broadcast that still has no key applied nowhere else, and the
+    /// originator stops at the first unknown outcome without a key, so every
+    /// other partition is owed by this node too. With a key, the originator
+    /// keeps delivering the others and only the late partitions are.
+    pub(crate) fn continue_peer_signal_broadcast(
+        &self,
+        signal_name: String,
+        variables: Option<serde_json::Map<String, serde_json::Value>>,
+        operation_reference: Option<i64>,
+        signal_key: Option<u64>,
+        late: Vec<(u64, LateApply)>,
+    ) {
+        let indeterminate: std::collections::BTreeSet<u64> = late.iter().map(|(p, _)| *p).collect();
+        let completed = match signal_key {
+            Some(_) => (0..self.engine.topology().num_partitions)
+                .filter(|p| !indeterminate.contains(p))
+                .collect(),
+            None => Default::default(),
+        };
+        self.continue_signal_broadcast(SignalFanout {
+            signal_name,
+            variables,
+            operation_reference,
+            signal_key,
+            accepted: false,
+            completed,
+            indeterminate,
+            rejected: None,
+            late,
+        });
+    }
+
+    /// Finishes a broadcast in the background after its client was answered
+    /// (#4575). Without this, one partition whose commit outlasts the
+    /// observation bound silently cost every other partition the signal: no
+    /// key was known, so nothing more was sent and nothing ever resumed.
+    ///
+    /// Each late outcome settles its partition: applied yields the key the
+    /// other partitions were waiting for, and a proposal that never entered
+    /// the log is owed again. Partitions that provably applied, or may have,
+    /// are never re-sent, so no signal is delivered twice. Does nothing for a
+    /// broadcast that is complete, refused, or confirmed undelivered (its
+    /// client is told to retry). Lives in memory: a restart of this node
+    /// ends it.
+    fn continue_signal_broadcast(&self, mut fanout: SignalFanout) {
+        /// About a minute, to ride out an election or a member restart.
+        const ATTEMPTS: u32 = 120;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+        let all: Vec<u64> = (0..self.engine.topology().num_partitions).collect();
+        if fanout.rejected.is_some()
+            || (fanout.late.is_empty()
+                && (fanout.signal_key.is_none() || fanout.owed(&all).is_empty()))
+        {
+            return;
+        }
+        let server = self.clone();
+        // Carries the caller: until a partition accepted the broadcast it is
+        // still the client's command (#2801, #2828).
+        nano_server_storage::caller_scope::spawn(async move {
+            use futures_util::StreamExt as _;
+            let mut pending = futures_util::stream::FuturesUnordered::new();
+            loop {
+                if fanout.rejected.is_none() && !fanout.owed(&all).is_empty() {
+                    let accepted = fanout.accepted;
+                    continue_if_accepted(
+                        accepted,
+                        server.signal_fanout_rounds(&mut fanout, ATTEMPTS, PAUSE),
+                    )
+                    .await;
+                    server.signal_jobs_available();
+                }
+                for (p, late) in fanout.late.drain(..) {
+                    pending.push(async move { (p, late.outcome().await) });
+                }
+                let Some((p, outcome)) = pending.next().await else {
+                    break;
+                };
+                fanout.absorb_late(p, outcome);
+                server.signal_jobs_available();
+            }
+            let owed = fanout.owed(&all);
+            if owed.is_empty() && fanout.indeterminate.is_empty() {
+                tracing::info!(
+                    signal_name = %fanout.signal_name,
+                    "signal broadcast completed after its client was answered"
+                );
+            } else {
+                tracing::error!(
+                    signal_name = %fanout.signal_name,
+                    unknown = ?fanout.indeterminate,
+                    undelivered = ?owed,
+                    "signal broadcast ended incomplete"
+                );
+            }
+        });
+    }
+
+    /// Up to `max_attempts` rounds of the cluster fan-out of
+    /// [`Self::broadcast_signal_cluster`], `pause` apart.
+    async fn signal_fanout_rounds(
+        &self,
+        fanout: &mut SignalFanout,
+        max_attempts: u32,
+        pause: std::time::Duration,
+    ) {
+        if fanout.rejected.is_some() {
+            return;
+        }
+        let topology = self.engine.topology();
+        let all: Vec<u64> = (0..topology.num_partitions).collect();
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             // The partitions each write node still owes this attempt.
             let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
                 std::collections::BTreeMap::new();
-            for &p in &all {
-                if !signal_partition_owed(p, &completed, &indeterminate) {
-                    continue;
-                }
+            for p in fanout.owed(&all) {
                 // Rotates through `p`'s replicas when this node hosts none, so
                 // retries reach a re-elected leader (#1582).
                 let node = self.route_forward_candidate(p, attempt - 1);
@@ -13719,19 +13874,19 @@ impl ServerImpl {
                 }
             }
             for (node, partitions) in &sends {
-                if rejected.is_some()
-                    || !publish_fanout_may_send(signal_key, !indeterminate.is_empty())
+                if fanout.rejected.is_some()
+                    || !publish_fanout_may_send(fanout.signal_key, !fanout.indeterminate.is_empty())
                 {
                     break;
                 }
                 match self.peers.link(*node).await {
                     Ok(link) => match link
                         .broadcast_signal(
-                            signal_name.clone(),
-                            variables.clone(),
+                            fanout.signal_name.clone(),
+                            fanout.variables.clone(),
                             partitions.clone(),
-                            operation_reference,
-                            signal_key,
+                            fanout.operation_reference,
+                            fanout.signal_key,
                         )
                         .await
                     {
@@ -13740,10 +13895,10 @@ impl ServerImpl {
                                 res.status,
                                 res.body.as_ref(),
                                 partitions,
-                                &mut signal_key,
-                                &mut completed,
-                                &mut indeterminate,
-                                &mut rejected,
+                                &mut fanout.signal_key,
+                                &mut fanout.completed,
+                                &mut fanout.indeterminate,
+                                &mut fanout.rejected,
                             ) {
                                 tracing::warn!(
                                     "signal fan-out to node {node}: status {}",
@@ -13756,7 +13911,11 @@ impl ServerImpl {
                             // peer, so it is safe to retry; only an outcome
                             // that may have committed is ambiguous.
                             if e.outcome_unknown() {
-                                mark_indeterminate(partitions, &completed, &mut indeterminate);
+                                mark_indeterminate(
+                                    partitions,
+                                    &fanout.completed,
+                                    &mut fanout.indeterminate,
+                                );
                             }
                             tracing::warn!("signal fan-out to node {node} failed: {e}")
                         }
@@ -13769,26 +13928,23 @@ impl ServerImpl {
             // A partition this node writes itself but did not apply (a
             // leadership gap) is owed too: retry until every partition is
             // applied somewhere, the fan-out turns ambiguous with no key
-            // known, or attempts run out (best-effort, matching the no-buffer correlate-and-drop model).
-            let owed: Vec<u64> = all
-                .iter()
-                .copied()
-                .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
-                .collect();
-            let ambiguous = !indeterminate.is_empty();
-            if rejected.is_some()
+            // known, or attempts run out (the caller then decides whether
+            // the broadcast continues in the background, #4575).
+            let owed = fanout.owed(&all);
+            let ambiguous = !fanout.indeterminate.is_empty();
+            if fanout.rejected.is_some()
                 || !signal_fanout_should_retry(
                     owed.len(),
-                    signal_key.is_some(),
+                    fanout.signal_key.is_some(),
                     ambiguous,
                     attempt,
-                    SIGNAL_FANOUT_ATTEMPTS,
+                    max_attempts,
                 )
             {
                 if !owed.is_empty() {
                     tracing::warn!(
-                        signal_name = %signal_name,
-                        "signal broadcast did not reach partitions {owed:?}"
+                        signal_name = %fanout.signal_name,
+                        "signal broadcast did not reach partitions {owed:?} in {attempt} round(s)"
                     );
                 }
                 break;
@@ -13796,37 +13952,25 @@ impl ServerImpl {
             for &node in sends.keys() {
                 self.peers.drop_link(node).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(pause).await;
             // Owed partitions this node now leads apply locally, keyed.
             let local: Vec<u64> = owed
                 .iter()
                 .copied()
                 .filter(|p| self.partition_write_node(*p) == topology.node_id)
                 .collect();
-            if !local.is_empty() && publish_fanout_may_send(signal_key, ambiguous) {
+            if !local.is_empty() && publish_fanout_may_send(fanout.signal_key, ambiguous) {
                 let out = self
                     .broadcast_signal_local(
-                        signal_name.clone(),
-                        falcon::to_engine_vars(variables.clone()),
+                        fanout.signal_name.clone(),
+                        falcon::to_engine_vars(fanout.variables.clone()),
                         local,
-                        operation_reference,
-                        signal_key,
+                        fanout.operation_reference,
+                        fanout.signal_key,
                     )
                     .await;
-                if signal_key.is_none() {
-                    signal_key = signal_key_of(&out.events);
-                }
-                completed.extend(out.applied);
-                indeterminate.extend(out.failed);
-                if rejected.is_none() {
-                    rejected = out.rejected;
-                }
+                fanout.absorb_local(out);
             }
-        }
-        SignalBroadcastOutcome {
-            signal_key,
-            indeterminate: !indeterminate.is_empty(),
-            rejected,
         }
     }
 
@@ -14449,6 +14593,7 @@ impl ServerImpl {
             {
                 RoutedApply::Applied(produced) => return Ok(produced),
                 RoutedApply::Failed(status, message) => RouteAttempt::from_status(status, message),
+                RoutedApply::Unobserved(message, _) => RouteAttempt::from_status(503, message),
                 // Led by a peer (or a leadership gap): forward to the current
                 // writer, re-resolved on every attempt.
                 RoutedApply::NotHere => {
@@ -14952,8 +15097,9 @@ impl ServerImpl {
             // only caller (`apply_keyed_targets`) reads a `Failed` as
             // AMBIGUOUS — never retried blindly, no unkeyed send after it — so
             // its observation may be bounded too: a quorum-lost local leader
-            // must not stall delivery to the healthy partitions. The detached
-            // task still routes the late commit's follow-ups.
+            // must not stall the client. The detached task still routes the
+            // late commit's follow-ups, and `LateApply` hands its outcome to
+            // the fan-out, which then finishes the broadcast (#4575).
             if !Self::routed_observation_is_bounded(&command) {
                 return Self::classify_proposal(
                     part.propose_result_ref(command, now_millis(), operation_reference)
@@ -14976,7 +15122,7 @@ impl ServerImpl {
             // first frees the proposal, so the chained open commits and the pump
             // completes (#1582). A routed follow-up is keyed and deduped (#1568),
             // so a later publish re-driving it is an exactly-once no-op.
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
             // A signal broadcast confirms delivery to its client, so it must
             // not answer before its follow-up subscription opens are routed
             // (#2168 review): else an immediate publish can miss the catch.
@@ -14989,6 +15135,18 @@ impl ServerImpl {
             // A signal broadcast is the client's command: keep its caller (#2801);
             // a routed command from the pump runs with none, so carries none.
             nano_server_storage::caller_scope::spawn(async move {
+                #[cfg(test)]
+                if wants_barrier {
+                    let gate = server
+                        .broadcast_proposal_gate_for_test
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((reached, release)) = gate {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 let result = part
                     .propose_result_ref(command, now_millis(), operation_reference)
                     .await;
@@ -15005,7 +15163,7 @@ impl ServerImpl {
                 }
                 let _ = done_tx.send(());
             });
-            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, rx).await {
+            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
                     let applied = Self::classify_proposal(result);
                     if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
@@ -15014,13 +15172,19 @@ impl ServerImpl {
                     applied
                 }
                 Ok(Err(_)) => RoutedApply::Failed(500, "raft proposal task ended".into()),
-                Err(_) => RoutedApply::Failed(
-                    503,
-                    format!(
+                Err(_) => {
+                    let message = format!(
                         "partition {target} local proposal not observed within {:?}",
                         ROUTE_ATTEMPT_OBSERVE
-                    ),
-                ),
+                    );
+                    // A keyed follow-up is simply re-driven. A broadcast must
+                    // not be, so its caller needs the eventual outcome (#4575).
+                    if wants_barrier {
+                        RoutedApply::Unobserved(message, LateApply(rx))
+                    } else {
+                        RoutedApply::Failed(503, message)
+                    }
+                }
             };
         }
         let Some(handle) = self.engine.local_for_partition(target).cloned() else {
@@ -15209,6 +15373,7 @@ impl ServerImpl {
             }
             RoutedApply::NotHere => (503, format!("not the leader of partition {target}; retry")),
             RoutedApply::Failed(status, message) => (status, message),
+            RoutedApply::Unobserved(message, _) => (503, message),
         }
     }
 
@@ -17294,9 +17459,24 @@ impl ServerImpl {
                 e.to_string(),
             )));
         }
-        let outcome = self
-            .broadcast_signal_cluster(body.signal_name.clone(), variables, None)
-            .await;
+        // Detached from this cancellable request (#4575): a client that hangs
+        // up mid fan-out must not leave the signal on some partitions only.
+        let server = self.clone();
+        let signal_name = body.signal_name.clone();
+        let outcome = nano_server_storage::caller_scope::spawn(async move {
+            server
+                .broadcast_signal_cluster(signal_name, variables, None)
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("signal broadcast task ended: {e}");
+            SignalBroadcastOutcome {
+                signal_key: None,
+                indeterminate: true,
+                rejected: None,
+            }
+        });
         let signal_key = match outcome.reply() {
             SignalBroadcastReply::Delivered(key) => key,
             // Confirmed non-delivery: nothing committed, a retry is safe.
@@ -17335,7 +17515,8 @@ impl ServerImpl {
                         "Signal outcome unknown",
                         500,
                         "the signal broadcast's outcome is unknown: a partition may have \
-                         applied it; it was not retried, so no signal is delivered twice"
+                         applied it. Do not retry: once that partition's outcome is known, \
+                         the engine delivers the signal to the partitions still missing it"
                             .to_string(),
                     )),
                 );
@@ -39696,6 +39877,79 @@ pub(crate) fn signal_peer_reply_status(local_failed: bool, rejected: Option<u16>
     }
 }
 
+/// The progress of one cluster-wide signal broadcast (#2168, #4575).
+#[derive(Debug)]
+struct SignalFanout {
+    signal_name: String,
+    variables: Option<serde_json::Map<String, serde_json::Value>>,
+    operation_reference: Option<i64>,
+    /// The broadcast's one key, once any partition confirmed applying it.
+    signal_key: Option<u64>,
+    /// Whether a partition of THIS node provably applied it, so the rest
+    /// continues an accepted request (see [`continue_if_accepted`]).
+    accepted: bool,
+    /// The partitions that provably applied: never re-sent.
+    completed: std::collections::BTreeSet<u64>,
+    /// The partitions whose outcome is unknown: never re-sent.
+    indeterminate: std::collections::BTreeSet<u64>,
+    /// The first definite refusal (a 4xx) anywhere (#2609): the same command
+    /// would be refused on every partition, so the fan-out stops.
+    rejected: Option<(u16, String)>,
+    /// The indeterminate partitions whose outcome is still to come.
+    late: Vec<(u64, LateApply)>,
+}
+
+impl SignalFanout {
+    /// The partitions of `all` still owed the broadcast.
+    fn owed(&self, all: &[u64]) -> Vec<u64> {
+        all.iter()
+            .copied()
+            .filter(|p| signal_partition_owed(*p, &self.completed, &self.indeterminate))
+            .collect()
+    }
+
+    /// Folds in one local apply.
+    fn absorb_local(&mut self, out: KeyedApply) {
+        if self.signal_key.is_none() {
+            self.signal_key = signal_key_of(&out.events);
+        }
+        self.accepted |= !out.applied.is_empty();
+        self.completed.extend(out.applied);
+        self.indeterminate.extend(out.failed);
+        self.late.extend(out.late);
+        if self.rejected.is_none() {
+            self.rejected = out.rejected;
+        }
+    }
+
+    /// Settles indeterminate partition `p` with its late outcome (#4575).
+    fn absorb_late(&mut self, p: u64, outcome: RoutedApply) {
+        match outcome {
+            RoutedApply::Applied(events) => {
+                self.indeterminate.remove(&p);
+                self.absorb_local(KeyedApply {
+                    events,
+                    applied: vec![p],
+                    ..Default::default()
+                });
+            }
+            // It never committed, and never will: owed again.
+            RoutedApply::NotHere => {
+                self.indeterminate.remove(&p);
+            }
+            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
+                self.indeterminate.remove(&p);
+                self.rejected.get_or_insert((status, message));
+            }
+            // Unknown for good: it may have committed, so it stays unsent.
+            RoutedApply::Failed(status, message) => {
+                tracing::warn!("signal broadcast on partition {p} failed ({status}): {message}");
+            }
+            RoutedApply::Unobserved(_, late) => self.late.push((p, late)),
+        }
+    }
+}
+
 /// The cluster-wide result of a signal broadcast (#2168).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SignalBroadcastOutcome {
@@ -39983,17 +40237,21 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         })
         .count();
     let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
+    // The staged work this replica still has to continue (#4575).
+    let fanout_keys: Vec<_> = s.pending_fanouts.keys().take(20).collect();
     format!(
         "  instances={inst_states:?} jobs={job_states:?} \
          activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
          active_no_job={active_no_job} active_with_incident={active_with_incident} \
-         active_incidents_total={} cold_instances={}\n{sample}",
+         active_incidents_total={} cold_instances={}\n  \
+         pending_fanouts={} pending_fanout_keys={fanout_keys:?}\n{sample}",
         s.activated_jobs.len(),
         s.incidents
             .values()
             .filter(|i| matches!(i.state, IncidentState::Active))
             .count(),
         journal.cold_count(),
+        s.pending_fanouts.len(),
     )
 }
 
@@ -40002,7 +40260,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// `Active` after load drains: for each partition it reports state histograms
 /// (instances, jobs), the activated/activatable index sizes, active incidents,
 /// and a sample of `Active` instances with their parked element ids and each
-/// owning job's state / activation / lease-due flag. Read-only.
+/// owning job's state / activation / lease-due flag, plus the pending fan-out
+/// continuations and how far the read model projected the journal. Read-only.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
@@ -40016,6 +40275,7 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
 
     let mut body = String::new();
     let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let projected = server.store.exported_watermarks(num_parts as usize);
 
     for p in 0..num_parts {
         let owned = server.engine.local_for_partition(p).is_some();
@@ -40026,10 +40286,25 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
-        let summary = handle
-            .with(move |journal| instances_debug_summary(journal, now))
+        let (summary, journaled) = handle
+            .with(move |journal| {
+                let journaled = journal.seg_shared().and_then(|shared| {
+                    let total = shared.per_partition_total.get(p as usize)?;
+                    Some(total.load(Ordering::Acquire))
+                });
+                (instances_debug_summary(journal, now), journaled)
+            })
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        // Only an owned partition is projected here (#4575).
+        if let Some(position) = projected.get(p as usize).filter(|_| owned) {
+            // -1: this journal keeps no per-partition event count.
+            let journaled = journaled.map_or(-1, i128::from);
+            let _ = writeln!(
+                body,
+                "  read_model_position={position} journal_position={journaled}"
+            );
+        }
     }
 
     Response::builder()
@@ -46506,6 +46781,9 @@ pub(crate) struct KeyedApply {
     /// that target applied nothing. The loop stops at it, so later targets
     /// stay untouched (owed, never indeterminate).
     pub(crate) rejected: Option<(u16, String)>,
+    /// The pending outcomes of those `failed` targets that will still report
+    /// one (#4575).
+    pub(crate) late: Vec<(u64, LateApply)>,
 }
 
 /// The single keyed per-partition apply loop shared by the message publish
@@ -46565,6 +46843,11 @@ where
             RoutedApply::Failed(status, message) => {
                 out.failed.push(target);
                 tracing::warn!("keyed apply on partition {target} failed ({status}): {message}");
+            }
+            RoutedApply::Unobserved(message, late) => {
+                out.failed.push(target);
+                out.late.push((target, late));
+                tracing::warn!("keyed apply on partition {target} outcome pending: {message}");
             }
         }
     }

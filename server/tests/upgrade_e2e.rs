@@ -443,8 +443,38 @@ fn request_as(
 
 fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
     if !holds_within(limit, f) {
-        panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+        panic!(
+            "timed out waiting for {what}\n{}\n{}",
+            progress_diagnostics(c),
+            tail(&c.all_logs())
+        );
     }
+}
+
+/// How far every member got, for a timed-out wait (#4575): per partition the
+/// Raft last-log and applied indexes (`/debug/raft`), the engine's instance
+/// states, its pending fan-out keys and the read-model position
+/// (`/debug/instances`). An applied index behind the last-log index is Raft
+/// lagging; a pending fan-out key is staged work still to run; finished engine
+/// instances that the REST answer still shows running are a projection that
+/// lags; an engine instance still active with none of these never received the
+/// command. The per-instance samples are left out: ids can be very long.
+fn progress_diagnostics(c: &Cluster) -> String {
+    let mut out = String::from("member progress (#4575):");
+    for id in 0..NODES {
+        for path in ["/debug/raft", "/debug/instances"] {
+            out.push_str(&format!("\n  node {id} {path}:"));
+            match request(c.port(id), "GET", path, None) {
+                Some((200, body)) => body
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("inst="))
+                    .for_each(|l| out.push_str(&format!("\n    {l}"))),
+                Some((code, body)) => out.push_str(&format!(" {code} {body}")),
+                None => out.push_str(" no answer"),
+            }
+        }
+    }
+    out
 }
 
 /// Polls `f` until it holds; `false` once `limit` passes.
@@ -2219,6 +2249,38 @@ fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
     });
     let keys = create_on_every_partition(&c, 0, "demo");
     assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// #4575: a timed-out wait reports how far every member got, so the failure
+/// itself tells a lost command, a Raft lag, unfinished staged work and a
+/// lagging projection apart.
+#[test]
+fn a_timed_out_wait_reports_member_progress() {
+    let c = Cluster::new("progress-report");
+    stub_ingress(&c, 0, |line| {
+        if line.starts_with("GET /debug/raft") {
+            "partition=1 node=0 last_log=9 applied=7\n".into()
+        } else {
+            "partition=1 owned=true led=true\n  instances={}\n  pending_fanouts=1 \
+             pending_fanout_keys=[42]\n    inst=5 elems=[]\n  read_model_position=11\n"
+                .into()
+        }
+    });
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for("never", Duration::from_millis(1), || false, &c);
+    }))
+    .expect_err("the wait never holds");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    for expected in [
+        "timed out waiting for never",
+        "last_log=9 applied=7",
+        "pending_fanout_keys=[42]",
+        "read_model_position=11",
+        "node 1 /debug/raft: no answer",
+    ] {
+        assert!(failure.contains(expected), "no {expected:?} in: {failure}");
+    }
+    assert!(!failure.contains("inst=5"), "sample left out: {failure}");
 }
 
 /// #4559: a partition that never gets a leader fails the wait, naming the

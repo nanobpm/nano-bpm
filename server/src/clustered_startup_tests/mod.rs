@@ -834,6 +834,26 @@ async fn deployment_seed_emits_suspension_before_any_definition() {
     assert!(s <= d, "suspension batch {s} after definition batch {d}");
 }
 
+/// #4575: `/debug/instances` names the staged work a replica still has to
+/// continue, and how far this node's read model projected each owned
+/// partition, so a stalled teardown is told from a lagging projection.
+#[tokio::test]
+async fn instances_debug_reports_pending_fanouts_and_projection() {
+    let mut j = Journal::in_memory_partition(0);
+    deploy_and_create(&mut j);
+    let summary = instances_debug_summary(&j, 0);
+    assert!(
+        summary.contains("\n  pending_fanouts=0 pending_fanout_keys=[]\n"),
+        "{summary}"
+    );
+
+    let server = ServerImpl::default();
+    let body = instances_debug_body(&server).await.into_body();
+    let body = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+    let body = String::from_utf8(body.to_vec()).expect("utf-8");
+    assert!(body.contains("\n  read_model_position="), "{body}");
+}
+
 /// #4560: `/debug/instances` counts cold-spilled instances, so a replica that
 /// shed its dormant instances reports the same `instances`/`jobs` as one that
 /// did not, while a replica that really lacks an instance does not.
