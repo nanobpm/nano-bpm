@@ -817,15 +817,15 @@ fn check_takeover(dir: &Path, source: &str) -> Result<String, Stop> {
     Ok(journal)
 }
 
-/// Whether the standby in `dir` follows a source with a local document store.
-/// Its document directory then exists, also before the first document.
-fn takes_documents(dir: &Path, source: &str) -> io::Result<bool> {
+/// The last document change the standby in `dir` recorded, when it follows a
+/// source with a local document store. Its document directory must exist.
+fn takes_documents(dir: &Path, source: &str) -> io::Result<Option<u64>> {
     let attached = basecopy_transfer::check_attached(dir, source);
-    let takes = matches!(attached, Ok((_, Some(_))));
-    if takes {
-        std::fs::create_dir_all(basecopy::documents_dir(dir))?;
+    let last = attached.ok().and_then(|(_, documents)| documents);
+    if last.is_some() {
+        basecopy::existing_documents_dir(dir)?;
     }
-    Ok(takes)
+    Ok(last)
 }
 
 fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Result<(), Stop> {
@@ -954,7 +954,7 @@ fn apply_through_fence(
     let documents_dir = basecopy::documents_dir(dir);
     // While the tail goes on and the source still serves. What is applied
     // meanwhile is checked as it arrives.
-    let mut contents = takes_documents(dir, &go.source).map_err(failed)?.then(|| {
+    let mut contents = takes_documents(dir, &go.source).map_err(failed)?.map(|_| {
         let dir = documents_dir.clone();
         std::thread::spawn(move || document_tail::check_contents(&dir))
     });
@@ -1125,7 +1125,8 @@ fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
         failed("the source still accepts connections; stop it, or go live without --source-unreachable")
     })?;
     // A killed follower may have left these unsynced too.
-    if takes_documents(dir, &go.source).map_err(failed)? {
+    let last_document = takes_documents(dir, &go.source).map_err(failed)?;
+    if last_document.is_some() {
         let documents = basecopy::documents_dir(dir);
         document_tail::check_contents(&documents).map_err(failed)?;
         document_tail::check_complete(&documents).map_err(failed)?;
@@ -1136,7 +1137,7 @@ fn lead_without_source(dir: &Path, go: &GoLive) -> Result<(), Stop> {
         attempt: "source-unreachable".into(),
         position: recovery.total_events,
         standby_id: String::new(),
-        documents: None,
+        documents: last_document,
     };
     // A killed follower may have left the end of the journal unsynced.
     standby_tail::open_durable(recovery.shared).map_err(failed)?;

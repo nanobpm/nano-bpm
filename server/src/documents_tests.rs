@@ -11,15 +11,16 @@ use tower::ServiceExt;
 use super::*;
 
 fn mem_store() -> DocumentStore {
-    DocumentStore::new(DocumentConfig::in_memory()).unwrap()
+    DocumentStore::new(DocumentConfig::in_memory())
 }
 
 fn local_store(dir: &Path) -> DocumentStore {
-    DocumentStore::new(DocumentConfig {
+    let store = DocumentStore::new(DocumentConfig {
         backend: Backend::Local(dir.to_path_buf()),
         ..DocumentConfig::in_memory()
-    })
-    .unwrap()
+    });
+    store.create_dir().unwrap();
+    store
 }
 
 fn doc(id: Option<&str>, content: &[u8]) -> NewDocument {
@@ -229,8 +230,7 @@ fn size_limit_is_enforced() {
     let s = DocumentStore::new(DocumentConfig {
         max_size_bytes: 4,
         ..DocumentConfig::in_memory()
-    })
-    .unwrap();
+    });
     assert!(s.create(doc(None, b"1234"), Utc::now()).is_ok());
     assert_eq!(
         s.create(doc(None, b"12345"), Utc::now()).map(|_| ()),
@@ -1652,7 +1652,7 @@ fn a_concurrent_acknowledgement_never_hides_a_change() {
     });
 }
 
-/// The first document creates the directories it is in: each one's entry is
+/// The attach creates the directories the documents are in: each one's entry is
 /// synced, up to the data directory.
 #[test]
 fn applied_documents_are_synced_up_to_the_data_directory() {

@@ -1668,20 +1668,28 @@ fn a_recorded_document_handover_requires_its_store() {
         standby_id: "s".into(),
         documents: Some(3),
     };
-    crate::handover::store(
-        &dir,
-        &crate::handover::Record::Leading {
+    let own = documents_dir(&dir);
+    // Also while the go-live is under way.
+    for record in [
+        crate::handover::Record::Applied {
+            ticket: ticket.clone(),
+            new_leader: "http://new.example.com".into(),
+        },
+        crate::handover::Record::FenceProof {
+            ticket: ticket.clone(),
+        },
+        crate::handover::Record::Leading {
             ticket,
             source_unreachable: false,
             activated: false,
             documents_changed: false,
         },
-    )
-    .unwrap();
-    let own = documents_dir(&dir);
-    for configured in [None, Some(own.as_path())] {
-        let err = check(configured).unwrap_err().to_string();
-        assert!(err.contains("missing"), "{err}");
+    ] {
+        crate::handover::store(&dir, &record).unwrap();
+        for configured in [None, Some(own.as_path())] {
+            let err = check(configured).unwrap_err().to_string();
+            assert!(err.contains("missing"), "{err}");
+        }
     }
     fs::create_dir_all(&own).unwrap();
     assert!(check(None).is_err());

@@ -14,7 +14,9 @@ from backup, which loses the writes since the switch.
 - When the source has a local document store (`NANOBPM_DOCUMENT_STORE=local`), its documents move to
   `<dir>/external/documents`. Set `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<dir>/external/documents` for `go-live` and for every later start on
-  `<dir>`. With any other document store both exit 2 without changing anything on the source. The
+  `<dir>`. With any other document store both exit 2 without changing anything on the source. If
+  `<dir>/external/documents` goes missing after the attach, `follow`, `go-live` and a start on `<dir>`
+  fail rather than go on with an empty store: restore it, or attach again before the go-live. The
   source must be the only process that writes to its document directory. In-memory documents do not
   move.
 - Go-live and rollback do not run on Windows, on either side: a power loss there could undo a recorded

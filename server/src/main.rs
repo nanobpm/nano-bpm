@@ -42697,6 +42697,12 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Not before those checks: they refuse a node whose documents are gone.
+    if let Err(e) = documents::store().create_dir() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());

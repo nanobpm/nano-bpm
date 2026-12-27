@@ -1514,8 +1514,25 @@ fn a_new_leader_serves_the_documents_it_took_over_or_nothing() {
     for env in [&[][..], &elsewhere] {
         refuses_to_serve(&pair.standby_dir(), env);
     }
-    let leader = Node::boot(&pair.standby_dir(), &local(&theirs));
-    serves_documents(leader.port, &known);
+    needs_its_documents(&pair, &known);
+}
+
+/// A leader whose document directory was moved away does not start, whatever
+/// store is configured, and does not put an empty one there. With the
+/// directory back it serves `known`.
+fn needs_its_documents(pair: &Pair, known: &Known) {
+    let theirs = stores(pair).1;
+    let (own, aside) = (Path::new(&theirs), pair.root.join("aside"));
+    std::fs::rename(own, &aside).unwrap();
+    let configured = local(&theirs);
+    // Twice: the first start must not make the second one pass.
+    for env in [&configured[..], &configured, &[]] {
+        refuses_to_serve(&pair.standby_dir(), env);
+        assert!(!own.exists(), "a refused start created the store");
+    }
+    std::fs::rename(&aside, own).unwrap();
+    let leader = Node::boot(&pair.standby_dir(), &configured);
+    serves_documents(leader.port, known);
 }
 
 /// The new leader's documents do not reach the old source, so the first
@@ -1591,26 +1608,73 @@ fn a_standby_with_other_documents_does_not_lead() {
     }
 }
 
-/// Without the source, the standby leads with the documents it received.
+const WITHOUT_SOURCE: [&str; 4] = [
+    "--new-leader",
+    LEADER,
+    "--source-unreachable",
+    "--confirm-source-stopped",
+];
+
+/// Without the source, the standby leads with the documents it received, and
+/// needs them at every later start; an empty store is one too.
 #[test]
 fn a_go_live_without_the_source_keeps_the_documents() {
-    let pair = Pair::new("documents-unreachable");
-    let (ours, theirs) = stores(&pair);
-    let mut source = pair.source(&local(&ours));
-    let mut known = Known::new();
-    put(source.port, &mut known, "a", "content a");
-    pair.attach();
-    source.kill();
-    let args = [
-        "--new-leader",
-        LEADER,
-        "--source-unreachable",
-        "--confirm-source-stopped",
-    ];
-    let (code, _, err) = run(pair.command("go-live", &args, &[]));
-    assert_eq!(code, 2, "{err}");
-    let (code, _, err) = run(pair.command("go-live", &args, &local(&theirs)));
-    assert_eq!(code, 0, "{err}");
-    let leader = Node::boot(&pair.standby_dir(), &local(&theirs));
-    serves_documents(leader.port, &known);
+    for documents in [&["a"][..], &[]] {
+        let pair = Pair::new("documents-unreachable");
+        let (ours, theirs) = stores(&pair);
+        let mut source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        for id in documents {
+            put(source.port, &mut known, id, "content");
+        }
+        pair.attach();
+        source.kill();
+        let (code, _, err) = run(pair.command("go-live", &WITHOUT_SOURCE, &[]));
+        assert_eq!(code, 2, "{err}");
+        let (code, _, err) = run(pair.command("go-live", &WITHOUT_SOURCE, &local(&theirs)));
+        assert_eq!(code, 0, "{err}");
+        needs_its_documents(&pair, &known);
+    }
+}
+
+/// A standby whose document directory is gone lost the documents it received:
+/// no command puts an empty one there, so none leads without them.
+#[test]
+fn a_standby_without_its_document_directory_does_not_lead() {
+    for documents in [&["a"][..], &[]] {
+        let pair = Pair::new("documents-gone");
+        let (ours, theirs) = stores(&pair);
+        let own = Path::new(&theirs);
+        let mut source = pair.source(&local(&ours));
+        let mut known = Known::new();
+        for id in documents {
+            put(source.port, &mut known, id, "content");
+        }
+        pair.attach();
+        assert!(
+            own.exists(),
+            "an attach creates the store, also an empty one"
+        );
+        std::fs::remove_dir_all(own).unwrap();
+        // A change the follower would apply.
+        put(source.port, &mut known, "later", "later content");
+        let refused = |(code, out, err): (i32, String, String)| {
+            assert_eq!(code, 1, "{err}");
+            assert!(err.contains("is missing"), "{err}");
+            assert!(!out.contains("STANDBY_DRAINED"), "{out}");
+            assert!(!own.exists());
+        };
+        refused(run(pair.command("follow", &["--until-caught-up"], &[])));
+        refused(pair.go_live(&local(&theirs)));
+        // Nor does a server started there by mistake.
+        refuses_to_serve(&pair.standby_dir(), &local(&theirs));
+        assert!(!own.exists());
+        source.kill();
+        refused(run(pair.command(
+            "go-live",
+            &WITHOUT_SOURCE,
+            &local(&theirs),
+        )));
+        assert_eq!(pair.leaders(), (true, false));
+    }
 }

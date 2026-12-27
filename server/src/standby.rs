@@ -1339,6 +1339,13 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         let coverage = history_coverage_of(&manifest, &dest.join("read-model.sqlite"))
             .map_err(PullError::Io)?;
         basecopy_transfer::finish_recovery(&dest).map_err(PullError::Io)?;
+        // The copy brings no empty directory. From the record below on, a
+        // missing one means its documents are lost (#4548).
+        if manifest.documents_seq.is_some() {
+            let documents = basecopy::documents_dir(&dest);
+            std::fs::create_dir_all(&documents).map_err(PullError::Io)?;
+            document_tail::sync_dirs(&documents, &dest).map_err(PullError::Io)?;
+        }
         // Last durable step: `standby follow` requires it (#4455 review).
         basecopy_transfer::record_attached(&dest, &source_url, &journal_id, manifest.documents_seq)
             .map_err(PullError::Io)?;
@@ -1547,8 +1554,7 @@ fn apply_documents(
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
     let mut last =
         seq.ok_or_else(|| other(&"the source sent documents but the base copy had none"))?;
-    let to = basecopy::documents_dir(dir);
-    std::fs::create_dir_all(&to).map_err(|e| other(&e))?;
+    let to = basecopy::existing_documents_dir(dir).map_err(|e| other(&e))?;
     for change in changes {
         if last.checked_add(1) != Some(change.seq) {
             return Err(other(&format!(

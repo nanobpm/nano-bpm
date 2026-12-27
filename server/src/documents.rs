@@ -244,19 +244,8 @@ pub(crate) struct PinnedDocuments {
 const LOCAL_LOCK_FILE: &str = ".store.lock";
 
 impl DocumentStore {
-    pub fn new(config: DocumentConfig) -> Result<Self, String> {
-        if let Backend::Local(dir) = &config.backend {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                format!(
-                    "cannot create document store directory {}: {e}",
-                    dir.display()
-                )
-            })?;
-        }
-        Ok(Self::with_config(config))
-    }
-
-    fn with_config(config: DocumentConfig) -> Self {
+    /// The store of `config`. It creates nothing: see [`Self::create_dir`].
+    pub(crate) fn new(config: DocumentConfig) -> Self {
         Self {
             config,
             memory: Mutex::new(MemoryDocuments::default()),
@@ -264,6 +253,22 @@ impl DocumentStore {
             paused: AtomicBool::new(false),
             unnoted: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Creates the `local` store's directory. Called at boot once every data
+    /// directory passed its checks: one that took a document store over
+    /// refuses to start without it, and an empty one would hide its loss
+    /// (#4548).
+    pub(crate) fn create_dir(&self) -> Result<(), String> {
+        let Some(dir) = self.local_dir() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "cannot create document store directory {}: {e}",
+                dir.display()
+            )
+        })
     }
 
     /// Refuses every change of the `local` store from now on, until
@@ -799,7 +804,7 @@ static LINK_SCHEME: OnceLock<&'static str> = OnceLock::new();
 /// ([`install_from_env`]); anything earlier (unit tests) gets the default
 /// in-memory store.
 pub fn store() -> &'static DocumentStore {
-    STORE.get_or_init(|| DocumentStore::with_config(DocumentConfig::in_memory()))
+    STORE.get_or_init(|| DocumentStore::new(DocumentConfig::in_memory()))
 }
 
 /// The directory of the `local` store the environment configures.
@@ -812,9 +817,10 @@ pub(crate) fn configured_dir() -> Result<Option<PathBuf>, String> {
 
 /// Installs the store configured by the environment. Called once at boot,
 /// before the listener accepts requests; a bad configuration is a boot error.
+/// [`DocumentStore::create_dir`] makes its directory later in the boot.
 pub fn install_from_env() -> Result<(), String> {
     let config = DocumentConfig::from_env()?;
-    let store = DocumentStore::new(config)?;
+    let store = DocumentStore::new(config);
     tracing::info!(
         store_id = store.store_id(),
         max_size_bytes = store.config.max_size_bytes,

@@ -50,7 +50,8 @@ pub struct Ticket {
     /// The standby the fence is for; no other node may lead on it.
     pub standby_id: String,
     /// The source's last document change at the fence, when it keeps a local
-    /// document store (#4548); the standby holds every change up to it.
+    /// document store (#4548); the standby holds every change up to it. After
+    /// a takeover without the source, the last one the standby recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<u64>,
 }
@@ -110,10 +111,12 @@ impl Record {
         }
     }
 
-    /// Whether this directory took a local document store over (#4548): it
-    /// must then serve exactly that store, also when its directory is gone.
+    /// Whether this directory took a local document store over, or is about to
+    /// (#4548): it must then serve exactly that store, also when its directory
+    /// is gone.
     pub fn took_documents(&self) -> bool {
-        self.took_over() && self.ticket().documents.is_some()
+        let standby = matches!(self, Self::Applied { .. } | Self::FenceProof { .. });
+        (standby || self.took_over()) && self.ticket().documents.is_some()
     }
 
     /// Whether this directory once took over from a source. It then holds a

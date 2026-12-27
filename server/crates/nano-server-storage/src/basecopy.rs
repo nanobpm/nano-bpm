@@ -104,6 +104,26 @@ pub fn documents_dir(dir: &Path) -> PathBuf {
     dir.join("external").join(DOCUMENTS_LABEL)
 }
 
+/// The document directory of the standby at `dir` (or the node that took over
+/// there), which must exist. Only an attach creates it, also for an empty
+/// store: anything else that finds it missing has lost the documents, and an
+/// empty one in its place would hide that (#4548).
+pub fn existing_documents_dir(dir: &Path) -> io::Result<PathBuf> {
+    let own = documents_dir(dir);
+    if own.try_exists()? {
+        return Ok(own);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} keeps its source's local document store, but {} is missing; restore it, or \
+             attach a standby again",
+            dir.display(),
+            own.display()
+        ),
+    ))
+}
+
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -1670,17 +1690,11 @@ pub fn check_layout(
     let own = documents_dir(dir);
     // The handover record, not the directory alone, says a store was handed
     // over: one moved away must not let the node serve without it.
-    let recorded = crate::handover::load(dir)
-        .map_err(BaseCopyError::Io)?
-        .is_some_and(|r| r.took_documents());
-    let present = own.try_exists().map_err(BaseCopyError::Io)?;
-    if recorded && !present {
-        return Err(BaseCopyError::Adoption(format!(
-            "this directory took a local document store over, but {} is missing; restore it \
-             before the node serves",
-            own.display()
-        )));
+    let record = crate::handover::load(dir).map_err(BaseCopyError::Io)?;
+    if record.is_some_and(|r| r.took_documents()) {
+        existing_documents_dir(dir).map_err(|e| BaseCopyError::Adoption(e.to_string()))?;
     }
+    let present = own.try_exists().map_err(BaseCopyError::Io)?;
     if present && !documents.is_some_and(|d| same_dir(d, &own)) {
         return Err(BaseCopyError::Adoption(format!(
             "the configured document store is {}; it must be the handed-over one: set \

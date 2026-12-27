@@ -553,7 +553,9 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   while it tails, and each later change as it applies it. An aborted drain
   lifts the pause. `go-live`, and every start of a node that took over,
   refuse a document store other than `<data-dir>/external/documents` when
-  that directory exists. The new leader notes its first stored, deleted or
+  that directory exists. An attach creates it, also for an empty store.
+  From then on `follow`, `go-live` (also with `--source-unreachable`) and
+  a server start fail when it is missing, and never create it again. The new leader notes its first stored, deleted or
   expired document in `handover.json` (`documents_changed`) before it makes
   the change, and a rollback is then refused.
 - **Unknown events.** A record this release cannot decode stops `follow`

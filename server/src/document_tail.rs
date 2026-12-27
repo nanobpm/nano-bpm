@@ -569,7 +569,7 @@ fn write_durable(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Makes the applied changes durable up to the data directory `root`: the
 /// entries in `dir`, and `dir` itself and every directory between them, which
-/// the first document may have created. Always all of them: a follower killed
+/// the attach may have created. Always all of them: a follower killed
 /// before this ran finds them already there.
 pub(crate) fn sync_dirs(dir: &Path, root: &Path) -> io::Result<()> {
     sync_dirs_with(dir, root, &sync_dir)
