@@ -2674,11 +2674,7 @@ async fn promoted_observer_lineage_survives_a_restart() {
 
     // Restart the promoted observer: a fresh process with empty in-memory
     // engines, over the same data root.
-    for p in 0..3u64 {
-        if let Some(part) = observer.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(observer).await;
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
     set_promotion_root(&restarted, root.path());
     for i in 0..3u32 {
@@ -2701,14 +2697,7 @@ async fn promoted_observer_lineage_survives_a_restart() {
             "the restarted node is p{p}'s sole voter"
         );
         let part = restarted.raft_registry().get(p).expect("resumed group");
-        part.raft
-            .wait(Some(std::time::Duration::from_secs(30)))
-            .applied_index_at_least(
-                part.raft.metrics().borrow().last_log_index,
-                "the resumed lineage re-applies its log",
-            )
-            .await
-            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        await_own_log_applied(&part, p).await;
         assert_eq!(
             obs_jobs(&restarted, p).await,
             2,
@@ -2847,6 +2836,31 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
     assert_eq!(crate::promoted_lineage::read_marker(root), Ok(None));
 }
 
+/// Stops every Raft member of `node` before a successor reopens its data root.
+/// A plain `raft.shutdown()` leaves the log flusher running, which could still
+/// write the old `state.json` over the successor's; `crash` joins it.
+async fn crash_members(node: &ServerImpl) {
+    for p in 0..3u64 {
+        if let Some(part) = node.raft_registry().get(p) {
+            part.crash()
+                .await
+                .unwrap_or_else(|e| panic!("p{p} stops: {e}"));
+        }
+    }
+}
+
+/// Waits until `part` has applied everything in its own log.
+async fn await_own_log_applied(part: &crate::raft::RaftPartition, p: u64) {
+    // Bound first: a `borrow()` inside the awaited expression would hold the
+    // metrics lock across the wait and block the Raft core it waits for.
+    let last = part.raft.metrics().borrow().last_log_index;
+    part.raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(last, "the resumed lineage re-applies its log")
+        .await
+        .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+}
+
 /// Restarts `observer` over `root`: it resumes exactly the lineage `marker`
 /// names, with both acknowledged instances of every partition.
 async fn assert_restart_resumes(
@@ -2854,11 +2868,7 @@ async fn assert_restart_resumes(
     root: &std::path::Path,
     marker: &crate::promoted_lineage::PromotionMarker,
 ) {
-    for p in 0..3u64 {
-        if let Some(part) = observer.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(observer).await;
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
     set_promotion_root(&restarted, root);
     for i in 0..3u32 {
@@ -2881,14 +2891,7 @@ async fn assert_restart_resumes(
             "p{p} resumes at the marker's epoch"
         );
         let part = restarted.raft_registry().get(p).expect("resumed group");
-        part.raft
-            .wait(Some(std::time::Duration::from_secs(30)))
-            .applied_index_at_least(
-                part.raft.metrics().borrow().last_log_index,
-                "the resumed lineage re-applies its log",
-            )
-            .await
-            .unwrap_or_else(|e| panic!("p{p} re-applies its log: {e}"));
+        await_own_log_applied(&part, p).await;
         assert_eq!(
             obs_jobs(&restarted, p).await,
             2,
@@ -3136,11 +3139,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
     // group: hosting one (resumed or freshly formed) is what lets the old
     // quorum elect a leader beside the promoted observer.
     for node in &nodes[..2] {
-        for p in 0..3u64 {
-            if let Some(part) = node.raft_registry().get(p) {
-                part.raft.shutdown().await.ok();
-            }
-        }
+        crash_members(node).await;
     }
     let restarted: Vec<ServerImpl> = (0..2).map(|i| restart_process(&nodes[i])).collect();
     for (node, root) in restarted.iter().zip(&roots) {
@@ -3526,11 +3525,7 @@ async fn restored_receiver_refuses_the_unadopted_original_leader() {
     set_promotion_root(node, root.path());
     let promoted = u64::from(OBSERVER);
     assert!(node.handle_promotion(p, 99, promoted).await, "adopted");
-    for q in 0..3u64 {
-        if let Some(part) = node.raft_registry().get(q) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(node).await;
 
     let mut restarted = restart_process(node);
     restarted.replication_mode = ReplicationMode::LeaderDurable;
@@ -3694,11 +3689,7 @@ async fn a_takeover_supersedes_the_adoption_and_survives_a_restart() {
     std::fs::create_dir_all(&new_log).expect("new lineage log");
     std::fs::write(new_log.join("segment"), b"new lineage").expect("entry");
 
-    for q in 0..3u64 {
-        if let Some(part) = node.raft_registry().get(q) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(node).await;
     let mut restarted = restart_process(node);
     restarted.replication_mode = ReplicationMode::LeaderDurable;
     set_promotion_root(&restarted, root.path());
@@ -4539,11 +4530,7 @@ async fn a_handoff_target_survives_a_process_restart() {
     assert!(node.release_adoption_after_handoff(p).await, "retired");
     assert!(!crate::adopted_lineage::is_recorded(root.path(), p));
     // The process dies: every core stops, nothing is cleaned up.
-    for q in 0..3u64 {
-        if let Some(part) = node.raft_registry().get(q) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(node).await;
     drop(receiver);
     // A fresh process reopens the partition's durable log. In production the
     // member directory IS the boot log directory (`<data_dir>/raft/p<N>`,
@@ -4637,11 +4624,7 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
         .expect("applied")
         .index;
     assert!(node.release_adoption_after_handoff(p).await, "retired");
-    for q in 0..3u64 {
-        if let Some(part) = node.raft_registry().get(q) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    crash_members(node).await;
     drop(receiver);
     let restarted = restart_process(node);
     set_promotion_root(&restarted, root.path());

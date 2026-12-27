@@ -3,6 +3,13 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
+# A `watch::Ref` is a read lock. Held across an `.await` it blocks the sender: for
+# `raft.metrics().borrow()` that is the Raft core, so awaiting its progress can
+# hang (#4231). A temporary in an awaited expression counts: bind the value first.
+await-holding-invalid-types = [
+    { path = "tokio::sync::watch::Ref", reason = "blocks the watch sender: copy the value out before awaiting" },
+]
+
 # Ordered-collection lint (#1662, ADR 0066 slice 3). nano-server-storage is the
 # journal/snapshot apply path: anything it iterates to emit or encode replicated
 # state must have a canonical order, so std `HashMap`/`HashSet` (per-process
