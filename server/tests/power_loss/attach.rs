@@ -23,6 +23,17 @@ struct Attached {
     engine: serde_json::Value,
 }
 
+/// Runs `check` on a plain copy of `dir`. The shim's pins are second hard
+/// links, which it hides only from the server; and what this process wrote to
+/// `dir` itself would not be recorded.
+fn inspect<T>(dir: &Path, check: impl FnOnce(&Path) -> T) -> T {
+    let copy = dir.with_extension("inspected");
+    copy_dir(dir, &copy);
+    let out = check(&copy);
+    fs::remove_dir_all(&copy).unwrap();
+    out
+}
+
 impl Hosts {
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.internal)
@@ -42,15 +53,18 @@ impl Hosts {
 
     /// The finished attach in the standby's directory.
     fn finished(&self, at: &str) -> Attached {
-        let dir = self.standby_dir();
-        check_attached(&dir, &self.url()).unwrap_or_else(|e| panic!("{at}: {e}"));
+        inspect(&self.standby_dir(), |dir| self.finished_in(dir, at))
+    }
+
+    fn finished_in(&self, dir: &Path, at: &str) -> Attached {
+        check_attached(dir, &self.url()).unwrap_or_else(|e| panic!("{at}: {e}"));
         let db = dir.join("read-model.sqlite");
         let instances: i64 = rusqlite::Connection::open(&db)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
             .unwrap();
         let position = basecopy::exported_position(&db).unwrap();
-        let (engine, recovery) = seglog::recover(&dir).unwrap();
+        let (engine, recovery) = seglog::recover(dir).unwrap();
         Attached {
             events: recovery.total_events,
             history: (position, usize::try_from(instances).unwrap()),
@@ -107,7 +121,7 @@ fn cut_every_sync(kind: &str) {
         let pulled = !dir.join(IN_PROGRESS_NAME).exists() && dir.join(RECOVERING_NAME).exists();
         if dir.join(IN_PROGRESS_NAME).exists() {
             in_pull += 1;
-            let check = basecopy::startup_check(&dir, None);
+            let check = inspect(&dir, |d| basecopy::startup_check(d, None));
             assert!(
                 matches!(check, Err(BaseCopyError::Incomplete)),
                 "{cut}: {check:?}"
@@ -181,7 +195,7 @@ fn cut_outbox(cut: &str) {
     hosts.both_lose_power();
     let outbox = hosts.root.join("outbox");
     if outbox.join(MANIFEST_NAME).exists() && !outbox.join(IN_PROGRESS_NAME).exists() {
-        basecopy::verify_base_copy(&outbox).unwrap_or_else(|e| panic!("{cut}: {e}"));
+        inspect(&outbox, basecopy::verify_base_copy).unwrap_or_else(|e| panic!("{cut}: {e}"));
     }
     let _source = hosts.source(&[]);
     let (code, _, err) = hosts.try_attach(&[]);
