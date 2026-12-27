@@ -74,4 +74,43 @@ test.describe("mobile instance detail", () => {
 
     noCrash();
   });
+
+  test("selecting an element or a trace row leads to its variables", async ({
+    page,
+  }) => {
+    const noCrash = assertNoPageCrash(page);
+    const inst = makeInstance({ process_id: "order-fulfilment" });
+    await stubConsoleApi(page);
+    await stubInstances(page, [inst]);
+    await resetTourState(page);
+    await suppressStartupPanel(page);
+    await page.goto(`explorer?instance=${inst.key}`);
+    const heading = page
+      .getByRole("dialog")
+      .getByRole("heading", { name: "Local to Task_1" });
+
+    await page.getByRole("button", { name: /Model/ }).click();
+    await page
+      .getByRole("dialog")
+      .locator('.djs-element[data-element-id="Task_1"]')
+      .first()
+      .click();
+    await expect(heading).toBeVisible();
+    await expectNoHorizontalScroll(page);
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Close" })
+      .click();
+
+    await page.getByRole("button", { name: /Process Trace/ }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: /Show variables of Task_1/ })
+      .click();
+    await expect(heading).toBeVisible();
+    await expect(
+      page.getByText("This element has no local variables."),
+    ).toBeVisible();
+    noCrash();
+  });
 });

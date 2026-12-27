@@ -15,8 +15,17 @@ pub(super) fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
         .and_then(|part| part.raft.metrics().borrow().current_leader)
 }
 
-/// Symmetric network cut of `x` from every other node (Raft included).
+/// Symmetric network cut of `x` from every other node (Raft included). Every
+/// node may campaign again, so the survivors can replace a leader that
+/// `rf3_transfer_leadership` had pinned (#4549).
 pub(super) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
+    for n in nodes {
+        for p in 0..3u64 {
+            if let Some(part) = n.raft_registry().get(p) {
+                part.raft.runtime_config().elect(true);
+            }
+        }
+    }
     for (i, n) in nodes.iter().enumerate() {
         if i != x {
             n.peers.fail_node(x as u32).await;
@@ -99,4 +108,39 @@ pub(super) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::
     for h in handles {
         h.abort();
     }
+}
+
+/// #4549: a test that moves leadership to a chosen node goes on to assert
+/// what happens under THAT leader. So it must keep the role through a gap in
+/// its heartbeats (a loaded machine), which would otherwise depose it between
+/// two assertions. A [`cut`] ends that: failover tests still get their election.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transferred_leader_survives_a_heartbeat_gap_until_it_is_cut() {
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    // Twice, so that the second target is a node the first transfer pinned.
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_transfer_leadership(nodes, 0, 2).await;
+    let leader = n2.raft_registry().get(0).expect("node 2 hosts partition 0");
+    let term = || leader.raft.metrics().borrow().current_term;
+    let led_term = term();
+
+    // Longer than the leader lease plus the longest election timeout.
+    leader.raft.runtime_config().heartbeat(false);
+    let stalled = std::time::Instant::now();
+    while stalled.elapsed() < std::time::Duration::from_secs(4) {
+        assert_eq!(
+            (nodes.map(|n| leader_view(n, 0)), term()),
+            ([Some(2); 3], led_term),
+            "leadership moved {:?} into the heartbeat gap",
+            stalled.elapsed()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    leader.raft.runtime_config().heartbeat(true);
+
+    cut(nodes, 2).await;
+    await_agreed_leaders(&[&n0, &n1]).await;
+    shutdown(nodes, handles).await;
 }

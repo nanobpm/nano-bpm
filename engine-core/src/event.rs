@@ -3517,22 +3517,6 @@ impl Event {
         bytes.saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
     }
 
-    /// Whether this event is one of the loss-lifecycle variants the #1608
-    /// settlement backfill folds (`OrphanStampSuperseded`,
-    /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
-    /// `ProcessInstanceTerminated`). The ONE canonical filter, shared by the
-    /// backfill fold and the storage readers that feed it (so retained-history
-    /// reads keep only these, not every archived payload).
-    pub fn is_loss_lifecycle(&self) -> bool {
-        matches!(
-            self,
-            Event::OrphanStampSuperseded { .. }
-                | Event::VariablesLostQuarantined { .. }
-                | Event::ProcessInstanceCompleted { .. }
-                | Event::ProcessInstanceTerminated { .. }
-        )
-    }
-
     /// The process-instance key of a **terminal** transition (completed or
     /// terminated), if this event is one. Used by the Raft apply path to record
     /// which ended instances still await projection into the read model.
@@ -4594,6 +4578,65 @@ impl std::fmt::Display for EventDecodeError {
 
 impl std::error::Error for EventDecodeError {}
 
+/// Declares the loss-lifecycle variants ONCE and derives both filters from the
+/// list: the one over decoded events and the one over their serialized tags.
+macro_rules! loss_lifecycle_events {
+    ($($variant:ident),+ $(,)?) => {
+        impl Event {
+            /// Whether this event is one of the loss-lifecycle variants the
+            /// #1608 settlement backfill folds (`OrphanStampSuperseded`,
+            /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
+            /// `ProcessInstanceTerminated`). The ONE canonical filter, shared
+            /// by the backfill fold and the storage readers that feed it (so
+            /// retained-history reads keep only these, not every archived
+            /// payload).
+            pub fn is_loss_lifecycle(&self) -> bool {
+                matches!(self, $(Event::$variant { .. })|+)
+            }
+        }
+
+        /// The serialized tags of the [`Event::is_loss_lifecycle`] variants.
+        #[cfg(feature = "serde")]
+        const LOSS_LIFECYCLE_TAGS: &[&str] = &[$(stringify!($variant)),+];
+    };
+}
+
+loss_lifecycle_events!(
+    OrphanStampSuperseded,
+    VariablesLostQuarantined,
+    ProcessInstanceCompleted,
+    ProcessInstanceTerminated,
+);
+
+/// Whether a journal line could hold an [`Event::is_loss_lifecycle`] event,
+/// judged by its leading event tag alone, so a reader that wants only those
+/// never parses the payload of any other record (#4569).
+///
+/// `false` is a proof: the line starts exactly as [`encode_record_json`]
+/// writes it, with the tag of a variant this build knows and that is not a
+/// loss-lifecycle one. Anything else (another key order, an unknown tag, a
+/// line that does not end an object) is `true`, and the caller's full decode
+/// ([`decode_record_json`]) classifies it as before.
+#[cfg(feature = "serde")]
+pub fn may_be_loss_lifecycle_json(line: &str) -> bool {
+    let line = line.trim_ascii();
+    let event = line.strip_prefix("{\"event\":").unwrap_or(line);
+    let Some((tag, _)) = event
+        .strip_prefix("{\"")
+        .and_then(|rest| rest.split_once("\":"))
+        .filter(|(tag, _)| line.ends_with('}') && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
+    else {
+        return true;
+    };
+    // The tag decides before its payload does: with a `null` payload only an
+    // unknown tag is an unknown variant.
+    LOSS_LIFECYCLE_TAGS.contains(&tag)
+        || matches!(
+            decode_event_json(&format!("{{\"{tag}\":null}}")),
+            Err(EventDecodeError::UnknownVariant { .. })
+        )
+}
+
 /// Decode a single persisted journal line into an [`Event`] under the current
 /// build, classifying any failure into a typed [`EventDecodeError`].
 ///
@@ -4978,7 +5021,9 @@ mod terminal_worker_serde_compat_tests {
 
 #[cfg(all(test, feature = "serde"))]
 mod event_decode_tests {
-    use super::{decode_event_json, Event, EventDecodeError};
+    use super::{
+        decode_event_json, encode_record_json, may_be_loss_lifecycle_json, Event, EventDecodeError,
+    };
 
     /// A well-formed record naming a variant this build does not define is a
     /// typed `UnknownVariant` rejection carrying the offending tag — the
@@ -5054,6 +5099,59 @@ mod event_decode_tests {
                 reused_process_definition_key: 0
             }
         );
+    }
+
+    /// #4569: the tag filter agrees with [`Event::is_loss_lifecycle`] in both
+    /// wire forms, and never rules out a line it cannot classify.
+    #[test]
+    fn loss_lifecycle_tag_filter_matches_the_event_filter() {
+        let events = [
+            Event::OrphanStampSuperseded {
+                instance_key: 1,
+                episode: 2,
+                kind: Some(crate::OrphanKind::Resident),
+            },
+            Event::VariablesLostQuarantined {
+                instance_key: 1,
+                incident_key: 2,
+                episode: 3,
+            },
+            Event::ProcessInstanceCompleted { instance_key: 1 },
+            Event::ProcessInstanceTerminated { instance_key: 1 },
+            Event::DeploymentCreated {
+                deployment_key: 9,
+                reused_process_definition_key: 0,
+            },
+            Event::IncidentResolved {
+                incident_key: 1,
+                instance_key: 10,
+                job_key: None,
+                resolved_at: 1,
+                operation_reference: None,
+            },
+        ];
+        for event in &events {
+            for reference in [None, Some(7)] {
+                let line = encode_record_json(event, reference).unwrap();
+                assert_eq!(
+                    may_be_loss_lifecycle_json(&line),
+                    event.is_loss_lifecycle(),
+                    "{line}"
+                );
+            }
+        }
+        for line in [
+            r#"{"SomeFutureEvent":{"instance_key":1}}"#,
+            r#"{"event":{"SomeFutureEvent":{}},"operation_reference":1}"#,
+            r#"{"operation_reference":1,"event":{"ProcessInstanceCompleted":{"instance_key":1}}}"#,
+            r#"{"operation_reference":1,"event":{"DeploymentCreated":{"deployment_key":9}}}"#,
+            r#"{ "DeploymentCreated":{"deployment_key":9}}"#,
+            r#"{"DeploymentCreated":{"deployment_key"#,
+            r#""ProcessInstanceCompleted""#,
+            "",
+        ] {
+            assert!(may_be_loss_lifecycle_json(line), "{line}");
+        }
     }
 
     /// Regression (defect class): serde raises the *same* "unknown variant"

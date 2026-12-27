@@ -110,6 +110,8 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
+  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
+  measured peak RSS in the README fails a required check (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production
@@ -581,6 +583,11 @@ clone fresh do not, and hit these traps:
   and removes it afterwards. A binary built against the placeholder serves a
   placeholder page instead of the console.
 
+- **PTY tests skip in sandboxes.** `nano-server-console` tests that need a
+  pseudo-terminal print `SKIPPED: cannot open a PTY …` and pass where the
+  sandbox denies one (#4576); with `CI` set they fail instead. Tests must not
+  read the real `$HOME` either: point it at a temp dir.
+
 ### Checking a server crate in a fresh clone
 
 To `cargo check` / `test` / `clippy` one `server/` member without running
@@ -760,6 +767,9 @@ merges it:
   ],
   "optionalChecks": [
     { "name": "detect changes", "reason": "Path-filter plumbing; every required job needs it, so its failure already fails them." },
+    { "name": "workflow guards (merge gates + CI tiers)", "reason": "Needed by the required 'merge-gates (CI job classification)', which fails when it fails." },
+    { "name": "merge-gates (draft, quick checks only)", "reason": "The name 'merge-gates (CI job classification)' takes on an ordinary draft, so that the required name stays missing until a full run (#4660)." },
+    { "name": "upgrade-harness", "reason": "Runs on merge batches and PRs labelled ci:upgrade-harness; needed by the required 'merge-gates (CI job classification)', which fails when it fails, so it blocks a batch without its absence blocking an ordinary PR (#4660)." },
     { "name": "determinism cell (${{ matrix.os }}, ${{ matrix.profile }})", "reason": "Matrix leg aggregated by the required 'determinism (seed/profile/platform/previous-release)' (always(), fails on a failed leg)." },
     { "name": "server (clippy)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
@@ -768,6 +778,7 @@ merges it:
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (windows data-worker runtime test)", "reason": "Not yet promoted: new windows-latest runtime lane for the data-worker Job Object teardown (#2611); promote once it has a green track record on the Windows runner." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },
@@ -782,8 +793,8 @@ merges it:
     { "workflow": "kani-nightly.yml", "name": "kani (list harnesses)", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
     { "workflow": "kani-nightly.yml", "name": "kani (${{ matrix.harness }})", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
     { "workflow": "kani-nightly.yml", "name": "kani (report failures)", "reason": "Path-gated PR smoke of a nightly/daily lane; aggregate of the non-gating Kani legs." },
-    { "workflow": "parity-camunda-daily.yml", "name": "parity-runtime (nano vs live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime, so it must never block a sibling PR." },
-    { "workflow": "parity-camunda-daily.yml", "name": "parity-coverage (zeebe JaCoCo)", "reason": "Path-gated PR smoke of a nightly/daily lane; the Zeebe half of the coverage ratchet needs the live runtime; the nano half is the required 'parity-coverage (nano llvm-cov)'." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-runtime (nano vs live Camunda 8)", "reason": "Runs on merge batches and PRs labelled ci:parity-camunda, else skipped (#4660); depends on a live Camunda 8 runtime, so it must never block a sibling PR." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-coverage (zeebe JaCoCo)", "reason": "Runs on merge batches and PRs labelled ci:parity-camunda, else skipped (#4660); the Zeebe half of the coverage ratchet needs the live runtime; the nano half is the required 'parity-coverage (nano llvm-cov)'." },
     { "workflow": "parity-exhaustive-nightly.yml", "name": "parity (bounded-exhaustive, TLC + nano + live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime." },
     { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, PR smoke)", "reason": "Path-gated PR smoke of a nightly/daily lane; runs only when its own workflow or the fuzzer changes." },
     { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, nano + live Camunda 8)", "reason": "Never runs on pull_request (if: event != pull_request); depends on a live Camunda 8 runtime." },
@@ -801,15 +812,12 @@ merges it:
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
-    { "workflow": "upgrade-harness-nightly.yml", "name": "upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }}${{ matrix.tag && format(' @ {0}', matrix.tag) || '' }})", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries and a 3-node cluster; the required determinism gate covers the previous-release replay." },
-    { "workflow": "upgrade-harness-nightly.yml", "name": "cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries." },
-    { "workflow": "upgrade-harness-nightly.yml", "name": "downgrade-refusal (previous release binary over HEAD's fenced storage)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binary; the in-process cross_release_recovery test covers the reader contract." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "zeebe-conformance (pinned Zeebe traces vs ZeebeTokenFlow.tla)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs captured Zeebe traces; the required 'formal (tlc)' gates the TLA+ model." },
     { "workflow": "zeebe-fuzz-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the fuzz leg." },
     { "workflow": "zeebe-fuzz-nightly.yml", "name": "zeebe-fuzz (nano vs pinned Zeebe, rotating seeds)", "reason": "Path-gated PR smoke of a nightly/daily lane; rotating seeds by design, so it is a discovery lane, not a deterministic gate." }
   ],
-  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. Sixteen of the eighteen checks are change-gated in ci.yml ('spec-app (Urban App manifest)', required since #3307 after Dependabot's #3291 merged it red, has its own `specapp` filter); 'merge-gates (CI job classification)' (#3307) runs on every event, never change-gated, because it is the guard that every pull-request workflow job is classified; 'intermittent-tests (age gate)' (#2531) is never change-gated (it runs on every PR and merge-queue run and is skipped only on push to main), and reports every open `intermittent-test` issue older than 3 days unless the PR closes it; it is report-only (passes) unless the repo variable INTERMITTENT_GATE_ENFORCE is `true`, when it fails on them: 'site (pages build)' runs the same `.github/actions/site-build` that pages.yml deploys, gated by the `site` filter (pages.yml's `push.paths` plus ci.yml; merge-gates.test.mjs guards that the lists agree, #2592), the eight code checks share the `code` filter (`*code_gate`) — 'engine-wasm (read-model wasm32 type-check)' among them, required since #3086 after a read-model search-parity regression (#2932, #3026) merged through it and turned main red —, 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
+  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. Sixteen of the eighteen checks are change-gated in ci.yml ('spec-app (Urban App manifest)', required since #3307 after Dependabot's #3291 merged it red, has its own `specapp` filter); 'merge-gates (CI job classification)' is the last job of every full CI run and never skips: it fails when any other required job, the workflow guards (#3307) or the upgrade harness failed or was cancelled. An ordinary draft's run (quick checks only, #4660) posts it under another name, so on that head this check is MISSING, which means pending, not passed: the 'skipped' results of a draft run never allow a merge, and marking the PR ready starts the full run that posts it; 'intermittent-tests (age gate)' (#2531) is never change-gated (it runs on every PR and merge-queue run and is skipped only on push to main), and reports every open `intermittent-test` issue older than 3 days unless the PR closes it; it is report-only (passes) unless the repo variable INTERMITTENT_GATE_ENFORCE is `true`, when it fails on them: 'site (pages build)' runs the same `.github/actions/site-build` that pages.yml deploys, gated by the `site` filter (pages.yml's `push.paths` plus ci.yml; merge-gates.test.mjs guards that the lists agree, #2592), the eight code checks share the `code` filter (`*code_gate`) — 'engine-wasm (read-model wasm32 type-check)' among them, required since #3086 after a read-model search-parity regression (#2932, #3026) merged through it and turned main red —, 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
   "doc": "AGENTS.md#merging-prs"
 }
 ```
@@ -822,8 +830,9 @@ fails when a job of **any** workflow triggered by `pull_request` /
 `pull_request_target` is in neither `requiredChecks` nor `optionalChecks` (each
 optional entry states why; `workflow` names its file and defaults to `ci.yml`),
 so a new or renamed job cannot silently stay non-required (#3086, #3307). It
-runs in the required `merge-gates (CI job classification)` job, which has no
-path filter, so it cannot skip on the PR that needs it.
+runs in the `workflow guards (merge gates + CI tiers)` job, which has no path
+filter, so it cannot skip on the PR that needs it, and the required
+`merge-gates (CI job classification)` job fails when it fails.
 
 When required checks change, synchronize **live GitHub branch protection** too.
 From the repository root, with `scripts/` dependencies installed (`cd scripts && npm ci`) and an admin-capable
@@ -845,15 +854,33 @@ and produce fresh head CI before merging. Reading/updating branch protection
 requires admin permission, so this live check is an explicit admin operation,
 not a check run with the read-only CI token.
 
-- Merge is a manual act. CI runs **once when the PR is opened**; follow-up pushes
-  (review-fix commits) deliberately do **not** re-run CI, to keep review cycles
-  cheap. So the recommended flow is: **open the PR as a draft** (`gh pr create
-  --draft`) — the `opened` run gives early breakage signal — converge Copilot
-  review, then **mark it ready at convergence** (`gh pr ready <n>`). Marking ready
-  fires a fresh `pull_request` (`ready_for_review`) CI run on the head, and that
-  run is what GitHub branch protection counts to allow the merge. Once those head
-  checks are green (and review threads are resolved), merge via the UI **Merge**
-  button or a **`@mergifyio queue`** comment.
+- Merge is a manual act. **Open the PR as a draft** (`gh pr create --draft`),
+  converge Copilot review, then **mark it ready at convergence** (`gh pr ready
+  <n>`). Follow-up pushes do not run CI. Once the full run is green (and review
+  threads are resolved), merge with a **`@mergifyio queue`** comment or the UI
+  **Merge** button. Only the queue runs the batch-only checks below.
+- **CI tiers (#4660).** The `tier` step in `ci.yml` decides; `scripts/ci-tiers.test.mjs`
+  pins it.
+
+  | Run | Jobs |
+  |---|---|
+  | Ordinary draft | rustfmt, `server (clippy)`, `server (build test archive)`, the always-on guards |
+  | Ready PR | Full suite (change-gated) |
+  | Mergify batch draft (`mergify/merge-queue/*`) | Full suite, upgrade harness (path-gated, blocks), live Camunda parity (path-gated, does not block) |
+  | Push to `main` | Full suite; live Camunda parity (path-gated) |
+
+  A draft's skipped jobs cannot allow a merge: only a full run posts the required
+  `merge-gates (CI job classification)` check. The draft run posts
+  `merge-gates (draft, quick checks only)` instead, so the required check stays
+  "Expected" from the draft run, through marking the PR ready, until the full run
+  on that head passes. To make a new job run on drafts, gate it on a `quick_*`
+  output of `changes` and add it to the `needs` of `merge-gates`.
+- **Upgrade harness and live Camunda parity do not run on ordinary PRs.** To run
+  one early, add the **`ci:upgrade-harness`** or **`ci:parity-camunda`** label
+  before marking the PR ready (or close and reopen it); their path filters still
+  apply. A labelled PR is blocked by a failing upgrade harness. `.mergify.yml`
+  sets `merge_conditions` so that Mergify always validates in a batch; without it,
+  an up-to-date PR would merge directly and skip the harness.
 - **Do not use `workflow_dispatch` as the merge finalizer** — its runs do NOT
   satisfy branch-protection required status checks (GitHub only counts the PR's
   own push/pull_request check suite). If a PR wasn't opened as a draft, produce
