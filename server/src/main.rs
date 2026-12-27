@@ -26911,10 +26911,17 @@ impl ServerImpl {
         // is already established it never re-promotes `p` at a climbing epoch
         // while the metric merely lags. The budget comfortably exceeds the raft
         // election ceiling (`NANOBPMN_RAFT_ELECTION_MAX_MS`, default 1s).
-        part.wait_for_self_leadership(std::time::Duration::from_millis(
-            LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
-        ))
-        .await;
+        if let Err(e) = part
+            .wait_for_self_leadership(std::time::Duration::from_millis(
+                LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
+            ))
+            .await
+        {
+            tracing::warn!(
+                "leader-durable: node {me} could not promote itself leader of partition {p} (epoch {epoch}): {e}"
+            );
+            return None;
+        }
         tracing::info!(
             "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
         );
