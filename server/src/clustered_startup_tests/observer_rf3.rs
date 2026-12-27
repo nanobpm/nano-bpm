@@ -3485,8 +3485,9 @@ fn mark_adoption_pending(node: &ServerImpl, p: u64) {
 }
 
 /// Writes a durable log of `p` in `dir` whose persisted vote makes node `me`
-/// the group's leader, then stops the core.
-async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path) {
+/// the group's leader, then stops the core. `snapshot` also publishes a durable
+/// snapshot, which is what makes the directory a seeded hand-off target.
+async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path, snapshot: bool) {
     let part = crate::raft::RaftPartition::bootstrap_member(
         me,
         p,
@@ -3503,6 +3504,9 @@ async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path) {
         part.wait_for_self_leadership(std::time::Duration::from_secs(30))
             .await
     );
+    if snapshot {
+        part.compact_to_applied(30_000).await.expect("snapshot");
+    }
     part.crash().await.expect("stopped");
 }
 
@@ -3531,7 +3535,7 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
     for pending in [false, true] {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join(format!("p{p}"));
-        write_leader_log(1, p, &dir).await;
+        write_leader_log(1, p, &dir, false).await;
         let part = Arc::new(
             crate::host_legacy_partition_owner(
                 1,
@@ -3587,20 +3591,8 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
         assert!(status.success(), "the durable boot (child process) failed");
         return;
     }
-    let topology = cluster::Topology {
-        node_id: 1,
-        peers: vec!["http://127.0.0.1:9".to_string(); 4],
-        num_partitions: 3,
-        replication_factor: 3,
-        observers: vec![OBSERVER],
-    };
-    let journals: Vec<Journal> = topology
-        .local_partitions()
-        .iter()
-        .map(|p| Journal::in_memory_partition(*p))
-        .collect();
-    let owned = topology.local_partitions()[0];
-    let node = build_server_in_memory(journals, topology);
+    let node = unbooted_voter();
+    let owned = node.engine.topology().local_partitions()[0];
     let followed = followed_partition(&node);
     let root = PathBuf::from(std::env::var_os("NANOBPMN_DATA_DIR").expect("data dir"));
     set_promotion_root(&node, &root);
@@ -3609,7 +3601,7 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
     let mut before = Vec::new();
     for p in [owned, followed] {
         let dir = crate::raft_log_dir_for(p).expect("durable");
-        write_leader_log(1, p, &dir).await;
+        write_leader_log(1, p, &dir, false).await;
         if p == followed {
             crate::write_deploy_raft_log_marker(&dir).expect("marker");
         }
@@ -3647,6 +3639,91 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
         assert!(!receiver.is_suspended() && !receiver.is_shutdown());
     }
     shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+}
+
+/// Voter 1 of the observer cluster before its Raft bootstrap: it hosts no core.
+fn unbooted_voter() -> ServerImpl {
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec!["http://127.0.0.1:9".to_string(); 4],
+        num_partitions: 3,
+        replication_factor: 3,
+        observers: vec![OBSERVER],
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    build_server_in_memory(journals, topology)
+}
+
+/// #4312 review: boot read an adoption record, then a NEWER adoption could not
+/// be recorded before the recorded lineage was hosted. That lineage is
+/// abandoned too, so boot starts no core on it, whether it is a plain adoption
+/// or a reserved hand-off whose seeded voting log would be resumed, and touches
+/// no file; the re-announcement hosts the receiver. Red before the fix: both
+/// were hosted. A leftover mark for exactly the recorded lineage is not newer:
+/// the recorded lineage is hosted and the mark cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_adoption_is_not_hosted_under_a_newer_pending_one() {
+    let (recorded_epoch, incumbent) = (50, 0);
+    let promoted = u64::from(OBSERVER);
+    for (reserved, newer) in [(true, true), (false, true), (true, false), (false, false)] {
+        let case = format!("reserved {reserved}, newer {newer}");
+        let node = unbooted_voter();
+        let p = followed_partition(&node);
+        let root = tempfile::tempdir().expect("tempdir");
+        set_promotion_root(&node, root.path());
+        crate::adopted_lineage::record_adoption(root.path(), 1, p, recorded_epoch, incumbent)
+            .expect("recorded");
+        if reserved {
+            let from = (incumbent, recorded_epoch);
+            assert!(
+                crate::adopted_lineage::reserve_adoption_for_handoff(root.path(), 1, p, from, None)
+                    .expect("reserved")
+            );
+        }
+        let dir = node.raft_member_dir(p).expect("member dir");
+        if reserved {
+            write_leader_log(1, p, &dir, true).await;
+        }
+        let adopted = node.recover_adopted_lineages_at_boot(node.engine.topology())[&p];
+        assert_eq!(adopted.handoff_reserved, reserved);
+        let before = reserved.then(|| dir_contents(&dir));
+
+        let blocked = block_record_writes(root.path());
+        if newer {
+            assert!(!node.handle_promotion(p, 99, promoted).await, "unrecorded");
+        } else {
+            node.promotion_adoption_pending
+                .lock()
+                .expect("pending lock")
+                .insert(p, 1);
+        }
+        assert!(node.peer_adoption_pending(p), "{case}");
+        let engine = node.replica_engine_for(p).await.expect("replica engine");
+        let transport = Arc::new(crate::raft_net::LocalCluster::default());
+        node.host_adopted_receiver(p, adopted, engine, transport, true)
+            .await;
+
+        if newer {
+            assert!(
+                node.raft_registry().get(p).is_none(),
+                "the abandoned lineage is not hosted ({case})"
+            );
+            assert_eq!(reserved.then(|| dir_contents(&dir)), before, "{case}");
+            std::fs::remove_dir(&blocked).expect("writable again");
+            assert!(node.handle_promotion(p, 99, promoted).await, "retried");
+        }
+        assert!(!node.promotion_adoption_pending(p), "{case}");
+        let receiver = node.raft_registry().get(p).expect("receiver");
+        assert!(
+            !receiver.is_suspended() && !receiver.is_shutdown(),
+            "{case}"
+        );
+        shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
+    }
 }
 
 /// #4312: an accepted hand-off replaces a suspended core. Kept as the

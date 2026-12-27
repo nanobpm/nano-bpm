@@ -25391,7 +25391,7 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
-                if server.boot_leaves_unhosted(p) {
+                if server.boot_leaves_unhosted(p, None) {
                     continue;
                 }
                 let hosted = if owner_legacy {
@@ -25512,7 +25512,7 @@ impl ServerImpl {
                     if server.raft_registry().get(p).is_some() {
                         continue;
                     }
-                    if server.boot_leaves_unhosted(p) {
+                    if server.boot_leaves_unhosted(p, None) {
                         continue;
                     }
                     let Some(engine) = server.engine.local_for_partition(p).cloned() else {
