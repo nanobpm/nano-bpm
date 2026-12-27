@@ -107,6 +107,12 @@ impl Engine {
             .collect()
     }
 
+    /// The local part of the last key this engine issued: where its key
+    /// allocator stands. Pure read.
+    pub fn last_local_key(&self) -> u64 {
+        self.next_local
+    }
+
     /// The journal form of every soft (leader-local) activation held now, so a
     /// planned handover can make them durable before its fence position
     /// (#4333): the next leader then honours each lock instead of handing the
