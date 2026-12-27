@@ -3,6 +3,7 @@
     "ActivationBodyPending",
     "AdHocActivated",
     "AdHocToolActivated",
+    "AdhocContainerOutputsActivated",
     "AgentInstanceCompleted",
     "AgentInstanceCreated",
     "AgentInstanceUpdated",
@@ -14,6 +15,7 @@
     "CallReleaseStarted",
     "CalledProcessSeeded",
     "CallerAttributed",
+    "CapabilitiesActivated",
     "ClusterVariableCreated",
     "ClusterVariableDeleted",
     "ClusterVariableUpdated",
@@ -193,6 +195,6 @@
   ],
   "max_key": 19,
   "open_jobs": 3,
-  "release": "v0.28.0",
-  "snapshot_format_version": 16
+  "release": "v0.30.1",
+  "snapshot_format_version": 18
 }

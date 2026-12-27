@@ -627,6 +627,29 @@ fn shape_plan(
         Op::Lte => vec![lo(MATCHING)],
         _ => values,
     };
+    // A prefix-guarded field (#4363) is indexed on its first `len`
+    // characters only: every row shares that prefix, so the measured work is
+    // the collision scan a prefix seek still owes before its LIMIT.
+    let (matching, non_matching, values) =
+        match resource.prefix_guards.iter().find(|g| g.field == f.name) {
+            Some(g) => {
+                let pad = "p".repeat(usize::try_from(g.len).unwrap_or(0));
+                let cell = |c: Cell| match c {
+                    Cell::Text(t) => Cell::Text(format!("{pad}{t}")),
+                    c => c,
+                };
+                let value = |v: Value| match v {
+                    Value::Text(t) => Value::Text(format!("{pad}{t}")),
+                    v => v,
+                };
+                (
+                    matching.into_iter().map(cell).collect(),
+                    non_matching.into_iter().map(cell).collect(),
+                    values.into_iter().map(value).collect(),
+                )
+            }
+            None => (matching, non_matching, values),
+        };
     Ok(Plan {
         matching,
         non_matching,
@@ -918,6 +941,21 @@ pub fn shape_cost(
     n: usize,
     variant: usize,
 ) -> Result<u64, CostError> {
+    shape_cost_window(conn, resource, shape, n, variant, PAGE)
+}
+
+/// [`shape_cost`] with the page reading `window` rows instead of [`PAGE`].
+/// An offset page is served by reading `from + limit` keys and dropping the
+/// first `from` (#3984), so its deepest allowed read is
+/// [`MAX_RESULT_WINDOW`](super::MAX_RESULT_WINDOW) rows.
+pub fn shape_cost_window(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+    variant: usize,
+    window: usize,
+) -> Result<u64, CostError> {
     let tx = conn.unchecked_transaction().map_err(failed)?;
     let out = (|| -> Result<u64, CostError> {
         let conn: &Connection = &tx;
@@ -991,12 +1029,12 @@ pub fn shape_cost(
         for direction in [PageDirection::After, PageDirection::Before] {
             let spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: None,
                 direction,
-                limit: PAGE,
+                limit: window,
             };
-            let q = compile(resource, &spec, None, PAGE + 1).map_err(failed)?;
+            let q = compile(resource, &spec, None, window.saturating_add(1)).map_err(failed)?;
             // A predicate left to the in-memory matcher (a pushed-down
             // superset such as `$like`) makes paging traverse non-matching
             // rows until a page fills: a `LIMIT` query cannot measure that,
@@ -1057,6 +1095,38 @@ pub fn measure_variant(
     };
     let large =
         shape_cost(conn, resource, shape, n.saturating_mul(4), variant).map_err(String::from)?;
+    let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
+    Ok(if large <= limit {
+        CostVerdict::Flat { small, large }
+    } else {
+        CostVerdict::Grows { small, large }
+    })
+}
+
+/// Measures `shape` (variant 0) as the deepest offset page the REST layer
+/// admits (#3984): a page reading [`MAX_RESULT_WINDOW`](super::MAX_RESULT_WINDOW)
+/// rows, over `n` and `4n` rows of history. `n` must exceed the window, so
+/// the flat verdict proves the read stops at the window however much history
+/// lies beyond it.
+pub fn measure_max_offset(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &CostShape,
+    n: usize,
+) -> Result<CostVerdict, String> {
+    let window = super::MAX_RESULT_WINDOW;
+    if n <= window {
+        return Err(format!(
+            "history {n} does not exceed the result window {window}"
+        ));
+    }
+    let small = match shape_cost_window(conn, resource, shape, n, 0, window) {
+        Ok(s) => s,
+        Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
+        Err(CostError::Failed(e)) => return Err(e),
+    };
+    let large = shape_cost_window(conn, resource, shape, n.saturating_mul(4), 0, window)
+        .map_err(String::from)?;
     let limit = small.saturating_add(small.saturating_mul(MAX_GROWTH_PERCENT) / 100);
     Ok(if large <= limit {
         CostVerdict::Flat { small, large }
@@ -1205,6 +1275,7 @@ mod tests {
     fn a_seed_drifting_from_its_expression_fails() {
         use crate::query::resources::process::PROCESS_INSTANCES;
         let drifted = ResourceDecl {
+            prefix_guards: &[],
             seeds: &[super::super::field::FieldSeed {
                 field: "suspended",
                 seed: ExprSeed::NotNull {
@@ -1272,12 +1343,24 @@ mod tests {
     #[test]
     fn a_count_preserving_drift_fails() {
         use crate::query::resources::process::PROCESS_DEFINITIONS;
-        let drifted = with_column(
-            PROCESS_DEFINITIONS,
-            "isLatestVersion",
-            "version = (SELECT MIN(l.version) FROM process_definitions l \
-             WHERE l.process_id = process_definitions.process_id)",
-        );
+        // `isLatestVersion` is a projected column since #4236; re-declare it
+        // as the latest-in-group expression, drifted to MIN, with its seed.
+        let drifted = ResourceDecl {
+            prefix_guards: &[],
+            seeds: &[super::super::field::FieldSeed {
+                field: "isLatestVersion",
+                seed: ExprSeed::LatestInGroup {
+                    group: "process_id",
+                    version: "version",
+                },
+            }],
+            ..with_column(
+                PROCESS_DEFINITIONS,
+                "isLatestVersion",
+                "version = (SELECT MIN(l.version) FROM process_definitions l \
+                 WHERE l.process_id = process_definitions.process_id)",
+            )
+        };
         let pair = CostShape::Pair {
             a: "version",
             b: "isLatestVersion",

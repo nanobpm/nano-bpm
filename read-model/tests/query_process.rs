@@ -122,7 +122,6 @@ fn walk<R>(
     key_of: impl Fn(&R) -> i64,
     value_of: impl Fn(&R, &str) -> Value + Copy,
 ) {
-    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
     store
         .with_read_conn(|c| {
             let walked = differential_walk(
@@ -131,7 +130,7 @@ fn walk<R>(
                 spec,
                 rows,
                 &key_of,
-                |r| value_of(r, sort_field.as_deref().unwrap_or("")),
+                value_of,
                 |r| spec_matches(resource, r, &spec.predicates, value_of),
                 |_, _, _| panic!("process predicates are all pushed down"),
             );
@@ -191,7 +190,7 @@ fn process_instances_match_the_reference_for_every_operator_and_sort() {
             for limit in [1, 4, 100] {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     limit,
                     ..QuerySpec::default()
                 };
@@ -322,7 +321,7 @@ fn assert_every_order_is_index_served(store: &ReadStore, resource: &ResourceDecl
     for sort in sorts(resource) {
         for direction in [PageDirection::After, PageDirection::Before] {
             let spec = QuerySpec {
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 direction,
                 limit: 50,
                 ..QuerySpec::default()
@@ -362,10 +361,10 @@ fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
                 Op::Eq,
                 vec![Value::Text(instances()[0].def_id.clone())],
             )],
-            sort: Some(Sort {
+            sort: vec![Sort {
                 field: "startDate".into(),
                 descending,
-            }),
+            }],
             limit: 50,
             ..QuerySpec::default()
         };
@@ -481,9 +480,10 @@ fn definition_store(rows: &[Def]) -> ReadStore {
         .with_read_conn(|c| {
             for r in rows {
                 c.execute(
-                    "INSERT INTO process_definitions (key, process_id, version, suspended) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![r.key, r.id, r.version, r.suspended],
+                    "INSERT INTO process_definitions \
+                     (key, process_id, version, suspended, is_latest) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![r.key, r.id, r.version, r.suspended, r.latest],
                 )?;
             }
             Ok(())
@@ -521,7 +521,7 @@ fn process_definitions_match_the_reference_for_every_operator_and_sort() {
             for limit in [1, 3, 100] {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     limit,
                     ..QuerySpec::default()
                 };
@@ -555,11 +555,14 @@ fn process_definition_filters_read_their_index() {
                 plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
                 "{p:?}: {plan:?}"
             ),
-            "processDefinitionId" | "version" | "isLatestVersion" => {
-                // `version` alone narrows nothing without its id, and the
-                // latest-version flag is per-id; both still resolve the
-                // per-id maximum by a seek on the (id, version) index. The
-                // table is bounded by deployments, not by run volume.
+            "isLatestVersion" => assert!(
+                plan_uses_index(&plan, "qx_process_definitions_is_latest"),
+                "{p:?}: {plan:?}"
+            ),
+            "processDefinitionId" | "version" => {
+                // `version` alone narrows nothing without its id; the id
+                // filter seeks the (id, version) index. The table is
+                // bounded by deployments, not by run volume.
                 assert!(
                     plan_uses_index(&plan, "idx_process_definitions_id_version")
                         || (p.field == "processDefinitionId"
@@ -614,9 +617,9 @@ fn assert_every_cursored_order_seeks(
         };
         for direction in [PageDirection::After, PageDirection::Before] {
             let spec = QuerySpec {
-                sort: sort.clone(),
+                sort: sort.clone().into_iter().collect(),
                 cursor: Some(Cursor {
-                    sort_value: sort_value.clone(),
+                    sort_values: vec![sort_value.clone()],
                     key: cursor_key,
                 }),
                 direction,
@@ -746,7 +749,7 @@ fn incident_toggled_between_pages_never_repeats_or_skips_other_rows() {
             for toggled in &rows {
                 let store = instance_store(&rows);
                 let spec = QuerySpec {
-                    sort: sort.clone(),
+                    sort: sort.clone().into_iter().collect(),
                     direction,
                     limit: 5,
                     ..QuerySpec::default()

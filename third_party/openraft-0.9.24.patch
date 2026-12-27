@@ -143,7 +143,24 @@ diff -ruN third_party/openraft-0.9.24/src/config/mod.rs third_party/openraft-0.9
 diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft-0.9.24/src/core/raft_core.rs
 --- third_party/openraft-0.9.24/src/core/raft_core.rs
 +++ third_party/openraft-0.9.24/src/core/raft_core.rs
-@@ -748,7 +748,19 @@
+@@ -206,6 +206,16 @@
+ 
+     pub(crate) command_state: CommandState,
+ 
++    /// Whether the engine's command queue is blocked on a command that waits for a callback, e.g.
++    /// the reply to a snapshot install that has not finished.
++    ///
++    /// Nothing queued behind it runs, including `SendVote` and replies to the leader, so an
++    /// election started meanwhile can not be conducted. See `handle_tick_election()`.
++    pub(crate) output_blocked: bool,
++
++    /// When the engine's command queue last drained after it had been blocked.
++    pub(crate) output_unblocked_at: Option<InstantOf<C>>,
++
+     pub(crate) span: Span,
+ 
+     pub(crate) _p: PhantomData<SM>,
+@@ -748,7 +758,19 @@
              end
          );
  
@@ -164,6 +181,79 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              return Ok(());
          }
  
+@@ -885,6 +907,7 @@
+             if let Some(cmd) = res {
+                 tracing::debug!("early return: postpone command: {:?}", cmd);
+                 self.engine.output.postpone_command(cmd);
++                self.output_blocked = true;
+ 
+                 if tracing::enabled!(Level::DEBUG) {
+                     for c in self.engine.output.iter_commands().take(8) {
+@@ -896,6 +919,11 @@
+             }
+         }
+ 
++        if self.output_blocked {
++            self.output_blocked = false;
++            self.output_unblocked_at = Some(C::now());
++        }
++
+         Ok(())
+     }
+ 
+@@ -1482,6 +1510,19 @@
+                 return;
+             }
+ 
++            // While the command queue is blocked, the vote requests of a new election would only be
++            // queued: every timeout would raise the term again, and unblocking would then send all
++            // of them at once and depose a healthy leader. The leader has not heard from this node
++            // meanwhile either, so once unblocked give it a full timeout to get through.
++            //
++            // The blocked state is a flag, not the time it was last seen: this task can be
++            // descheduled for longer than the timeout, and the first tick after that comes here
++            // before the queue is examined again.
++            if self.output_blocked || self.output_unblocked_at > Some(now - election_timeout) {
++                tracing::debug!("command queue is or was recently blocked, do not elect");
++                return;
++            }
++
+             tracing::info!("election timeout passed, check if it is a voter for election");
+         }
+ 
+diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.24/src/defensive.rs
+--- third_party/openraft-0.9.24/src/defensive.rs
++++ third_party/openraft-0.9.24/src/defensive.rs
+@@ -10,6 +10,7 @@
+ use crate::StorageError;
+ use crate::Violation;
+ 
++/// Check that `entries` are exactly the entries of `range`: both ends present and no gap between.
+ pub fn check_range_matches_entries<C: RaftTypeConfig, RB: RangeBounds<u64> + Debug + OptionalSend>(
+     range: RB,
+     entries: &[C::Entry],
+@@ -63,5 +64,21 @@
+         }
+     }
+ 
++    // nano-bpm local patch: the ends alone do not prove the range is complete. Without this, a gap
++    // in the middle of the log is applied across silently.
++    for pair in entries.windows(2) {
++        let want = pair[0].get_log_id().index + 1;
++        let got = pair[1].get_log_id().index;
++        if got != want {
++            return Err(
++                DefensiveError::new(ErrorSubject::LogIndex(want), Violation::LogIndexNotFound {
++                    want,
++                    got: Some(got),
++                })
++                .into(),
++            );
++        }
++    }
++
+     Ok(())
+ }
 diff -ruN third_party/openraft-0.9.24/src/engine/engine_config.rs third_party/openraft-0.9.24/src/engine/engine_config.rs
 --- third_party/openraft-0.9.24/src/engine/engine_config.rs
 +++ third_party/openraft-0.9.24/src/engine/engine_config.rs
@@ -773,6 +863,18 @@ diff -ruN third_party/openraft-0.9.24/src/raft/message/append_entries.rs third_p
          }
      }
  }
+diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.24/src/raft/mod.rs
+--- third_party/openraft-0.9.24/src/raft/mod.rs
++++ third_party/openraft-0.9.24/src/raft/mod.rs
+@@ -299,6 +299,8 @@
+             tx_server_metrics,
+ 
+             command_state: CommandState::default(),
++            output_blocked: false,
++            output_unblocked_at: None,
+             span: core_span,
+ 
+             _p: Default::default(),
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
@@ -831,3 +933,66 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
  
                  Ok(None)
+diff -ruN third_party/openraft-0.9.24/src/storage/helper.rs third_party/openraft-0.9.24/src/storage/helper.rs
+--- third_party/openraft-0.9.24/src/storage/helper.rs
++++ third_party/openraft-0.9.24/src/storage/helper.rs
+@@ -1,14 +1,13 @@
+ use std::marker::PhantomData;
+ use std::sync::Arc;
+ 
+-use anyerror::AnyError;
+-
+ use crate::display_ext::DisplayOptionExt;
+ use crate::engine::LogIdList;
+ use crate::entry::RaftPayload;
+ use crate::log_id::RaftLogId;
+ use crate::raft_state::io_state::log_io_id::LogIOId;
+ use crate::raft_state::IOState;
++use crate::storage::RaftLogReaderExt;
+ use crate::storage::RaftLogStorage;
+ use crate::storage::RaftStateMachine;
+ use crate::type_config::TypeConfigExt;
+@@ -17,12 +16,10 @@
+ use crate::EffectiveMembership;
+ use crate::LogIdOptionExt;
+ use crate::MembershipState;
+-use crate::RaftLogReader;
+ use crate::RaftSnapshotBuilder;
+ use crate::RaftState;
+ use crate::RaftTypeConfig;
+ use crate::StorageError;
+-use crate::StorageIOError;
+ use crate::StoredMembership;
+ 
+ /// StorageHelper provides additional methods to access a [`RaftLogStorage`] and
+@@ -189,27 +186,9 @@
+ 
+         while start < end {
+             let chunk_end = std::cmp::min(end, start + chunk_size);
+-            let entries = log_reader.try_get_log_entries(start..chunk_end).await?;
+-
+-            let first = entries.first().map(|x| x.get_log_id().index);
+-            let last = entries.last().map(|x| x.get_log_id().index);
+-
+-            let make_err = || {
+-                let err = AnyError::error(format!(
+-                    "Failed to get log entries, expected index: [{}, {}), got [{:?}, {:?})",
+-                    start, chunk_end, first, last
+-                ));
+-
+-                tracing::error!("{}", err);
+-                err
+-            };
+-
+-            if first != Some(start) {
+-                return Err(StorageIOError::read_log_at_index(start, make_err()).into());
+-            }
+-            if last != Some(chunk_end - 1) {
+-                return Err(StorageIOError::read_log_at_index(chunk_end - 1, make_err()).into());
+-            }
++            // nano-bpm local patch: `get_log_entries` rejects a gap anywhere in the chunk; the upstream
++            // check here covered only its first and last entry.
++            let entries = log_reader.get_log_entries(start..chunk_end).await?;
+ 
+             tracing::info!(
+                 "re-apply {} log entries: [{}, {}),",

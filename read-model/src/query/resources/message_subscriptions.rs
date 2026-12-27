@@ -55,6 +55,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "messageSubscriptions",
     table: "message_subscriptions",
     key_column: "subscription_key",
+    identity: &[],
     fields: &[
         field(
             "messageSubscriptionKey",
@@ -71,6 +72,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -80,6 +82,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
     name: "correlatedMessageSubscriptions",
     table: "correlated_message_subscriptions",
     key_column: "rowid",
+    identity: &[],
     fields: &[
         field("messageKey", "message_key", ColumnType::Key),
         field("subscriptionKey", "subscription_key", ColumnType::Key),
@@ -93,6 +96,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    prefix_guards: &[],
     seeds: &[],
     guards: &[],
 };
@@ -1733,6 +1737,52 @@ pub fn message_start_subscriptions(
     Ok(out)
 }
 
+/// The message start subscriptions on this shard that carry a non-empty MCP
+/// tool name (#1499) — only those named `tool_name` when given — under
+/// `budget`: more matches fail with [`ReadModelError::RowBudgetExceeded`]
+/// after reading `budget + 1` rows. Both forms seek the partial
+/// `idx_message_start_subscriptions_tool` index, so subscriptions without a
+/// tool are never examined.
+pub fn tool_start_subscriptions(
+    conn: &Connection,
+    tool_name: Option<&str>,
+    budget: usize,
+) -> Result<Vec<MessageStartSubscriptionRow>, ReadModelError> {
+    let limit = i64::try_from(budget.saturating_add(1)).unwrap_or(i64::MAX);
+    // Two statements, not `?1 IS NULL OR …`: the OR would turn the named
+    // read's index seek into a scan of every tool.
+    let (mut stmt, params) = match tool_name {
+        None => (
+            conn.prepare_cached(&format!(
+                "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions \
+                 WHERE tool_name <> '' LIMIT ?1"
+            ))?,
+            vec![rusqlite::types::Value::Integer(limit)],
+        ),
+        Some(name) => (
+            conn.prepare_cached(&format!(
+                "SELECT {MESSAGE_START_SUBSCRIPTION_COLS} FROM message_start_subscriptions \
+                 WHERE tool_name <> '' AND tool_name = ?1 LIMIT ?2"
+            ))?,
+            vec![
+                rusqlite::types::Value::Text(name.to_string()),
+                rusqlite::types::Value::Integer(limit),
+            ],
+        ),
+    };
+    let mut out = Vec::new();
+    for row in stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        map_message_start_subscription,
+    )? {
+        if out.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// The deployed process definitions among `keys` on this shard (with
 /// `is_latest`), read by primary key in chunks. Absent keys are missing.
 pub fn process_definitions_by_keys(
@@ -1773,7 +1823,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        46,
+        43,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -1822,7 +1872,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        8,
+        7,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

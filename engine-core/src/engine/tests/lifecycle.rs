@@ -9608,3 +9608,40 @@ fn signal_correlated_routes_by_local_keys_not_shared_signal_key() {
     };
     assert_eq!(correlated.owning_partition(), 1);
 }
+
+#[test]
+fn incremental_replay_equals_replay_of_every_prefix() {
+    // `Replay` is the accumulator `Engine::replay` runs: after any prefix,
+    // its engine must equal a fresh replay of that prefix (#4334).
+    let mut live = Engine::new();
+    let mut log: Vec<Event> = Vec::new();
+    log.extend(
+        live.apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    log.extend(
+        live.apply_command(Command::create_instance("order"))
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    log.push(Event::RaftEntryApplied {
+        index: 7,
+        raft_state: "s".into(),
+        start_dispatch_rr: 3,
+    });
+    let mut acc = crate::Replay::new(0);
+    for n in 0..=log.len() {
+        if n > 0 {
+            acc.push(&log[n - 1]);
+        }
+        let a = acc.engine();
+        let b = Engine::replay(log[..n].iter().cloned());
+        assert_eq!(a.state, b.state, "prefix {n}");
+        assert_eq!(a.next_local, b.next_local, "prefix {n}");
+        assert_eq!(a.raft_applied(), b.raft_applied(), "prefix {n}");
+        assert_eq!(a.start_dispatch_rr(), b.start_dispatch_rr(), "prefix {n}");
+    }
+}

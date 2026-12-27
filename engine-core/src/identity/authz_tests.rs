@@ -308,6 +308,25 @@ fn groups_roles_and_mapping_rules_resolve_like_membership_state_adapter() {
         Ok(())
     );
 
+    // #2829: an explicit empty groups claim is present, so it does not fall
+    // back to the mapping-rule group (Camunda's `instanceof List`).
+    bob.user_groups_claims = Vec::new();
+    bob.user_groups_claim_present = true;
+    let r = resolve_caller(&s, &bob).expect("principal");
+    assert!(r.groups.is_empty(), "explicit [] keeps no group: {r:?}");
+    assert!(check(
+        &s,
+        &ENABLED,
+        CommandCaller::Client(Some(&bob)),
+        &deploy,
+        None
+    )
+    .is_err());
+    // An absent claim falls back to stored memberships.
+    bob.user_groups_claim_present = false;
+    let r = resolve_caller(&s, &bob).expect("principal");
+    assert!(r.groups.contains("eng"));
+
     // Direct group membership of a client.
     run(
         &mut s,
@@ -583,10 +602,10 @@ fn reference(
     claims: Option<&CallerClaims>,
     required: &RequiredAuthorization,
     tenant: Option<&str>,
-) -> Result<(), ()> {
+) -> Result<(), AuthorizationRejection> {
     let Some(claims) = claims else {
         return if policy.authorizations_enabled {
-            Err(())
+            Err(AuthorizationRejection::no_principal())
         } else {
             Ok(())
         };
@@ -596,7 +615,7 @@ fn reference(
     }
     let Some(r) = resolve_caller(s, claims) else {
         return if policy.authorizations_enabled {
-            Err(())
+            Err(AuthorizationRejection::no_principal())
         } else {
             Ok(())
         };
@@ -613,11 +632,16 @@ fn reference(
                 }
         });
         if !ok {
-            return Err(());
+            // Permission before tenant (Camunda's `CslAuthorizationCheck`
+            // before `CslTenantCheck`, #2831): a principal without a grant is
+            // `FORBIDDEN` even when it is also outside the tenant.
+            return Err(AuthorizationRejection::permission(required));
         }
     }
     match tenant {
-        Some(t) if policy.multi_tenancy_checks_enabled && !r.tenants.contains(t) => Err(()),
+        Some(t) if policy.multi_tenancy_checks_enabled && !r.tenants.contains(t) => {
+            Err(AuthorizationRejection::tenant_forbidden(t))
+        }
         _ => Ok(()),
     }
 }
@@ -760,7 +784,9 @@ proptest! {
         });
         let got = check(&s, &policy, CommandCaller::Client(claims.as_ref()), &required, treq.as_ref());
         let want = reference(&s, &policy, claims.as_ref(), &required, tenant.map(|t| IDS[t]));
-        prop_assert_eq!(got.is_ok(), want.is_ok());
+        // The exact rejection, not just allow/deny: a tenant denial only
+        // after the permission check passed (#2831).
+        prop_assert_eq!(got, want);
     }
 }
 

@@ -97,8 +97,11 @@ const LOG_TARGET: &str = module_path!();
 
 mod batch;
 mod batcher;
+mod caller_gate;
+mod capability_activation;
 mod command;
 mod digest_ledger;
+mod halt;
 mod install;
 mod mem_log;
 mod orphan;
@@ -110,8 +113,14 @@ mod tuning;
 
 pub use batch::*;
 pub use batcher::*;
+pub use capability_activation::{
+    FEATURE_CAPABILITY_ACTIVATION_LATCH, LATCHABLE_FEATURES, due_activations, first_unknown,
+    is_latchable,
+};
 pub use command::*;
 pub use digest_ledger::*;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use halt::InstallBarrier;
 pub use install::*;
 pub use mem_log::*;
 use orphan::*;

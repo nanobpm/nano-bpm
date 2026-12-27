@@ -120,7 +120,10 @@ runs as a supervised process**. Both are gated by a per-workspace trust store at
   prompting;
 - a global **yolo** bypass — trust everything.
 
-Both are **off by default**; built-in packs are pre-trusted. Manifest reading,
+Both are **off by default**; built-in packs are pre-trusted. That applies only to
+the packs bundled in the binary: an installed pack whose manifest claims a
+built-in id (e.g. `node`) still needs approval before its driver or worker runs.
+Manifest reading,
 grammar/theme/template wiring, and BPMN element templates need no trust (they run
 nothing).
 

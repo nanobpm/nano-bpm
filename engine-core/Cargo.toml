@@ -113,6 +113,12 @@ required-features = ["serde"]
 name = "determinism_replay"
 required-features = ["serde"]
 
+# Cross-release event replay (ADR 0074 section 1, #4334): HEAD applies the
+# previous release's recorded events and compares with its live state.
+[[example]]
+name = "event_replay_check"
+required-features = ["serde"]
+
 # #3075: large same-instance signal broadcast (10k subscribers) timing.
 [[example]]
 name = "signal_fanout_bench"

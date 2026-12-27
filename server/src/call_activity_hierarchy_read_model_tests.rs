@@ -2039,6 +2039,30 @@ async fn nested_call_activity_chain_surfaces_parent_and_root_keys() {
         leaf.root_process_instance_key
     );
 
+    // The console's instance detail reads the same relations by key (#4311):
+    // the direct child only, and only the instance's own jobs.
+    #[cfg(feature = "console")]
+    {
+        let leaf_key = leaf.process_instance_key.0.clone();
+        for (key, child, jobs) in [
+            (top_key_s.clone(), Some(middle_key.to_string()), 0),
+            (middle_key.to_string(), Some(leaf_key.clone()), 0),
+            (leaf_key, None, 1),
+        ] {
+            let Ok(Some(detail)) = nano_server_console::instance_detail(&server, &key).await else {
+                panic!("instance {key} has a detail");
+            };
+            let detail = serde_json::to_value(detail).expect("detail serializes");
+            let called = detail["called_instances"].as_array().expect("children");
+            assert_eq!(called.len(), usize::from(child.is_some()), "{detail}");
+            if let Some(child) = child {
+                assert!(called[0].to_string().contains(&child), "{detail}");
+            }
+            assert_eq!(detail["jobs"].as_array().map(Vec::len), Some(jobs));
+            assert_eq!(detail["incidents"].as_array().map(Vec::len), Some(0));
+        }
+    }
+
     // Filter parity: a search filtered by parentProcessInstanceKey enumerates
     // exactly the direct children — one level, not the whole subtree.
     assert_eq!(

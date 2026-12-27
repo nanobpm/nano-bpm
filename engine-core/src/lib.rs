@@ -73,6 +73,8 @@ mod agent;
 mod caller;
 mod cluster_vars;
 mod command;
+#[cfg(feature = "serde")]
+pub mod digest;
 mod engine;
 mod event;
 mod global_listeners;
@@ -134,6 +136,7 @@ pub use engine::{
     snapshot_format_version, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION,
     PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION,
     PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
@@ -174,7 +177,7 @@ pub use engine::{
     MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
     UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
-pub use engine::{BreakCondition, DebugSession};
+pub use engine::{BreakCondition, DebugSession, Replay};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
@@ -216,6 +219,6 @@ pub use state::{
     PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
 };
 pub use state::{
-    json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord, UsageTotals,
-    COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
+    coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,
+    UsageTotals, COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY,
 };

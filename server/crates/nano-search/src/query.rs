@@ -1567,6 +1567,42 @@ pub fn decode_page_cursor<C>(
     }
 }
 
+/// Which rows of a sorted list a page request reads, as [`paginate`] reads
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageWindow<K> {
+    /// The rows after the cursor row (`None`: from the first row).
+    After(Option<K>),
+    /// The rows immediately before the cursor row, in list order.
+    Before(K),
+    /// The rows from this position on (limit, offset or absent paging).
+    Offset(usize),
+}
+
+/// The window and page size of a page request: the single reading of a
+/// request's paging, shared by [`paginate`] and the query layers that
+/// serve the same pages (#4364). A backward request without a cursor reads
+/// from the first row; an undecodable cursor is an [`InvalidCursor`].
+pub fn page_window<K: CursorKey>(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<(PageWindow<K>, usize), InvalidCursor> {
+    Ok(match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
+            (PageWindow::After(after), clamp_page_limit(p.limit))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let before = decode_page_cursor("before", p.before.as_deref(), K::decode)?;
+            let window = before.map_or(PageWindow::After(None), PageWindow::Before);
+            (window, clamp_page_limit(p.limit))
+        }
+        _ => match positional_window(page) {
+            Some((start, limit)) => (PageWindow::Offset(start), limit),
+            None => (PageWindow::Offset(0), DEFAULT_PAGE_LIMIT),
+        },
+    })
+}
+
 /// Applies pagination (limit + offset/forward-cursor/backward-cursor) to an
 /// already-sorted `sorted` list of `(entity key, item)` pairs. Cursors are
 /// opaque encodings of the entity key (see [`CursorKey`]); because the sort
@@ -1578,12 +1614,12 @@ pub fn paginate<T, K: CursorKey>(
     page: Option<&models::SearchQueryPageRequest>,
 ) -> Result<Page<T>, InvalidCursor> {
     let total = sorted.len() as i64;
-    let (start, limit, backward_before) = match page {
-        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
-            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
-            // A well-formed cursor whose row is gone cannot be resumed from in
-            // an arbitrary sort order; it is rejected, never restarted at the
-            // first page.
+    let (window, limit) = page_window::<K>(page)?;
+    let window: Vec<(K, T)> = match window {
+        // A well-formed cursor whose row is gone cannot be resumed from in
+        // an arbitrary sort order; it is rejected, never restarted at the
+        // first page.
+        PageWindow::After(after) => {
             let start = match after {
                 None => 0,
                 Some(k) => match sorted.iter().position(|(key, _)| *key == k) {
@@ -1591,29 +1627,18 @@ pub fn paginate<T, K: CursorKey>(
                     None => return Err(InvalidCursor { field: "after" }),
                 },
             };
-            (start, clamp_page_limit(p.limit), None)
+            sorted.into_iter().skip(start).take(limit).collect()
         }
-        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
-            let before = decode_page_cursor("before", p.before.as_deref(), K::decode)?;
-            (0usize, clamp_page_limit(p.limit), before)
-        }
-        // Limit / offset / absent: the shared positional window.
-        _ => match positional_window(page) {
-            Some((start, limit)) => (start, limit, None),
-            None => (0usize, DEFAULT_PAGE_LIMIT, None),
-        },
-    };
-
-    let window: Vec<(K, T)> = if let Some(before_key) = backward_before {
         // Backward paging: take the `limit` items immediately preceding the
         // cursor (keeping ascending order within the page).
-        let Some(end) = sorted.iter().position(|(key, _)| *key == before_key) else {
-            return Err(InvalidCursor { field: "before" });
-        };
-        let begin = end.saturating_sub(limit);
-        sorted.into_iter().take(end).skip(begin).collect()
-    } else {
-        sorted.into_iter().skip(start).take(limit).collect()
+        PageWindow::Before(before_key) => {
+            let Some(end) = sorted.iter().position(|(key, _)| *key == before_key) else {
+                return Err(InvalidCursor { field: "before" });
+            };
+            let begin = end.saturating_sub(limit);
+            sorted.into_iter().take(end).skip(begin).collect()
+        }
+        PageWindow::Offset(start) => sorted.into_iter().skip(start).take(limit).collect(),
     };
 
     let response = page_response(

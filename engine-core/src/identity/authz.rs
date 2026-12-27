@@ -278,7 +278,7 @@ pub fn resolve_caller(state: &IdentityState, claims: &CallerClaims) -> Option<Re
             out.mapping_rules.insert(rule.mapping_rule_id.clone());
         }
     }
-    if claims.user_groups_claims.is_empty() {
+    if !claims.has_groups_claim() {
         out.groups
             .extend(memberships(state, entity, id, MembershipTarget::Group).map(String::from));
         for rule in &out.mapping_rules {

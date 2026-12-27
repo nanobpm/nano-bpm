@@ -1704,6 +1704,7 @@ async fn handle_client_frame_body(
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
+        ClientFrame::PromotionLineages { .. } => "promotion_lineages",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -2635,8 +2636,16 @@ async fn handle_client_frame_body(
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
             };
-            let keys = server.local_definition_instance_keys(&process_definition_keys, from);
-            conn.send(key_listing_reply(corr, page, Ok(keys)));
+            // Spawned (#4308): the keyed read runs on a blocking worker, never
+            // on this connection's reader.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_definition_instance_keys_blocking(process_definition_keys, from)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::DeleteResource {
             corr,
@@ -3291,6 +3300,13 @@ async fn handle_client_frame_body(
                 }
             });
         }
+        ClientFrame::PromotionLineages { corr } => {
+            // #3782: what this node knows of the partitions' current
+            // lineages, read from in-memory state only (no engine actor).
+            // Non-200 until boot lineage recovery is authoritative.
+            let (status, body) = server.promotion_lineages_report();
+            spawn_committed_reply(conn, corr, None, async move { (status, Some(body)) });
+        }
         ClientFrame::ApplyResourceDeletion {
             corr,
             partition,
@@ -3535,9 +3551,16 @@ async fn handle_client_frame_body(
         }
         ClientFrame::GetByKey { corr, kind, key } => {
             // Peer-side of query forwarding: answer a read for a key this node
-            // owns from its local read model.
-            let (status, body) = server.read_by_key_local(kind, key);
-            conn.send(ServerFrame::CommandResult { corr, status, body });
+            // owns from its local read model, never a stale ACTIVE row (#4502).
+            // Spawned: confirming an ACTIVE row takes a bounded engine turn,
+            // which must not stall this connection's read loop. The reply is
+            // `corr`-tagged, so relaxed ordering is safe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let (status, body) = server.read_by_key_owner(kind, key).await;
+                conn.send(ServerFrame::CommandResult { corr, status, body });
+            });
         }
         ClientFrame::ForwardUserTask {
             corr,

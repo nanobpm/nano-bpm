@@ -82,6 +82,16 @@ impl RaftRegistry {
             .cloned()
     }
 
+    /// Stops hosting `partition` and returns its group (test seam for an
+    /// unhosted partition, e.g. between boot recovery and hosting).
+    #[doc(hidden)]
+    pub fn remove_for_test(&self, partition: u64) -> Option<Arc<RaftPartition>> {
+        self.partitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition)
+    }
+
     /// Whether this node hosts no Raft groups (the non-Raft default).
     pub fn is_empty(&self) -> bool {
         self.partitions

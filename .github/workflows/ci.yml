@@ -80,6 +80,7 @@ jobs:
       # (#3608), so an edit to it must run the engine-core job.
       code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true' }}
       consoletls: ${{ steps.filter.outputs.consoletls }}
+      rustworker: ${{ steps.filter.outputs.rustworker }}
       site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,6 +313,9 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The standalone load-testing worker workspace (#4460).
+            rustworker:
+              - 'load-testing/rust-worker/**'
             # Docs an engine-core test reads (see the `code` output above).
             enginedocs:
               - 'docs/camunda-compatibility.md'
@@ -332,8 +336,8 @@ jobs:
             exit 1
           fi
   # Intermittent-test age gate (#2531): reports every open `intermittent-test`
-  # issue older than 3 days, except the issues this PR closes (so the fix can
-  # always merge). REPORT-ONLY by default: overdue issues become warning
+  # issue older than 3 days (counted from its creation or latest reopen),
+  # except the issues this PR closes (so the fix can always merge). REPORT-ONLY by default: overdue issues become warning
   # annotations and the job summary, and the job passes. It blocks only when
   # the repo variable INTERMITTENT_GATE_ENFORCE is `true` (see AGENTS.md for
   # the enable steps). Never change-gated. Not run on push to main: main
@@ -697,6 +701,8 @@ jobs:
         run: node --test scripts/docs-env-drift.test.mjs
       - name: Upgrade notes index links every page (#3924)
         run: node --test scripts/docs-upgrading-index.test.mjs
+      - name: Subscription process id upgrade note names no cluster version number (#4526)
+        run: node --test scripts/docs-upgrading-subscription-process-id.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
         # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
@@ -1798,10 +1804,9 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
-      - name: No new unbounded read-model loader calls in server code (#3641)
-        # Ratchet: full-table loaders (store.jobs(), store.incidents(), ...)
-        # are O(table) on a request path. The baseline in the script may only
-        # shrink; a new non-test call site fails here.
+      - name: No unbounded read-model loader calls in server code (#3641)
+        # Full-table loaders (store.jobs(), store.incidents(), ...) are
+        # O(table) on a request path: any non-test call site fails here.
         run: |
           node --test scripts/unbounded-loader-guard.test.mjs
           node scripts/unbounded-loader-guard.mjs
@@ -2214,10 +2219,94 @@ jobs:
           path: e2e/security-basic/junit-results/
           retention-days: 7
 
+  read-model-test:
+    # The read-model crate is its own workspace (outside `server/`), so the
+    # server archive never ran its ~750 native lib tests and a failing test
+    # sat on main unnoticed (#4457). A member of the required aggregate
+    # `server (clippy + test)`, on the same filter (`code` covers
+    # `read-model/**`, `engine-core/**` and `**/Cargo.toml`).
+    name: read-model (test)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *console_tls_gate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: read-model
+      - name: Install mold linker
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Test read-model (native, --all-features)
+        working-directory: read-model
+        timeout-minutes: 40
+        # nextest runs each test in its own process, in parallel (the plain
+        # libtest lib run took ~10 min on a loaded 8-job host).
+        run: node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --all-features --no-fail-fast
+
+  rust-worker-test:
+    # load-testing/rust-worker is its own Cargo workspace (own Cargo.lock),
+    # outside every other tested workspace, so nothing built, linted or tested
+    # it (#4460). A member of the required aggregate `server (clippy + test)`;
+    # the job runs whenever the aggregate does (a skipped member fails it), and
+    # its cargo steps run only when `load-testing/rust-worker/**` changed (or
+    # on merge_group / workflow_dispatch), so other PRs pay nothing for it.
+    name: rust-worker (clippy + test)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *console_tls_gate
+    env:
+      RUST_WORKER_CHANGED: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.rustworker == 'true' }}
+    steps:
+      - name: Skip (load-testing/rust-worker unchanged)
+        if: env.RUST_WORKER_CHANGED != 'true'
+        run: echo "load-testing/rust-worker/** unchanged; nothing to check."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.RUST_WORKER_CHANGED == 'true'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: env.RUST_WORKER_CHANGED == 'true'
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.RUST_WORKER_CHANGED == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: load-testing/rust-worker
+      - name: Install mold linker
+        if: env.RUST_WORKER_CHANGED == 'true'
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      # Before Clippy: the matrix runner has no --locked, so it could rewrite a
+      # stale Cargo.lock; `cargo test --locked` rejects it first.
+      - name: Test rust-worker
+        if: env.RUST_WORKER_CHANGED == 'true'
+        working-directory: load-testing/rust-worker
+        timeout-minutes: 20
+        run: cargo test --locked
+      - name: Clippy rust-worker (--all-targets, deny warnings)
+        if: env.RUST_WORKER_CHANGED == 'true'
+        timeout-minutes: 20
+        run: node scripts/clippy-matrix.mjs run --job rust-worker-test
+
   server:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
-    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e]
+    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e, read-model-test, rust-worker-test]
     # always(): a failed/cancelled/skipped member must FAIL this required check,
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
@@ -2235,7 +2324,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e read-model-test rust-worker-test
 
   console:
     name: console (typecheck + test)

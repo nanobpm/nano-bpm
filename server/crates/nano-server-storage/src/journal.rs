@@ -165,6 +165,17 @@ impl ExportBatch {
     }
 }
 
+/// Whether an instance in `state` is live (non-terminal): the one definition
+/// behind [`Journal::collect_live_instance_keys`] and the remote sink's
+/// in-flight index (#4499), so the gauge and the sweep never disagree.
+pub(crate) fn live_instance_state(state: nanobpmn_engine_core::ProcessInstanceState) -> bool {
+    use nanobpmn_engine_core::ProcessInstanceState as S;
+    match state {
+        S::Active | S::Suspended | S::Terminating => true,
+        S::Completed | S::Terminated => false,
+    }
+}
+
 struct WriteRequest {
     bytes: Vec<u8>,
     events: usize,
@@ -1216,12 +1227,10 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
 /// A terminal instance takes no completion cascade, so commands addressed to
 /// it need no tree preparation (#2135).
 fn instance_is_live(state: &State, key: Key) -> bool {
-    state.instances.get(&key).is_some_and(|i| {
-        !matches!(
-            i.state,
-            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-        )
-    })
+    state
+        .instances
+        .get(&key)
+        .is_some_and(|i| live_instance_state(i.state))
 }
 
 /// Most cold index entries one stranded sweep examines (#2145), so a large
@@ -1800,6 +1809,15 @@ fn durability_mode_from_env() -> DurabilityMode {
     match std::env::var("NANOBPMN_DURABILITY") {
         Ok(v) if v.trim().eq_ignore_ascii_case("async") => DurabilityMode::Async,
         _ => DurabilityMode::Sync,
+    }
+}
+
+/// The durability tier from `NANOBPMN_DURABILITY`, as the label a standby
+/// attach compares (ADR 0074 section 3): `sync` or `async`.
+pub fn durability_label_from_env() -> &'static str {
+    match durability_mode_from_env() {
+        DurabilityMode::Sync => "sync",
+        DurabilityMode::Async => "async",
     }
 }
 
@@ -3331,6 +3349,21 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// The state of every instance this journal holds, resident or cold
+    /// (#4560). Which instances are cold depends on this process's own memory
+    /// pressure, so only the union is comparable between replicas.
+    pub fn held_instance_states(&self) -> impl Iterator<Item = ProcessInstanceState> + '_ {
+        let cold = self.cold.iter().flat_map(|c| c.index.instance_states());
+        self.state().instances.values().map(|i| i.state).chain(cold)
+    }
+
+    /// The state of every job this journal holds, including the jobs of cold
+    /// instances (#4560).
+    pub fn held_job_states(&self) -> impl Iterator<Item = JobState> + '_ {
+        let cold = self.cold.iter().flat_map(|c| c.index.job_states());
+        self.state().jobs.values().map(|j| j.state).chain(cold)
+    }
+
     /// Every instance key this journal still holds, in ANY state (hot, incl.
     /// resident terminal shells awaiting exporter eviction, plus cold). The
     /// remote in-flight reconcile (#2634) keeps a retired key's terminal
@@ -3373,14 +3406,7 @@ impl Journal {
             self.state()
                 .instances
                 .values()
-                .filter(|inst| {
-                    matches!(
-                        inst.state,
-                        nanobpmn_engine_core::ProcessInstanceState::Active
-                            | nanobpmn_engine_core::ProcessInstanceState::Suspended
-                            | nanobpmn_engine_core::ProcessInstanceState::Terminating
-                    )
-                })
+                .filter(|inst| live_instance_state(inst.state))
                 .map(|inst| inst.key),
         );
         if let Some(cold) = self.cold.as_ref() {
@@ -4701,6 +4727,19 @@ impl Journal {
     /// whether terminals are still queued and must not be read as "drained".
     pub fn exporter_queue_accounted(&self) -> bool {
         self.shared_exporter.is_some()
+    }
+
+    /// Whether an exporter is wired to this journal's partition (#3732
+    /// review): a replica actor rebuilt for a newer lineage starts without
+    /// one, so a promoted projection bound to its predecessor must rebind.
+    pub fn has_exporter(&self) -> bool {
+        match self.shared_exporter.as_ref() {
+            Some(cell) => cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.partition_id),
+            None => self.exporter.is_some(),
+        }
     }
 
     pub fn set_exporter(&mut self, exporter: Sender<ExportBatch>, queued: Arc<AtomicU64>) {
@@ -6802,6 +6841,32 @@ impl Journal {
         self.engine.set_adhoc_container_outputs_envelope(marked);
     }
 
+    /// Sets, for the NEXT applied command, the capabilities the replicated
+    /// entry activates through the generic one-way latch (#4237; see
+    /// [`Engine::set_capability_activation_envelope`](nanobpmn_engine_core::Engine::set_capability_activation_envelope)).
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other capability envelopes.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        let features = if self.capability_envelope_armable() {
+            features
+        } else {
+            Vec::new()
+        };
+        self.engine.set_capability_activation_envelope(features);
+    }
+
+    /// Whether the partition durably activated `feature` through the
+    /// generic latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.engine.capability_activated(feature)
+    }
+
+    /// Every capability the partition durably activated (#4237), including
+    /// names this build may not know (recovered from a newer snapshot).
+    pub fn activated_capabilities(&self) -> &nanobpmn_engine_core::shared_map::SharedSet<String> {
+        self.engine.activated_capabilities()
+    }
+
     /// Whether the partition recorded the one-way
     /// `adhoc-container-outputs-v1` activation latch (#4222).
     pub fn adhoc_container_outputs_latched(&self) -> bool {
@@ -6955,6 +7020,10 @@ impl Journal {
             self.engine.set_adhoc_container_outputs(true);
             self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
+            // #4237 review: the activation list too, so an entry whose
+            // command was rejected or deferred never lends it to a later
+            // local command.
+            self.engine.set_capability_activation_envelope(Vec::new());
         }
         // #3558: a fresh engine (snapshot restore, replacement) starts with
         // the teardown continuations off; a local command always runs them,
@@ -8494,6 +8563,17 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3732 review: a fresh (e.g. rebuilt replica) journal reports no
+    /// exporter until one is wired, so a promoted projection can rebind it.
+    #[test]
+    fn has_exporter_tracks_set_exporter() {
+        let mut journal = Journal::in_memory_partition(3);
+        assert!(!journal.has_exporter());
+        let (tx, _rx) = std::sync::mpsc::channel::<ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        assert!(journal.has_exporter());
+    }
+
     /// #3558: a local (single-node / log-less) journal always runs the #3049
     /// fan-out teardown continuations, whichever way its engine was built or
     /// replaced; a replicated entry's mark overrides them for that entry only
@@ -19364,6 +19444,7 @@ mod tests {
                 e,
                 Event::RemoteBufferedDeliveryActivated { .. }
                     | Event::MessageCorrelationAckV2Activated { .. }
+                    | Event::CapabilitiesActivated { .. }
             )
         })
     }
@@ -19416,6 +19497,7 @@ mod tests {
         journal.begin_raft_entry();
         journal.set_remote_buffered_delivery(true);
         journal.set_message_correlation_ack_v2(true);
+        journal.set_capability_activation_envelope(vec!["terminal-deadlines-v1".to_string()]);
         assert!(
             journal
                 .apply_command(Command::create_instance("no-such-process"))

@@ -672,14 +672,16 @@ fn the_latch_survives_snapshot_install_and_replay() {
     let log = engine
         .apply_command(Command::DeployProcess(container_process(Shape::default())))
         .unwrap();
+    // #4237: the ad-hoc latch alone selects the format just below the
+    // generic capability latch's.
     assert_eq!(
         engine.state.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
     );
     const {
         assert!(
             crate::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
-                < crate::SNAPSHOT_FORMAT_VERSION
+                < crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
         );
     }
 

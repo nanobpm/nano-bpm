@@ -8,34 +8,40 @@
 use nanobpmn_engine_core::Key;
 use nanobpmn_read_model::query;
 use nanobpmn_read_model::{
-    ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
+    AuditLogRow, ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
     ResourceMetaRow, RowPushdown, UserTaskRow, VariablePushdown, VariableRow,
 };
 
 /// The read-model queries the shared search/get pipelines need.
 pub trait ReadSource {
-    fn process_instances(&self) -> Vec<ProcessInstanceRow>;
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
-    /// Total number of process instances (unfiltered).
+    /// Total number of process instances (unfiltered). Never waits for the
+    /// writer: while it is busy this is the last committed export's count (#4392).
     fn instance_count(&self) -> usize;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
     fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
-    /// Keys of every instance whose derived state is `Suspended` (bulk).
-    fn suspended_process_instance_keys(&self) -> Vec<Key>;
-    fn element_instances(&self) -> Vec<ElementInstanceRow>;
-    fn jobs(&self) -> Vec<JobRow>;
-    fn incidents(&self) -> Vec<IncidentRow>;
-    fn user_tasks(&self) -> Vec<UserTaskRow>;
+    /// The subset of `keys` whose instance's derived state is `Suspended`.
+    fn suspended_among(&self, keys: &[Key]) -> Vec<Key>;
     fn variables_matching(&self, pushdown: &VariablePushdown) -> Vec<VariableRow>;
     /// Indexed candidate rows for a search (#1890): a superset of the rows the
-    /// spec matcher admits, narrowed by `pushdown`'s equality predicates.
+    /// spec matcher admits, narrowed by `pushdown`'s equality predicates. The
+    /// default (empty) pushdown admits every row; there is deliberately no
+    /// separate full-table method (#4311).
     fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow>;
     fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow>;
     fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow>;
     fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
     fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow>;
+    /// The audit-log entries of `keys` (as the store's audit-log listing keys
+    /// them), in no particular order; a key without an entry is skipped. The
+    /// fetch phase of the audit-log searches on the query layer (#4138).
+    fn audit_logs_by_keys(&self, keys: &[Key]) -> Vec<AuditLogRow>;
+    /// The generic-resource metadata of `keys`, in no particular order; a
+    /// key without a row is skipped. The fetch phase of `searchResources` on
+    /// the query layer (#4139).
+    fn resources_meta_by_keys(&self, keys: &[Key]) -> Vec<ResourceMetaRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
     /// Phase 1 of a declarative search (ADR 0073): the page's keys in sort
@@ -58,17 +64,13 @@ pub trait ReadSource {
 macro_rules! impl_read_source {
     ($ty:ty, |$s:ident| $inner:expr) => {
         impl $crate::source::ReadSource for $ty {
-            fn process_instances(&self) -> Vec<$crate::readstore::ProcessInstanceRow> {
-                let $s = self;
-                $inner.process_instances()
-            }
             fn process_instance(&self, key: u64) -> Option<$crate::readstore::ProcessInstanceRow> {
                 let $s = self;
                 $inner.process_instance(key)
             }
             fn instance_count(&self) -> usize {
                 let $s = self;
-                $inner.instance_count()
+                $inner.instance_count_nonblocking()
             }
             fn newest_process_instances(
                 &self,
@@ -86,25 +88,9 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.oldest_process_instances(offset, limit)
             }
-            fn suspended_process_instance_keys(&self) -> Vec<u64> {
+            fn suspended_among(&self, keys: &[u64]) -> Vec<u64> {
                 let $s = self;
-                $inner.suspended_process_instance_keys()
-            }
-            fn element_instances(&self) -> Vec<$crate::readstore::ElementInstanceRow> {
-                let $s = self;
-                $inner.element_instances()
-            }
-            fn jobs(&self) -> Vec<$crate::readstore::JobRow> {
-                let $s = self;
-                $inner.jobs()
-            }
-            fn incidents(&self) -> Vec<$crate::readstore::IncidentRow> {
-                let $s = self;
-                $inner.incidents()
-            }
-            fn user_tasks(&self) -> Vec<$crate::readstore::UserTaskRow> {
-                let $s = self;
-                $inner.user_tasks()
+                $inner.suspended_among(keys)
             }
             fn variables_matching(
                 &self,
@@ -148,6 +134,17 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.user_tasks_matching(pushdown)
             }
+            fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<$crate::readstore::AuditLogRow> {
+                let $s = self;
+                $inner.audit_logs_by_keys(keys)
+            }
+            fn resources_meta_by_keys(
+                &self,
+                keys: &[u64],
+            ) -> Vec<$crate::readstore::ResourceMetaRow> {
+                let $s = self;
+                $inner.resources_meta_by_keys(keys)
+            }
             fn form_by_key(&self, key: u64) -> Option<$crate::readstore::FormRow> {
                 let $s = self;
                 $inner.form_by_key(key)
@@ -190,6 +187,7 @@ mod tests {
         name: "jobs",
         table: "jobs",
         key_column: "key",
+        identity: &[],
         fields: &[FieldDecl {
             name: "jobKey",
             column: "key",
@@ -197,6 +195,7 @@ mod tests {
             ops: &[Op::Eq],
             sortable: true,
         }],
+        prefix_guards: &[],
         seeds: &[],
         guards: &[],
     };

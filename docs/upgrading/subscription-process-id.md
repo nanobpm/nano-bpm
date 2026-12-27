@@ -3,9 +3,9 @@
 A message subscription whose canonical copy lives on another partition
 records the subscribing process id (capability `subscription-process-id-v1`,
 first shipped in v0.27.0), so a synchronous correlation is authorized against
-a process-scoped grant. This change does not bump the cluster version: it
-stays at the current cluster version 20, and the new behaviour is gated instead
-by the capability `subscription-process-id-envelope-v1`.
+a process-scoped grant. This change does not bump the cluster version: the new
+behaviour is gated instead by the capability
+`subscription-process-id-envelope-v1`.
 
 - **The leader decides, in the committed entry.** A routed subscription
   opening carries the process id only when the entry's

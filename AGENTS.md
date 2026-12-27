@@ -19,7 +19,8 @@ Intermittently failing tests must always be root-caused and addressed as a produ
 (`.github/workflows/intermittent-test-watcher.yml`) files every suspected
 intermittent failure as an `intermittent-test` issue. The check
 `intermittent-tests (age gate)` lists every open `intermittent-test` issue
-**older than 3 days**, with its URL and age. Fix the test or the code it
+**older than 3 days**, with its URL and age. The age counts from the issue's
+creation or its latest reopen, whichever is later. Fix the test or the code it
 exercises (red/green), in a PR that closes the issue (`Fixes #N`): that PR is
 exempt for the issues it closes, so the fix can always merge. Never retry or
 re-run to get past it. One implementation, shared by reference:
@@ -272,6 +273,18 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   `sleep`. Read the log file at the end.
 
 ### Workspace crates: exact package and bin names
+
+`nanobpm-gateway-rest-server` is **binary-only** (no `[lib]` target): files under
+`server/tests/` and `server/benches/` cannot import `main.rs`, its handlers or
+`server/src/search/*`. Reach the server from integration tests over HTTP by spawning
+the binary (as `server/tests/*_e2e.rs` do), and take the canonical REST route set
+from the generated crate / OpenAPI spec, not from the router. Plan tests and
+registries that need server internals as unit tests inside `server/src/` instead.
+Server source-scanning guards scan more than `server/src/main.rs`. The bare-spawn
+and direct-engine-apply guards also scan the files listed in
+`search::FAMILY_SOURCES` and `rest::AREA_SOURCES`: add a new `server/src/search/*.rs`
+or `server/src/rest/*.rs` handler file to its list (a test fails if you forget). The
+sort-dispatcher guard lists `server/src/search/` from disk.
 
 There is no root workspace; run cargo from the directory listed.
 
@@ -753,6 +766,8 @@ merges it:
     { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (console login TLS e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (security e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },
@@ -788,6 +803,7 @@ merges it:
     { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "upgrade-harness-nightly.yml", "name": "upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }}${{ matrix.tag && format(' @ {0}', matrix.tag) || '' }})", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries and a 3-node cluster; the required determinism gate covers the previous-release replay." },
     { "workflow": "upgrade-harness-nightly.yml", "name": "cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "downgrade-refusal (previous release binary over HEAD's fenced storage)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binary; the in-process cross_release_recovery test covers the reader contract." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },
     { "workflow": "zeebe-conformance-nightly.yml", "name": "zeebe-conformance (pinned Zeebe traces vs ZeebeTokenFlow.tla)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs captured Zeebe traces; the required 'formal (tlc)' gates the TLA+ model." },
     { "workflow": "zeebe-fuzz-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the fuzz leg." },

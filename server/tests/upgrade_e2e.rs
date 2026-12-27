@@ -97,6 +97,7 @@ fn envelope_field() -> &'static str {
         SCOPE_TEARDOWN_FEATURE => "scope_teardown_stages",
         "signal-output-staging-v1" => "signal_output_staging",
         "adhoc-container-outputs-v1" => "adhoc_container_outputs",
+        ACTIVATION_FEATURE => "activate_capabilities",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -162,6 +163,9 @@ struct Member {
 
 struct Cluster {
     root: PathBuf,
+    /// Overrides the binary [`Bin::New`] members run (this build's), for a
+    /// scenario that needs an optimized one.
+    new_bin: Option<PathBuf>,
     nodes: String,
     members: Vec<Member>,
     /// Extra environment for every member boot (a binary that does not know a
@@ -203,6 +207,7 @@ impl Cluster {
         eprintln!("[upgrade] scratch {}", root.display());
         Self {
             root,
+            new_bin: None,
             nodes,
             members,
             env: Vec::new(),
@@ -220,7 +225,10 @@ impl Cluster {
         // The new binary goes through the shared spawn defaults; the old one
         // mirrors them (stdio is redirected to the per-boot log below).
         let mut cmd = match bin {
-            Bin::New => common::server_command(),
+            Bin::New => match &self.new_bin {
+                Some(path) => common::server_command_for(path),
+                None => common::server_command(),
+            },
             Bin::Old => Command::new(bin.path()),
         };
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
@@ -263,6 +271,12 @@ impl Cluster {
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
+        // #4560: a release before this fix leaves cold-spilled instances out
+        // of `/debug/instances`, so it must keep every instance resident for
+        // `assert_same_engine_states` to compare it with its peers.
+        if bin == Bin::Old {
+            cmd.env("NANOBPMN_COLD_SPILL", "0");
+        }
         #[cfg(unix)]
         if bin == Bin::Old {
             use std::os::unix::process::CommandExt;
@@ -383,12 +397,39 @@ fn tail(s: &str) -> &str {
 }
 
 fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    request_within(Duration::from_secs(15), port, method, path, body)
+}
+
+/// [`request`], waiting up to `limit` for each read of the answer.
+fn request_within(
+    limit: Duration,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
+    request_as(limit, port, None, method, path, body)
+}
+
+/// [`request_within`] as the static-token caller `token` (`None`: the
+/// header-less loopback caller).
+fn request_as(
+    limit: Duration,
+    port: u16,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    s.set_read_timeout(Some(limit)).ok()?;
     let body = body.unwrap_or("");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).ok()?;
@@ -400,15 +441,22 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u
     Some((status, body))
 }
 
-fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool, c: &Cluster) {
+fn wait_for(what: &str, limit: Duration, f: impl FnMut() -> bool, c: &Cluster) {
+    if !holds_within(limit, f) {
+        panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    }
+}
+
+/// Polls `f` until it holds; `false` once `limit` passes.
+fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if f() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("timed out waiting for {what}\n{}", tail(&c.all_logs()));
+    false
 }
 
 /// Creates `n` `demo` instances through `via`, retrying transient errors
@@ -467,20 +515,43 @@ fn wait_all_partitions_led(c: &Cluster) {
     wait_for(
         "every member to see a leader on every partition",
         Duration::from_secs(90),
-        || {
-            (0..NODES).all(|j| {
-                raft_status(c, j).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
-            })
-        },
+        || (0..NODES).all(|j| knows_every_leader(c, j)),
         c,
     );
 }
 
+/// Whether member `id` answers and reports a known leader on every partition
+/// (a partition it has not hosted yet has none, see [`raft_status`]).
+fn knows_every_leader(c: &Cluster, id: usize) -> bool {
+    raft_status(c, id).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
+}
+
+/// Waits until the ingress `via` can place creates on every partition: it
+/// reports a known leader for each (#4559). [`wait_ready`] returns before a
+/// restarted member has hosted its Raft members; until then `via` forwards a
+/// partition's creates to its static owner, which may lead other partitions
+/// only, so a fixed number of creates can all miss a partition. Only `via` is
+/// asked: a caller may run with another member down. Panics with the placement
+/// diagnostics once `limit` passes.
+fn wait_ingress_knows_every_leader(limit: Duration, c: &Cluster, via: usize) {
+    if !holds_within(limit, || knows_every_leader(c, via)) {
+        panic!(
+            "timed out waiting for node {via} to report a leader for every partition\n{}\n{}",
+            placement_diagnostics(c),
+            tail(&c.all_logs())
+        );
+    }
+}
+
 fn wait_ready(c: &Cluster, id: usize) {
+    wait_ready_within(Duration::from_secs(90), c, id);
+}
+
+fn wait_ready_within(limit: Duration, c: &Cluster, id: usize) {
     let port = c.port(id);
     wait_for(
         &format!("node {id} ready"),
-        Duration::from_secs(90),
+        limit,
         || matches!(request(port, "GET", "/v2/topology", None), Some((200, _))),
         c,
     );
@@ -538,14 +609,43 @@ fn raft_batches(data: &Path, partition: u64) -> Vec<(u64, serde_json::Value)> {
     // lazily). After a snapshot install the follower never held the
     // snapshot's own last index, so reading those stale lines would compare a
     // purged prefix with a gap in it against a peer's live log.
-    let purged = std::fs::read_to_string(dir.join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["last_purged"]["index"].as_u64());
+    let purged = raft_last_purged(data, partition);
     by_index
         .into_iter()
         .filter(|(i, _)| purged.is_none_or(|purged| *i > purged))
         .collect()
+}
+
+/// The index a member's log for `partition` is purged through
+/// (`last_purged` in `state.json`); after a snapshot install, the snapshot's
+/// last index. `None` when nothing was purged.
+fn raft_last_purged(data: &Path, partition: u64) -> Option<u64> {
+    let path = data
+        .join("raft")
+        .join(format!("p{partition}"))
+        .join("state.json");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    state["last_purged"]["index"].as_u64()
+}
+
+/// The variant name of every replicated item in a `payload.Normal` batch
+/// (the externally-tagged key, or the bare string of a unit variant), and
+/// `"<empty batch>"` for a batch with no items (a leader's blank entry).
+fn batch_item_kinds(normal: &serde_json::Value) -> Vec<String> {
+    let mut kinds = Vec::new();
+    for item in normal["items"].as_array().into_iter().flatten() {
+        let kind = match item {
+            serde_json::Value::Object(o) => o.keys().next().cloned(),
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        kinds.push(kind.unwrap_or_else(|| item.to_string()));
+    }
+    if kinds.is_empty() {
+        kinds.push(String::from("<empty batch>"));
+    }
+    kinds
 }
 
 /// Every replicated command in a member's Raft log, each carrying its batch's
@@ -561,7 +661,12 @@ fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
         for item in normal["items"].as_array().into_iter().flatten() {
             out.push(LoggedItem {
                 index,
-                stamped: item[envelope_field()].as_bool() == Some(true),
+                // A mark is `true`, or a non-empty list of capability names
+                // (`activate_capabilities`).
+                stamped: match &item[envelope_field()] {
+                    serde_json::Value::Array(names) => !names.is_empty(),
+                    mark => mark.as_bool() == Some(true),
+                },
                 payload: item.to_string(),
                 batch: batch.clone(),
             });
@@ -1242,8 +1347,8 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// After a post-latch restart from snapshot + journal, member `id` must have
 /// caught up and agree with EVERY peer over the committed prefix. Per
 /// partition: the actual leader is resolved through `/debug/raft` (agreed by
-/// the restarted member and the leader itself) and its applied index captured
-/// as the target; the restarted member must locally APPLY up to that target,
+/// every member at one term, see [`CatchUpTarget`]) and its applied index
+/// captured as the target; the restarted member must locally APPLY up to that target,
 /// and its on-disk log must equal every peer's — whole `payload.Normal` per
 /// index (items plus `digest` / `digest_cutover`), compared BY LOG INDEX so a
 /// purged log prefix still aligns — at every index up to the committed floor
@@ -1252,27 +1357,48 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// over committed entries (an ex-leader's uncommitted tail is excluded by
 /// construction) makes the check neither vacuous nor timing-dependent; it is
 /// polled only to let replication and apply catch up.
-fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
+///
+/// A member that caught up by snapshot install holds no Raft entry through
+/// the snapshot (the install purges its whole log), and neither does a peer
+/// that purged eagerly, so a pair can share no committed interval until new
+/// entries commit (#4445). With `drive`, whenever a pair shares no non-empty
+/// interval the check commits fresh `demo` instances on every partition
+/// through `id` (keys appended to `drive`) and polls again; without it (a
+/// test whose creates may be refused) it only polls. A missing interval
+/// never passes: it keeps polling until the deadline fails the test, and a
+/// differing interval fails at once.
+fn assert_restarted_matches_prefix(c: &Cluster, id: usize, drive: Option<&mut Vec<String>>) {
+    if let Err(e) = restarted_matches_prefix(c, id, drive, Duration::from_secs(60)) {
+        panic!("{e}");
+    }
+}
+
+/// [`assert_restarted_matches_prefix`] without the panic on a timeout: `Err`
+/// names the partition and the last unmet condition once `limit` passes on
+/// one partition. A differing interval still panics at once.
+fn restarted_matches_prefix(
+    c: &Cluster,
+    id: usize,
+    mut drive: Option<&mut Vec<String>>,
+    limit: Duration,
+) -> Result<(), String> {
     use std::collections::BTreeMap;
     for p in 0..PARTITIONS as usize {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut target: Option<i128> = None;
+        let deadline = Instant::now() + limit;
+        let mut target = CatchUpTarget::default();
         let mut last = String::from("no /debug/raft answer yet");
+        let mut last_drive: Option<Instant> = None;
         loop {
+            let mut starved = false;
             let done = (|| {
-                let mine = raft_status(c, id)?[p];
-                if target.is_none() {
-                    let leader = usize::try_from(mine.0).ok().filter(|l| *l < NODES)?;
-                    let theirs = raft_status(c, leader)?[p];
-                    if theirs.0 != mine.0 {
-                        last = format!("leader disagreement: {} vs {}", mine.0, theirs.0);
-                        return None;
-                    }
-                    target = Some(theirs.1);
-                }
-                let want = target?;
-                if mine.1 < want {
-                    last = format!("applied {} < leader's applied {want}", mine.1);
+                let views: Vec<LeaderView> = leader_views(c)?.iter().map(|m| m[p]).collect();
+                let Some(want) = target.agreed(&views) else {
+                    last = format!("no agreed leader, [leader, term, applied]: {views:?}");
+                    return None;
+                };
+                let applied = views[id][2];
+                if applied < want {
+                    last = format!("applied {applied} < leader's applied {want}");
                     return None;
                 }
                 let floor = committed_floor(c)?[p];
@@ -1291,47 +1417,243 @@ fn assert_restarted_matches_prefix(c: &Cluster, id: usize) {
                             .collect()
                     })
                     .collect();
-                for (other, theirs) in logs.iter().enumerate() {
-                    if other == id {
-                        continue;
-                    }
-                    // Require a NON-EMPTY shared committed interval: from the
-                    // later of the two retained-log starts (purge boundary) up
-                    // to the floor, both logs must cover the SAME indices with
-                    // equal payloads. Disjoint or empty logs keep polling.
-                    let (Some(a), Some(b)) = (logs[id].keys().next(), theirs.keys().next()) else {
-                        last = format!("node {id} or node {other} holds no committed batch");
-                        return None;
-                    };
-                    let lo = *a.max(b);
-                    let mine_iv: Vec<_> = logs[id].range(lo..).collect();
-                    let their_iv: Vec<_> = theirs.range(lo..).collect();
-                    if mine_iv.is_empty() {
+                // Require a NON-EMPTY shared committed interval with every
+                // peer (see `catch_up_step`); a differing one fails at once.
+                match catch_up_step(&logs, id, drive.is_some()) {
+                    CatchUp::Done => {}
+                    CatchUp::Wait(other) => {
                         last = format!("no shared committed interval with node {other}");
                         return None;
                     }
-                    if mine_iv != their_iv {
-                        panic!(
-                            "partition {p}: restarted node {id} disagrees with node {other} over \
-                             committed interval [{lo}, {floor}]: {mine_iv:?} vs {their_iv:?}\n{}",
-                            tail(&c.all_logs())
-                        );
+                    CatchUp::Drive(other) => {
+                        last = format!("no shared committed interval with node {other}");
+                        starved = true;
+                        return None;
                     }
+                    CatchUp::Diverged(other, lo) => panic!(
+                        "partition {p}: restarted node {id} disagrees with node {other} over \
+                         committed interval [{lo}, {floor}]: {:?} vs {:?}\n{}",
+                        logs[id].range(lo..).collect::<Vec<_>>(),
+                        logs[other].range(lo..).collect::<Vec<_>>(),
+                        tail(&c.all_logs())
+                    ),
                 }
                 Some(())
             })();
             if done.is_some() {
                 break;
             }
+            if starved
+                && let Some(keys) = drive.as_deref_mut()
+                && last_drive.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                // New committed entries on every partition give each pair a
+                // shared interval past any snapshot install or purge.
+                keys.extend(create_on_every_partition(c, id, "demo"));
+                last_drive = Some(Instant::now());
+            }
             if Instant::now() >= deadline {
-                panic!(
+                return Err(format!(
                     "partition {p}: restarted node {id} never caught up with the leader: {last}\n{}",
                     tail(&c.all_logs())
-                );
+                ));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    Ok(())
+}
+
+/// How two members' committed logs (already cut at the committed floor)
+/// relate over their shared interval: from the later retained-log start
+/// (purge boundary) on, both must cover the same indices with equal
+/// payloads. An empty shared interval is `Starved` (never a pass).
+#[derive(Debug, PartialEq, Eq)]
+enum SharedInterval {
+    Starved,
+    Matches,
+    Differs(u64),
+}
+
+fn shared_interval(
+    mine: &std::collections::BTreeMap<u64, serde_json::Value>,
+    theirs: &std::collections::BTreeMap<u64, serde_json::Value>,
+) -> SharedInterval {
+    let (Some(a), Some(b)) = (mine.keys().next(), theirs.keys().next()) else {
+        return SharedInterval::Starved;
+    };
+    let lo = *a.max(b);
+    let mine_iv: Vec<_> = mine.range(lo..).collect();
+    let their_iv: Vec<_> = theirs.range(lo..).collect();
+    if mine_iv.is_empty() {
+        SharedInterval::Starved
+    } else if mine_iv != their_iv {
+        SharedInterval::Differs(lo)
+    } else {
+        SharedInterval::Matches
+    }
+}
+
+/// One step of the restarted member's catch-up check over the logs of every
+/// member (cut at the committed floor): `Done` when it shares a non-empty,
+/// matching committed interval with every peer. When it shares none with a
+/// peer it is starved (the snapshot-install case, #4445): a passive check
+/// can only `Wait`, which never passes, so the check must `Drive` fresh
+/// committed entries through the member when it may (#4452).
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    Done,
+    Wait(usize),
+    Drive(usize),
+    Diverged(usize, u64),
+}
+
+fn catch_up_step(
+    logs: &[std::collections::BTreeMap<u64, serde_json::Value>],
+    id: usize,
+    may_drive: bool,
+) -> CatchUp {
+    for (other, theirs) in logs.iter().enumerate() {
+        if other == id {
+            continue;
+        }
+        match shared_interval(&logs[id], theirs) {
+            SharedInterval::Starved if may_drive => return CatchUp::Drive(other),
+            SharedInterval::Starved => return CatchUp::Wait(other),
+            SharedInterval::Differs(lo) => return CatchUp::Diverged(other, lo),
+            SharedInterval::Matches => {}
+        }
+    }
+    CatchUp::Done
+}
+
+/// #4452 red/green on a deterministic log fixture (the live cluster keeps
+/// committing after an install, so it cannot hold a member starved): a member
+/// whose log was purged through an installed snapshot, while a peer retains a
+/// committed entry past it, never passes a passive check, and the driving
+/// check asks for fresh entries; once one is committed through it, it passes.
+#[test]
+fn catch_up_step_drives_a_member_starved_by_snapshot_install() {
+    use std::collections::BTreeMap;
+    let log = |es: &[(u64, i64)]| -> BTreeMap<u64, serde_json::Value> {
+        es.iter().map(|(i, v)| (*i, serde_json::json!(v))).collect()
+    };
+    // Node 2 installed through 10 (log empty); the peers retain 11.
+    let starved = vec![log(&[(11, 11)]), log(&[(11, 11)]), log(&[])];
+    // Red: the passive check (the old behaviour) cannot pass.
+    assert_eq!(catch_up_step(&starved, 2, false), CatchUp::Wait(0));
+    // The fix: the driving check asks for fresh committed entries.
+    assert_eq!(catch_up_step(&starved, 2, true), CatchUp::Drive(0));
+    // Green: an entry committed through node 2 gives a matching interval.
+    let driven = vec![
+        log(&[(11, 11), (12, 12)]),
+        log(&[(11, 11), (12, 12)]),
+        log(&[(12, 12)]),
+    ];
+    assert_eq!(catch_up_step(&driven, 2, true), CatchUp::Done);
+    assert_eq!(catch_up_step(&driven, 2, false), CatchUp::Done);
+    // A differing committed entry still fails at once.
+    let split = vec![log(&[(12, 12)]), log(&[(12, 12)]), log(&[(12, 13)])];
+    assert_eq!(catch_up_step(&split, 2, true), CatchUp::Diverged(0, 12));
+}
+
+#[test]
+fn shared_interval_classifies_starved_matching_and_differing_logs() {
+    use std::collections::BTreeMap;
+    let log = |es: &[(u64, i64)]| -> BTreeMap<u64, serde_json::Value> {
+        es.iter().map(|(i, v)| (*i, serde_json::json!(v))).collect()
+    };
+    // Empty on either side: starved (the snapshot-install case, #4445).
+    assert_eq!(
+        shared_interval(&log(&[]), &log(&[(1, 1)])),
+        SharedInterval::Starved
+    );
+    assert_eq!(
+        shared_interval(&log(&[(1, 1)]), &log(&[])),
+        SharedInterval::Starved
+    );
+    // Restarted member's log ends before the peer's purge boundary: starved.
+    assert_eq!(
+        shared_interval(&log(&[(1, 1), (2, 2)]), &log(&[(5, 5)])),
+        SharedInterval::Starved
+    );
+    // After driving, a new entry gives a shared interval that matches.
+    assert_eq!(
+        shared_interval(&log(&[(6, 6)]), &log(&[(5, 5), (6, 6)])),
+        SharedInterval::Matches
+    );
+    // A differing payload in the shared interval fails at its start.
+    assert_eq!(
+        shared_interval(&log(&[(5, 5), (6, 7)]), &log(&[(5, 5), (6, 6)])),
+        SharedInterval::Differs(5)
+    );
+}
+
+/// #4452 (the #4445 cause, on purpose): a member that catches up by snapshot
+/// install while the peers purge eagerly holds no committed Raft entry, so
+/// one read of the logs taken then shows no shared committed interval (red), and
+/// the check that commits fresh entries through it passes (green). Runs only
+/// this build, so it needs no previous release.
+#[test]
+#[ignore = "3-node Raft cluster; run via scripts/upgrade-harness.sh"]
+fn restarted_member_behind_purge_point_needs_fresh_entries_to_match_prefix() {
+    let mut c = Cluster::new("purge-prefix");
+    c.env.extend(PURGE_TUNING);
+    // Snapshot after every applied entry (a later entry overrides the
+    // tuning's 20), so the snapshot a peer ships covers its whole log, the
+    // case the tuning's 20 hits only when the install lands on a boundary.
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"));
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    assert_visible_everywhere(&mut c, &keys);
+
+    let lagging = 2;
+    let up = [0, 1];
+    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    kill_and_await_reelection(&mut c, lagging);
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    await_tip_snapshots(&c, &up, &mut keys);
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_caught_up(&c, lagging);
+
+    // Precondition, judged on one read per partition: node 2 caught up by
+    // snapshot install past its pre-kill applied index (its `last_purged`).
+    // Whether its log is still empty when read depends on what the peers
+    // commit after the install (#4465), so the starvation itself (a passive
+    // check never passes) is proven on a fixture:
+    // `catch_up_step_drives_a_member_starved_by_snapshot_install`.
+    for p in 0..PARTITIONS {
+        let installed = raft_last_purged(&c.members[lagging].data, p)
+            .expect("node 2 purged its log through an installed snapshot");
+        let arrived: Vec<(u64, Vec<String>)> = raft_batches(&c.members[lagging].data, p)
+            .iter()
+            .map(|(i, normal)| (*i, batch_item_kinds(normal)))
+            .collect();
+        eprintln!(
+            "[upgrade] partition {p}: node {lagging} installed through {installed}; entries \
+             that reached it after the install, before any create through it: {arrived:?}"
+        );
+        assert!(
+            i128::from(installed) > behind[p as usize],
+            "partition {p}: node {lagging} purged only through {installed}, not past its \
+             applied {}: it did not catch up by snapshot install",
+            behind[p as usize]
+        );
+    }
+
+    // Green: committing fresh entries through the member gives every pair a
+    // shared interval, which matches.
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the snapshot install");
 }
 
 /// Post-restart digest claims keep verifying, on every partition and member:
@@ -1529,7 +1851,13 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if feature() == ENFORCEMENT_FEATURE || feature() == SEQUENCE_FLOW_IDS_FEATURE {
+    if [
+        ENFORCEMENT_FEATURE,
+        DELEGATION_FEATURE,
+        SEQUENCE_FLOW_IDS_FEATURE,
+    ]
+    .contains(&feature().as_str())
+    {
         eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
@@ -1650,7 +1978,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         // Drive traffic; `assert_fresh_digest_claims` adds bounded extra
         // creates until every partition and member holds a fresh claim.
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
         assert_visible_everywhere(&mut c, &keys);
         c.assert_no_divergence(&format!("after post-latch recovery of node {id}"));
@@ -1719,10 +2047,25 @@ fn straight_through_bpmn(id: &str) -> String {
 /// Deploys one named resource through `via` as multipart, retrying transient
 /// errors (a leader election after a member swap) until it is accepted.
 fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
+    let mut last = String::new();
     wait_for(
         &format!("deployment of {filename} through node {via}"),
         Duration::from_secs(90),
-        || deploy_attempt(c, via, filename, content).is_some_and(|(status, _)| status == 200),
+        || {
+            let answer = deploy_attempt(c, via, filename, content);
+            let now = match &answer {
+                Some((status, raw)) => {
+                    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    format!("{status} {}", body.chars().take(600).collect::<String>())
+                }
+                None => "no answer".to_string(),
+            };
+            if now != last {
+                eprintln!("[upgrade] deployment of {filename} answered {now}");
+                last = now;
+            }
+            answer.is_some_and(|(status, _)| status == 200)
+        },
         c,
     );
 }
@@ -1755,8 +2098,10 @@ fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Opt
 /// Creates instances of `process` through `via` until the created keys cover
 /// every partition (each create may land on any partition), so a definition
 /// missing from ANY partition's engine fails the call instead of hiding behind
-/// another partition. Returns the keys.
+/// another partition. Attempts count only once `via` knows every partition's
+/// leader ([`wait_ingress_knows_every_leader`]). Returns the keys.
 fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![0usize; PARTITIONS as usize];
     let mut refused: Vec<String> = Vec::new();
@@ -1800,6 +2145,104 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
         keys.push(key);
     }
     keys
+}
+
+/// Serves member `via`'s port in this process: `answer` maps each request line
+/// to a 200 body. The other members stay down. Serves until the test ends.
+fn stub_ingress(c: &Cluster, via: usize, mut answer: impl FnMut(&str) -> String + Send + 'static) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", c.port(via))).unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            // Read the whole request: closing with unread bytes resets the
+            // connection and could lose the answer.
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let want = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.parse::<usize>().unwrap());
+                    if body.len() >= want {
+                        break;
+                    }
+                }
+                match s.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let body = answer(text.lines().next().unwrap_or_default());
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+/// #4559: a restarted ingress answers creates before it has hosted every Raft
+/// member, and until then its creates for the partitions it does not know a
+/// leader of all land on the partition it does. Attempts must be counted only
+/// once it reports a leader for every partition; the other members (down
+/// here) are not asked.
+#[test]
+fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
+    let c = Cluster::new("late-hosting");
+    let mut polls = 0u64;
+    let mut creates = 0u64;
+    stub_ingress(&c, 0, move |line| {
+        if line.starts_with("GET /debug/raft") {
+            polls += 1;
+            // Partition 0 alone, then all hosted but partition 2 still
+            // without a leader, then every leader known.
+            let (hosted, last_leader) = match polls {
+                1 => (1, -1),
+                2 => (PARTITIONS, -1),
+                _ => (PARTITIONS, 1),
+            };
+            return (0..hosted)
+                .map(|p| {
+                    let leader = if p == 2 { last_leader } else { 1 };
+                    format!("partition={p} node=0 leader={leader} applied=1\n")
+                })
+                .collect();
+        }
+        creates += 1;
+        let p = if polls >= 3 { creates % PARTITIONS } else { 0 };
+        let key = nanobpmn_engine_core::compose_key(p, creates);
+        format!(r#"{{"processInstanceKey":"{key}"}}"#)
+    });
+    let keys = create_on_every_partition(&c, 0, "demo");
+    assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// #4559: a partition that never gets a leader fails the wait, naming the
+/// ingress and showing the placement diagnostics.
+#[test]
+fn ingress_leader_wait_fails_with_placement_diagnostics() {
+    let c = Cluster::new("never-led");
+    stub_ingress(&c, 0, |_| {
+        "partition=0 node=0 leader=1 applied=1\npartition=1 node=0 leader=-1 applied=1\n".into()
+    });
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_ingress_knows_every_leader(Duration::from_millis(500), &c, 0);
+    }))
+    .expect_err("partitions 1 and 2 have no leader");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    for expected in [
+        "node 0 to report a leader for every partition",
+        "placement diagnostics",
+        "node 0 /debug/raft: 200 partition=0 node=0 leader=1",
+        "partition=1 node=0 leader=-1",
+        "node 1 /debug/raft: no answer",
+    ] {
+        assert!(failure.contains(expected), "no {expected:?} in: {failure}");
+    }
 }
 
 /// Every member's view of create placement, for a coverage failure: who leads
@@ -2890,7 +3333,7 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         // Every partition and member holds a fresh, locally applied digest
         // claim, so the no-divergence check below compares restored state.
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
@@ -3174,7 +3617,7 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_fresh_digest_claims(&c, &before, id, &mut keys);
         assert_visible_everywhere(&mut c, &keys);
         c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
@@ -3205,6 +3648,210 @@ fn adhoc_container_outputs_survive_a_real_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+/// The capability of cluster version 23 (#4237): the generic one-way latch
+/// that keeps capability gates open while a member is down.
+const ACTIVATION_FEATURE: &str = "capability-activation-latch-v1";
+/// The activating entry's field and stamp, as serialized in a Raft log item.
+const ACTIVATION_MARK: &str = "\"activate_capabilities\"";
+const VERSION_23_STAMP: &str = "\"cluster_version\":23";
+/// The record a partition journals when it applies an activating entry.
+const ACTIVATED_RECORD: &str = "\"CapabilitiesActivated\"";
+
+/// #4237 (RELEASE.md section 1e2): the capability activation latch
+/// (`capability-activation-latch-v1`, cluster version 23) on a real 3-node,
+/// RF=3 cluster rolled from the previous release onto HEAD. The generic latch
+/// scenario above covers the restarts from a snapshot and the join refusal;
+/// this one adds what is specific to version 23:
+///
+/// 1. **mixed cluster**: with one old member left and an upgraded partition-0
+///    leader, no member logs an activating (version-23) entry or journals an
+///    activation, and nothing diverges;
+/// 2. **fully upgraded**: every partition logs an activating entry on every
+///    member and its owner journals `CapabilitiesActivated`;
+/// 3. **one member down**: a deployment still replicates its sequence-flow
+///    ids. The previous release strips them while a member is unreachable;
+/// 4. **snapshot install**: that member falls behind the leaders' purge point
+///    and catches up from a streamed snapshot, to the same engine state;
+/// 5. **rollback refusal**: the previous release refuses that member's data.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn capability_activation_survives_a_real_rolling_upgrade() {
+    if feature() != ACTIVATION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking {ACTIVATION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("activation");
+    // openraft's snapshot-install line is INFO; keep the rest at the default.
+    c.env.push((
+        "RUST_LOG",
+        "info,openraft=warn,openraft::core::sm::worker=info",
+    ));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Step 1: two members upgraded, one old member present.
+    let last = NODES - 1;
+    for id in 0..last {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+    }
+    ensure_partition0_led_by(&mut c, Bin::New);
+    deploy_resource(&c, 0, "mixed.bpmn", &straight_through_bpmn("mixed"));
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the mixed-cluster workload",
+        |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+    );
+    for m in &c.members {
+        for p in 0..PARTITIONS {
+            for item in raft_items(&m.data, p) {
+                assert!(
+                    !item.payload.contains(ACTIVATION_MARK)
+                        && !item.payload.contains(VERSION_23_STAMP),
+                    "node {} partition {p} logged a version-23 entry while an old member is \
+                     present: {item:?}",
+                    m.id
+                );
+            }
+        }
+        assert_eq!(
+            journal_count(&m.data, ACTIVATED_RECORD),
+            0,
+            "node {} journaled an activation while an old member is present",
+            m.id
+        );
+    }
+    assert_eq!(c.latch_refusals(), 0, "{}", tail(&c.all_logs()));
+    assert_same_engine_states(&c, "mixed cluster");
+    c.assert_no_divergence("mixed cluster");
+
+    // ---- Step 2: the last member is upgraded; every partition activates.
+    kill_and_await_reelection(&mut c, last);
+    c.start(last, Bin::New);
+    wait_ready(&c, last);
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied && i.payload.contains(VERSION_23_STAMP))
+        },
+    );
+    for p in 0..PARTITIONS {
+        let owner = journal_owner(&c, p);
+        wait_for(
+            &format!("partition {p}'s owner to journal its activation"),
+            Duration::from_secs(60),
+            || journal_count(&c.members[owner].data, ACTIVATED_RECORD) > 0,
+            &c,
+        );
+    }
+    // The sequence-flow-id gate may activate in a later entry than the first.
+    deploy_until_flow_ids(&c, 0, 0, "activated");
+    wait_for(
+        "every member to log partition 0's sequence-flow-id activation",
+        Duration::from_secs(60),
+        || {
+            c.members.iter().all(|m| {
+                raft_items(&m.data, 0)
+                    .iter()
+                    .any(|i| i.stamped && i.payload.contains(SEQUENCE_FLOW_IDS_GATE))
+            })
+        },
+        &c,
+    );
+    assert_same_engine_states(&c, "after the activation");
+    c.assert_no_divergence("after the activation");
+
+    // Keep no log entry below a snapshot, so a stopped member falls behind the
+    // purge point. The rolling restart also replays the activation.
+    c.env.push(("NANOBPMN_RAFT_KEEP_LOGS", "0"));
+    c.env.push(("NANOBPMN_RAFT_LAGGING_RETAIN", "0"));
+    c.env.push(("NANOBPMN_RAFT_COMPACT_TICK_MS", "1000"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "50"));
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_caught_up(&c, id);
+    }
+    assert_same_engine_states(&c, "after replaying the activation");
+
+    // ---- Step 3: one member down; the gate stays open.
+    let applied_before = raft_status(&c, last).expect("node answers the raft debug view");
+    kill_and_await_reelection(&mut c, last);
+    deploy_resource(
+        &c,
+        0,
+        "member_down.bpmn",
+        &straight_through_bpmn("member_down"),
+    );
+    assert_replicated_flow_ids(&c, 0, "member_down", true);
+
+    // ---- Step 4: the member catches up by installing a snapshot.
+    wait_for(
+        &format!("every partition leader to purge its log past node {last}'s applied index"),
+        Duration::from_secs(420),
+        || {
+            let Some(status) = raft_status(&c, 0) else {
+                return false;
+            };
+            let purged = (0..PARTITIONS as usize).all(|p| {
+                usize::try_from(status[p].0)
+                    .ok()
+                    .and_then(|leader| raft_purged(&c, leader))
+                    .is_some_and(|purged| purged[p] > applied_before[p].1)
+            });
+            if !purged {
+                keys.extend(create_instances(&c, 0, 15));
+            }
+            purged
+        },
+        &c,
+    );
+    c.start(last, Bin::New);
+    wait_ready(&c, last);
+    wait_caught_up(&c, last);
+    let log = strip_ansi(&c.log_of_boot(last, c.last_boot(last)));
+    let installs = log.matches(SNAPSHOT_INSTALLED).count();
+    assert!(
+        installs >= PARTITIONS as usize,
+        "node {last}: {installs} snapshot install(s) for {PARTITIONS} partitions behind the \
+         purge point\n{}",
+        tail(&log)
+    );
+    keys.extend(create_instances(&c, last, PARTITIONS as usize));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the snapshot install");
+    c.assert_no_divergence("after the snapshot install");
+
+    // ---- Step 5: the previous release refuses the upgraded data directory.
+    c.kill(last);
+    c.start(last, Bin::Old);
+    await_rollback_refusal(&mut c, last, "post-activation data");
+    c.assert_no_divergence("after the rollback attempt");
 }
 
 /// The capability of cluster version 20 (#3698, #4063): staged scope-teardown
@@ -3532,25 +4179,100 @@ fn teardown_round(c: &mut Cluster, via: &[usize], phase: &str) -> Vec<String> {
     probes
 }
 
+/// Creates `demo` instances through the running members `up` until each has
+/// purged, on every partition, past `behind` (stopped member `lagging`'s
+/// applied indices), so `lagging` can only catch up by snapshot install.
+fn drive_until_purged_past(
+    c: &Cluster,
+    up: &[usize],
+    lagging: usize,
+    behind: &[i128],
+    keys: &mut Vec<String>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut via = 0;
+    loop {
+        let purged: Option<Vec<Vec<i128>>> =
+            up.iter().map(|&j| raft_field(c, j, "purged")).collect();
+        if purged.as_ref().is_some_and(|all| {
+            all.iter()
+                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
+        }) {
+            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running members never purged past node {lagging}'s applied {behind:?} \
+             (purged {purged:?})\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(c, up[via], "demo"));
+        via = (via + 1) % up.len();
+    }
+}
+
+/// Quiesce until every member in `up` holds a snapshot covering its applied
+/// tip on every partition. Snapshot builds run asynchronously and a trigger
+/// that lands during a build is skipped, so `SNAPSHOT_LOGS=1` alone can leave
+/// the last entries outside any snapshot; a peer would then ship a snapshot
+/// plus trailing entries. With writes paused, an uncovered tip that stays
+/// uncovered after the in-flight build settles gets one fresh entry, whose
+/// trigger now finds no build running.
+fn await_tip_snapshots(c: &Cluster, up: &[usize], keys: &mut Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let settle = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle {
+            let covered = up.iter().all(|&j| {
+                let (Some(applied), Some(snap), Some(tip)) = (
+                    raft_field(c, j, "applied"),
+                    raft_field(c, j, "snapshot"),
+                    raft_field(c, j, "last_log"),
+                ) else {
+                    return false;
+                };
+                (0..PARTITIONS as usize).all(|p| applied[p] == tip[p] && snap[p] >= applied[p])
+            });
+            if covered {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "members {up:?} never held a snapshot covering their applied tip\n{}",
+            tail(&c.all_logs())
+        );
+        keys.extend(create_on_every_partition(c, up[0], "demo"));
+    }
+}
+
 /// One field of every partition's line in member `id`'s `/debug/raft`
 /// (`applied`, `snapshot`, `purged`, ...; -1 when none). `None` while the
 /// member does not answer.
 fn raft_field(c: &Cluster, id: usize, key: &str) -> Option<Vec<i128>> {
+    let fields = raft_fields(c, id, [key])?;
+    Some(fields.into_iter().map(|[v]| v).collect())
+}
+
+/// [`raft_field`] for several fields, all read from the same answer.
+fn raft_fields<const N: usize>(c: &Cluster, id: usize, keys: [&str; N]) -> Option<Vec<[i128; N]>> {
     let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
     if code != 200 {
         return None;
     }
-    let mut out = vec![-1i128; PARTITIONS as usize];
+    let mut out = vec![[-1i128; N]; PARTITIONS as usize];
     for line in body.lines() {
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                 .and_then(|v| v.parse::<i128>().ok())
         };
-        if let (Some(p), Some(v)) = (field("partition"), field(key))
+        if let Some(p) = field("partition")
             && let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p))
         {
-            *slot = v;
+            *slot = keys.map(|k| field(k).unwrap_or(-1));
         }
     }
     Some(out)
@@ -3746,7 +4468,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
         keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         assert_state_on(&mut c, &[id], &probes, "COMPLETED");
         assert_visible_everywhere(&mut c, &keys);
         assert_eq!(
@@ -3765,34 +4487,14 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
         c.start(id, Bin::New);
         wait_ready(&c, id);
         keys.extend(create_on_every_partition(&c, (id + 1) % NODES, "demo"));
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
     }
     let lagging = 2;
     let up = [0, 1];
     let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
     kill_and_await_reelection(&mut c, lagging);
     let mut missed = teardown_round(&mut c, &up, "while a member is down");
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut via = 0;
-    loop {
-        let purged: Option<Vec<Vec<i128>>> =
-            up.iter().map(|&j| raft_field(&c, j, "purged")).collect();
-        if purged.as_ref().is_some_and(|all| {
-            all.iter()
-                .all(|v| (0..PARTITIONS as usize).all(|p| v[p] > behind[p]))
-        }) {
-            eprintln!("[upgrade] purge points {purged:?} past node {lagging}'s applied {behind:?}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the running members never purged past node {lagging}'s applied {behind:?} \
-             (purged {purged:?})\n{}",
-            tail(&c.all_logs())
-        );
-        keys.extend(create_on_every_partition(&c, up[via], "demo"));
-        via = (via + 1) % up.len();
-    }
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
     missed.extend(teardown_round(&mut c, &up, "after the purge"));
     c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
     c.start(lagging, Bin::New);
@@ -3836,7 +4538,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     c.start(lagging, Bin::New);
     wait_ready(&c, lagging);
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
-    assert_restarted_matches_prefix(&c, lagging);
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
     let data = c.members[lagging].data.clone();
     drive_until_covered(
         &mut c,
@@ -3856,7 +4558,7 @@ fn scope_teardown_stages_survive_a_real_rolling_upgrade() {
     wait_ready(&c, lagging);
     wait_all_partitions_led(&c);
     keys.extend(create_on_every_partition(&c, lagging, "demo"));
-    assert_restarted_matches_prefix(&c, lagging);
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after the rollback attempt");
@@ -3980,8 +4682,10 @@ fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
 }
 
 /// Small probe waiters (`chunk` = 1 character) until one waits on every
-/// partition, so every partition's fan-out delivers recipient output.
+/// partition, so every partition's fan-out delivers recipient output. Like
+/// [`create_on_every_partition`], counts only once `via` knows every leader.
 fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
+    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
     let mut keys = Vec::new();
     let mut landed = vec![false; PARTITIONS as usize];
     for _ in 0..20 * PARTITIONS {
@@ -4140,7 +4844,8 @@ fn engine_state_summary_ignores_only_finished_instances() {
 }
 
 /// Per partition, the instance and job state counts member `id` holds in its
-/// engine (`/debug/instances`, the `instances={..} jobs={..}` part).
+/// engine (`/debug/instances`, the `instances={..} jobs={..}` part),
+/// cold-spilled instances included.
 fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     let (code, body) = request(c.port(id), "GET", "/debug/instances", None)?;
     if code != 200 {
@@ -4164,6 +4869,63 @@ fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether every member answered, for every partition, with the same states.
+fn engine_states_agree(members: &[Option<Vec<String>>]) -> bool {
+    members.windows(2).all(|w| w[0] == w[1])
+        && members
+            .first()
+            .is_some_and(|m| m.as_ref().is_some_and(|s| s.iter().all(|p| !p.is_empty())))
+}
+
+/// #4560: each member sheds dormant instances to disk on its own memory
+/// pressure. One that did still compares equal to peers that did not; one that
+/// holds fewer instances does not.
+#[test]
+#[cfg_attr(
+    target_env = "msvc",
+    ignore = "memory::resident_bytes() is None on MSVC, so memory pressure never triggers a cold spill"
+)]
+fn a_cold_spilled_member_holds_the_same_engine_states_as_its_peers() {
+    let mut c = Cluster::new("cold-spilled-member");
+    let spilling = NODES - 1;
+    for id in 0..NODES {
+        c.env = if id == spilling {
+            // Any process is above 1 MiB: this member sheds every dormant
+            // instance on its next tick.
+            vec![
+                ("NANOBPMN_COLD_SPILL", "1"),
+                ("NANOBPMN_COLD_SPILL_MB", "1"),
+            ]
+        } else {
+            vec![("NANOBPMN_COLD_SPILL", "0")]
+        };
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    create_on_every_partition(&c, 0, "demo");
+    wait_for(
+        "the memory-pressed member to shed its dormant instances",
+        Duration::from_secs(60),
+        || {
+            c.log_of_boot(spilling, c.last_boot(spilling))
+                .contains("cold spill: shed")
+        },
+        &c,
+    );
+    assert_same_engine_states(&c, "one member cold-spilled");
+
+    let mut states: Vec<_> = (0..NODES).map(|id| engine_states(&c, id)).collect();
+    assert!(engine_states_agree(&states), "{states:?}");
+    let lacking = states[spilling].as_mut().unwrap();
+    assert!(lacking[0].contains("\"Active\""), "{lacking:?}");
+    lacking[0] = "instances={} jobs={}".into();
+    assert!(!engine_states_agree(&states), "{states:?}");
+}
+
 /// Every running member holds the same instance and job states on every
 /// partition (polled while followers apply the tail).
 fn assert_same_engine_states(c: &Cluster, phase: &str) {
@@ -4173,12 +4935,7 @@ fn assert_same_engine_states(c: &Cluster, phase: &str) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let last: Vec<Option<Vec<String>>> = live.iter().map(|&j| engine_states(c, j)).collect();
-        if last.iter().all(Option::is_some)
-            && last.windows(2).all(|w| w[0] == w[1])
-            && last[0]
-                .as_ref()
-                .is_some_and(|s| s.iter().all(|p| !p.is_empty()))
-        {
+        if engine_states_agree(&last) {
             return;
         }
         assert!(
@@ -4265,30 +5022,129 @@ fn assert_marked_entries_agree(c: &Cluster, p: u64) {
     );
 }
 
+/// One member's view of one partition: `[leader, term, applied]`.
+type LeaderView = [i128; 3];
+
+/// Every member's [`LeaderView`] of every partition, `[member][partition]`.
+/// `None` while any member does not answer.
+fn leader_views(c: &Cluster) -> Option<Vec<Vec<LeaderView>>> {
+    (0..NODES)
+        .map(|id| raft_fields(c, id, ["leader", "term", "applied"]))
+        .collect()
+}
+
+/// The applied index a restarted member has to reach on one partition, bound
+/// to the leadership it was read under.
+#[derive(Default)]
+struct CatchUpTarget(Option<LeaderView>);
+
+impl CatchUpTarget {
+    /// The index to reach, or `None` unless every member names the same leader
+    /// at the same term. A member that led before it was killed resumes with
+    /// its old vote and names itself, so neither its own view nor its answer as
+    /// that leader is enough (#4564). The index is read once per leadership and
+    /// again when the leader or the term changes.
+    fn agreed(&mut self, views: &[LeaderView]) -> Option<i128> {
+        let &[leader, term, _] = views.first()?;
+        if term < 0 || views.iter().any(|v| v[..2] != [leader, term]) {
+            return None;
+        }
+        let current = *views.get(usize::try_from(leader).ok()?)?;
+        let read = self.0.filter(|t| t[..2] == current[..2]);
+        Some(self.0.insert(read.unwrap_or(current))[2])
+    }
+}
+
+/// A target needs one leadership named by all, is kept while that leadership
+/// lasts, and is read again under the next one.
+#[test]
+fn catch_up_target_follows_the_agreed_leadership() {
+    let mut target = CatchUpTarget::default();
+    // Node 2 still names itself at its old term.
+    assert_eq!(target.agreed(&[[0, 8, 100], [0, 8, 90], [2, 7, 10]]), None);
+    // The same leader at two terms, and no leader or term known.
+    assert_eq!(target.agreed(&[[2, 8, 100], [2, 8, 90], [2, 7, 10]]), None);
+    assert_eq!(target.agreed(&[[-1, 8, 100]; 3]), None);
+    assert_eq!(target.agreed(&[[0, -1, 100]; 3]), None);
+    // Agreed: the leader's index, kept while it moves on.
+    assert_eq!(
+        target.agreed(&[[0, 8, 100], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    assert_eq!(
+        target.agreed(&[[0, 8, 120], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    // A new term, then a new leader.
+    assert_eq!(
+        target.agreed(&[[0, 9, 130], [0, 9, 90], [0, 9, 10]]),
+        Some(130)
+    );
+    assert_eq!(
+        target.agreed(&[[1, 10, 130], [1, 10, 140], [1, 10, 10]]),
+        Some(140)
+    );
+}
+
 /// Waits until member `id` has applied, on every partition, at least what
-/// the partition's leader had applied when the wait started.
+/// the partition's agreed leader had applied ([`CatchUpTarget`]).
 fn wait_caught_up(c: &Cluster, id: usize) {
     wait_all_partitions_led(c);
-    let mut target: Vec<Option<i128>> = vec![None; PARTITIONS as usize];
+    let mut targets: Vec<CatchUpTarget> = (0..PARTITIONS).map(|_| <_>::default()).collect();
     wait_for(
         &format!("node {id} to catch up with every partition leader"),
         Duration::from_secs(180),
         || {
-            let Some(mine) = raft_status(c, id) else {
+            let Some(all) = leader_views(c) else {
                 return false;
             };
-            (0..PARTITIONS as usize).all(|p| {
-                if target[p].is_none() {
-                    target[p] = usize::try_from(mine[p].0)
-                        .ok()
-                        .filter(|l| *l < NODES)
-                        .and_then(|leader| raft_status(c, leader))
-                        .map(|s| s[p].1);
-                }
-                target[p].is_some_and(|want| mine[p].1 >= want)
+            targets.iter_mut().enumerate().all(|(p, target)| {
+                let views: Vec<LeaderView> = all.iter().map(|m| m[p]).collect();
+                target
+                    .agreed(&views)
+                    .is_some_and(|want| views[id][2] >= want)
             })
         },
         c,
+    );
+}
+
+/// #4564: a restarted member that led before it was killed first reports itself
+/// as leader, at its old term. That view must not count as caught up: the wait
+/// lasts until the member applied what the current leader had.
+#[test]
+fn catching_up_ignores_a_restarted_members_stale_self_leadership() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let c = Cluster::new("stale-leader");
+    let view = |node: usize, leader: u64, term: u64, applied: u64| -> String {
+        (0..PARTITIONS)
+            .map(|p| {
+                format!("partition={p} node={node} term={term} leader={leader} applied={applied}\n")
+            })
+            .collect()
+    };
+    for peer in [0, 1] {
+        stub_ingress(&c, peer, move |_| view(peer, 0, 8, 100));
+    }
+    let served = Arc::new(AtomicU64::new(0));
+    let last_applied = Arc::clone(&served);
+    let mut polls = 0;
+    stub_ingress(&c, 2, move |_| {
+        polls += 1;
+        let (leader, term, applied) = match polls {
+            1..=4 => (2, 7, 10),
+            5..=6 => (0, 8, 10),
+            _ => (0, 8, 100),
+        };
+        last_applied.store(applied, Ordering::SeqCst);
+        view(2, leader, term, applied)
+    });
+    wait_caught_up(&c, 2);
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        100,
+        "node 2 counted as caught up before it applied the leader's index"
     );
 }
 
@@ -4380,62 +5236,78 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
         wait_all_partitions_led(c);
     };
     restart_old(&mut c);
-    let mut waiters = small_waiters_on_every_partition(&c, 0);
-    let oversized_mixed = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
-    waiters.push(oversized_mixed.clone());
-    let mixed_partition =
-        nanobpmn_engine_core::partition_of(oversized_mixed.parse::<u64>().unwrap());
-    let led_by_upgraded = |c: &Cluster| {
-        let mut leader = None;
-        wait_for(
-            &format!("every live member to agree on partition {mixed_partition}'s leader"),
-            Duration::from_secs(60),
-            || {
-                leader = partition_leader(c, mixed_partition);
-                leader.is_some()
-            },
-            c,
-        );
-        leader
-    };
+    // An ordinary election can move the oversized waiter's partition to the
+    // old member during the broadcast (#4232); then the attempt did not
+    // exercise the upgraded leader's gate. Repeat it with fresh waiters, a
+    // bounded number of times, keeping every product assertion per attempt.
+    const MAX_ATTEMPTS: usize = 4;
     const MAX_RESTARTS: usize = 5;
-    let mut leader = led_by_upgraded(&c);
-    let mut restarts = 0;
-    while leader.is_some_and(|l| l >= old_member) && restarts < MAX_RESTARTS {
-        restart_old(&mut c);
-        restarts += 1;
-        leader = led_by_upgraded(&c);
-    }
-    assert!(
-        leader.is_some_and(|l| l < old_member),
-        "partition {mixed_partition} (the oversized waiter's) is led by node {leader:?}, not an \
-         upgraded member, after {restarts} restart(s) of old node {old_member}: the mixed \
-         broadcast would not exercise the upgraded leader's capability gate"
-    );
-    broadcast_and_await(&c, 0, &waiters, "with an old member present");
-    let leader_after = led_by_upgraded(&c);
-    assert!(
-        leader_after.is_some_and(|l| l < old_member),
-        "partition {mixed_partition} (the oversized waiter's) moved to node {leader_after:?} \
-         during the mixed broadcast: it was not handled by an upgraded leader"
-    );
-    assert_eq!(
-        c.latch_refusals(),
-        0,
-        "latch recorded while an old member is present\n{}",
-        tail(&c.all_logs())
-    );
-    assert_same_engine_states(&c, "mixed cluster");
-    assert_no_version_21_entry(&c, "mixed cluster");
-    for m in &c.members {
+    let mut exercised = false;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut waiters = small_waiters_on_every_partition(&c, 0);
+        let oversized_mixed = create_signal_waiter(&c, 0, OVERSIZED_CHUNK);
+        waiters.push(oversized_mixed.clone());
+        let mixed_partition =
+            nanobpmn_engine_core::partition_of(oversized_mixed.parse::<u64>().unwrap());
+        let led_by_upgraded = |c: &Cluster| {
+            let mut leader = None;
+            wait_for(
+                &format!("every live member to agree on partition {mixed_partition}'s leader"),
+                Duration::from_secs(60),
+                || {
+                    leader = partition_leader(c, mixed_partition);
+                    leader.is_some()
+                },
+                c,
+            );
+            leader
+        };
+        let mut leader = led_by_upgraded(&c);
+        let mut restarts = 0;
+        while leader.is_some_and(|l| l >= old_member) && restarts < MAX_RESTARTS {
+            restart_old(&mut c);
+            restarts += 1;
+            leader = led_by_upgraded(&c);
+        }
+        assert!(
+            leader.is_some_and(|l| l < old_member),
+            "partition {mixed_partition} (the oversized waiter's) is led by node {leader:?}, not \
+             an upgraded member, after {restarts} restart(s) of old node {old_member}: the mixed \
+             broadcast would not exercise the upgraded leader's capability gate"
+        );
+        broadcast_and_await(&c, 0, &waiters, "with an old member present");
+        let leader_after = led_by_upgraded(&c);
         assert_eq!(
-            journal_count(&m.data, STAGED_RECORD),
+            c.latch_refusals(),
             0,
-            "node {} staged signal output while an old member is present",
-            m.id
+            "latch recorded while an old member is present\n{}",
+            tail(&c.all_logs())
+        );
+        assert_same_engine_states(&c, "mixed cluster");
+        assert_no_version_21_entry(&c, "mixed cluster");
+        for m in &c.members {
+            assert_eq!(
+                journal_count(&m.data, STAGED_RECORD),
+                0,
+                "node {} staged signal output while an old member is present",
+                m.id
+            );
+        }
+        c.assert_no_divergence("mixed cluster");
+        if leader_after.is_some_and(|l| l < old_member) {
+            exercised = true;
+            break;
+        }
+        eprintln!(
+            "[upgrade] attempt {attempt}: partition {mixed_partition} moved to node \
+             {leader_after:?} during the mixed broadcast; repeating with fresh waiters"
         );
     }
-    c.assert_no_divergence("mixed cluster");
+    assert!(
+        exercised,
+        "after {MAX_ATTEMPTS} attempts, the oversized waiter's partition always moved to the old \
+         member during the mixed broadcast: no attempt was handled by an upgraded leader"
+    );
 
     // ---- Step 2: upgrade the last member; marked entries and a staged
     // oversized recipient.
@@ -4520,7 +5392,7 @@ fn signal_output_staging_survives_a_real_rolling_upgrade() {
         c.start(id, Bin::New);
         wait_ready(&c, id);
         // Wait for the restarted member to catch up before reading its log.
-        assert_restarted_matches_prefix(&c, id);
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
         let log = strip_ansi(&c.log_of_boot(id, c.last_boot(id)));
         let recovered = log.lines().filter(|l| l.contains(RECOVERED)).count();
         assert!(
@@ -4642,8 +5514,21 @@ fn post(c: &Cluster, via: usize, path: &str, body: &str) -> Option<(u16, String)
 /// an engine `CLIENT`) `permissions` on `resource_type`/`resource_id`,
 /// retrying until the grant commits.
 fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &str, perms: &[&str]) {
+    grant_client(c, via, "loopback", resource_type, resource_id, perms);
+}
+
+/// Grants the engine `CLIENT` `owner` `permissions` on
+/// `resource_type`/`resource_id`, retrying until the grant commits.
+fn grant_client(
+    c: &Cluster,
+    via: usize,
+    owner: &str,
+    resource_type: &str,
+    resource_id: &str,
+    perms: &[&str],
+) {
     let body = serde_json::json!({
-        "ownerId": "loopback",
+        "ownerId": owner,
         "ownerType": "CLIENT",
         "resourceType": resource_type,
         "resourceId": resource_id,
@@ -4651,7 +5536,7 @@ fn grant_loopback(c: &Cluster, via: usize, resource_type: &str, resource_id: &st
     })
     .to_string();
     wait_for(
-        &format!("a {resource_type} grant to loopback through node {via}"),
+        &format!("a {resource_type} grant to {owner} through node {via}"),
         Duration::from_secs(60),
         || post(c, via, "/v2/authorizations", &body).is_some_and(|(s, _)| (200..300).contains(&s)),
         c,
@@ -4861,7 +5746,7 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     // unrelated stamp. The fence-specific rollback check is case 2 of
     // https://github.com/nanobpm/nano-bpm/issues/3954; the fence and its
     // stamp are pinned at unit level in `nano-server-raft`.
-    assert_restarted_matches_prefix(&c, 2);
+    assert_restarted_matches_prefix(&c, 2, None);
     c.kill(2);
     c.start(2, Bin::Old);
     await_rollback_refusal(&mut c, 2, "enforcing post-upgrade data");
@@ -4872,6 +5757,480 @@ fn engine_enforcement_turns_on_across_a_real_rolling_upgrade() {
     assert_visible_everywhere(&mut c, &keys);
     assert_enforcing_everywhere(&mut c, "after node 2 rejoined on HEAD", &mut writes);
     c.assert_no_divergence("after the rollback attempt");
+}
+
+/// Old binary of the #3954 case-2 scenario: a release that ships the engine
+/// enforcement setting (#4083) but not caller retention
+/// (`authz-caller-retention-v1`, #3519), so its gateways still check file
+/// grants for every command. Pinned to v0.29.0 in
+/// `.github/workflows/upgrade-harness-nightly.yml`.
+const DELEGATION_FEATURE: &str = "engine-authorization-delegation";
+/// The capability that lets the gateway leave engine-checked commands to the
+/// engine (`nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_CALLER_RETENTION`).
+const CALLER_RETENTION: &str = "authz-caller-retention-v1";
+/// The callers of the delegation scenario, as static-token names. `a` is
+/// granted only in the engine, `b` only in the gateway's file grants, `c`
+/// in neither and `d` in both.
+const CALLERS: [&str; 4] = ["a", "b", "c", "d"];
+/// Every resource type and permission the file grants know, so the harness's
+/// header-less loopback caller (deploys, grants, reads, `/debug`) keeps
+/// working once file grants are on. `CLUSTER_PEER` is peer-only.
+const FILE_RESOURCE_TYPES: [&str; 24] = [
+    "PROCESS_DEFINITION",
+    "PROCESS_INSTANCE",
+    "JOB",
+    "USER_TASK",
+    "DECISION",
+    "MESSAGE",
+    "SIGNAL",
+    "DEPLOYMENT",
+    "RESOURCE",
+    "INCIDENT",
+    "VARIABLE",
+    "ELEMENT_INSTANCE",
+    "TENANT",
+    "USER",
+    "GROUP",
+    "ROLE",
+    "AUTHORIZATION",
+    "DOCUMENT",
+    "CLUSTER_VARIABLE",
+    "AGENT",
+    "BATCH_OPERATION",
+    "AUDIT_LOG",
+    "SYSTEM",
+    "CONSOLE",
+];
+const FILE_PERMISSIONS: &str = r#"["READ", "CREATE", "UPDATE", "DELETE", "CREATE_PROCESS_INSTANCE", "UPDATE_PROCESS_INSTANCE", "DELETE_PROCESS_INSTANCE", "CANCEL_PROCESS_INSTANCE", "WORK", "CORRELATE", "EVALUATE", "ADMIN"]"#;
+
+/// The bearer token of caller `name`.
+fn caller_token(name: &str) -> String {
+    format!("upgrade-delegation-caller-{name}-0123456789abcdef")
+}
+
+/// Writes the members' security configuration under the cluster root and
+/// returns its path: static tokens for [`CALLERS`] before loopback (the
+/// loopback provider ignores the `Authorization` header, so it must come
+/// last), and file grants for loopback (everything) and for `b` and `d`
+/// (creating process instances).
+fn write_delegation_config(c: &Cluster) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let tokens = c.root.join("tokens.toml");
+    let mut list = String::new();
+    for name in CALLERS {
+        let hash = Sha256::digest(caller_token(name).as_bytes());
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        list.push_str(&format!(
+            "[[token]]\nname = \"{name}\"\nhash = \"sha256:{hex}\"\n\n"
+        ));
+    }
+    std::fs::write(&tokens, list).unwrap();
+    let mut config = format!(
+        "[security]\nproviders = [\"static-tokens\", \"loopback\"]\n\n\
+         [security.static-tokens]\nfile = \"{}\"\n\n\
+         [security.authorizations]\nenabled = true\n",
+        tokens.display()
+    );
+    for resource in FILE_RESOURCE_TYPES {
+        config.push_str(&format!(
+            "\n[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
+             owner-id = \"loopback\"\nresource-type = \"{resource}\"\n\
+             resource-ids = [\"*\"]\npermissions = {FILE_PERMISSIONS}\n"
+        ));
+    }
+    for name in ["b", "d"] {
+        config.push_str(&format!(
+            "\n[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
+             owner-id = \"static:{name}\"\nresource-type = \"PROCESS_INSTANCE\"\n\
+             resource-ids = [\"*\"]\npermissions = [\"CREATE_PROCESS_INSTANCE\"]\n"
+        ));
+    }
+    let path = c.root.join("security.toml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+/// One attempt to create a `demo` instance as `caller` through `port`.
+fn create_as(port: u16, caller: &str) -> Option<(u16, String)> {
+    request_as(
+        Duration::from_secs(15),
+        port,
+        Some(&caller_token(caller)),
+        "POST",
+        "/v2/process-instances",
+        Some(r#"{"processDefinitionId":"demo"}"#),
+    )
+}
+
+/// Whether an answer is retryable (no answer, overload or a 5xx around a
+/// member swap or leader change) rather than a verdict.
+fn retryable(answer: &Option<(u16, String)>) -> bool {
+    answer.as_ref().is_none_or(|(s, _)| *s >= 500 || *s == 429)
+}
+
+/// The definite answer to creating a `demo` instance as `caller` via `via`.
+fn verdict_as(c: &Cluster, via: usize, caller: &str) -> (u16, String) {
+    let mut answer = None;
+    wait_for(
+        &format!("a definite answer to caller {caller} via node {via}"),
+        Duration::from_secs(90),
+        || {
+            answer = create_as(c.port(via), caller);
+            !retryable(&answer)
+        },
+        c,
+    );
+    answer.expect("answered")
+}
+
+/// The partition of a created instance.
+fn created_partition(body: &str) -> usize {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let key: u64 = v["processInstanceKey"].as_str().unwrap().parse().unwrap();
+    nanobpmn_engine_core::partition_of(key) as usize
+}
+
+/// Creates as `caller` through every running member in turn until each
+/// member admitted at least one and the admitted creates reached every
+/// partition leader, asserting each verdict is 200. Beside every create each
+/// caller of `refused` is tried through the same member and must be refused
+/// with 403, so refused callers travel the same routes.
+///
+/// Coverage is per leading member, not per partition: placement picks a
+/// member, and a member that leads several partitions (after a failover; there
+/// is no leadership rebalancing) creates on one of them, so the others can
+/// receive no create at all. Every leader runs the same binary and engine
+/// check for all partitions it leads. The per-partition counts are logged.
+fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refused: &[&str]) {
+    let vias: Vec<usize> = (0..NODES).filter(|&id| c.running(id)).collect();
+    let mut leaders = Vec::new();
+    wait_for(
+        &format!("{phase}: every partition to have one agreed leader"),
+        Duration::from_secs(60),
+        || {
+            leaders = (0..PARTITIONS)
+                .filter_map(|p| partition_leader(c, p))
+                .collect();
+            leaders.len() == PARTITIONS as usize
+        },
+        c,
+    );
+    let mut landed = vec![0usize; PARTITIONS as usize];
+    let mut per_member = [0usize; NODES];
+    let mut attempts = 0;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let covered = |landed: &[usize]| {
+        leaders
+            .iter()
+            .all(|&l| (0..landed.len()).any(|p| leaders[p] == l && landed[p] > 0))
+    };
+    while !covered(&landed) || vias.iter().any(|&v| per_member[v] == 0) {
+        let via = vias[attempts % vias.len()];
+        attempts += 1;
+        assert!(
+            Instant::now() < deadline,
+            "{phase}: creates as {caller} never reached every partition leader \
+             (leaders {leaders:?}, per partition {landed:?})\n{}",
+            placement_diagnostics(c)
+        );
+        let (status, body) = verdict_as(c, via, caller);
+        assert_eq!(
+            status, 200,
+            "{phase}: caller {caller} was refused via node {via}\n{body}"
+        );
+        landed[created_partition(&body)] += 1;
+        per_member[via] += 1;
+        for other in refused {
+            let (status, body) = verdict_as(c, via, other);
+            if *other == "b" && status == 200 && old_release_stripped(c, &body) {
+                continue;
+            }
+            assert_eq!(
+                status,
+                403,
+                "{phase}: caller {other} was not refused via node {via}\n{body}\n{}",
+                placement_diagnostics(c)
+            );
+        }
+    }
+    eprintln!(
+        "[upgrade] {phase}: {caller} admitted through every member and partition leader \
+         (leaders {leaders:?}, per partition {landed:?}), {refused:?} refused"
+    );
+}
+
+/// Whether an admitted create of caller `b` (file grant only) landed on a
+/// partition an OLD member leads. The old release (v0.29.0) strips the caller
+/// from a batch while any member of the group is not linked yet (a member
+/// that just restarted), whatever the enforcement policy, so its engine skips
+/// the check; HEAD keeps the caller under an in-force policy
+/// (`nano-server-raft` `caller_gate.rs`). That window is a defect of the
+/// released binary HEAD cannot reach into, so it is reported, not failed; an
+/// admission on a partition a HEAD member leads still fails the test.
+fn old_release_stripped(c: &Cluster, body: &str) -> bool {
+    let p = created_partition(body);
+    let leader = partition_leader(c, p as u64);
+    let old = leader.is_some_and(|l| c.members[l].child.as_ref().map(|x| x.1) == Some(Bin::Old));
+    if old {
+        eprintln!(
+            "[upgrade] KNOWN OLD-RELEASE DEFECT: caller b admitted on partition {p}, led by \
+             old member {leader:?} (v0.29.0 strips callers while a peer is unlinked)"
+        );
+    }
+    old
+}
+
+/// The #3954 case-2 matrix through every running member: `d` is admitted on
+/// every partition, `b` and `c` are refused. `a` is refused while
+/// `delegated == Some(false)` (a gateway still checks its file grants),
+/// admitted on every partition when `Some(true)`, and not asserted when
+/// `None` (the moment the last member swaps, before the bypass latches).
+fn assert_delegation_matrix(c: &mut Cluster, phase: &str, delegated: Option<bool>) {
+    let mut refused = vec!["b", "c"];
+    if delegated == Some(false) {
+        refused.push("a");
+    }
+    assert_admitted_everywhere(c, phase, "d", &refused);
+    if delegated == Some(true) {
+        assert_admitted_everywhere(c, phase, "a", &["b", "c"]);
+    }
+    c.assert_no_divergence(phase);
+}
+
+/// Waits until caller `a` (engine grant only) is admitted through every
+/// running member: each member's gateway has latched the delegation.
+fn await_delegation(c: &mut Cluster, phase: &str) {
+    for via in 0..NODES {
+        if !c.running(via) {
+            continue;
+        }
+        wait_for(
+            &format!("{phase}: node {via} to leave commands to the engine (caller a admitted)"),
+            Duration::from_secs(180),
+            || matches!(create_as(c.port(via), "a"), Some((200, _))),
+            c,
+        );
+    }
+}
+
+/// Callers `b` and `c` sending creates through every port from a background
+/// thread until stopped. Returns every admitted create and the 403 count.
+struct RefusedTraffic {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<(Vec<String>, usize)>,
+}
+
+impl RefusedTraffic {
+    fn start(ports: Vec<u16>) -> Self {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut admitted = Vec::new();
+            let mut refusals = 0;
+            while !flag.load(Ordering::Relaxed) {
+                for &port in &ports {
+                    for caller in ["b", "c"] {
+                        match create_as(port, caller) {
+                            Some((s, body)) if (200..300).contains(&s) => {
+                                admitted.push(format!("{caller} via port {port}: {s} {body}"));
+                            }
+                            Some((403, _)) => refusals += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (admitted, refusals)
+        });
+        Self { stop, handle }
+    }
+
+    fn finish(self, phase: &str) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (admitted, refusals) = self.handle.join().expect("traffic thread");
+        assert!(
+            admitted.is_empty(),
+            "{phase}: refused callers were admitted: {admitted:?}"
+        );
+        assert!(refusals > 0, "{phase}: no refused caller got a verdict");
+        eprintln!("[upgrade] {phase}: {refusals} refusals, none admitted");
+    }
+}
+
+/// #3954 case 2 (#3519): a cluster that ALREADY enforces engine grants, rolled
+/// member by member from a release that ships the setting but keeps checking
+/// file grants (v0.29.0) onto HEAD, which leaves engine-checked commands to the
+/// engine once every partition enforces and every peer retains callers.
+///
+/// Callers tell the two layers apart: `a` is granted only in the engine, `b`
+/// only in the gateway's file grants, `c` in neither and `d` in both. The
+/// command is process instance creation, sent through every member and
+/// landing on every partition.
+///
+/// 0. **old cluster** — every member runs the old release; the grants are
+///    written, then every member restarts with enforcement on;
+/// 1. **before the roll** and **after each swap** — `c` and `b` are refused,
+///    `d` is admitted, and `a` is refused (some gateway still checks its file
+///    grants, and a HEAD gateway does not delegate beside an old peer);
+/// 2. **after the roll** — `a` is admitted through every member: delegation
+///    really turned on; `b` and `c` stay refused;
+/// 3. **leader change** — partition 0's leader is killed and restarted while
+///    `b` and `c` keep sending through every member: neither is ever
+///    admitted, and `a` is admitted again afterwards;
+/// 4. **old member over the data** — one member restarts on the old release
+///    over its data: `b` and `c` still cannot get a create admitted through
+///    any member; it then rejoins on HEAD.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn engine_delegation_turns_on_across_a_real_rolling_upgrade_of_an_enforcing_cluster() {
+    if feature() != DELEGATION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={DELEGATION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        binary_carries_feature(&old, ENFORCEMENT_ENV),
+        "harness precondition: the old binary must ship the {ENFORCEMENT_ENV} setting"
+    );
+    assert!(
+        !binary_carries_feature(&old, CALLER_RETENTION),
+        "harness precondition: the old binary already retains callers ({CALLER_RETENTION})"
+    );
+    let mut c = Cluster::new("engine-delegation");
+    let config = write_delegation_config(&c);
+    let config: &'static str = Box::leak(config.display().to_string().into_boxed_str());
+    c.env.push(("NANOBPM_CONFIG", config));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+
+    // ---- Phase 0: engine grants, then enforcement on the old release.
+    deploy_demo(&c, 0);
+    grant_loopback(
+        &c,
+        0,
+        "AUTHORIZATION",
+        "*",
+        &["CREATE", "READ", "UPDATE", "DELETE"],
+    );
+    grant_loopback(
+        &c,
+        0,
+        "PROCESS_DEFINITION",
+        "*",
+        &[
+            "CREATE_PROCESS_INSTANCE",
+            "READ_PROCESS_DEFINITION",
+            "READ_PROCESS_INSTANCE",
+        ],
+    );
+    for owner in ["static:a", "static:d"] {
+        grant_client(
+            &c,
+            0,
+            owner,
+            "PROCESS_DEFINITION",
+            "demo",
+            &["CREATE_PROCESS_INSTANCE"],
+        );
+    }
+    // Before enforcement: `b` passes the file grants and nothing else checks.
+    let (status, body) = verdict_as(&c, 0, "b");
+    assert_eq!(status, 200, "b refused before enforcement\n{body}");
+    c.env.push((ENFORCEMENT_ENV, "true"));
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    for via in 0..NODES {
+        wait_for(
+            &format!("the old release to enforce engine grants via node {via} (b refused)"),
+            Duration::from_secs(180),
+            || matches!(create_as(c.port(via), "b"), Some((403, _))),
+            &c,
+        );
+    }
+    assert_delegation_matrix(&mut c, "before the roll", Some(false));
+
+    // ---- Phase 1: the roll. While an old member remains, `a` is refused.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        let last = id == NODES - 1;
+        assert_delegation_matrix(
+            &mut c,
+            &format!("after swapping node {id}"),
+            if last { None } else { Some(false) },
+        );
+    }
+
+    // ---- Phase 2: every member on HEAD; delegation turns on.
+    await_delegation(&mut c, "after the roll");
+    assert_delegation_matrix(&mut c, "after the roll", Some(true));
+
+    // ---- Phase 3: a leader change under refused traffic.
+    let leader = partition_leader(&c, 0).expect("partition 0 has an agreed leader");
+    let ports: Vec<u16> = (0..NODES).map(|id| c.port(id)).collect();
+    let traffic = RefusedTraffic::start(ports.clone());
+    kill_and_await_reelection(&mut c, leader);
+    c.start(leader, Bin::New);
+    wait_ready(&c, leader);
+    wait_all_partitions_led(&c);
+    await_delegation(&mut c, &format!("after restarting leader node {leader}"));
+    traffic.finish(&format!("across the leader change of node {leader}"));
+    assert_delegation_matrix(&mut c, "after the leader change", Some(true));
+
+    // ---- Phase 4: one member on the old release over its data.
+    let back = NODES - 1;
+    let traffic = RefusedTraffic::start(ports);
+    c.kill(back);
+    c.start(back, Bin::Old);
+    // Long enough for the old member to boot and dial its peers (or refuse
+    // the data and exit).
+    let until = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for via in 0..NODES {
+        if !c.running(via) {
+            continue;
+        }
+        for caller in ["b", "c"] {
+            for _ in 0..PARTITIONS * 2 {
+                let answer = create_as(c.port(via), caller);
+                assert!(
+                    !answer.as_ref().is_some_and(|(s, _)| (200..300).contains(s)),
+                    "with node {back} on the old release, {caller} was admitted via node \
+                     {via}: {answer:?}"
+                );
+            }
+        }
+    }
+    traffic.finish(&format!("with node {back} on the old release"));
+    eprintln!(
+        "[upgrade] node {back} on the old release over its data: {}",
+        if c.running(back) { "running" } else { "exited" }
+    );
+    c.kill(back);
+    c.start(back, Bin::New);
+    wait_ready(&c, back);
+    wait_all_partitions_led(&c);
+    await_delegation(&mut c, &format!("after node {back} rejoined on HEAD"));
+    assert_delegation_matrix(&mut c, "after the old member left", Some(true));
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that
@@ -4898,4 +6257,254 @@ fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
         ));
     }
     assert!(!binary_carries_feature(b"anything", ""));
+}
+
+/// Process and signal of the oversized teardown probe.
+const OVERSIZED_PROCESS: &str = "upg_scope_teardown_oversized";
+const OVERSIZED_SIGNAL: &str = "upg-scope-teardown-oversized";
+/// Bytes of the oversized probe's multi-instance sub-process id. Every
+/// TERMINATING and TERMINATED record carries its element's id.
+/// Bounded by the replicated command limit (7,337,984 bytes): the deployment's
+/// install record is about 16 times the id.
+const OVERSIZED_ID_BYTES: usize = 430 << 10;
+/// Parallel instances of that sub-process, each a container to announce.
+const OVERSIZED_CONTAINERS: usize = 640;
+/// How long the probe's create, broadcast and teardown may each take.
+const OVERSIZED_LIMIT: Duration = Duration::from_secs(600);
+/// Journal record of one announcement stage (`Event::FanoutContinuationRecorded`).
+const STAGE_RECORD: &str = "{\"FanoutContinuationRecorded\":";
+
+/// An id of [`OVERSIZED_ID_BYTES`], nearly all backslashes: a journal record
+/// escapes each as two bytes, so half the containers fill the byte budget.
+fn oversized_id() -> String {
+    format!("m{}", "\\".repeat(OVERSIZED_ID_BYTES - 1))
+}
+
+/// `start -> outer (parallel multi-instance sub-process, each parked on a
+/// task) -> end` with an interrupting signal boundary on `outer`. The inner
+/// sub-process's id is [`oversized_id`].
+fn oversized_teardown_bpmn() -> String {
+    let id = oversized_id();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{OVERSIZED_PROCESS}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:signal id="oversized_signal" name="{OVERSIZED_SIGNAL}" />
+  <bpmn:process id="{OVERSIZED_PROCESS}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f_in</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:subProcess id="outer"><bpmn:incoming>f_in</bpmn:incoming><bpmn:outgoing>f_out</bpmn:outgoing>
+      <bpmn:startEvent id="outer_start"><bpmn:outgoing>f_os</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:subProcess id="{id}"><bpmn:incoming>f_os</bpmn:incoming>
+        <bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=for i in 1..{OVERSIZED_CONTAINERS} return i" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics>
+        <bpmn:startEvent id="in_start"><bpmn:outgoing>f_a</bpmn:outgoing></bpmn:startEvent>
+        <bpmn:serviceTask id="in_task"><bpmn:extensionElements><zeebe:taskDefinition type="{OVERSIZED_PROCESS}-work" /></bpmn:extensionElements><bpmn:incoming>f_a</bpmn:incoming></bpmn:serviceTask>
+        <bpmn:sequenceFlow id="f_a" sourceRef="in_start" targetRef="in_task" />
+      </bpmn:subProcess>
+      <bpmn:sequenceFlow id="f_os" sourceRef="outer_start" targetRef="{id}" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="sig" attachedToRef="outer"><bpmn:outgoing>f_sig</bpmn:outgoing><bpmn:signalEventDefinition id="sig_def" signalRef="oversized_signal" /></bpmn:boundaryEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f_out</bpmn:incoming></bpmn:endEvent>
+    <bpmn:endEvent id="after"><bpmn:incoming>f_sig</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_in" sourceRef="start" targetRef="outer" />
+    <bpmn:sequenceFlow id="f_out" sourceRef="outer" targetRef="end" />
+    <bpmn:sequenceFlow id="f_sig" sourceRef="sig" targetRef="after" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{OVERSIZED_PROCESS}">
+    <bpmndi:BPMNPlane id="pl-{OVERSIZED_PROCESS}" bpmnElement="{OVERSIZED_PROCESS}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="120" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_di" bpmnElement="outer" isExpanded="true"><dc:Bounds x="200" y="80" width="480" height="240" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="outer_start_di" bpmnElement="outer_start"><dc:Bounds x="230" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="inner_di" bpmnElement="{id}" isExpanded="true"><dc:Bounds x="320" y="120" width="320" height="160" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="in_start_di" bpmnElement="in_start"><dc:Bounds x="350" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="in_task_di" bpmnElement="in_task"><dc:Bounds x="450" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sig_di" bpmnElement="sig"><dc:Bounds x="422" y="302" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="740" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="after_di" bpmnElement="after"><dc:Bounds x="422" y="400" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_in_di" bpmnElement="f_in"><di:waypoint x="156" y="200" /><di:waypoint x="200" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_out_di" bpmnElement="f_out"><di:waypoint x="680" y="200" /><di:waypoint x="740" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_os_di" bpmnElement="f_os"><di:waypoint x="266" y="200" /><di:waypoint x="320" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_a_di" bpmnElement="f_a"><di:waypoint x="386" y="200" /><di:waypoint x="450" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_sig_di" bpmnElement="f_sig"><di:waypoint x="440" y="338" /><di:waypoint x="440" y="400" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn oversized_teardown_announcements_exceed_the_byte_budget() {
+    // Announcing the containers alone does not fit one command, so the
+    // announcements themselves are split, not only the terminations.
+    let journaled = serde_json::to_string(&oversized_id()).unwrap().len();
+    assert!(
+        (journaled * OVERSIZED_CONTAINERS) as u64
+            > nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+    );
+}
+
+/// How often each of `needles` occurs in the files under the member's data
+/// dir outside its Raft log. Streams in bounded chunks, since the oversized
+/// probe journals gigabytes.
+fn journal_occurrences(data: &Path, needles: &[&str]) -> Vec<usize> {
+    use std::io::Read;
+    let longest = needles.iter().map(|n| n.len()).max().unwrap_or(1);
+    let mut counts = vec![0; needles.len()];
+    let mut stack = vec![data.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("raft") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut carry = String::new();
+            let mut buf = vec![0u8; 8 << 20];
+            while let Ok(n @ 1..) = f.read(&mut buf) {
+                // One char per byte, so chunk boundaries never split a char.
+                let old = carry.len();
+                carry.extend(
+                    buf[..n]
+                        .iter()
+                        .map(|b| if b.is_ascii() { *b as char } else { '?' }),
+                );
+                for (count, needle) in counts.iter_mut().zip(needles) {
+                    // Only matches ending in the new bytes: earlier ones are counted.
+                    let from = old.saturating_sub(needle.len() - 1);
+                    *count += carry[from..].matches(needle).count();
+                }
+                let keep = carry.len().min(longest - 1);
+                carry.drain(..carry.len() - keep);
+            }
+        }
+    }
+    counts
+}
+
+/// RELEASE.md §1e2 step 2 for cluster version 20 with a teardown that is
+/// really staged: marked entries alone do not prove the staged path ran,
+/// because a teardown within the byte budget still runs inline. After a real
+/// rolling upgrade, one interrupting signal tears down a scope whose container
+/// announcements alone exceed one command's byte budget. The server has no
+/// setting to lower that budget; long element ids reach it. The probe
+/// completes on every member, its owner journals the [`SCOPE_STAGE_FENCE`]
+/// and more than one announcement stage, and the owner replays the staged
+/// teardown from its journal to the same state.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
+    if feature() != SCOPE_TEARDOWN_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SCOPE_TEARDOWN_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("scope-teardown-oversized");
+    let optimized = std::env::var("NANO_UPGRADE_NEW_OPT_BIN").expect(
+        "NANO_UPGRADE_NEW_OPT_BIN must name an optimized build of this server: \
+         a debug one takes minutes per command on half a gigabyte of records",
+    );
+    c.new_bin = Some(optimized.into());
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 3);
+    assert_visible_everywhere(&mut c, &keys);
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+    }
+    drive_until_covered(&mut c, &mut keys, "the marked workload", |d, p, applied| {
+        raft_items(d, p)
+            .iter()
+            .any(|i| i.stamped && i.index <= applied)
+    });
+
+    deploy_resource(
+        &c,
+        0,
+        "scope-teardown-oversized.bpmn",
+        &oversized_teardown_bpmn(),
+    );
+    // Sent once: a retry of a slow create would start a second probe.
+    let created = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/process-instances",
+        Some(&format!(
+            r#"{{"processDefinitionId":"{OVERSIZED_PROCESS}"}}"#
+        )),
+    );
+    let Some((200, created)) = created else {
+        panic!(
+            "creating the oversized probe answered {created:?}\n{}",
+            tail(&c.all_logs())
+        );
+    };
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let probe = created["processInstanceKey"].as_str().unwrap().to_string();
+    let all: Vec<usize> = (0..NODES).collect();
+    let probes = [probe.clone()];
+    assert_state_on(&mut c, &all, &probes, "ACTIVE");
+    let started = Instant::now();
+    let answer = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/signals/broadcast",
+        Some(&format!(r#"{{"signalName":"{OVERSIZED_SIGNAL}"}}"#)),
+    );
+    eprintln!("[upgrade] oversized broadcast: {answer:?}");
+    wait_for(
+        "the oversized teardown to complete",
+        OVERSIZED_LIMIT,
+        || {
+            matches!(request(c.port(0), "GET", &format!("/v2/process-instances/{probe}"), None),
+                Some((200, body)) if serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["state"] == "COMPLETED"))
+        },
+        &c,
+    );
+    eprintln!("[upgrade] oversized teardown took {:?}", started.elapsed());
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    c.assert_no_divergence("after the oversized teardown");
+
+    let partition = nanobpmn_engine_core::partition_of(probe.parse::<u64>().unwrap());
+    let owner = partition as usize % NODES;
+    let needles = [SCOPE_STAGE_FENCE, STAGE_RECORD];
+    let staged = journal_occurrences(&c.members[owner].data, &needles);
+    eprintln!("[upgrade] owner {owner} journaled {needles:?}: {staged:?}");
+    assert!(
+        staged[0] >= 1,
+        "the oversized teardown journaled no {SCOPE_STAGE_FENCE}: it ran inline"
+    );
+    assert!(
+        staged[1] >= 2,
+        "the oversized teardown was announced in {} stage(s), want at least 2",
+        staged[1]
+    );
+
+    // The owner replays the staged teardown from its journal.
+    kill_and_await_reelection(&mut c, owner);
+    c.start(owner, Bin::New);
+    // No snapshot was taken, so it replays all of it: over 2 GB.
+    wait_ready_within(OVERSIZED_LIMIT, &c, owner);
+    keys.extend(create_on_every_partition(&c, owner, "demo"));
+    assert_restarted_matches_prefix(&c, owner, Some(&mut keys));
+    assert_state_on(&mut c, &all, &probes, "COMPLETED");
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after replaying the oversized teardown");
 }

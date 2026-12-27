@@ -1031,23 +1031,43 @@ export type UpdatePlan = {
      * Present only when the pre-update snapshot could not be taken (best-effort): the update still proceeded, but no restore point was created.
      */
     checkpointWarning?: string;
+    /**
+     * True when the pack ships an `npm-shrinkwrap.json`, which the overlay installs as the project's `package-lock.json`; the refresh then runs `npm ci` against it.
+     */
+    lockfileFromPack?: boolean;
+    /**
+     * True when the pack ships no lockfile but changed `package.json`, so the project's stale `package-lock.json` is discarded (removed on apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
+     */
+    lockfileDiscarded?: boolean;
     postUpdate?: PostUpdateOutcome;
 };
 
 /**
- * Outcome of the automatic refresh run after a clean template apply (`npm install` + `urban gen`), so the updated project is immediately runnable without those two manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain.
+ * Outcome of the automatic refresh run after a clean template apply (`npm ci` / `npm install` + `urban gen`), so the updated project is immediately runnable without those manual steps. Present only on a clean apply (no conflicts); omitted for a dry run or when conflicts remain. A failed dependency install is blocking: `ok` is false and `error` says what to run.
  */
 export type PostUpdateOutcome = {
     /**
-     * True when `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
+     * False when the refresh left the project unable to run (a failed dependency install). The overlay files are written regardless.
+     */
+    ok: boolean;
+    /**
+     * The blocking failure when `ok` is false, naming the command to run in the project.
+     */
+    error?: string;
+    /**
+     * True when `npm ci` / `npm install` ran to materialise dependencies the update introduced or bumped out of the installed range.
      */
     installedDeps: boolean;
+    /**
+     * True when the install was an exact `npm ci` from the lockfile the pack shipped (`npm-shrinkwrap.json`).
+     */
+    cleanInstall?: boolean;
     /**
      * True when `urban gen` regenerated the project's `nano-generated/` artifacts from the updated manifest/models (Urban-shaped apps only).
      */
     generated: boolean;
     /**
-     * Non-fatal problems (npm/urban unavailable, an install or gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
+     * Non-fatal problems (urban unavailable, a gen failure). The overlay itself still succeeded; these tell the maker what to re-run by hand.
      */
     warnings?: Array<string>;
 };

@@ -337,6 +337,18 @@ pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-defini
 /// (`nano_server_raft::raft::CLUSTER_VERSION_ADHOC_CONTAINER_OUTPUTS`), which a
 /// previous release refuses on log reload.
 pub const FEATURE_ADHOC_CONTAINER_OUTPUTS: &str = "adhoc-container-outputs-v1";
+/// The generic one-way capability activation latch (#4237): this binary
+/// decodes an entry's `activate_capabilities` list, journals the partition's
+/// `CapabilitiesActivated` record, and from then on applies every entry under
+/// each activated capability whatever a later entry's envelope says, so a
+/// member that restarts or is unreachable no longer switches a fully upgraded
+/// cluster back to the previous release's behaviour. The Raft leader
+/// activates a capability only while every member advertises it AND this, an
+/// activating entry never ships to a peer that does not advertise both, and
+/// it carries `CLUSTER_VERSION` 23
+/// (`nano_server_raft::raft::CLUSTER_VERSION_CAPABILITY_ACTIVATION`), which a
+/// previous release refuses on log reload.
+pub const FEATURE_CAPABILITY_ACTIVATION_LATCH: &str = "capability-activation-latch-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -595,6 +607,14 @@ pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-po
 /// peer that does not.
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD: &str = "authz-enforcement-policy-guard-v1";
 
+/// Caller retention under enforcement (#3519): a leader on this binary never
+/// strips a command's caller claims while the enforcement policy is in force
+/// on its partition. An older leader may strip them, which makes the engine
+/// skip the check, so a gateway leaves engine-checked commands to the engine
+/// only once every peer advertises this, and from then on refuses links to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_CALLER_RETENTION: &str = "authz-caller-retention-v1";
+
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
 /// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
 /// require. Neither advertised nor required by this build.
@@ -664,7 +684,7 @@ pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 /// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
 /// every member advertises this, so a mixed-version group keeps byte-identical
 /// event digests (the assignment's usage is then reported incomplete).
-pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
+pub const FEATURE_USAGE_METRICS: &str = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
 
 /// Paged instance-fact collection (#3411): this binary answers a
 /// `CollectInstanceFacts` frame carrying a `page` request with one
@@ -754,6 +774,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+    FEATURE_AUTHZ_CALLER_RETENTION,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
@@ -763,6 +784,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_ADHOC_CONTAINER_OUTPUTS,
+    FEATURE_CAPABILITY_ACTIVATION_LATCH,
     FEATURE_PAGED_COLLECTION,
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,

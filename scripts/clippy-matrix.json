@@ -196,10 +196,17 @@
       "scope": "all-targets",
       "features": [],
       "why": "not(feature = \"test-hooks\") code in nano-falcon-protocol: the gateway binary's dev-dependencies force `test-hooks` on (Cargo feature unification) in every workspace run, so only an isolated package run compiles the production (test-hooks-off) path."
+    },
+    {
+      "id": "rust-worker",
+      "job": "rust-worker-test",
+      "dir": "load-testing/rust-worker",
+      "target": "host",
+      "scope": "all-targets",
+      "why": "load-testing/rust-worker is its own Cargo workspace; linted in the rust-worker job, which runs only when it changes (#4460)."
     }
   ],
   "excludedCrates": {
-    "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
     "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
   "exemptFeatures": {},
@@ -268,11 +275,25 @@
       "trackedIn": 2674
     },
     {
+      "file": "server/crates/nano-server-runtime/src/takeover.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the takeover (go-live) kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4328
+    },
+    {
       "file": "server/crates/nano-server-storage/src/offheap_validation.rs",
       "pred": "kani",
       "count": 1,
       "reason": "gates the off-heap validation-cache kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2575
+    },
+    {
+      "file": "server/crates/nano-server-storage/src/standby_tail.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the standby-tail hold and batch-split kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4331
     },
     {
       "file": "server/crates/nano-server-net/src/cluster_tls_kernel.rs",

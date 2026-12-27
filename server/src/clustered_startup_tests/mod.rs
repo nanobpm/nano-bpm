@@ -8,6 +8,7 @@ mod exporting_replica_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
+mod mixed_version_active_read_rf3;
 mod observer_rf3;
 mod resource_deletion_fence_rf3;
 mod rf3_harness;
@@ -831,6 +832,53 @@ async fn deployment_seed_emits_suspension_before_any_definition() {
     let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
     let d = batch_of(&|e| matches!(e, Event::ProcessDeployed { .. }));
     assert!(s <= d, "suspension batch {s} after definition batch {d}");
+}
+
+/// #4560: `/debug/instances` counts cold-spilled instances, so a replica that
+/// shed its dormant instances reports the same `instances`/`jobs` as one that
+/// did not, while a replica that really lacks an instance does not.
+#[test]
+fn instances_debug_counts_include_cold_spilled_instances() {
+    let replica = |instances: usize| {
+        let mut j = Journal::in_memory_partition(0);
+        let store = varspill::VarSpillStore::open(None).expect("in-memory store");
+        j.set_cold_spill(Arc::new(store), 1, 0);
+        for _ in 0..instances {
+            deploy_and_create(&mut j);
+        }
+        j
+    };
+    let counts = |j: &Journal| {
+        let summary = instances_debug_summary(j, 0);
+        let (counts, _) = summary.split_once(" activated_idx=").expect("summary");
+        counts.trim().to_string()
+    };
+    let resident = replica(3);
+    let mut spilled = replica(3);
+    assert_eq!(spilled.force_cold_spill_all(), 3);
+    assert!(spilled.state().instances.is_empty(), "precondition: cold");
+
+    let expected = r#"instances={"Active": 3} jobs={"Created": 3}"#;
+    assert_eq!(counts(&resident), expected);
+    assert_eq!(counts(&spilled), expected);
+    assert!(instances_debug_summary(&spilled, 0).contains(" cold_instances=3\n"));
+
+    let mut lacking = replica(2);
+    assert_ne!(counts(&lacking), expected);
+    assert_eq!(lacking.force_cold_spill_all(), 2);
+    assert_ne!(
+        counts(&lacking),
+        expected,
+        "spilling must not hide the loss"
+    );
+
+    // Paged back in: counted once, as resident.
+    let jobs = spilled.activate_jobs("demo-work", "w", 1, 1_000, 0);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        counts(&spilled),
+        r#"instances={"Active": 3} jobs={"Activated": 1, "Created": 2}"#
+    );
 }
 
 /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
@@ -14366,18 +14414,33 @@ async fn spawn_scripted_owner(reply: Option<u16>) -> std::net::SocketAddr {
                         let Some(status) = reply else {
                             break; // drop the link mid-request
                         };
-                        let corr = m
+                        let v = m
                             .to_text()
                             .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+                        let corr = v
+                            .as_ref()
                             .and_then(|v| v.get("corr").and_then(|c| c.as_u64()));
+                        // The publication-gate probe is cluster-internal
+                        // plumbing, not the scripted command: answer it
+                        // `clear` so a publish reaches the scripted reply.
+                        let gate_probe = v.as_ref().and_then(|v| v.get("type"))
+                            == Some(&serde_json::json!("awaitPendingOpens"));
                         if let Some(corr) = corr {
-                            let frame = nano_falcon_protocol::ServerFrame::CommandResult {
-                                corr,
-                                status,
-                                body: Some(serde_json::Value::String(
-                                    "downstream outcome unknown".into(),
-                                )),
+                            let frame = if gate_probe {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status: 200,
+                                    body: Some(serde_json::json!({"outcome": "clear"})),
+                                }
+                            } else {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status,
+                                    body: Some(serde_json::Value::String(
+                                        "downstream outcome unknown".into(),
+                                    )),
+                                }
                             };
                             let txt = serde_json::to_string(&frame).expect("frame");
                             if ws
@@ -14545,6 +14608,107 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
             "{op:?} must keep the 504 detail: {detail:?}"
         );
     }
+}
+
+/// #3440: a partition owner that DENIES a forwarded command answers `403`.
+/// The client of the forwarding gateway must see `403 FORBIDDEN` with the
+/// problem body: for job settlement (complete / fail / throwError, REST and
+/// stream) and for a message publish / correlate whose target partitions the
+/// denying peer owns — never a `500` or an `INVALID_ARGUMENT`.
+#[tokio::test]
+async fn forwarded_403_denial_reaches_the_client_as_forbidden() {
+    let node0 = clustered_node(0);
+    node0
+        .create_for_stream(Some("demo".into()), None, Default::default())
+        .await
+        .expect("owner creates the demo instance");
+    let jobs = node0
+        .activate_for_stream("demo-work", "w", 10, 60_000, None)
+        .await;
+    let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
+
+    let addr = spawn_scripted_owner(Some(403)).await;
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec![
+            crate::test_peer_url::peer_url(addr.port()),
+            "http://unused".into(),
+        ],
+        num_partitions: 4,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let local = topology.local_partitions();
+    let journals: Vec<Journal> = local
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node1 = build_server_in_memory(journals, topology);
+    let owner = node1.remote_owner_of(job_key).expect("peer-owned job");
+    let forbidden = |p: &models::ProblemDetail| p.status == 403 && p.title == "FORBIDDEN";
+
+    let complete = node1
+        .forward_complete_job(owner, job_key, JobCompletion::default())
+        .await;
+    assert!(
+        matches!(&complete, apis::job::CompleteJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "complete: {complete:?}"
+    );
+    let fail = node1
+        .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert!(
+        matches!(&fail, apis::job::FailJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "fail: {fail:?}"
+    );
+    let throw = node1
+        .forward_throw_error(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert!(
+        matches!(&throw, apis::job::ThrowJobErrorResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "throwError: {throw:?}"
+    );
+    let (status, _) = node1
+        .forward_complete_job_stream(owner, job_key, JobCompletion::default())
+        .await;
+    assert_eq!(status, 403, "stream complete");
+    let (status, _) = node1
+        .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert_eq!(status, 403, "stream fail");
+    let (status, _) = node1
+        .forward_throw_error_stream(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert_eq!(status, 403, "stream throwError");
+
+    // A message whose hash partition (and partition 0) the denying peer owns,
+    // so nothing applies locally and the peer's 403 is the whole answer.
+    assert!(!local.contains(&0), "partition 0 is peer-owned");
+    let key = (0..1000)
+        .map(|i| format!("k{i}"))
+        .find(|k| !local.contains(&nanobpmn_engine_core::subscription_partition(k, 4)))
+        .expect("a peer-owned correlation key");
+    let publish: models::MessagePublicationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("publish body");
+    let published = node1.publish_message_impl(&publish).await.expect("publish");
+    assert!(
+        format!("{published:?}").contains("status: 403")
+            && format!("{published:?}").contains("title: \"FORBIDDEN\""),
+        "publish: {published:?}"
+    );
+    let correlate: models::MessageCorrelationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("correlate body");
+    let correlated = node1
+        .correlate_message_impl(&correlate)
+        .await
+        .expect("correlate");
+    assert!(
+        format!("{correlated:?}").contains("status: 403")
+            && format!("{correlated:?}").contains("title: \"FORBIDDEN\""),
+        "correlate: {correlated:?}"
+    );
 }
 
 /// #2093 sibling: a user-task mutation (complete/assign/unassign/update)
@@ -17011,6 +17175,25 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
     let recovered = node1.recover_shutdown_partitions_once().await;
     assert!(recovered.contains(&0), "{recovered:?}");
     assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    // #3774: Blank/Membership entries the replacement applies while catching
+    // up advance `last_applied` without restoring workflow state; the mark
+    // holds until it applies through a leader-confirmed commit position.
+    // This interim check is best-effort; the rule is pinned deterministically by
+    // `reseed_requires_the_bound_member_past_a_confirmed_catch_up` and
+    // `awaiting_leader_state_tests`.
+    for _ in 0..50 {
+        let cur = node1
+            .raft_registry()
+            .get(0)
+            .expect("the replacement member");
+        if cur.awaiting_leader_state() {
+            assert!(
+                node1.replica_unseeded(0),
+                "a member short of the confirmed catch-up boundary stays unseeded"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let proc2 = ProcessBuilder::new("unseeded-generation-2")
         .start_event("s")
         .end_event("e")
@@ -17067,6 +17250,44 @@ async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once(
             .load(std::sync::atomic::Ordering::SeqCst),
         after
     );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3773: a completed adoption is bound to the live receiver member. After
+/// that core shuts down, a duplicate announcement must not answer "followed"
+/// on the recorded adoption alone (red before the fix: it answered `true`
+/// with no core able to receive replication). Once the recovery supervisor
+/// installs a live receiver, the duplicate is acknowledged again.
+#[tokio::test]
+async fn a_duplicate_announcement_after_the_adopted_core_shut_down_is_refused() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert!(node1.adopted_receiver_live(0));
+    let adopted = node1.raft_registry().get(0).expect("the adopted receiver");
+    adopted
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the adopted receiver to shutdown");
+    assert!(
+        !node1.adopted_receiver_live(0),
+        "a shut-down receiver invalidates the completed adoption"
+    );
+    assert!(
+        !node1.handle_promotion(0, 7, 0).await,
+        "no live receiver: the duplicate is refused"
+    );
+    assert_eq!(node1.receiver_adopted_for(0), Some((7, 0)), "pin kept");
+    // The recovery supervisor replaces the member with a live receiver.
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    let live = node1.raft_registry().get(0).expect("a live receiver");
+    assert!(!Arc::ptr_eq(&live, &adopted) && !live.is_shutdown());
+    assert!(node1.adopted_receiver_live(0), "the replacement is bound");
+    assert!(node1.handle_promotion(0, 7, 0).await, "acknowledged again");
     part0.raft.shutdown().await.ok();
     if let Some(p) = node1.raft_registry().get(0) {
         p.raft.shutdown().await.ok();
@@ -19247,6 +19468,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // (listed once, though the transport latches it too), so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
+    // The #4237 capability-activation latch follows, with every latchable
+    // capability the upgraded leader activated, in `LATCHABLE_FEATURES`
+    // order (a name already required above is listed once).
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -19259,11 +19483,22 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
             nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
+            nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+            nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
+            nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
+            nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+            nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
+            nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
         ])
     );
     assert!(
@@ -24255,23 +24490,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -24310,7 +24545,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
@@ -29518,6 +29753,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(false, 42), 0);
     assert_eq!(recovery_install_adoption_token(true, 42), 42);
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(None, 9, 3));
 }
 
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its

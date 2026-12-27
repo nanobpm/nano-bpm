@@ -1,6 +1,7 @@
 //! `searchVariables`: the single spec-derived implementation both the gateway
 //! and `engine-wasm` call.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model::{self as readstore, VARIABLE_VALUE_PREVIEW_LEN};
 
 use crate::{models, query, source::ReadSource, types};
@@ -12,6 +13,19 @@ pub fn search_variables<S: ReadSource + ?Sized>(
     truncate: bool,
     body: Option<&models::VariableSearchQuery>,
 ) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
+    search_variables_visible(store, truncate, body, &ReadScope::All)
+}
+
+/// [`search_variables`] restricted to variables of instances whose process
+/// id `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`),
+/// inside the match so totals and pages count only visible variables. The
+/// row's own `process_definition_id` decides, with no per-instance lookup.
+pub fn search_variables_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    truncate: bool,
+    body: Option<&models::VariableSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     // Push the indexed equality / `$in` predicates down into the read store
     // (#1886) so a selective search reads only candidate rows instead of
@@ -20,6 +34,7 @@ pub fn search_variables<S: ReadSource + ?Sized>(
 
     let mut matched: Vec<&readstore::VariableRow> = vars
         .iter()
+        .filter(|v| visible.admits(&v.process_definition_id))
         .filter(|v| filter.is_none_or(|f| match_variable_filter(v, f, truncate)))
         .collect();
 

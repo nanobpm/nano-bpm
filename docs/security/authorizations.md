@@ -184,9 +184,105 @@ engine work outside any request scope. A refusal is
 the server's `engine_forbidden` layer answers it with HTTP 403 on every
 endpoint, whatever response variants the generated handler declares.
 
-The gateway's simplified authorizer stays in force: reducing it to the checks
-that are not commands (console, cluster peer, Falcon session upgrade) is gated
-on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
+### The gateway check once enforcement is effective (#3519)
+
+**Once engine enforcement is effective, the commands the engine authorizes
+use the engine grants, and the file grants (`[security.authorizations]`) no
+longer apply to them.** Until then the gateway checks every command against
+the file grants exactly as before; nothing changes while enforcement is off,
+and file grants are not copied into the engine.
+
+The gateway leaves a command to the engine only when all of these hold (one
+decision, `engine_enforcement::engine_decides_command`, used by REST and by
+each Falcon frame alike):
+
+- enforcement is *effective*, not merely requested: this node has read the
+  policy in force from its own applied replica of **every** partition of the
+  cluster (a command may be forwarded to any of them). A partition this node
+  does not host, or cannot read, is unknown, so a node that hosts only some
+  partitions keeps the gateway check. Every cluster peer must also advertise
+  caller retention (`authz-caller-retention-v1`): an older leader may strip a
+  forwarded command's caller, which would leave it unchecked, so a
+  mixed-version cluster keeps the gateway check, and once the flag latches
+  this node refuses links to a peer without it. The flag only latches on, as
+  the policy only rolls forward, so there is no moment, during a rolling
+  upgrade or while enforcement is being switched on, when neither layer checks;
+- the caller has engine caller claims (a cluster peer, the metrics-exempt or
+  an exempt caller has none, and a command without claims is not checked by
+  the engine);
+- the request is a command the engine checks with the caller
+  (`server/src/security_mapping.rs`, `ENGINE_CHECKED_REST` and
+  `falcon_engine_checked`): process instance create / cancel / delete /
+  migrate / modify / suspend / resume (by key), element-instance variables,
+  incident resolution, message publish and correlate, decision evaluation,
+  conditional evaluation.
+
+Deploy, resource deletion, job complete / fail / throw error / update, user
+task complete / assign / unassign / update and decision instance deletion are
+checked by the engine too, but keep the gateway check: their adapters do not
+yet carry the engine's refusal through as a 403, so delegating them would turn
+a denial into a 400 or 500.
+
+These keep the gateway check even when enforcement is effective, because the
+engine does not authorize them with the caller: job activation (and Falcon job
+subscriptions and credits), signal broadcast, the filter-based batch
+operations (`/process-instances/cancellation`, `/migration`, `/modification`,
+`/suspension`, `/resumption`, `/deletion`, `/incident-resolution`, and
+`/process-definitions/suspension` / `/resumption`), per-instance incident
+resolution (`/process-instances/{key}/incident-resolution`), business-id
+assignment, ad-hoc activation, agents, documents, batch-operation control,
+cluster variables and identity administration. The console, cluster-peer,
+Falcon session-upgrade and every read and search check are never skipped.
+
+### Read filtering of searches and gets (#2704)
+
+With the enforcement policy on, the top-level searches and gets of each
+family below return only what the caller may read, as Camunda's search client applies its authorized-ids filter.
+The decision is the engine's (`engine-core/src/identity/read_scope.rs`), over
+the same replicated identity state and policy as the command check; the server
+maps each read family to its permission once (`server/src/read_authz.rs`).
+The instance-keyed reads take the same scope and `403` as the instance get:
+sequence flows, element and wait-state statistics, the call hierarchy (which
+stops at the first ancestor the caller cannot read), element-instance incident
+searches, and a definition's element statistics (`READ_PROCESS_INSTANCE` on
+its process). A user task's form takes the user-task scope of the task get.
+Each taken sequence flow is authorized by the process it was taken under,
+as Camunda filters on the flow row's own process id, rather than by the
+instance's current process: after a migration from `A` to `B`, a reader of
+`B` only does not see the flows taken under `A`, a reader of `A` only still
+does, and flows taken after the migration are visible to a reader of `B`.
+A migration changes no flow's stamp. This differs from Camunda, which
+re-stamps the flows still waiting at a parallel or inclusive gateway with the
+target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
+whose origin is unknown (taken before read-model schema 52, or replayed from
+a journal tail that cannot name its process) is shown only to a caller who
+may read every process.
+Not yet filtered: the aggregate job and process statistics, wait-state,
+agent-instance, message-subscription, audit-log and batch-operation searches,
+and form reads by key or start form
+(https://github.com/nanobpm/nano-bpm/issues/4136). A restricted
+process-instance search still loads every instance before filtering
+(https://github.com/nanobpm/nano-bpm/issues/4121).
+
+| Read family | Permission needed |
+|---|---|
+| Process instances, variables, incidents, jobs, element instances | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` on the BPMN process id |
+| Process definitions (and their XML) | `PROCESS_DEFINITION` `READ_PROCESS_DEFINITION` |
+| User tasks | `PROCESS_DEFINITION` `READ_USER_TASK`, or `USER_TASK` `READ` on the task key or by property (`assignee`, `candidateUsers`, `candidateGroups`) |
+| Decision definitions (and their XML) | `DECISION_DEFINITION` `READ_DECISION_DEFINITION` on the decision id |
+| Decision instances | `DECISION_DEFINITION` `READ_DECISION_INSTANCE` on the decision id |
+
+- **Searches** restrict rows inside the query, before sorting and paging, so
+  `totalItems` and pages count only visible rows. Jobs push the restriction
+  into SQL as an `IN` predicate on `processDefinitionId`; the other families
+  apply it in the match over the candidate rows (a restricted caller skips
+  the query-layer fast path, which has no restriction predicate). With
+  enforcement off, or a wildcard grant, every read is unchanged and keeps the
+  fast path.
+- **Gets** of a row the caller cannot read answer `403` with Camunda's
+  `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
+  detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded
+  from a peer is checked on the gateway the same way.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 
@@ -338,3 +434,22 @@ policy only rolls forward.
 4. Set the key (or variable) on every node and restart them. The policy is
    cluster state, so after it commits the setting on other nodes no longer
    matters; keep it set so a restart reports any mismatch.
+
+## Upgrading an enforcing cluster from v0.29.0 (#3519)
+
+On a multi-node cluster that already enforces engine grants, a member still
+running v0.29.0 that leads a partition can skip the engine check for a
+command while another member is restarting or not yet linked: that release
+drops the caller from the replicated batch in that state, so its engine has
+no caller to check. The gateway check on the member that received the
+request still applies. This behaviour is in the released v0.29.0 binary and
+cannot be changed from a newer one. Partitions led by a member on the new
+version keep the caller and check it.
+
+The exposure ends once every node runs the new version. Until then:
+
+- finish the rolling upgrade promptly, one member after another, without
+  leaving members on v0.29.0 longer than needed;
+- keep the gateway file grants (`[security.authorizations]`) no wider than the
+  engine grants until the roll is done, so the gateway check refuses what the
+  engine would refuse.

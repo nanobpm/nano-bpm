@@ -227,6 +227,7 @@ impl Engine {
             deployment_reused_definition: true,
             adhoc_container_outputs: true,
             adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -1728,8 +1729,24 @@ impl Engine {
 /// build refuse the snapshot as `FormatMismatch` and fall back to replay,
 /// which rejects the journaled
 /// [`crate::Event::AdhocContainerOutputsActivated`] as `UnknownVariant`
-/// (fail closed).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 17;
+/// (fail closed). A partition that also activated a capability through the
+/// generic latch writes version `18`: see
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `18` is written once the partition activated any capability
+/// through the generic one-way latch (`State::activated_capabilities`,
+/// #4237), whatever other latch is set. A pre-#4237 build would silently
+/// drop the set and switch the activated features back off while a member is
+/// down. Writing v18 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the journaled
+/// [`crate::Event::CapabilitiesActivated`] as `UnknownVariant` (fail closed).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 18;
+
+/// The snapshot format version written once the ad-hoc container outputs
+/// latch was recorded (#4222), whatever older latch is set, but no
+/// capability was activated through the generic latch (#4237): the newest
+/// format a pre-#4237 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION: u32 = 17;
 
 /// The snapshot format version written once a signal recipient output was
 /// staged (#3611, #4052), whatever older latch is set, but the ad-hoc
@@ -1821,7 +1838,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the ad-hoc
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once any capability is
+/// activated through the generic latch (#4237), else
+/// [`PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION`] once the ad-hoc
 /// container outputs latch is recorded (#4222), else
 /// [`PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION`] once a signal
 /// recipient output was ever staged (#3611, #4052), else
@@ -1865,9 +1884,12 @@ pub const fn snapshot_format_version(
     scope_teardown_staged: bool,
     signal_output_staging_latched: bool,
     adhoc_container_outputs_latched: bool,
+    capabilities_activated: bool,
 ) -> u32 {
-    if adhoc_container_outputs_latched {
+    if capabilities_activated {
         SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_container_outputs_latched {
+        PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION
     } else if signal_output_staging_latched {
         PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION
     } else if scope_teardown_staged {
@@ -1913,6 +1935,7 @@ impl State {
             self.scope_teardown_staged,
             self.signal_output_staging_required(),
             self.adhoc_container_outputs_latched,
+            !self.activated_capabilities.is_empty(),
         )
     }
 

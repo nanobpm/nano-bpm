@@ -32,7 +32,7 @@
 //! `searchVariables`) are the cluster server's own [`Tool`]s, shared via
 //! [`shared_cluster_tools`] — not copies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nano_data_envelope::json_schema::{EnvelopeSchema, SchemaError, start_event_input_schema};
@@ -278,24 +278,70 @@ pub(crate) fn envelope_warnings(
     warnings
 }
 
+/// Tool start subscriptions read per shard; beyond it the read fails instead
+/// of growing with the retained deployment history (#4311).
+const TOOL_ROW_BUDGET: usize = 50_000;
+
 /// The open tool subscriptions: message start subscriptions that carry a
 /// tool name and belong to the **latest** version of their process (a start
 /// subscription of a superseded version is closed in Zeebe, so its tool is
 /// gone even when the newer version no longer declares the message start).
 ///
 /// With `only` set, just the tool of that full name is resolved — its
-/// envelope is the only one derived (issue #1748).
-fn open_tools(server: &ServerImpl, only: Option<&str>) -> Vec<ProcessTool> {
-    let latest: HashMap<u64, ProcessDefinitionRow> = server
+/// envelope is the only one derived (issue #1748), and only subscriptions
+/// carrying that tool name are read, so other tools never spend the budget.
+///
+/// A failed read (a store error, or more tool subscriptions on a shard than
+/// [`TOOL_ROW_BUDGET`]) is an `Err`, never an empty catalogue: an empty one
+/// would hide every tool and report an existing tool as removed (#4311).
+fn open_tools(server: &ServerImpl, only: Option<&str>) -> Result<Vec<ProcessTool>, String> {
+    open_tools_within(server, only, TOOL_ROW_BUDGET)
+}
+
+/// [`open_tools`] under an explicit per-shard row `budget`.
+fn open_tools_within(
+    server: &ServerImpl,
+    only: Option<&str>,
+    budget: usize,
+) -> Result<Vec<ProcessTool>, String> {
+    // A tool name is `<toolName>_<subscriptionKey>`: a name without the
+    // delimiter names no tool.
+    let only_tool_name = match only {
+        None => None,
+        Some(o) => match o.rsplit_once(TOOL_NAME_DELIMITER) {
+            Some((tool_name, _)) => Some(tool_name),
+            None => return Ok(Vec::new()),
+        },
+    };
+    let open = server
         .store
-        .process_definitions()
+        .tool_start_subscriptions(only_tool_name, budget)
+        .map_err(|e| {
+            tracing::warn!(error = %e, "mcp: reading tool start subscriptions failed");
+            format!("Reading the process tools failed: {e}")
+        })?;
+    // Only the definitions of processes that declare a tool start, read keyed
+    // by process id (#4309); every version of each id is read, so the
+    // cross-shard `is_latest` is exact.
+    let process_ids: Vec<String> = open
+        .iter()
+        .map(|s| s.process_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let definitions = server
+        .store
+        .process_definitions_by_process_ids(&process_ids)
+        .map_err(|e| {
+            tracing::warn!(error = %e, "mcp: reading tool process definitions failed");
+            format!("Reading the process tools failed: {e}")
+        })?;
+    let latest: HashMap<u64, ProcessDefinitionRow> = definitions
         .into_iter()
         .filter(|d| d.is_latest)
         .map(|d| (d.key, d))
         .collect();
-    let subscriptions: Vec<_> = server
-        .store
-        .message_start_subscriptions()
+    let subscriptions: Vec<_> = open
         .into_iter()
         .filter_map(|s| {
             latest.get(&s.process_definition_key)?;
@@ -340,7 +386,7 @@ fn open_tools(server: &ServerImpl, only: Option<&str>) -> Vec<ProcessTool> {
         })
         .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
-    tools
+    Ok(tools)
 }
 
 fn prop<'a>(props: &'a BTreeMap<String, String>, suffix: &str) -> Option<&'a str> {
@@ -602,8 +648,8 @@ fn descriptor(tool: &ProcessTool) -> Value {
         reason = "the console catalog is served by console builds only"
     )
 )]
-pub(crate) fn console_catalog(server: &ServerImpl, enabled: bool) -> Value {
-    let tools: Vec<Value> = open_tools(server, None)
+pub(crate) fn console_catalog(server: &ServerImpl, enabled: bool) -> Result<Value, String> {
+    let tools: Vec<Value> = open_tools(server, None)?
         .iter()
         .map(|t| {
             let mut v = descriptor(t);
@@ -631,18 +677,60 @@ pub(crate) fn console_catalog(server: &ServerImpl, enabled: bool) -> Value {
             v
         })
         .collect();
-    json!({
+    Ok(json!({
         "enabled": enabled,
         "envVar": super::MCP_ENABLED_ENV,
         "path": PROCESSES_PATH,
         "staticTools": PROCESSES_STATIC_TOOLS,
         "tools": tools,
-    })
+    }))
+}
+
+/// [`console_catalog`] for a request: the open tools read the whole-table
+/// subscriptions, so they resolve under scan admission on a blocking worker,
+/// never on a Tokio worker (#4392). `Err` when that worker failed or the
+/// tools could not be read.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
+pub(crate) async fn console_catalog_admitted(
+    server: &ServerImpl,
+    enabled: bool,
+) -> Result<Value, String> {
+    let server = server.clone();
+    crate::search::scan_blocking(move || console_catalog(&server, enabled))
+        .await
+        .map_err(|()| "Internal error: the tool catalog could not be read".to_string())?
+}
+
+/// The `/console/api/mcp/processes` response: the admitted catalog as JSON,
+/// or a 500 with `{ "error": msg }`.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
+pub(crate) async fn console_catalog_response(server: &ServerImpl) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match console_catalog_admitted(server, crate::mcp::mcp_enabled()).await {
+        Ok(catalog) => axum::Json(catalog).into_response(),
+        Err(msg) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
 }
 
 /// `tools/list` provider: the current dynamic tools.
-fn list_tools(server: &ServerImpl) -> Vec<Value> {
-    open_tools(server, None).iter().map(descriptor).collect()
+fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
+    Ok(open_tools(server, None)?.iter().map(descriptor).collect())
 }
 
 /// `tools/call` for a dynamic tool name.
@@ -654,7 +742,21 @@ async fn call_tool(server: &ServerImpl, name: String, args: Value) -> Value {
     if !well_formed {
         return tool_error_result(&format!("Tool not found: {name}"), 404);
     }
-    let Some(tool) = open_tools(server, Some(&name)).into_iter().next() else {
+    // The open tools read the whole-table subscriptions: scan admission on a
+    // blocking worker, never a Tokio worker (#4392).
+    let resolved = {
+        let server = server.clone();
+        let only = name.clone();
+        crate::search::scan_blocking(move || open_tools(&server, Some(&only))).await
+    };
+    let Ok(resolved) = resolved else {
+        return tool_error_result("the tool could not be resolved", 500);
+    };
+    let tools = match resolved {
+        Ok(tools) => tools,
+        Err(msg) => return tool_error_result(&msg, 500),
+    };
+    let Some(tool) = tools.into_iter().next() else {
         return tool_error_result(
             &format!("Tool {name} has been removed. Please refresh the tool list."),
             404,
@@ -834,12 +936,37 @@ mod tests {
         assert_eq!(&names[1..], &PROCESSES_STATIC_TOOLS);
     }
 
+    /// #4311: a tool read over its row budget is an error, never an empty
+    /// catalogue that hides the tools (and reports a live tool removed); a
+    /// named read spends the budget on that tool's subscriptions only.
+    #[tokio::test]
+    async fn over_budget_tool_read_is_an_error_not_an_empty_catalogue() {
+        let server = ServerImpl::default();
+        deploy_xml(&server, FIXTURE).await;
+        let listed = wait_tools(&server, |t| t.len() == 1).await;
+        let name = listed[0]["name"].as_str().unwrap().to_string();
+        let err = open_tools_within(&server, None, 0)
+            .err()
+            .expect("over budget");
+        assert!(err.contains("Reading the process tools failed"), "{err}");
+        assert!(open_tools_within(&server, Some(&name), 0).is_err());
+        let one = open_tools_within(&server, Some(&name), 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, name);
+        // Another tool name reads none of this tool's rows.
+        assert!(
+            open_tools_within(&server, Some("other_1"), 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// Issue #1612: the console catalog is the `tools/list` descriptor plus
     /// definition metadata — never a re-derivation that can drift.
     #[tokio::test]
     async fn console_catalog_mirrors_tools_list_with_definition_metadata() {
         let server = ServerImpl::default();
-        let empty = console_catalog(&server, false);
+        let empty = console_catalog(&server, false).unwrap();
         assert_eq!(empty["enabled"], json!(false));
         assert_eq!(empty["tools"], json!([]));
         assert_eq!(empty["path"], json!(PROCESSES_PATH));
@@ -848,7 +975,12 @@ mod tests {
 
         deploy_xml(&server, FIXTURE).await;
         let listed = wait_tools(&server, |t| t.len() == 1).await;
-        let catalog = console_catalog(&server, true);
+        let catalog = console_catalog(&server, true).unwrap();
+        // The served (admitted) path returns the same catalog (#4392).
+        assert_eq!(
+            console_catalog_admitted(&server, true).await,
+            Ok(catalog.clone())
+        );
         assert_eq!(catalog["enabled"], json!(true));
         let entries = catalog["tools"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
@@ -958,7 +1090,7 @@ mod tests {
             })
         );
 
-        let catalog = console_catalog(&server, true);
+        let catalog = console_catalog(&server, true).unwrap();
         let entry = &catalog["tools"][0];
         assert_eq!(entry["inputSchema"], tool["inputSchema"]);
         assert_eq!(entry["inputSchemaSource"], json!("dataEnvelope"));
@@ -1035,7 +1167,7 @@ mod tests {
         deploy_xml(&server, &xml).await;
         let tools = wait_tools(&server, |t| t.len() == 1).await;
         let name = tools[0]["name"].as_str().unwrap().to_string();
-        let entry = &console_catalog(&server, true)["tools"][0];
+        let entry = &console_catalog(&server, true).unwrap()["tools"][0];
         assert_eq!(entry["inputSchemaSource"], json!("dataEnvelope"));
         assert_eq!(entry["dataEnvelope"], json!("Deep"));
         assert!(
@@ -1073,7 +1205,7 @@ mod tests {
                 "required": ["legacy"],
             })
         );
-        let entry = &console_catalog(&server, true)["tools"][0];
+        let entry = &console_catalog(&server, true).unwrap()["tools"][0];
         assert_eq!(entry["inputSchemaSource"], json!("toolProperties"));
         assert_eq!(entry["dataEnvelope"], Value::Null);
         assert_eq!(entry["warnings"], json!([]));
@@ -1095,7 +1227,7 @@ mod tests {
         assert_ne!(xml, ENVELOPE_FIXTURE);
         deploy_xml(&server, &xml).await;
         wait_tools(&server, |t| t.len() == 1).await;
-        let entry = &console_catalog(&server, true)["tools"][0];
+        let entry = &console_catalog(&server, true).unwrap()["tools"][0];
         assert_eq!(entry["dataEnvelope"], json!("PlaceOrder"), "{entry}");
     }
 
@@ -1111,7 +1243,7 @@ mod tests {
         deploy_xml(&server, &xml).await;
         let tools = wait_tools(&server, |t| t.len() == 1).await;
         let name = tools[0]["name"].as_str().unwrap().to_string();
-        let entry = &console_catalog(&server, true)["tools"][0];
+        let entry = &console_catalog(&server, true).unwrap()["tools"][0];
         assert_eq!(entry["inputSchemaSource"], json!("dataEnvelope"));
         assert_eq!(entry["dataEnvelope"], json!("Nope"));
         assert!(
@@ -1146,7 +1278,7 @@ mod tests {
         deploy_xml(&server, &xml).await;
         wait_tools(&server, |t| t.len() == 1).await;
         assert_eq!(server.mcp_envelopes.len(), 1);
-        let entry = &console_catalog(&server, true)["tools"][0];
+        let entry = &console_catalog(&server, true).unwrap()["tools"][0];
         let warnings: Vec<&str> = entry["warnings"]
             .as_array()
             .unwrap()

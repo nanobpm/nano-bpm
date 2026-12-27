@@ -20,6 +20,6 @@ pub use apply::{apply, apply_reporting};
 pub(crate) use types::activation_order;
 pub use types::*;
 pub use usage::{
-    json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord, UsageTotals,
-    COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
+    coverage_bound, json_str_len, OversizedUsagePage, UsageBucket, UsageLedger, UsageRecord,
+    UsageTotals, COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY,
 };

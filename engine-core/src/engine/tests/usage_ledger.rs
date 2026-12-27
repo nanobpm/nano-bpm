@@ -454,3 +454,96 @@ fn legacy_assignment_journal_replays_to_the_live_ledger() {
     assert!(!totals.overall().assignees.contains("ann"));
     assert!(totals.overall().assignees.contains("bob"));
 }
+
+/// Restores `engine` from its own snapshot as a pre-ledger release (v0.25)
+/// wrote it: no `usage` ledger and no activation latch.
+#[cfg(feature = "serde")]
+fn as_pre_ledger(engine: &Engine) -> Engine {
+    let mut snapshot = engine.snapshot();
+    let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+    let obj = state.as_object_mut().expect("state is an object");
+    obj.remove("usage");
+    obj.remove("activated_capabilities");
+    snapshot.state = serde_json::from_value(state).expect("state decodes");
+    Engine::from_snapshot(snapshot)
+}
+
+/// #4426: after a pre-ledger restore, the `usage-metrics-v1` activation
+/// latch establishes the coverage start from replicated data alone: the
+/// next interval after the later of the latch instant and the highest
+/// recorded usage. An idle partition (no usage after activation) gets one
+/// too, and snapshot plus journal-tail replay derives the same start.
+#[cfg(feature = "serde")]
+#[test]
+fn the_activation_latch_establishes_coverage_after_a_pre_ledger_restore() {
+    let m = USAGE_BUCKET_MS;
+    let mut engine = Engine::new();
+    engine.now = 3 * m;
+    engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    let mut restored = as_pre_ledger(&engine);
+    let base = restored.snapshot();
+    assert_eq!(restored.state().usage.coverage_starts_at, COVERAGE_UNKNOWN);
+
+    // A timed record before activation never bounds coverage.
+    restored.now = 4 * m + 1;
+    let mut tail = restored
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    assert_eq!(restored.state().usage.coverage_starts_at, COVERAGE_UNKNOWN);
+
+    // The idle latch command: no usage, only the activation record.
+    restored.now = 10 * m + 5;
+    restored.set_capability_activation_envelope(vec![crate::USAGE_METRICS_CAPABILITY.into()]);
+    let latch = restored
+        .apply_command(Command::TriggerTimers { now: 10 * m + 5 })
+        .unwrap();
+    assert!(latch.iter().any(|e| matches!(
+        e,
+        Event::CapabilitiesActivated { activated_at: Some(at), .. } if *at == 10 * m + 5
+    )));
+    tail.extend(latch);
+    let ledger = &restored.state().usage;
+    assert_eq!(ledger.coverage_starts_at, 11 * m);
+    assert!(ledger.totals(0, u64::MAX - 1).incomplete);
+    assert!(!ledger.totals(11 * m, u64::MAX - 1).incomplete);
+
+    // Snapshot + tail replay, and a snapshot round-trip, agree.
+    let mut replayed = Engine::from_snapshot(base);
+    replayed.apply_replayed_events(tail);
+    assert_eq!(&replayed.state().usage, ledger, "tail replay");
+    let reloaded = Engine::from_snapshot(restored.snapshot());
+    assert_eq!(&reloaded.state().usage, ledger, "snapshot round-trip");
+}
+
+/// #4426: the latch never moves a known start (a ledger that saw its whole
+/// history keeps `0`), and the bound respects usage recorded after a clock
+/// rollback below it.
+#[cfg(feature = "serde")]
+#[test]
+fn the_activation_latch_keeps_a_complete_ledger_and_respects_rollback() {
+    let m = USAGE_BUCKET_MS;
+    let mut fresh = Engine::new();
+    fresh.now = 50 * m;
+    fresh
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    let mut pre = as_pre_ledger(&fresh);
+    for engine in [&mut fresh, &mut pre] {
+        engine
+            .apply_command(Command::create_instance("approval"))
+            .unwrap();
+        engine.now = 2 * m;
+        engine.set_capability_activation_envelope(vec![crate::USAGE_METRICS_CAPABILITY.into()]);
+        engine
+            .apply_command(Command::TriggerTimers { now: 2 * m })
+            .unwrap();
+        engine.now = 50 * m;
+    }
+    assert_eq!(fresh.state().usage.coverage_starts_at, 0);
+    assert_eq!(pre.state().usage.coverage_starts_at, 51 * m);
+}

@@ -1573,6 +1573,7 @@ fn build_event_witnesses() -> Vec<Event> {
                     "\"ops\"".to_string(),
                 )]),
                 user_groups_claims: vec!["admins".to_string()],
+                user_groups_claim_present: true,
             },
             records: 3,
         },
@@ -1627,6 +1628,12 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::StartDispatchAckActivated { partition: 1 },
         // #4222 adhoc-container-outputs-v1 latch record (additive variant).
         Event::AdhocContainerOutputsActivated { partition: 1 },
+        // #4237 generic capability activation latch record (additive variant).
+        Event::CapabilitiesActivated {
+            partition: 1,
+            features: vec!["terminal-deadlines-v1".to_string()],
+            activated_at: Some(120_000),
+        },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,

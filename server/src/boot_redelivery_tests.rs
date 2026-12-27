@@ -294,3 +294,66 @@ fn export_batch_base_derives_the_run_start() {
     // A stamp smaller than the events before it.
     assert_eq!(export_batch_base([(5, Some(2))]), None);
 }
+
+/// A sink recording the order of exports and archiving steps.
+struct StepSink {
+    steps: mpsc::Sender<&'static str>,
+}
+
+impl ProjectionSink for StepSink {
+    fn export_at(&self, _base: Option<u64>, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.steps.send("export").unwrap();
+        Ok(ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        })
+    }
+    fn pace_capture(&self, behind: bool) -> bool {
+        self.steps
+            .send(if behind { "pace behind" } else { "pace" })
+            .unwrap();
+        false
+    }
+    fn capture_when_idle(&self) -> bool {
+        self.steps.send("idle").unwrap();
+        false
+    }
+}
+
+/// #4534: the exporter thread offers its sink an archiving step after each
+/// exported batch, and drains the archiving once it goes idle.
+#[tokio::test]
+async fn the_exporter_paces_archiving_after_exports_and_when_idle() {
+    let server = ServerImpl::default();
+    let (steps, seen) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    tx.send(ExportBatch::events(Arc::new(tail()), 0)).unwrap();
+    spawn_exporter(
+        0,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        Arc::new(StepSink { steps }),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let next = || {
+        seen.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the exporter takes a step")
+    };
+    assert_eq!([next(), next(), next()], ["export", "pace", "idle"]);
+    drop(tx);
+}

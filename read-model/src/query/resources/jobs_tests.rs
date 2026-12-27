@@ -122,14 +122,13 @@ fn all_rows(c: &Connection) -> Vec<JobRow> {
 
 fn walk(c: &Connection, rows: &[JobRow], spec: &QuerySpec) {
     let by_key: BTreeMap<i64, u64> = rows.iter().map(|r| (r.key as i64, r.key)).collect();
-    let sort = spec.sort.as_ref().map_or("jobKey", |s| s.field.as_str());
     differential_walk(
         c,
         &JOBS,
         spec,
         rows,
         |r| r.key as i64,
-        |r| value_of(r, sort),
+        value_of,
         |r| spec_matches(&JOBS, r, &spec.predicates, value_of),
         |conn: &Connection, k, preds: &[Predicate]| {
             // The production residual reads the row through `job_on`.
@@ -173,7 +172,7 @@ fn every_declared_operator_and_sort_matches_the_reference() {
                                     op,
                                     values: values.clone(),
                                 }],
-                                sort: sort.clone(),
+                                sort: sort.clone().into_iter().collect(),
                                 cursor: None,
                                 direction: PageDirection::After,
                                 limit,
@@ -208,7 +207,7 @@ fn every_declared_filter_uses_an_index() {
                             op,
                             values: if op == Op::In { v } else { v[..1].to_vec() },
                         }],
-                        sort: None,
+                        sort: Vec::new(),
                         cursor: None,
                         direction: PageDirection::After,
                         limit: 50,
@@ -267,10 +266,10 @@ fn every_sortable_field_is_index_ordered() {
                     for direction in [PageDirection::After, PageDirection::Before] {
                         let spec = QuerySpec {
                             predicates: vec![],
-                            sort: Some(Sort {
+                            sort: vec![Sort {
                                 field: f.name.to_owned(),
                                 descending,
-                            }),
+                            }],
                             cursor: None,
                             direction,
                             limit: 50,
@@ -381,7 +380,7 @@ fn open_specs() -> Vec<QuerySpec> {
         .into_iter()
         .map(|predicates| QuerySpec {
             predicates,
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 50,
@@ -507,7 +506,7 @@ fn closed_specs() -> Vec<QuerySpec> {
                 op: Op::Eq,
                 values: vec![Value::Int(state_code(s))],
             }],
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 50,
@@ -577,7 +576,7 @@ fn the_open_guard_is_emitted_only_when_implied() {
                 op,
                 values,
             }],
-            sort: None,
+            sort: Vec::new(),
             cursor: None,
             direction: PageDirection::After,
             limit: 10,
@@ -637,10 +636,10 @@ fn batched_residual_pages_like_the_per_key_residual() {
                     for direction in [PageDirection::After, PageDirection::Before] {
                         let spec = QuerySpec {
                             predicates: vec![residual.clone()],
-                            sort: Some(Sort {
+                            sort: vec![Sort {
                                 field: "type".to_owned(),
                                 descending,
-                            }),
+                            }],
                             cursor: None,
                             direction,
                             limit,
@@ -1085,4 +1084,42 @@ fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #3949 review (R9128): every grouping of the created-jobs aggregate on the
+/// real schema; the ungrouped (global statistics) read builds no temp B-tree,
+/// and an empty window yields no groups for every grouping.
+#[test]
+fn created_job_aggregates_ungrouped_read_does_not_sort() {
+    let store = ReadStore::open(None).unwrap();
+    let conn = store.conn.lock().unwrap();
+    for by_type in [false, true] {
+        for buckets in [None, Some((10_u64, 3_u64))] {
+            let grouping = CreatedJobGrouping { by_type, buckets };
+            for ty in [None, Some("t")] {
+                let (sql, params) = created_job_aggregates_sql(1, 100, ty, grouping);
+                let bound: Vec<(&str, &dyn rusqlite::ToSql)> = params
+                    .iter()
+                    .map(|(n, v)| (*n, v as &dyn rusqlite::ToSql))
+                    .collect();
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan: Vec<String> = stmt
+                    .query_map(bound.as_slice(), |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                if !by_type && buckets.is_none() {
+                    assert!(
+                        !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                        "ungrouped read sorts: {plan:?}"
+                    );
+                }
+                assert_eq!(
+                    created_job_aggregates(&conn, 1, 100, ty, grouping).unwrap(),
+                    Vec::new(),
+                    "empty window, {grouping:?} {ty:?}"
+                );
+            }
+        }
+    }
 }

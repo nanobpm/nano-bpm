@@ -27,14 +27,15 @@ its own idea of which filters are "safe" to push down.
 
 Each searchable resource is **declared**, not hand-coded (`read-model/src/query/field.rs`):
 
-- `ResourceDecl { name, table, key_column, fields }` — one table and its unique integer key.
+- `ResourceDecl { name, table, key_column, identity, fields, … }` — one table, its unique integer key
+  and, when that key is not the row's identity, the declared fields that are (#3759).
 - `FieldDecl { name, column, ty, ops, sortable }` — the API field, the column (or deterministic
   expression) it reads, its type, the operators pushed into SQL, and whether it may be a sort key
   (a sort column must be NOT NULL, because row-value keyset comparison does not order NULLs).
 - `IndexDecl { name, table, columns, where_clause }` — declared **next to the fields** it serves.
 
-One compiler (`query::compile`) turns a `QuerySpec` (a conjunction of `Predicate`s, a `Sort`, a
-cursor, a direction and a page size) into:
+One compiler (`query::compile`) turns a `QuerySpec` (a conjunction of `Predicate`s, an ordered
+list of `Sort`s, a cursor, a direction and a page size) into:
 
 - `WHERE` — `=`, `IS NOT`, `<`/`<=`/`>`/`>=`, `IN`, null-safe `NOT IN`, `IS NULL`/`IS NOT NULL`.
   Values are type-checked against the field; NULL is only expressible as `IsNull`. Camunda `$like`
@@ -42,9 +43,11 @@ cursor, a direction and a page size) into:
   both disagree with the in-memory matcher; `$like` is always a residual predicate. Fields of type
   `ColumnType::Key` (engine keys, `u64` stored as `i64`) compare and sort in unsigned order in SQL,
   in cursors and in the in-memory order (`value_cmp`), like the implicit key tie-breaker.
-- `ORDER BY sort dir, key dir` — the key is always the tie-breaker.
-- keyset pagination — `(sort, key) > (?, ?) LIMIT n + 1` (`<` for descending, flipped and reversed
-  for `searchBefore`), never `OFFSET`. The extra row answers "has more" without a `COUNT`.
+- `ORDER BY sort1 dir1, …, tie-breaker` — the declared `identity` fields break ties when the resource
+  has them, otherwise the key does; tie-breakers are always ascending.
+- keyset pagination — rows strictly beyond the cursor's sort values and tie-breaker, `LIMIT n + 1`
+  (flipped and reversed for `searchBefore`), never SQL `OFFSET`. The extra row answers
+  "has more" without a `COUNT`.
 
 Unknown fields and unsortable sorts are **errors** (fail closed), never ignored.
 
@@ -83,16 +86,31 @@ file-backed store it is backed by a bounded pool of read-only connections to the
 separate from the writer connection, so a slow search blocks neither the exporter nor other
 searches. Each call runs inside one read transaction (one consistent committed snapshot), rolled
 back on return. The pool opens connections lazily up to `NANOBPMN_READ_POOL_SIZE` (default 4,
-minimum 1) per store; a caller that finds them all busy waits for one rather than falling back to
+minimum 2) per store; a caller that finds them all busy waits for one rather than falling back to
 the writer. A long reader only delays how far a checkpoint can advance; it never blocks the writer.
 In-memory stores (engine-wasm, `:memory:`, `file:` URIs) keep reading through their single
 connection.
+
+The row loaders outside the layer follow the same rule (#4392). They used to lock the writer
+connection, so one whole-table read, or a prune, stalled every other search until it ended. Now:
+
+- a read bounded by a key or served by an index takes a connection from the read pool
+  (`ReadStore::read_conn`);
+- a read that may walk a whole table takes one from a separate pool of two
+  (`ReadStore::scan_conn`), so scans wait for each other and never use up the read pool;
+- the unfiltered process-instance total falls back to the count published by the last export
+  commit when the writer is busy (`instance_count_nonblocking`).
 
 ### 7. Observability, harnesses and benchmark
 
 - Every search returns `QueryStats` (rows scanned, rows returned, statements, residual predicates
   and, on request, the `EXPLAIN QUERY PLAN`). The `metrics-bench` task wires them into per-route
   rows-scanned/returned metrics and a slow-query WARN carrying the route and plan.
+- The WARN is logged once per request by `search::observe_route`, which the generated stubs wrap
+  around every search route (#4392). It splits `elapsed_ms` into `wait_ms` (queued for a permit, a
+  blocking worker, a connection or a lock) and `query_ms`, and `longest_wait` names what the
+  longest wait was for. Independently, a shared read-model connection or lock held for more than
+  1 s logs a WARN with the holder's source location and route (`read-model/src/hold.rs`).
 - `query::testing::differential_walk` compares the layer with the in-memory reference over every
   page, forwards and backwards (results, order, `has_more`), per operator.
 - `query::testing::{explain_spec, plan_uses_index, plan_scans}` assert that each declared filter
@@ -160,7 +178,8 @@ is a binary-only package, so neither the test nor the bench imports the router:
 - Handlers report each query through `crate::search::observe_query(operation_id, &QueryStats,
   elapsed)`: metrics `nanobpm_search_rows_scanned_total`, `nanobpm_search_rows_returned_total` and
   `nanobpm_search_query_seconds`, labelled `route`, plus a WARN with route and plan at or above
-  `NANOBPMN_SLOW_QUERY_WARN_MS` (default 500 ms).
+  `NANOBPMN_SLOW_QUERY_WARN_MS` (default 500 ms). `searchElementInstances` reports its
+  total count and its in-memory fallback too, not just the page read (#4485).
 
 ### Handler-to-family table (as moved out of `server/src/main.rs`)
 
@@ -191,3 +210,30 @@ on purpose: `list_secrets_impl` (reads the secret store, not the read model) and
   predicate the compiler cannot express exactly stays residual.
 - Phase 1 on the sharded gateway runs once per shard and merges, so each shard reads at most one
   page (plus residual chunks) per request.
+
+## Known limits (found while migrating the families, #3641)
+
+Read these before planning a migration onto the layer.
+
+- **`key_column` must be one unique `INTEGER` column (or `rowid`).** Phase 2 fetches by it. A table
+  whose real key is a composite or `TEXT` declares those fields as `identity`; they must be unique
+  together and NOT NULL. A `rowid` is only shard-local, so without an `identity`
+  `merge_key_pages` would treat different rows of two shards as duplicates. With one, use
+  `merge_key_pages_sourced` and fetch each row by `(page, key)`.
+- **`select_page` does not compute `totalItems`; counting is a separate read.**
+  `query::count_matching` is exact and `query::count_matching_capped` stops at a cap and reports a
+  lower bound. Both reject a predicate with no exact SQL form (for example `$like`), so a route with
+  residual predicates must count through a budgeted key read instead. An exact count can read every
+  matching index entry, so it is not bounded by the page size.
+- **Offset pages are bounded.** The layer has no offset in `QuerySpec`: a handler serves `page.from`
+  by reading `from + limit` keys and dropping the first `from`, up to `query::MAX_RESULT_WINDOW`.
+  Deeper pages need a cursor.
+- **Sorts need sortable fields.** A multi-field sort is supported, but every field must be declared
+  `sortable` (so NOT NULL) and may appear once. A sort without a matching index still reads every
+  candidate row in SQLite.
+- **`QuerySpec` does not express aggregations (statistics routes).** A `GROUP BY` route needs its own
+  SQL over a declared index (as `element_instances::instance_statistics` has); it is not a
+  by-product of the search migration.
+- **Never write through `with_read_conn`.** On file stores it hands out pooled read-only
+  connections; DDL such as `CREATE INDEX` goes through the writer at open
+  (`resources::apply_indexes`).

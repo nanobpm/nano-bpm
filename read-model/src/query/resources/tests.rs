@@ -354,14 +354,78 @@ fn family_costs_are_flat_or_listed(name: &str) {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The cost-scaling guard at the deepest offset page the REST layer admits
+/// (#3984): for each resource of `name`, its first sort shape not on the
+/// `cost_gaps` allow-list that its fixture can seed, read as a page of
+/// [`MAX_RESULT_WINDOW`](crate::query::MAX_RESULT_WINDOW) rows, costs the
+/// same over `2 × window` and `8 × window` rows of history: the read stops
+/// at the window, so capping `page.from + limit` caps the offset cost.
+fn family_max_offset_is_flat(name: &str) {
+    use crate::query::MAX_RESULT_WINDOW;
+    use crate::query::cost_scaling::{CostShape, CostVerdict, cost_shapes, measure_max_offset};
+    let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
+    let store = ReadStore::open(None).unwrap();
+    let mut failures = Vec::new();
+    let (mut measured, mut candidates) = (0usize, 0usize);
+    store
+        .with_read_conn(|c| {
+            for r in family.resources {
+                let listed = |id: &str| {
+                    family
+                        .cost_gaps
+                        .iter()
+                        .any(|g| g.resource == r.name && g.shape == id)
+                };
+                // The first ascending sort shape the fixture can seed.
+                for shape in cost_shapes(r).into_iter().filter(|s| {
+                    matches!(
+                        s,
+                        CostShape::Sort {
+                            descending: false,
+                            ..
+                        }
+                    ) && !listed(&s.id())
+                }) {
+                    candidates += 1;
+                    let v = measure_max_offset(c, r, &shape, MAX_RESULT_WINDOW.saturating_mul(2))
+                        .unwrap_or_else(|e| panic!("{} {}: {e}", r.name, shape.id()));
+                    match v {
+                        CostVerdict::Unseedable(_) => continue,
+                        CostVerdict::Flat { .. } => measured += 1,
+                        CostVerdict::Grows { .. } => failures.push(format!(
+                            "{} `{}` at the max offset grows with history ({v:?})",
+                            r.name,
+                            shape.id()
+                        )),
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(failures.is_empty(), "{failures:#?}");
+    // A family whose every sort is a listed gap (#4001) has nothing flat to
+    // measure; otherwise an all-unseedable derivation would pass vacuously.
+    assert!(
+        candidates == 0 || measured > 0,
+        "family {name}: no resource measured at the max offset"
+    );
+}
+
 /// One test per family, so they run in parallel; the list is pinned to
 /// [`FAMILIES`] so a new family cannot be left unguarded.
 macro_rules! cost_guard_tests {
-    ($($test:ident => $family:literal),* $(,)?) => {
+    ($($test:ident, $offset:ident => $family:literal),* $(,)?) => {
         $(
             #[test]
             fn $test() {
                 family_costs_are_flat_or_listed($family);
+            }
+
+            #[test]
+            fn $offset() {
+                family_max_offset_is_flat($family);
             }
         )*
 
@@ -375,13 +439,13 @@ macro_rules! cost_guard_tests {
 }
 
 cost_guard_tests! {
-    cost_guard_jobs => "jobs",
-    cost_guard_message_subscriptions => "message_subscriptions",
-    cost_guard_decisions => "decisions",
-    cost_guard_process => "process",
-    cost_guard_element_instances => "element_instances",
-    cost_guard_remaining => "remaining",
-    cost_guard_agent_wait => "agent_wait",
+    cost_guard_jobs, max_offset_guard_jobs => "jobs",
+    cost_guard_message_subscriptions, max_offset_guard_message_subscriptions => "message_subscriptions",
+    cost_guard_decisions, max_offset_guard_decisions => "decisions",
+    cost_guard_process, max_offset_guard_process => "process",
+    cost_guard_element_instances, max_offset_guard_element_instances => "element_instances",
+    cost_guard_remaining, max_offset_guard_remaining => "remaining",
+    cost_guard_agent_wait, max_offset_guard_agent_wait => "agent_wait",
 }
 
 /// Red first (#3982): the guard fails on the pre-#3978 jobs `state` filter.
@@ -507,6 +571,68 @@ fn reopening_a_pre_3999_store_bounds_every_admitted_process_instance_shape() {
             for a in PROCESS_INSTANCES_ADMITTED_SHAPES {
                 assert!(
                     shape_is_page_bounded(c, &PROCESS_INSTANCES, a)?,
+                    "{a:?} unbounded after reopen"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Upgrade (#4001): a store written before the element-instance admitted
+/// shapes lacks their indexes (and has the older `(col, key)` filter
+/// indexes), so an admitted shape sorts every match; a reopen applies the
+/// declared indexes and bounds every admitted shape by the page.
+#[test]
+fn reopening_a_pre_4001_store_bounds_every_admitted_element_instance_shape() {
+    use super::element_instances::{ADMITTED_SHAPES, ELEMENT_INSTANCES, INDEXES};
+    use crate::query::testing::shape_is_page_bounded;
+    let unsigned: Vec<&str> = INDEXES
+        .iter()
+        .filter(|i| i.columns.contains(&"(element_instance_key < 0)"))
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(unsigned.len(), 22, "{unsigned:?}");
+    let (store, dir) = reopen_without_indexes("4001", &unsigned);
+    drop(store);
+    let path = dir.join("rm.sqlite");
+    {
+        let c = Connection::open(&path).unwrap();
+        for n in &unsigned {
+            c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                .unwrap();
+        }
+        // The pre-#4001 filter indexes: `(col, key)`.
+        for (n, col) in [
+            ("qx_ei_definition_key", "process_definition_key"),
+            ("qx_ei_definition_id", "process_definition_id"),
+            ("qx_ei_element_id", "element_id"),
+            ("qx_ei_type", "element_type"),
+            ("qx_ei_state", "state"),
+            ("qx_ei_has_incident", "has_incident"),
+            ("qx_ei_tenant", "tenant_id"),
+            ("qx_ei_start", "start_date_ms"),
+        ] {
+            c.execute_batch(&format!(
+                "CREATE INDEX \"{n}\" ON element_instances ({col}, element_instance_key)"
+            ))
+            .unwrap();
+        }
+        for a in ADMITTED_SHAPES {
+            assert!(
+                !shape_is_page_bounded(&c, &ELEMENT_INSTANCES, a).unwrap(),
+                "the old store already bounds {a:?}"
+            );
+        }
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    store
+        .with_read_conn(|c| {
+            for a in ADMITTED_SHAPES {
+                assert!(
+                    shape_is_page_bounded(c, &ELEMENT_INSTANCES, a)?,
                     "{a:?} unbounded after reopen"
                 );
             }

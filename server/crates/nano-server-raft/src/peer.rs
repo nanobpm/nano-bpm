@@ -2076,6 +2076,16 @@ impl PeerLink {
         .await
     }
 
+    /// Asks a peer observer which nodes lead or vote in the partitions'
+    /// current lineages (#3782), for a manual observer promotion's witness
+    /// discovery.
+    pub async fn promotion_lineages(&self) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::PromotionLineages { corr }
+        })
+        .await
+    }
+
     /// Applies the per-partition copy of a committed resource deletion
     /// (#1954) on global `partition`, which the peer leads, through that
     /// partition's Raft log. Idempotent on the receiver.

@@ -135,7 +135,9 @@ pub const FAMILIES: &[Family] = &[
 /// Also the cold-jobs mirrors of the jobs family's indexes (#3979).
 pub fn apply_indexes(conn: &Connection) -> rusqlite::Result<()> {
     apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))?;
-    apply_sql(conn, jobs::cold_indexes().into_iter())
+    apply_sql(conn, jobs::cold_indexes().into_iter())?;
+    // Derived lookup tables a declared field needs (#4422).
+    agent_wait::apply_element_keys(conn)
 }
 
 fn apply<'a>(

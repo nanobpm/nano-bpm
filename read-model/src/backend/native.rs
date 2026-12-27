@@ -12,7 +12,7 @@ use rusqlite::Connection;
 /// main DB. Acts as the always-safe backstop bound on the WAL (works even when no
 /// adaptive pruner runs). `NANOBPMN_READ_WAL_AUTOCHECKPOINT` overrides; 0 disables
 /// SQLite's automatic checkpoint entirely (only safe when a pruner checkpoints).
-fn read_wal_autocheckpoint_pages() -> i64 {
+pub(crate) fn wal_autocheckpoint_pages() -> i64 {
     std::env::var("NANOBPMN_READ_WAL_AUTOCHECKPOINT")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -40,6 +40,7 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
         None => Connection::open_in_memory()?,
     };
     crate::query::step_budget::install(&mut conn)?;
+    super::size_statement_cache(&conn);
     if path.is_some() {
         let sync = std::env::var("NANOBPMN_READ_SYNC").unwrap_or_else(|_| "NORMAL".into());
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -56,7 +57,7 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
         // pruner runs it checkpoints off the exporter thread at a lower
         // threshold (see `maybe_checkpoint_wal`) so this rarely fires inline.
         // `NANOBPMN_READ_WAL_AUTOCHECKPOINT` overrides (0 disables auto).
-        conn.pragma_update(None, "wal_autocheckpoint", read_wal_autocheckpoint_pages())?;
+        conn.pragma_update(None, "wal_autocheckpoint", wal_autocheckpoint_pages())?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
     }
     Ok(conn)

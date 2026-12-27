@@ -44,6 +44,25 @@ const AUDIT_COLS: &str = "key, operation_type, entity_type, category, result, ac
      decision_definition_id, decision_evaluation_key, deployment_key, resource_key, \
      entity_description";
 
+/// The audit entries of the shard-local `keys` on `conn`, in `keys` order; a
+/// key without an entry is skipped (#4311). Phase 2 of a query-layer read of
+/// [`crate::query::resources::remaining::AUDIT_LOGS`].
+pub fn fetch_audit_logs(
+    conn: &rusqlite::Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<AuditLogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {AUDIT_COLS} FROM audit_logs WHERE key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_audit).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 fn opt_key(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<Key>> {
     Ok(r.get::<_, Option<i64>>(i)?.map(|k| k as Key))
 }
@@ -784,12 +803,14 @@ impl ReadStore {
             if archived {
                 enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
             }
-            note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
         if archived {
-            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            super::detach_archive(&conn);
         }
+        // #4467 review: after the detach, so this last main-store write runs
+        // with the configured auto-checkpoint threshold restored.
+        let res = res.and_then(|()| note_insert(&conn, AUDIT_LOG_MAX_ROWS));
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
@@ -814,8 +835,37 @@ impl ReadStore {
             .next()
     }
 
+    /// The audit entries of `keys` (shard-local), in no particular order; a
+    /// key without an entry is skipped. The query layer's fetch phase
+    /// (#4138): only the page's rows are read.
+    pub fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<AuditLogRow> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // The WAL read pool on a file-backed store: the fetch never waits
+        // behind (or blocks) an export holding the writer connection.
+        self.with_read_conn(|conn| {
+            let mut out = Vec::with_capacity(keys.len());
+            // Chunked under SQLite's bound-parameter limit.
+            for chunk in keys.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs WHERE key IN ({marks})");
+                let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                        map_audit,
+                    )
+                    .or_corrupt("query audit_logs");
+                out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            }
+            Ok(out)
+        })
+        .or_corrupt("read audit_logs")
+    }
+
     fn query_audit(&self, filter: &str, arg: Option<i64>) -> Vec<AuditLogRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(arg.is_some());
         let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs {filter}");
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
         let rows = match arg {
