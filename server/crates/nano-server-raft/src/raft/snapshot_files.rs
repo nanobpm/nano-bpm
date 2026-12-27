@@ -132,7 +132,7 @@ impl GatedFile {
 
 /// The on-disk identity of an open file, read from the HANDLE (never from a
 /// pathname lookup): `(dev, ino)` on Unix, `(volume serial, file index)` on
-/// Windows (`GetFileInformationByHandle`). Used to prove a path still names
+/// Windows (volume serial + 128-bit `FILE_ID_INFO`). Used to prove a path still names
 /// the file a handle was opened on (#3925 review, #4059). There is no
 /// size/mtime fallback: a same-size replacement written within one timestamp
 /// tick would be indistinguishable, so an unreadable ID fails closed. A target
@@ -155,26 +155,39 @@ impl FileIdentity {
         })
     }
 
-    /// The identity of the file `handle` is open on.
+    /// The identity of the file `handle` is open on: the volume serial plus
+    /// the full 128-bit `FILE_ID_INFO` id (`GetFileInformationByHandleEx`).
+    /// The legacy 64-bit index of `GetFileInformationByHandle` is not unique
+    /// on ReFS, so it is never used; a failed query fails the check closed.
     #[cfg(windows)]
     pub(super) fn of(handle: &std::fs::File) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
 
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
         };
-        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of
-        // this plain-data struct.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut info = FILE_ID_INFO::default();
+        let size =
+            u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).map_err(std::io::Error::other)?;
         // SAFETY: the handle is open for the duration of the call (borrowed
-        // from `handle`) and `info` is a valid out-pointer.
-        let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
+        // from `handle`) and `info` is a valid out-buffer of `size` bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
         if ok == 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::other(format!(
+                "file identity unproven: FILE_ID_INFO unavailable ({})",
+                std::io::Error::last_os_error()
+            )));
         }
         Ok(Self {
-            device: u64::from(info.dwVolumeSerialNumber),
-            file: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
+            device: info.VolumeSerialNumber,
+            file: u128::from_le_bytes(info.FileId.Identifier),
         })
     }
 }
@@ -505,7 +518,12 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 ///
 /// Unix: `fsync` on a directory handle. Windows (#4059): `FlushFileBuffers`
 /// on a writable directory handle opened with `FILE_FLAG_BACKUP_SEMANTICS`,
-/// which flushes the directory's metadata (NTFS). Never a silent no-op.
+/// which flushes the directory's metadata. A successful flush only proves
+/// directory persistence on NTFS (MS-FSA Appendix A), so the filesystem is
+/// checked through the opened handle and any other filesystem (ReFS, FAT,
+/// exFAT, network shares, ...) is refused with an error: the log is never
+/// purged on an unproven publication. Supported: Unix filesystems honouring
+/// directory `fsync`, and NTFS on Windows. Never a silent no-op.
 pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if sync_fault::armed(dir) {
@@ -513,7 +531,60 @@ pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
             "injected directory sync failure for {dir:?}"
         )));
     }
-    open_dir_for_sync(dir)?.sync_all()
+    let handle = open_dir_for_sync(dir)?;
+    #[cfg(windows)]
+    ensure_directory_persisting_fs(&handle, dir)?;
+    handle.sync_all()
+}
+
+/// The filesystem name (e.g. `NTFS`) of the volume `handle` is open on.
+#[cfg(windows)]
+fn filesystem_name(handle: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut fs_name = [0u16; 64];
+    let len = u32::try_from(fs_name.len()).map_err(std::io::Error::other)?;
+    // SAFETY: the handle is open for the call; `fs_name` is a valid buffer of
+    // `len` UTF-16 units and every other out-pointer is null (not requested).
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            len,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    Ok(String::from_utf16_lossy(fs_name.get(..end).unwrap_or(&[])))
+}
+
+/// Refuses a directory on a filesystem not known to persist directory
+/// entries on `FlushFileBuffers` (only NTFS is).
+#[cfg(windows)]
+fn ensure_directory_persisting_fs(handle: &std::fs::File, dir: &Path) -> std::io::Result<()> {
+    let fs = filesystem_name(handle).map_err(|e| {
+        std::io::Error::other(format!(
+            "directory sync of {dir:?} unproven: cannot read its filesystem ({e})"
+        ))
+    })?;
+    if !fs.eq_ignore_ascii_case("NTFS") {
+        return Err(std::io::Error::other(format!(
+            "directory sync of {dir:?} unproven: filesystem {fs:?} is not known to persist \
+             directory entries (only NTFS is supported on Windows)"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

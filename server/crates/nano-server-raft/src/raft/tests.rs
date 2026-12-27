@@ -13758,6 +13758,80 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     assert!(!installed, "no installed snapshot file was promoted");
 }
 
+// Windows (#4059): identity is the volume serial plus the 128-bit
+// FILE_ID_INFO id read from a handle. CI compiles these for the Windows
+// target (cargo xwin clippy --all-targets) but does not run them natively.
+#[cfg(windows)]
+#[test]
+fn ensure_path_names_handle_on_windows_accepts_the_original_and_refuses_impostors() {
+    let dir = std::env::temp_dir().join(format!(
+        "nano-raft-identity-win-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("body.tmp");
+    std::fs::write(&path, b"a").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let id = FileIdentity::of(&f).expect("identity");
+    ensure_path_names_handle(&path, id).expect("original handle/path pair accepted");
+
+    // A distinct file with the same size and the same mtime is refused.
+    let mtime = f.metadata().expect("meta").modified().expect("mtime");
+    let other = dir.join("other.tmp");
+    std::fs::write(&other, b"b").expect("write other");
+    std::fs::File::options()
+        .write(true)
+        .open(&other)
+        .expect("open other")
+        .set_modified(mtime)
+        .expect("set mtime");
+    let other_meta = std::fs::metadata(&other).expect("other meta");
+    assert_eq!(other_meta.len(), 1);
+    assert_eq!(other_meta.modified().expect("mtime"), mtime);
+    assert!(
+        ensure_path_names_handle(&other, id).is_err(),
+        "distinct same-size, same-mtime file refused"
+    );
+
+    // A reparse point is never followed. A file symlink needs a privilege
+    // a runner may lack; a directory junction (`mklink /J`) does not.
+    let link = dir.join("link.tmp");
+    if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+        assert!(
+            ensure_path_names_handle(&link, id).is_err(),
+            "file symlink to the original refused"
+        );
+    }
+    let target = dir.join("target-dir");
+    std::fs::create_dir_all(&target).expect("mkdir target");
+    let junction = dir.join("junction");
+    let status = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction)
+        .arg(&target)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "create junction");
+    let target_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&target)
+            .expect("open target dir")
+    };
+    let target_id = FileIdentity::of(&target_handle).expect("target identity");
+    assert!(
+        ensure_path_names_handle(&junction, target_id).is_err(),
+        "reparse point refused"
+    );
+    let _ = std::fs::remove_dir(&junction);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Unix only: the test unlinks a path while a handle to it is open, which
 // Windows refuses for a handle opened without FILE_SHARE_DELETE. The identity
 // itself is handle-based on every platform (#4059).
