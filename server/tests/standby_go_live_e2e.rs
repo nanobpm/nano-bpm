@@ -360,6 +360,28 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
     assert_eq!(found.len(), distinct.len(), "an instance is listed twice");
 }
 
+/// Those of `acked` that the journal in `dir` does not recover.
+fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
+    let (engine, _) = seglog::recover(dir).unwrap();
+    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
+    acked.iter().filter(lost).cloned().collect()
+}
+
+/// The node on `port` holds every write in `acked`, then takes a new one. In
+/// this order: a node that lost writes may give their keys out again, and
+/// would then seem to hold them.
+fn holds_all_and_serves(port: u16, acked: &mut BTreeSet<String>) {
+    holds_all(port, acked);
+    until("it takes a new write", || {
+        let Some(key) = create(port) else {
+            return false;
+        };
+        assert!(acked.insert(key), "a key was given out twice");
+        true
+    });
+    holds_all(port, acked);
+}
+
 /// The fenced source answers 503 and names the new leader.
 fn is_fenced(port: u16) {
     let (status, raw) = request(port, "POST", "/v2/process-instances", "{}").unwrap();
@@ -667,9 +689,7 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
     }
     if on_a {
         // Before the fence the source returns to service by itself.
-        until("the source serves again", || {
-            create(source.port).is_some_and(|k| acked.insert(k))
-        });
+        holds_all_and_serves(source.port, &mut acked);
     }
 
     finish_go_live(&pair, &mut source, acked, point, on_source && on_a);
@@ -720,9 +740,7 @@ fn finish_go_live(
     is_fenced(source.port);
     let env: Vec<_> = pair.shared_env().collect();
     let leader = Node::boot(&pair.standby_dir(), &env);
-    holds_all(leader.port, &acked);
-    acked.extend(create_n(leader.port, 1));
-    holds_all(leader.port, &acked);
+    holds_all_and_serves(leader.port, &mut acked);
 }
 
 #[test]

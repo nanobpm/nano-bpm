@@ -10,8 +10,9 @@
 //!
 //! Each write of `handover.json` and `handover-aborts.json` is cut before the
 //! file sync, between the rename and the directory sync, and after the
-//! directory sync. [`every_handover_write_is_cut`] fails when a new write has
-//! no cut here.
+//! directory sync. [`every_handover_write_is_cut`] and
+//! [`every_write_of_an_aborted_go_live_is_cut`] fail when a new write has no
+//! cut here.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -227,11 +228,12 @@ impl Hosts {
     fn recover_go_live(&self, mut acked: BTreeSet<String>, at: &str) {
         let (on_a, on_b) = self.leaders();
         assert!(!(on_a && on_b), "{at}: two nodes may lead");
+        // Before a node runs, whose new writes could hide a loss.
+        let lost = lost_writes(&self.source_dir(), &acked);
+        assert!(lost.is_empty(), "{at}: the source lost {lost:?}");
         let mut source = self.source(&[]);
         if on_a {
-            until("the source serves again", || {
-                create(source.port).is_some_and(|k| acked.insert(k))
-            });
+            holds_all_and_serves(source.port, &mut acked);
         } else {
             is_fenced(source.port);
         }
@@ -374,47 +376,59 @@ fn cut_abort(moment: Moment) {
     hosts.recover_go_live(acked, &at);
 }
 
-cut_at_each_moment!(power_lost_while_the_standby_forgets_an_aborted_go_live: cut_forget, renamed Renamed, durable Durable);
+cut_at_each_moment!(
+    power_lost_while_a_repeated_go_live_settles_an_aborted_ticket: |m| cut_forget(m, 1)
+);
 
-/// The source aborted; the standby drops its ticket.
-fn cut_forget(moment: Moment) {
-    let at = format!("forget {moment:?}");
+cut_at_each_moment!(
+    power_lost_while_the_standby_forgets_an_aborted_go_live: |m| cut_forget(m, 2),
+    renamed Renamed, durable Durable
+);
+
+/// The source aborted; the standby settles its ticket, then drops it.
+fn cut_forget(moment: Moment, n: usize) {
+    let at = format!("forget write {n} {moment:?}");
     let (hosts, source, acked) = Hosts::attached("forget", &[DRAIN]);
     let (code, _, err) = hosts.go_live(&[(CRASH, "standby-applied")]);
     assert_eq!(code, -1, "{err}");
     until("the abort is on disk", || {
         hosts.durable_changes(ABORTS_NAME) == 1
     });
-    // The first write settles the record that is found.
-    let cut = moment.cut(HANDOVER_NAME, 2);
+    let cut = moment.cut(HANDOVER_NAME, n);
     let (code, _, err) = hosts.go_live(&[(CUT, &cut)]);
     assert_eq!(code, -1, "{at}: {err}");
     hosts.was_cut(&at);
     drop(source);
     hosts.both_lose_power();
     let left = hosts.record(&hosts.standby_dir());
-    let expected = if moment.durable() { "none" } else { "applied" };
+    let forgotten = n == 2 && moment.durable();
+    let expected = if forgotten { "none" } else { "applied" };
     assert!(is_state(left.as_ref(), expected), "{at}: {left:?}");
     hosts.recover_go_live(acked, &at);
 }
 
 cut_at_each_moment!(
     /// The record that the new leader settles at its start.
-    power_lost_while_the_new_leader_starts: |m| cut_leader(m, 1, true)
+    power_lost_while_the_new_leader_starts: |m| cut_leader(m, 1)
+);
+
+cut_at_each_moment!(
+    /// The record that the new leader settles again before it notes the jobs.
+    power_lost_while_the_new_leader_settles_the_lead_for_a_job: |m| cut_leader(m, 2)
 );
 
 cut_at_each_moment!(
     /// The note that the new leader handed out jobs, before the first one leaves.
-    power_lost_while_the_new_leader_hands_out_a_job: |m| cut_leader(m, 3, false)
+    power_lost_while_the_new_leader_hands_out_a_job: |m| cut_leader(m, 3)
 );
 
-fn cut_leader(moment: Moment, n: usize, starting: bool) {
+fn cut_leader(moment: Moment, n: usize) {
     let at = format!("leader write {n} {moment:?}");
     let (hosts, acked) = Hosts::gone_live("leader");
     let cut = moment.cut(HANDOVER_NAME, n);
     let mut env: Vec<_> = hosts.shared_env().collect();
     env.push((CUT, &cut));
-    if starting {
+    if n == 1 {
         hosts.dies_at_start(&hosts.standby_dir(), &env);
     } else {
         let mut leader = Node::boot(&hosts.standby_dir(), &env);
@@ -428,7 +442,7 @@ fn cut_leader(moment: Moment, n: usize, starting: bool) {
     hosts.both_lose_power();
     match hosts.record(&hosts.standby_dir()) {
         Some(Record::Leading { activated, .. }) => {
-            assert_eq!(activated, !starting && moment.durable(), "{at}");
+            assert_eq!(activated, n == 3 && moment.durable(), "{at}");
         }
         other => panic!("{at}: {other:?}"),
     }
@@ -498,9 +512,7 @@ fn cut_rollback(moment: Moment, half: &str, n: usize, old: &str, new: &str) {
     assert_eq!(hosts.leaders(), (true, false), "{at}");
     hosts.standby_refuses_to_serve();
     let source = hosts.source(&[]);
-    holds_all(source.port, &acked);
-    acked.extend(create_n(source.port, 1));
-    holds_all(source.port, &acked);
+    holds_all_and_serves(source.port, &mut acked);
 }
 
 /// The hosts that lose power in a cut of the standby's journal.
@@ -512,15 +524,27 @@ enum Lost {
 
 /// Cuts the power at `step` of the standby's journal. `appended` is whether
 /// the first tail is durable by then, and `sealed` whether its segment is;
-/// `None` when the tail is too small to seal one.
-fn cut_journal(lost: Lost, step: &str, appended: bool, sealed: Option<bool>) {
-    let at = format!("{step}, {lost:?}");
+/// `None` when the tail is too small to seal one. With `inherited` an earlier
+/// go-live wrote that tail and was killed before it synced it.
+fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: Option<bool>) {
+    let at = format!("{step}, {lost:?}, inherited tail: {inherited}");
     let (hosts, mut source, mut acked) = Hosts::attached("journal", &[]);
     if sealed.is_some() {
         acked.insert(create_large(source.port));
     }
     let end = |dir: &Path| seglog::recover(dir).unwrap().1.total_events;
     let copied = end(&hosts.standby_dir());
+    if inherited {
+        // Only the process dies here, so its unsynced records stay readable.
+        let (code, _, err) = hosts.go_live(&[(CUT, "file-before journal.jsonl 2"), SEAL]);
+        assert_eq!(code, -1, "{at}: {err}");
+        hosts.was_cut(&at);
+        fs::remove_file(hosts.shadow.join("cut")).unwrap();
+        assert!(
+            end(&hosts.standby_dir()) > copied,
+            "{at}: no tail to inherit"
+        );
+    }
     let (code, _, err) = hosts.go_live(&[(CUT, step), SEAL]);
     assert_eq!(code, -1, "{at}: {err}");
     hosts.was_cut(&at);
@@ -546,16 +570,16 @@ fn cut_journal(lost: Lost, step: &str, appended: bool, sealed: Option<bool>) {
 
 /// One test for each cut of the standby's journal and each loss.
 macro_rules! cut_journal_at {
-    ($($name:ident: $step:literal, $appended:literal, $sealed:expr;)+) => {
+    ($($name:ident: $inherited:literal, $step:literal, $appended:literal, $sealed:expr;)+) => {
         $(mod $name {
             use super::*;
             #[test]
             fn standby_loses_power() {
-                cut_journal(Lost::Standby, $step, $appended, $sealed);
+                cut_journal(Lost::Standby, $inherited, $step, $appended, $sealed);
             }
             #[test]
             fn both_lose_power() {
-                cut_journal(Lost::Both, $step, $appended, $sealed);
+                cut_journal(Lost::Both, $inherited, $step, $appended, $sealed);
             }
         })+
     };
@@ -564,17 +588,19 @@ macro_rules! cut_journal_at {
 // The sync of the recovered journal, the first append, and the seal after it:
 // its file sync, then its rename.
 cut_journal_at! {
-    before_the_recovered_journal_is_synced: "file-before journal.jsonl 1", false, None;
-    after_the_recovered_journal_is_synced: "file-after journal.jsonl 1", false, None;
-    before_an_append_is_synced: "file-before journal.jsonl 2", false, None;
-    after_an_append_is_synced: "file-after journal.jsonl 2", true, None;
-    before_the_seal_syncs_the_file: "file-before journal.jsonl 3", true, Some(false);
-    before_the_seal_syncs_the_directory: "name-before journal.seg.* 1", true, Some(false);
-    after_the_seal_synced_the_directory: "name-after journal.seg.* 1", true, Some(true);
+    before_the_recovered_journal_is_synced: false, "file-before journal.jsonl 1", false, None;
+    after_the_recovered_journal_is_synced: false, "file-after journal.jsonl 1", false, None;
+    before_an_inherited_tail_is_synced: true, "file-before journal.jsonl 1", false, None;
+    after_an_inherited_tail_is_synced: true, "file-after journal.jsonl 1", true, None;
+    before_an_append_is_synced: false, "file-before journal.jsonl 2", false, None;
+    after_an_append_is_synced: false, "file-after journal.jsonl 2", true, None;
+    before_the_seal_syncs_the_file: false, "file-before journal.jsonl 3", true, Some(false);
+    before_the_seal_syncs_the_directory: false, "name-before journal.seg.* 1", true, Some(false);
+    after_the_seal_synced_the_directory: false, "name-after journal.seg.* 1", true, Some(true);
 }
 
 /// The cuts above count the writes of each process. A write that is added to a
-/// go-live or a rollback changes these numbers, and needs its own cut.
+/// go-live, an abort or a rollback changes these numbers, and needs its own cut.
 #[test]
 fn every_handover_write_is_cut() {
     let (hosts, mut source, _) = Hosts::attached("census", &[]);
@@ -609,6 +635,42 @@ fn every_handover_write_is_cut() {
     hosts.forget_changes();
     assert_eq!(activate(leader.port, 1, 600_000).len(), 1);
     assert_eq!(hosts.durable_changes(HANDOVER_NAME), 2, "settled and noted");
+}
+
+/// [`every_handover_write_is_cut`] for a go-live that the source aborts.
+#[test]
+fn every_write_of_an_aborted_go_live_is_cut() {
+    let (hosts, source, _) = Hosts::attached("census-abort", &[DRAIN]);
+    let (code, _, err) = hosts.go_live(&[(CRASH, "standby-applied")]);
+    assert_eq!(code, -1, "{err}");
+    until("the abort is on disk", || {
+        hosts.durable_changes(ABORTS_NAME) > 0
+    });
+    assert_eq!(hosts.durable_changes(HANDOVER_NAME), 1, "applied");
+    let (code, _, err) = hosts.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(hosts.record(&hosts.standby_dir()), None);
+    // The source is stopped first, so that no later write is missed.
+    drop(source);
+    assert_eq!(hosts.durable_changes(HANDOVER_NAME), 3, "settled, removed");
+    assert_eq!(hosts.durable_changes(ABORTS_NAME), 1, "one abort");
+}
+
+/// The control for lost writes: a source whose journal never becomes durable
+/// loses all of them, and gives their keys out again. Only a check before its
+/// first new write sees that.
+#[test]
+fn a_lost_write_is_seen_before_its_key_is_used_again() {
+    let hosts = Hosts::new("lost");
+    let mut source = hosts.source(&[("PL_LIE", "journal.jsonl")]);
+    let acked = create_n(source.port, 5);
+    source.kill();
+    assert_eq!(lost_writes(&hosts.source_dir(), &acked), BTreeSet::new());
+    hosts.both_lose_power();
+    assert_eq!(lost_writes(&hosts.source_dir(), &acked), acked);
+    let source = hosts.source(&[]);
+    assert_eq!(create_n(source.port, 5), acked, "the same keys");
+    holds_all(source.port, &acked);
 }
 
 /// The control: these tests would notice a fence that is not durable. On a
