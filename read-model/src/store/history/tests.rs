@@ -989,12 +989,15 @@ fn incomplete_records_outlive_every_budget_unless_history_may_be_deleted() {
         max_instances,
         ..SplitConfig::default()
     };
-    for (config, kept) in [
-        (limits(RetentionMode::Off, 0), 2),
-        (limits(RetentionMode::Archive, 0), 2),
-        (limits(RetentionMode::Archive, 1), 2),
-        (limits(RetentionMode::Drop, 0), 0),
-        (limits(RetentionMode::Off, 1), 0),
+    // A budget of 0 bytes also drops the one complete instance, archived
+    // first in `Archive` mode. The fixed cap of 1 has room for it once the
+    // incomplete records went.
+    for (config, kept, complete) in [
+        (limits(RetentionMode::Off, 0), 2, 1),
+        (limits(RetentionMode::Archive, 0), 2, 0),
+        (limits(RetentionMode::Archive, 1), 2, 0),
+        (limits(RetentionMode::Drop, 0), 0, 0),
+        (limits(RetentionMode::Off, 1), 0, 1),
     ] {
         let mut rig = with_archive(config.clone());
         rig.open().unwrap();
@@ -1003,10 +1006,7 @@ fn incomplete_records_outlive_every_budget_unless_history_may_be_deleted() {
         let done = rig.store().enforce_retention(Some(&mut take)).unwrap();
         assert_eq!(incomplete(&rig), kept, "{config:?}");
         assert_eq!(done.incomplete, 2 - kept, "{config:?}");
-        if config.retention == RetentionMode::Off {
-            // They went first, and that was enough.
-            assert_eq!(rig.places().len(), 1, "{config:?}");
-        }
+        assert_eq!(rig.places().len(), complete, "{config:?}");
     }
 }
 
