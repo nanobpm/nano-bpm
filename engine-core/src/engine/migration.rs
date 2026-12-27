@@ -527,15 +527,16 @@ impl Engine {
     }
 
     /// Every armed trigger resting on any of `hosts` (element-instance key ->
-    /// host element id), grouped by host and sorted by key. One pass over each
-    /// partition-wide trigger table per migration, not one per active element.
+    /// host element id), grouped by host and sorted by key. One pass over the migrating instance's
+    /// live triggers of each kind (#4159), never over the partition-wide tables.
     fn armed_triggers_on(
         &self,
+        instance_key: Key,
         hosts: &BTreeMap<Key, ElementId>,
         source: &ProcessDefinition,
     ) -> BTreeMap<Key, Vec<ArmedTrigger>> {
         let mut by_host: BTreeMap<Key, Vec<ArmedTrigger>> = BTreeMap::new();
-        for t in self.state.timers.values() {
+        for t in self.state.live_timers_of(instance_key) {
             if !hosts.contains_key(&t.element_instance_key) {
                 continue;
             }
@@ -589,7 +590,7 @@ impl Engine {
                 None => None,
             }
         };
-        for s in self.state.message_subscriptions.values() {
+        for s in self.state.live_message_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -621,7 +622,7 @@ impl Engine {
                     }),
                 });
         }
-        for s in self.state.signal_subscriptions.values() {
+        for s in self.state.live_signal_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -651,7 +652,7 @@ impl Engine {
                     }),
                 });
         }
-        for s in self.state.conditional_subscriptions.values() {
+        for s in self.state.live_conditional_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -803,8 +804,8 @@ impl Engine {
         // Index triggers and lifecycle blockers once per migration so the
         // per-element loop below is a lookup, not a partition-wide scan.
         let hosts: BTreeMap<Key, ElementId> = active.iter().cloned().collect();
-        let mut armed_by_host = self.armed_triggers_on(&hosts, source);
-        let not_armable = self.hosts_not_armable_now(&hosts);
+        let mut armed_by_host = self.armed_triggers_on(instance_key, &hosts, source);
+        let not_armable = self.hosts_not_armable_now(instance_key, &hosts);
         let call_eiks: std::collections::BTreeSet<Key> = active
             .iter()
             .filter(|(_, e)| {
@@ -1456,7 +1457,7 @@ impl Engine {
             // its own.
             return false;
         }
-        let start_listener_pending = self.state.jobs.values().any(|j| {
+        let start_listener_pending = self.state.live_jobs_of(instance_key).any(|j| {
             j.element_instance_key == scope_eik
                 && matches!(
                     j.kind,
@@ -1473,7 +1474,7 @@ impl Engine {
         if start_listener_pending {
             return true;
         }
-        self.state.incidents.values().any(|inc| {
+        self.state.live_incidents_of(instance_key).any(|inc| {
             inc.element_instance_key == scope_eik
                 && inc.state == state::IncidentState::Active
                 && match &inc.redrive {
@@ -1514,15 +1515,15 @@ impl Engine {
             && active.iter().any(|(eik, id)| {
                 self.scope_of(instance_key, *eik) == 0
                     && source.element(id).is_some_and(|e| e.kind.is_start_event())
-                    && self.start_event_activation_pending(*eik)
+                    && self.start_event_activation_pending(instance_key, *eik)
             })
     }
 
     /// Whether element instance `eik` (a process-level start event) is parked
     /// in a state that will re-run its activation body: an outstanding **start**
     /// execution-listener job, or an active **activation-phase** incident.
-    fn start_event_activation_pending(&self, eik: Key) -> bool {
-        let start_listener_pending = self.state.jobs.values().any(|j| {
+    fn start_event_activation_pending(&self, instance_key: Key, eik: Key) -> bool {
+        let start_listener_pending = self.state.live_jobs_of(instance_key).any(|j| {
             j.element_instance_key == eik
                 && matches!(
                     j.kind,
@@ -1539,7 +1540,7 @@ impl Engine {
         if start_listener_pending {
             return true;
         }
-        self.state.incidents.values().any(|inc| {
+        self.state.live_incidents_of(instance_key).any(|inc| {
             inc.element_instance_key == eik
                 && inc.state == state::IncidentState::Active
                 && match &inc.redrive {
@@ -1557,11 +1558,18 @@ impl Engine {
     /// job (start chain not drained, end chain running — including a `Failed`
     /// listener job parked on an incident) is outstanding, or while an active
     /// ioMapping-style incident will re-drive its activation or completion.
-    fn hosts_not_armable_now(&self, hosts: &BTreeMap<Key, ElementId>) -> BTreeSet<Key> {
+    ///
+    /// Every host is an element instance of `instance_key`, so each scan reads
+    /// only that instance's live records (#4159): the work is bounded by the
+    /// migrating instance, never by the partition's other instances.
+    fn hosts_not_armable_now(
+        &self,
+        instance_key: Key,
+        hosts: &BTreeMap<Key, ElementId>,
+    ) -> BTreeSet<Key> {
         let mut blocked: BTreeSet<Key> = self
             .state
-            .jobs
-            .values()
+            .live_jobs_of(instance_key)
             .filter(|j| {
                 hosts.contains_key(&j.element_instance_key)
                     && matches!(
@@ -1576,8 +1584,7 @@ impl Engine {
             .collect();
         blocked.extend(
             self.state
-                .incidents
-                .values()
+                .live_incidents_of(instance_key)
                 .filter(|inc| {
                     hosts.contains_key(&inc.element_instance_key)
                         && inc.state == state::IncidentState::Active
@@ -1599,21 +1606,22 @@ impl Engine {
         // a trigger the migration newly adds there must stay unarmed too, or
         // it could fire mid-chain and interrupt synchronously, discarding the
         // deferred boundary's resumption.
-        for task in self.state.user_tasks.values() {
-            let Some(deferral) = task
-                .pending
-                .as_ref()
-                .and_then(|p| p.interrupting_boundary.as_ref())
-            else {
-                continue;
-            };
+        // Deduplicated: several tasks deferring the same boundary check the
+        // hosts once.
+        let deferred: BTreeSet<Key> = self
+            .state
+            .live_user_tasks_of(instance_key)
+            .filter_map(|task| {
+                task.pending
+                    .as_ref()
+                    .and_then(|p| p.interrupting_boundary.as_ref())
+                    .map(|d| d.element_instance_key)
+            })
+            .collect();
+        for deferred_eik in deferred {
             for &host in hosts.keys() {
-                if host == deferral.element_instance_key
-                    || self.is_ancestor_element_instance(
-                        task.instance_key,
-                        deferral.element_instance_key,
-                        host,
-                    )
+                if host == deferred_eik
+                    || self.is_ancestor_element_instance(instance_key, deferred_eik, host)
                 {
                     blocked.insert(host);
                 }
@@ -1839,4 +1847,39 @@ pub(crate) fn plan_compensation_migration(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod partition_scan_guard {
+    /// Migration runs on the single-writer apply path of every replica, so
+    /// its work must be bounded by the migrating instance (#4159). Guards the
+    /// defect class: no partition-wide scan of a runtime record table — read
+    /// the instance's records through the live index (`live_*_of`) instead.
+    #[test]
+    fn migration_never_scans_partition_wide_record_tables() {
+        let src = include_str!("migration.rs");
+        let tables = [
+            "jobs",
+            "incidents",
+            "user_tasks",
+            "timers",
+            "message_subscriptions",
+            "signal_subscriptions",
+            "conditional_subscriptions",
+            "instances",
+        ];
+        let mut hits = Vec::new();
+        for table in tables {
+            for scan in ["values()", "iter()", "keys()", "range("] {
+                let needle = format!("{}.{table}.{scan}", "self.state");
+                if src.contains(&needle) {
+                    hits.push(needle);
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "partition-wide scans in migration.rs: {hits:?}"
+        );
+    }
 }
