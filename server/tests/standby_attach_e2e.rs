@@ -979,6 +979,150 @@ fn a_standby_follows_a_source_restarted_on_the_same_directory() {
     assert_eq!(sb.total_events, src.total_events, "same position");
 }
 
+/// The files of `from` whose names start with one of `prefixes`, copied to
+/// `to` in place of the ones there.
+fn restore_files(from: &Path, to: &Path, prefixes: &[&str]) {
+    let named = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                p.is_file() && prefixes.iter().any(|x| name.starts_with(x))
+            })
+            .collect()
+    };
+    std::fs::create_dir_all(to).unwrap();
+    for p in named(to) {
+        std::fs::remove_file(p).unwrap();
+    }
+    let files = named(from);
+    assert!(!files.is_empty(), "nothing to restore for {prefixes:?}");
+    for p in files {
+        std::fs::copy(&p, to.join(p.file_name().unwrap())).unwrap();
+    }
+}
+
+/// A source crashes after its standby caught up, and the crash takes back the
+/// files named by `lost` to an earlier point, as a power loss does to writes
+/// that were not synced. The restarted source moves on past the standby's
+/// position before the standby returns; it must not follow.
+fn a_loss_of_served_state_needs_a_new_base_copy(tag: &str, lost: &[&str]) {
+    let scratch = Scratch::new(tag);
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    let synced = scratch.0.join("synced");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    let url = source.standby_url.clone();
+    let addr = url.trim_start_matches("http://").to_string();
+    let env = [("NANOBPMN_INTERNAL_ADDR", addr.as_str())];
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    source.kill();
+    restore_files(&data, &synced, lost);
+
+    let mut source = Source::boot(&data, &outbox, &env);
+    load(source.port, 5, 2);
+    let (code, _, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 0, "follow after a clean crash: {stderr}");
+    let before = journal_bytes(&dest);
+    source.kill();
+    restore_files(&synced, &data, lost);
+
+    // Boot twice: the loss shows only to the first one.
+    let mut source = Source::boot(&data, &outbox, &env);
+    load(source.port, 20, 10);
+    source.kill();
+    let source = Source::boot(&data, &outbox, &env);
+    let (code, _, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 3, "told to take a new base copy: {stderr}");
+    assert!(
+        stderr.contains("attached to a different source journal"),
+        "{stderr}"
+    );
+    assert_eq!(journal_bytes(&dest), before, "nothing appended");
+    drop(source);
+}
+
+/// #4543 review: records served before their fsync (`async` durability) and
+/// lost with the source's power are replaced by others.
+#[test]
+fn a_source_that_lost_served_records_refuses_the_standby() {
+    a_loss_of_served_state_needs_a_new_base_copy(
+        "lost-records",
+        &["journal", "snapshot", "read-model.sqlite"],
+    );
+}
+
+/// #4543 review: only the read model's last commits are lost, so the source
+/// projects records it already served again, with new times.
+#[test]
+fn a_source_that_lost_served_projection_times_refuses_the_standby() {
+    a_loss_of_served_state_needs_a_new_base_copy("lost-times", &["read-model.sqlite"]);
+}
+
+/// #4543 review: a standby whose projection was interrupted asks from its
+/// read model's cursor, below its journal's end. A source that ends between
+/// the two has other records than the standby kept, and must not be reported
+/// as caught up with.
+#[test]
+fn a_source_behind_the_standby_journal_is_refused_after_an_interrupted_projection() {
+    let scratch = Scratch::new("behind");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let (code, stdout, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let b = base_position(&stdout);
+    let projected = scratch.0.join("projected");
+    restore_files(&dest, &projected, &["read-model.sqlite"]);
+    load(source.port, 5, 2);
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow: {stderr}");
+    let url = source.standby_url.clone();
+    source.kill();
+    restore_files(&projected, &dest, &["read-model.sqlite"]);
+
+    // A source at the same address whose journal ends at the cursor.
+    let listener = std::net::TcpListener::bind(url.trim_start_matches("http://")).unwrap();
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        let body = format!(r#"{{"head":{b},"lag_bytes":0,"batches":[],"records":[]}}"#);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        first
+    });
+    // In plaintext, so the stand-in needs no cluster certificate.
+    let plain = [("NANOBPMN_CLUSTER_TLS", "off")];
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &plain));
+    let asked = asked.join().unwrap();
+    assert!(asked.contains(&format!("after={b}&")), "{asked}");
+    assert_eq!(code, 3, "told to take a new base copy: {stdout}{stderr}");
+}
+
 /// Uploads `content` as document `id` (#4454).
 fn upload(port: u16, id: &str, content: &str) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

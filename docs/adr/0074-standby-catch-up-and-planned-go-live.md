@@ -283,6 +283,12 @@ What each side does after a crash, by the state it finds in its own file:
   refuses the standby; a hold released past its budget, compacted records, or document changes
   (still held only in memory) tell the standby to take a new base copy (exit code 3). The outbox
   copy itself is never handed out again after a restart: a new attach takes a new one.
+  The file also holds the highest position served to any standby, durable before the records leave
+  the source. A power loss can take back records served before their fsync (`async` durability) or
+  the read model's last commits, and what replaces them differs. So every boot compares that
+  position with the recovered journal and read model before it writes anything, and gives the
+  journal a new identity when either ends below it: the standby is then told to take a new base
+  copy, however far the source has moved on since.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.

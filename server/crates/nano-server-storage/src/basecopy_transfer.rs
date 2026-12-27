@@ -636,7 +636,11 @@ pub fn finish_recovery(dest: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
+/// Replaces the file `name` in `dir` atomically and durably, through
+/// `<name>.tmp`. After an error the new content may be visible or not. The
+/// directory sync that makes the rename durable is Unix only: elsewhere a
+/// directory cannot be opened as a file.
+pub fn write_atomic(dir: &Path, name: &str, raw: &[u8]) -> io::Result<()> {
     write_atomic_with(dir, name, raw, || Ok(()))
 }
 

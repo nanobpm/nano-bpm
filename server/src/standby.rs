@@ -37,6 +37,7 @@
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::http::{HeaderMap, StatusCode};
@@ -386,6 +387,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
                 .into(),
         ));
     }
+    note_served(manifest.base_position).map_err(served_unrecorded)?;
     // The copy holds these changes: free them. A standby that follows an older
     // copy may have freed later ones meanwhile; this copy cannot be tailed then.
     if let (Some(tail), Some(seq)) = (documents::store().tail(), manifest.documents_seq)
@@ -460,13 +462,17 @@ pub(crate) fn restore_source_state(dir: &Path) {
             source_state::SourceState::fresh()
         }
     };
-    let journal = state.journal.clone();
-    let restored = state.hold;
+    let source_state::SourceState {
+        journal,
+        served,
+        hold: restored,
+    } = state;
     if JOURNAL_ID.set(journal).is_err() || STATE_DIR.set(dir.to_path_buf()).is_err() {
         tracing::warn!("the standby source state was already loaded");
         return;
     }
     let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    SERVED.store(served, Ordering::Release);
     *hold = restored.map(|h| {
         let generation = next_hold_generation();
         *RESTORED_GENERATION
@@ -488,23 +494,64 @@ pub(crate) fn restore_source_state(dir: &Path) {
     persist(&hold);
 }
 
-/// Writes the hold, with the journal identity, to the data directory. Called
-/// under the [`HOLD`] lock, so writes land in the order of the changes. A
-/// failed write leaves an older state, which is safe (see [`source_state`]).
+/// [`source_state::check_continuity`] at boot; the boot is refused when a lost
+/// position cannot be recorded (exit 2).
+pub(crate) fn check_continuity_or_exit(dir: &Path, journal_head: u64, projected: u64) {
+    if let Err(e) = source_state::check_continuity(dir, journal_head, projected) {
+        refuse_boot(&format!(
+            "the standby source state in {} cannot be replaced: {e}",
+            dir.display()
+        ));
+    }
+}
+
+/// The highest position served to any standby of this journal, as recorded
+/// on disk. Written only under the [`HOLD`] lock. It belongs to the journal,
+/// not to a hold: a standby attached earlier may still tail under a newer
+/// attach's hold.
+static SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Durably records that a standby is about to hold everything up to
+/// `position`. On an error nothing may be sent: a restart could not tell
+/// that the standby is ahead of what survived.
+fn note_served(position: u64) -> io::Result<()> {
+    let hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if position > SERVED.load(Ordering::Acquire) {
+        store_state(&hold, position)?;
+        SERVED.store(position, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn served_unrecorded(e: io::Error) -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("cannot record the position served to the standby: {e}\n"),
+    )
+}
+
+/// Writes the hold to the data directory after a change. Called under the
+/// [`HOLD`] lock, so writes land in the order of the changes. A failed write
+/// leaves an older hold, which is safe (see [`source_state`]).
 fn persist(hold: &Option<Hold>) {
+    if let Err(e) = store_state(hold, SERVED.load(Ordering::Acquire)) {
+        tracing::warn!("cannot persist the standby segment hold: {e}");
+    }
+}
+
+fn store_state(hold: &Option<Hold>, served: u64) -> io::Result<()> {
     let Some(dir) = STATE_DIR.get() else {
-        return;
+        return Ok(());
     };
     let state = source_state::SourceState {
         journal: journal_id().to_string(),
+        served,
         hold: hold.map(|h| source_state::DurableHold {
             acked: h.acked,
             released: h.released,
         }),
     };
-    if let Err(e) = source_state::store(dir, &state) {
-        tracing::warn!("cannot persist the standby segment hold: {e}");
-    }
+    source_state::store(dir, &state)
 }
 
 /// Whether the current hold was released, for deciding whether an outbox
@@ -547,10 +594,10 @@ struct Hold {
 static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
 
 /// The source of hold generations (see [`Hold::generation`]).
-static HOLD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOLD_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn next_hold_generation() -> u64 {
-    HOLD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    HOLD_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Sets the hold for a finished base copy, atomically with checking that
@@ -739,6 +786,15 @@ async fn tail(
             }
             Some(h) if h.released => return recopy("the segment hold was released"),
             Some(h) => {
+                // A standby past everything this journal served followed
+                // records it no longer has: they cannot come back the same.
+                let served = SERVED.load(Ordering::Acquire);
+                if after > served {
+                    return recopy(format!(
+                        "the standby is at position {after}, past this journal's last served \
+                         position {served}"
+                    ));
+                }
                 match (documents::store().tail(), docs_after) {
                     (None, None) => {}
                     (Some(tail), Some(seq)) if tail.acknowledge(seq) => {}
@@ -746,20 +802,6 @@ async fn tail(
                         // Not a release: a newer attach's hold may be fine.
                         return recopy("the source no longer has the standby's document position");
                     }
-                }
-                // A standby ahead of this journal's head followed records
-                // this journal no longer has (e.g. a source that lost
-                // unsynced writes in a crash): they cannot come back the same.
-                let head = shared
-                    .total_events
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if after > head {
-                    h.released = true;
-                    end_documents();
-                    persist(&hold);
-                    return recopy(format!(
-                        "the standby is at position {after}, past this journal's head {head}"
-                    ));
                 }
                 let moved = h.acked != after;
                 h.acked = after;
@@ -790,9 +832,7 @@ async fn tail(
     };
     let read = tokio::task::spawn_blocking(
         move || -> Result<standby_tail::TailBatch, (StatusCode, String)> {
-            let head = shared
-                .total_events
-                .load(std::sync::atomic::Ordering::Acquire);
+            let head = shared.total_events.load(Ordering::Acquire);
             let internal =
                 |e: &dyn std::fmt::Display| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n"));
             // The coverage check, the cursor and the batch clocks come from
@@ -867,10 +907,7 @@ async fn tail(
                     // segment left), which cannot come back (#4455 review).
                     Err(e)
                         if e.kind() == io::ErrorKind::Interrupted
-                            && from
-                                < shared
-                                    .active_start
-                                    .load(std::sync::atomic::Ordering::Acquire) =>
+                            && from < shared.active_start.load(Ordering::Acquire) =>
                     {
                         release_hold(generation);
                         return Err(recopy_reply(e));
@@ -878,6 +915,8 @@ async fn tail(
                     Err(e) => return Err(internal(&e)),
                 }
             }
+            // Before the records leave: see [`note_served`].
+            note_served(end).map_err(served_unrecorded)?;
             Ok(standby_tail::TailBatch {
                 head,
                 lag_bytes,
@@ -1507,6 +1546,19 @@ struct Round<'a> {
     store: &'a nanobpmn_read_model::ReadStore,
 }
 
+/// Refuses a source whose journal ends below the standby's own (`own`). The
+/// request names only the read model's cursor, which may trail the journal
+/// after an interrupted projection, so the source cannot see this itself.
+fn check_source_head(head: u64, own: u64) -> Result<(), FollowError> {
+    if head < own {
+        return Err(FollowError::Recopy(format!(
+            "{}: its journal is at position {own}, past the source's head {head}",
+            standby_tail::RECOPY_REQUIRED
+        )));
+    }
+    Ok(())
+}
+
 /// Follows until `stop` says so. The caller holds the data-directory lock.
 fn follow_blocking(
     remote: &Remote,
@@ -1515,8 +1567,6 @@ fn follow_blocking(
     source: &str,
     stop: &mut dyn FnMut(&Round<'_>) -> Result<bool, FollowError>,
 ) -> Result<(), FollowError> {
-    use std::sync::atomic::Ordering;
-
     use nano_server_storage::seglog;
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
     // Only a completed attach from this source.
@@ -1557,6 +1607,7 @@ fn follow_blocking(
             Err((_, msg)) => return Err(FollowError::Other(msg)),
         };
         let batch: standby_tail::TailBatch = serde_json::from_slice(&raw).map_err(|e| other(&e))?;
+        check_source_head(batch.head, own)?;
         let records = standby_tail::decode_tail(after, &batch.records).map_err(|e| match e {
             standby_tail::TailError::Inconsistent(_) => FollowError::Other(e.to_string()),
             _ => FollowError::Stopped(e.to_string()),
@@ -1810,6 +1861,18 @@ mod tests {
         assert_eq!(released_for_reuse(held(5), None), Some(false));
         assert_eq!(released_for_reuse(None, Some(4)), None);
         assert!(!may_reuse_copy(released_for_reuse(held(4), Some(4))));
+    }
+
+    /// A source that ends below the standby's journal is refused, also when
+    /// the standby's read model (the position it asks from) trails.
+    #[test]
+    fn a_source_behind_the_standby_journal_needs_a_recopy() {
+        assert!(check_source_head(100, 100).is_ok());
+        assert!(check_source_head(101, 100).is_ok());
+        assert!(matches!(
+            check_source_head(90, 100),
+            Err(FollowError::Recopy(_))
+        ));
     }
 
     /// #4455 review: a tail request must present this process's journal
