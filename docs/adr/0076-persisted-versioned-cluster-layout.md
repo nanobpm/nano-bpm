@@ -1,6 +1,6 @@
 # ADR 0076 — A persisted, versioned cluster layout for adding, removing and replacing nodes
 
-Status: **Proposed**
+Status: **Accepted**, 2026-12-28.
 Date: 2026-12-27
 Relates to: issue https://github.com/nanobpm/nano-bpm/issues/4588 (this decision); first user
 https://github.com/nanobpm/nano-bpm/issues/4337 (grow one node to RF=3);
