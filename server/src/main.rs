@@ -41901,7 +41901,31 @@ fn check_raft_journal_mode(raft: bool, segmented: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Constructs a test node as a process started with `NANOBPMN_RAFT=1` does,
+/// without touching the process-wide environment that parallel tests share:
+/// [`raft_enabled`] answers `true` on this thread while `build` runs.
+#[cfg(test)]
+fn build_in_raft_mode<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_RAFT_MODE.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_RAFT_MODE.replace(true));
+    build()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RAFT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn raft_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_RAFT_MODE.get() {
+        return true;
+    }
     std::env::var("NANOBPMN_RAFT")
         .map(|v| {
             matches!(

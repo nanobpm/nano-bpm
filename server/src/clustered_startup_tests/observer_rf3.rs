@@ -2346,6 +2346,7 @@ async fn an_observer_that_missed_a_promotion_discovers_it_before_promoting() {
         )),
         "B discovers A's lineage from A and refuses to replace it"
     );
+    assert_b_knows_a_only_by_discovery(b);
     for p in 0..3u64 {
         assert!(a.i_lead_raft(p), "A still leads p{p}");
         assert!(!b.i_lead_raft(p), "B leads nothing");
@@ -2402,6 +2403,17 @@ async fn forget_a_promotion_on_b(b: &ServerImpl) {
     }
 }
 
+/// B's own state does not name A as an incumbent, so a refusal naming A can
+/// only have come from asking A. Checked after the refusal: an announcement
+/// from A that reached B at any point before it would still show here.
+fn assert_b_knows_a_only_by_discovery(b: &ServerImpl) {
+    let known = b.current_lineage_incumbents(3);
+    assert!(
+        !known.contains(&3),
+        "B learned A's lineage without discovery: {known:?}"
+    );
+}
+
 async fn shutdown_partitions(nodes: &[&ServerImpl]) {
     for node in nodes {
         for p in 0..3u64 {
@@ -2438,9 +2450,15 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
     let _ = (&mut handles[3]).await;
     // Restart it over the same data root and address, serving the cluster
     // channel before its bootstrap runs (as a booting process does).
-    let restarted = build_server_in_memory(Vec::new(), a.engine.topology().clone());
+    // Built in Raft mode, as production observers are: its lineage state then
+    // starts out non-authoritative.
+    let restarted = crate::build_in_raft_mode(|| {
+        build_server_in_memory(Vec::new(), a.engine.topology().clone())
+    });
     set_promotion_root(&restarted, root.path());
-    for i in 0..3u32 {
+    // The voters are dead, and A still cannot dial B, so it never announces
+    // its resumed lineage to it; B can dial A.
+    for i in [0u32, 1, 2, 4] {
         restarted.peers.fail_node(i).await;
     }
     let mut listener = None;
@@ -2455,7 +2473,21 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
 
     forget_a_promotion_on_b(b).await;
     b.peers.heal_node(3).await;
-    assert_eq!(restarted.promotion_lineages_report().0, 503);
+    // The boot-readiness gate answers B, not the separate check for
+    // partitions that are not hosted yet.
+    let reply = b
+        .peers
+        .link(3)
+        .await
+        .expect("B dials the restarted A")
+        .promotion_lineages()
+        .await
+        .expect("A answers the lineage request");
+    assert_eq!(reply.status, 503);
+    assert_eq!(
+        reply.body,
+        Some(serde_json::json!({ "detail": "lineage recovery in progress" }))
+    );
     assert_eq!(
         b.promote_observer(2).await.err(),
         Some(crate::ObserverPromotionError::Refused(
@@ -2488,6 +2520,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         )),
         "B discovers the restarted A's recovered lineage and refuses"
     );
+    assert_b_knows_a_only_by_discovery(b);
     for p in 0..3u64 {
         assert!(restarted.i_lead_raft(p), "A still leads p{p}");
         assert!(!b.i_lead_raft(p), "B leads nothing");
@@ -2537,6 +2570,7 @@ async fn a_peer_without_promotion_lineages_makes_discovery_inconclusive() {
             PromotionRefusal::VoterReachable(3)
         )),
     );
+    assert_b_knows_a_only_by_discovery(b);
     let all: Vec<&ServerImpl> = nodes.iter().collect();
     shutdown_partitions(&all).await;
 }
