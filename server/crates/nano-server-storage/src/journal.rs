@@ -7131,6 +7131,28 @@ impl Journal {
         let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
             && self.disk_pressure.degraded();
         self.engine.set_start_admission_shed(shed);
+        self.arm_local_usage_metrics_activation();
+    }
+
+    /// Arms the `usage-metrics-v1` activation latch (#4441) on a
+    /// NON-replicated journal whose partition has not journalled it yet:
+    /// with no Raft log the local apply is the only arbiter, so the next
+    /// local command records `CapabilitiesActivated` at its logical instant.
+    /// That bounds the usage ledger's coverage after a pre-ledger restore,
+    /// exactly as the Raft latch does on a cluster (#4426). Armed only while
+    /// coverage is unknown: a ledger that saw its whole history needs no
+    /// bound, and the latch raises the snapshot format, so a fresh node
+    /// stays restartable by the previous release. Called only from the
+    /// local-apply arm above, so a replicated journal never arms it outside
+    /// a Raft entry.
+    fn arm_local_usage_metrics_activation(&mut self) {
+        let usage = nanobpmn_engine_core::USAGE_METRICS_CAPABILITY;
+        let unknown =
+            self.engine.state().usage.coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN;
+        if unknown && !self.engine.capability_activated(usage) {
+            self.engine
+                .set_capability_activation_envelope(vec![usage.to_string()]);
+        }
     }
 
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
@@ -19917,6 +19939,67 @@ mod tests {
             .expect("create");
         assert!(records_a_capability_latch(&events));
         let _ = journal.commit_raft_entry(1, String::new()).expect("commit");
+    }
+
+    /// #4441: a standalone (non-Raft) journal restored from a pre-ledger
+    /// snapshot has no Raft log to carry the `usage-metrics-v1` activation
+    /// latch, so the local apply records it: the next command journals
+    /// `CapabilitiesActivated` at its instant and the ledger gets a
+    /// bucket-aligned coverage start, so new windows are complete again.
+    #[test]
+    fn a_standalone_journal_bounds_usage_coverage_after_a_pre_ledger_restore() {
+        use nanobpmn_engine_core::{COVERAGE_UNKNOWN, USAGE_BUCKET_MS, USAGE_METRICS_CAPABILITY};
+        let m = USAGE_BUCKET_MS;
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(demo()), 3 * m)
+            .expect("deploy");
+        let _ = journal
+            .apply_command_at(Command::create_instance("demo"), 3 * m + 1)
+            .expect("create");
+        // A fresh ledger knows its coverage: no latch, so the snapshot stays
+        // restartable by the previous release.
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+        // The snapshot a pre-ledger release wrote: no ledger, no latches.
+        let mut snapshot = journal.engine().snapshot();
+        let mut state = serde_json::to_value(&snapshot.state).expect("state encodes");
+        let obj = state.as_object_mut().expect("state is an object");
+        obj.remove("usage");
+        obj.remove("activated_capabilities");
+        snapshot.state = serde_json::from_value(state).expect("state decodes");
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
+        assert_eq!(
+            journal.engine().state().usage.coverage_starts_at,
+            COVERAGE_UNKNOWN
+        );
+        assert!(!journal.capability_activated(USAGE_METRICS_CAPABILITY));
+
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 7 * m + 5)
+            .expect("create");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::CapabilitiesActivated { features, activated_at: Some(at), .. }
+                    if *at == 7 * m + 5 && features.iter().any(|f| f == USAGE_METRICS_CAPABILITY)
+            )),
+            "the local apply journals the usage latch: {events:?}"
+        );
+        let ledger = &journal.engine().state().usage;
+        assert_eq!(ledger.coverage_starts_at, 8 * m, "bucket-aligned start");
+        assert!(ledger.totals(0, u64::MAX - 1).incomplete);
+        assert!(!ledger.totals(8 * m, u64::MAX - 1).incomplete);
+        // One-way: later commands never journal it again.
+        let (events, _) = journal
+            .apply_command_at(Command::create_instance("demo"), 9 * m)
+            .expect("create");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CapabilitiesActivated { .. }))
+        );
     }
 
     /// #2054 (defect class): the envelopes are scoped to the Raft entry that
