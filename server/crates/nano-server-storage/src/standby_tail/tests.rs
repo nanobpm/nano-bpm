@@ -247,13 +247,100 @@ fn tail_reads_decode_only_the_new_records() {
         append_records(&mut seg, &[record(i)]).unwrap();
         let chunk = seglog::read_records_chunk(&shared, i - 1, i).unwrap();
         assert_eq!(chunk, vec![record(i)]);
-        let decoded = seglog::chunk_decode_count::take();
-        assert!(
-            decoded <= 1,
-            "poll for record {i} decoded {decoded} records"
-        );
+        let read = seglog::chunk_decode_count::take();
+        assert_eq!(read, (1, 1), "poll for record {i}");
     }
     // A re-read below the cursor still works (from the segment start).
     let again = seglog::read_records_chunk(&shared, 3, 5).unwrap();
     assert_eq!(again, vec![record(4), record(5)]);
+}
+
+/// #4481: draining a backlog in small chunks reads, inflates and parses each
+/// physical record a bounded number of times, whatever the backlog length and
+/// wherever the chunk boundaries fall in the frames.
+#[test]
+fn draining_a_backlog_in_small_chunks_reads_each_record_once() {
+    // Padded so the compressing variant really deflates.
+    let padded = |i: u64, pad: usize| {
+        let line = encode_tail(&[record(i)]).unwrap().remove(0);
+        format!("{line}{}\n", " ".repeat(pad))
+    };
+    // (events per frame or 0 for plaintext lines, padding, compress)
+    for (per_frame, pad, compress) in [(0, 0, false), (2, 0, false), (4, 8192, true)] {
+        let dir = crate::basecopy::tests::temp_dir("standby-tail-drain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = shared(&dir, u64::MAX);
+        let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
+        let total = 200u64;
+        let mut next = 1;
+        while next <= total {
+            let n = per_frame.max(1);
+            let lines: String = (next..next + n).map(|i| padded(i, pad)).collect();
+            let bytes = if per_frame == 0 {
+                lines.into_bytes()
+            } else {
+                let frame = seglog::frame_atomic(lines.as_bytes(), n, compress).unwrap();
+                assert_eq!(frame.len() < lines.len(), compress);
+                frame
+            };
+            seg.write_all(&bytes, n).unwrap();
+            next += n;
+        }
+        for step in [1, 3] {
+            // A re-read from the start also proves the cursor rewinds.
+            let mut from = 0;
+            while from < total {
+                let to = (from + step).min(total);
+                seglog::chunk_decode_count::take();
+                let chunk = seglog::read_records_chunk(&shared, from, to).unwrap();
+                let want: Vec<Record> = (from + 1..=to).map(record).collect();
+                assert_eq!(chunk, want, "[{from}, {to})");
+                let (lines, physical) = seglog::chunk_decode_count::take();
+                let frame = per_frame.max(1);
+                let touched = to.div_ceil(frame) - from / frame;
+                assert!(
+                    physical <= touched && lines <= touched * frame,
+                    "[{from}, {to}) of {frame}-event records: \
+                     {physical} physical records and {lines} lines read"
+                );
+                from = to;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #4481: a chunk stops reading at its boundary, so what it does not reach is
+/// judged by the read that does: the torn-tail and fail-closed rules hold for
+/// a record whether or not another follows it.
+#[test]
+fn a_bounded_chunk_keeps_the_torn_tail_rules() {
+    let dir = crate::basecopy::tests::temp_dir("standby-tail-bounded-torn");
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = |i: u64| format!("{}\n", encode_tail(&[record(i)]).unwrap()[0]);
+    let read = |body: String, from: u64, to: u64| {
+        let shared = shared(&dir, u64::MAX);
+        std::fs::write(&shared.active_path, body).unwrap();
+        seglog::read_records_chunk(&shared, from, to)
+    };
+    let garbled = "{garbled\n";
+    // Damage past the boundary does not concern the chunk.
+    let body = format!("{}{garbled}{}", good(1), good(2));
+    assert_eq!(read(body.clone(), 0, 1).unwrap(), vec![record(1)]);
+    // Reached mid-file it is corruption, even behind blank records.
+    assert_eq!(
+        read(body, 0, 2).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let behind_blank = format!("{}{garbled}\n\n{}", good(1), good(2));
+    assert_eq!(
+        read(behind_blank, 0, 2).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    // At the tail (blank or unterminated bytes after it included) it is torn.
+    for after in ["", "\n\n", "{\"unterminated"] {
+        let body = format!("{}{garbled}{after}", good(1));
+        assert_eq!(read(body, 0, 2).unwrap(), vec![record(1)], "{after:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
