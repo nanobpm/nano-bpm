@@ -44948,6 +44948,7 @@ mod exporting_state_tests {
 
     /// #4537: the position that compaction may rely on is the projected one,
     /// with or without a WAL file, and in memory.
+    #[cfg(feature = "native")]
     #[test]
     fn sync_exported_position_reports_the_projected_position() {
         let memory = ReadStore::open(None).unwrap();

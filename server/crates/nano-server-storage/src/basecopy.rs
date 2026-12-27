@@ -1067,13 +1067,19 @@ pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
     sync_dirs_under_with(root, &strict_sync_dir)
 }
 
+/// Syncs `dir`, or fails; `.` for the empty parent of a bare relative name.
 #[cfg(unix)]
-fn strict_sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn strict_sync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn strict_sync_dir(_dir: &Path) -> io::Result<()> {
+pub(crate) fn strict_sync_dir(_dir: &Path) -> io::Result<()> {
     // Directory handles cannot be fsynced portably on Windows.
     Ok(())
 }

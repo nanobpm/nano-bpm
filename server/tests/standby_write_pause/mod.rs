@@ -22,6 +22,28 @@ use super::*;
 const TARGET: Duration = Duration::from_secs(10);
 /// Every how many generated instances one stays active.
 const ACTIVE_EVERY: u64 = 20;
+/// The process and the job type of [`FIXTURE_BPMN`]. An existing directory
+/// may have lost `demo`, and may hold other jobs, which stay untouched.
+const PROCESS: &str = "write-pause";
+const JOB_TYPE: &str = "write-pause-work";
+
+const FIXTURE_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="write-pause" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="write-pause-work" /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg"><bpmndi:BPMNPlane id="pl" bpmnElement="write-pause">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="work"><dc:Bounds x="190" y="100" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="end"><dc:Bounds x="344" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="140" /><di:waypoint x="190" y="140" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="290" y="140" /><di:waypoint x="344" y="140" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
 
 fn dir_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -52,9 +74,9 @@ fn payload(seed: u64, len: usize) -> String {
 /// Waits until the read model shows instance `key`, and so all before it.
 fn projected(port: u16, key: &str) {
     let path = format!("/v2/process-instances/{key}");
-    while !request(port, "GET", &path, "").is_some_and(|(status, _)| status == 200) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    until("the read model shows a created instance", || {
+        request(port, "GET", &path, "").is_some_and(|(status, _)| status == 200)
+    });
 }
 
 /// Creates instances with history, most of them completed, until `dir` holds
@@ -68,21 +90,24 @@ fn fill(port: u16, dir: &Path, bytes: u64) {
                 while !full.load(Ordering::Relaxed) {
                     let n = next.fetch_add(1, Ordering::Relaxed);
                     let body = format!(
-                        r#"{{"processDefinitionId":"demo","variables":{{"n":{n},"data":"{}"}}}}"#,
+                        r#"{{"processDefinitionId":"{PROCESS}","variables":{{"n":{n},"data":"{}"}}}}"#,
                         payload(n, 8000)
                     );
-                    let created = request(port, "POST", "/v2/process-instances", &body);
-                    let Some((200, raw)) = created else {
-                        // The server sheds load it cannot keep up with.
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    };
+                    let mut raw = String::new();
+                    // The server sheds load it cannot keep up with: try again.
+                    until("the source accepts a create", || {
+                        let created = request(port, "POST", "/v2/process-instances", &body);
+                        created.is_some_and(|(status, text)| {
+                            raw = text;
+                            status == 200
+                        })
+                    });
                     if n.is_multiple_of(500) {
                         // Do not run ahead of the read model without bound.
                         projected(port, json(&raw)["processInstanceKey"].as_str().unwrap());
                     }
                     if !n.is_multiple_of(ACTIVE_EVERY) {
-                        for job in activate(port, 1, 600_000) {
+                        for job in activate_of(port, JOB_TYPE, 1, 600_000) {
                             assert_eq!(complete(port, &job), 204);
                         }
                     }
@@ -113,11 +138,16 @@ fn write_pause_of_a_go_live() {
     let pair = Pair::new("write-pause");
     let dir = given.unwrap_or_else(|| pair.source_dir());
     let mut source = pair.source_on(&dir, &[]);
-    match bytes {
-        Some(bytes) => fill(source.port, &dir, bytes),
-        None => drop(create_n(source.port, 20)),
+    deploy(source.port, "write-pause.bpmn", FIXTURE_BPMN);
+    if let Some(bytes) = bytes {
+        fill(source.port, &dir, bytes);
+    } else {
+        for _ in 0..20 {
+            create_of(source.port, PROCESS).expect("a create");
+        }
     }
-    projected(source.port, &create(source.port).expect("a create"));
+    let last = create_of(source.port, PROCESS).expect("a create");
+    projected(source.port, &last);
     let size = dir_bytes(&dir);
     let attaching = Instant::now();
     pair.attach();
@@ -137,7 +167,7 @@ fn write_pause_of_a_go_live() {
                 let mut last_sent = None;
                 while !stop.load(Ordering::Relaxed) {
                     let sent = Instant::now();
-                    if let Some(key) = create(port) {
+                    if let Some(key) = create_of(port, PROCESS) {
                         keys.insert(key);
                         last_sent = Some(sent);
                     }
@@ -171,12 +201,14 @@ fn write_pause_of_a_go_live() {
         assert!(measured || started.elapsed() < BUDGET, "no go-live");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Its own clock: the checkpoint before the drain may take long on real data.
+    let led = Instant::now();
     let first = loop {
-        if let Some(key) = create(port) {
+        if let Some(key) = create_of(port, PROCESS) {
             break key;
         }
         assert!(leader.exited().is_none(), "the new leader stopped");
-        assert!(measured || started.elapsed() < BUDGET, "no write accepted");
+        assert!(led.elapsed() < BUDGET, "no write accepted");
         std::thread::sleep(Duration::from_millis(5));
     };
     let accepted = Instant::now();

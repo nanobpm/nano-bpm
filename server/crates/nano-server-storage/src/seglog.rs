@@ -998,6 +998,12 @@ pub struct ActiveSegment {
     shared: Arc<SegShared>,
     file: File,
     bytes: u64,
+    /// Whether the head files are not known to be durable: a seal of this or
+    /// an earlier process may have failed or stopped before writing them. The
+    /// next seal writes them even when it has no records to seal (#4537).
+    heads_pending: bool,
+    /// Syncs the journal directory; a test replaces it to make it fail.
+    sync_dir: fn(&Path) -> io::Result<()>,
     #[cfg(test)]
     pub(crate) fsyncs: Arc<AtomicU64>,
 }
@@ -1031,6 +1037,8 @@ impl ActiveSegment {
             shared,
             file,
             bytes,
+            heads_pending: true,
+            sync_dir: crate::basecopy::strict_sync_dir,
             #[cfg(test)]
             fsyncs: Arc::default(),
         })
@@ -1102,7 +1110,9 @@ impl ActiveSegment {
 
     /// Seals the active segment: fsync, rename it to its sealed name (keyed by
     /// its start index), record the boundary, persist the new active start, and
-    /// open a fresh empty active segment. Returns the sealed boundary.
+    /// open a fresh empty active segment. Returns the sealed boundary, which is
+    /// durable: the caller may compact up to it. An error means it may not be;
+    /// the next seal writes it again.
     pub fn seal(&mut self) -> io::Result<SealInfo> {
         // Flush everything we are about to make immutable.
         self.file.sync_all()?;
@@ -1114,16 +1124,11 @@ impl ActiveSegment {
         let per_partition_start = self.shared.per_partition_starts();
 
         // An empty active segment has nothing to seal; just report the boundary.
-        // A crash between an earlier seal's rename and its head files left them
-        // behind. The caller may compact every sealed segment next, so repair
-        // them now (#4537).
+        // An earlier seal may have left its head files behind. The caller may
+        // compact every sealed segment next, so write them now (#4537).
         if end == start {
-            if read_head(&self.shared.head_path()).unwrap_or(0) != start
-                || (!per_partition_start.is_empty()
-                    && read_pphead(&self.shared.pphead_path()).as_ref()
-                        != Some(&per_partition_start))
-            {
-                self.write_heads(start, &per_partition_start);
+            if self.heads_pending {
+                self.write_heads(start, &per_partition_start)?;
             }
             return Ok(SealInfo {
                 end,
@@ -1136,17 +1141,18 @@ impl ActiveSegment {
         // by demuxing on recovery) BEFORE the rename is made durable, so a
         // surviving segment always has its sidecar for `base_p` recovery.
         if !per_partition_start.is_empty() {
-            write_pp_meta(&self.shared.pp_meta_path(start), &per_partition_start);
+            write_pp_meta(&self.shared.pp_meta_path(start), &per_partition_start)?;
         }
         fs::rename(&self.shared.active_path, &sealed_path)?;
 
-        // Open a fresh active segment and make the rename durable.
+        self.heads_pending = true;
+
+        // Open a fresh active segment.
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.shared.active_path)?;
         self.bytes = 0;
-        fsync_dir(&self.shared.dir);
 
         self.shared.active_start.store(end, Ordering::Release);
         // Advance the per-partition active start to this seal's end; persisted
@@ -1161,9 +1167,6 @@ impl ActiveSegment {
                 slot.store(*v, Ordering::Release);
             }
         }
-        // Not before the sealed name above is durable.
-        self.write_heads(end, &per_partition_end);
-
         self.shared
             .sealed
             .lock()
@@ -1175,20 +1178,28 @@ impl ActiveSegment {
                 per_partition_end: per_partition_end.clone(),
             });
 
+        // Last: on an error the state above already matches the files, so a
+        // later seal does not seal the same range again.
+        self.write_heads(end, &per_partition_end)?;
+
         Ok(SealInfo {
             end,
             per_partition_end,
         })
     }
 
-    /// Records durably where the active segment starts. Once every sealed
-    /// segment is compacted, only these files say so.
-    fn write_heads(&self, start: u64, per_partition_start: &[u64]) {
-        write_head(&self.shared.head_path(), start);
+    /// Records durably where the active segment starts, once the sealed names
+    /// before it are durable. Once every sealed segment is compacted, only
+    /// these files say so.
+    fn write_heads(&mut self, start: u64, per_partition_start: &[u64]) -> io::Result<()> {
+        (self.sync_dir)(&self.shared.dir)?;
+        write_head(&self.shared.head_path(), start)?;
         if !per_partition_start.is_empty() {
-            write_pphead(&self.shared.pphead_path(), per_partition_start);
+            write_pphead(&self.shared.pphead_path(), per_partition_start)?;
         }
-        fsync_dir(&self.shared.dir);
+        (self.sync_dir)(&self.shared.dir)?;
+        self.heads_pending = false;
+        Ok(())
     }
 }
 
@@ -1203,23 +1214,20 @@ pub(crate) fn fsync_dir(dir: &Path) {
 
 /// Replaces the small position file `path` through `tmp`, its content synced
 /// before the rename. The name is durable once the caller has synced the
-/// directory. Best-effort, like [`fsync_dir`].
-fn replace_synced(path: &Path, tmp: &Path, bytes: &[u8]) {
-    let write = || -> io::Result<()> {
-        let mut f = File::create(tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    };
-    if write().is_ok() {
-        let _ = fs::rename(tmp, path);
-    }
+/// directory.
+fn replace_synced(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = File::create(tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
 }
 
 /// Atomically (tmp + rename) writes the active-segment start index to the head
 /// file, so it is recoverable even when every sealed segment has been compacted.
-fn write_head(path: &Path, active_start: u64) {
+fn write_head(path: &Path, active_start: u64) -> io::Result<()> {
     let tmp = path.with_extension("head.tmp");
-    replace_synced(path, &tmp, active_start.to_string().as_bytes());
+    replace_synced(path, &tmp, active_start.to_string().as_bytes())
 }
 
 fn read_head(path: &Path) -> Option<u64> {
@@ -1244,9 +1252,9 @@ fn decode_counts(s: &str) -> Option<Vec<u64>> {
 }
 
 /// Atomically writes a sealed segment's per-partition START counts sidecar.
-fn write_pp_meta(path: &Path, per_partition_start: &[u64]) {
+fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
     let tmp = path.with_extension("ppmeta.tmp");
-    replace_synced(path, &tmp, encode_counts(per_partition_start).as_bytes());
+    replace_synced(path, &tmp, encode_counts(per_partition_start).as_bytes())
 }
 
 fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
@@ -1255,13 +1263,13 @@ fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
 
 /// Atomically writes the active segment's per-partition start counts, so
 /// `base_p` is recoverable when every sealed segment has been compacted.
-fn write_pphead(path: &Path, per_partition_active_start: &[u64]) {
+fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
     let tmp = path.with_extension("pphead.tmp");
     replace_synced(
         path,
         &tmp,
         encode_counts(per_partition_active_start).as_bytes(),
-    );
+    )
 }
 
 fn read_pphead(path: &Path) -> Option<Vec<u64>> {
@@ -2189,7 +2197,7 @@ pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
 /// Lists sealed segment files in `dir`, ascending by start index, pairing each
 /// with the absolute event count it contains (by reading it). The active
 /// segment is excluded.
-fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn list_sealed(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut segs: Vec<(u64, PathBuf)> = Vec::new();
     if dir.exists() {
         for entry in fs::read_dir(dir)? {
@@ -6197,6 +6205,94 @@ pub(crate) mod tests {
         assert_eq!(reopened.state().processes.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An active segment that holds one batch, past its size limit.
+    fn full_segment(dir: &Path, partitions: usize) -> ActiveSegment {
+        fs::create_dir_all(dir).unwrap();
+        let counts = || (0..partitions).map(|_| AtomicU64::new(0)).collect();
+        let shared = Arc::new(SegShared {
+            dir: dir.to_path_buf(),
+            active_path: dir.join(ACTIVE_NAME),
+            total_events: AtomicU64::new(0),
+            active_start: AtomicU64::new(0),
+            sealed: Mutex::new(Vec::new()),
+            segment_bytes: 1,
+            per_partition_total: counts(),
+            per_partition_active_start: counts(),
+            compress: false,
+            checkpoint_gate: Arc::default(),
+            chunk_cursor: Mutex::default(),
+        });
+        let mut seg = ActiveSegment::open(shared).unwrap();
+        seg.write_all(b"{}\n", 1).unwrap();
+        if partitions > 0 {
+            seg.shared().add_partition_events(&[1, 0]);
+        }
+        seg
+    }
+
+    /// #4537: a seal whose head files could not be written fails, whether the
+    /// size or a caller asked for it, and so does every later one until they
+    /// are written. The segment it sealed stays intact.
+    #[test]
+    fn a_seal_fails_until_its_head_files_are_written() {
+        // A directory in the way of the staged file fails the create; one in
+        // the way of the file itself fails the rename.
+        let cases = [
+            (0, "journal.head.tmp"),
+            (0, HEAD_NAME),
+            (2, "journal.head.tmp"),
+            (2, "journal.pphead.tmp"),
+            (2, PPHEAD_NAME),
+        ];
+        for (partitions, blocked) in cases {
+            for by_size in [true, false] {
+                let dir = temp_dir("head-fails");
+                let mut seg = full_segment(&dir, partitions);
+                fs::create_dir(dir.join(blocked)).unwrap();
+                let first = if by_size {
+                    seg.maybe_seal().map(|_| ())
+                } else {
+                    seg.seal().map(|_| ())
+                };
+                assert!(first.is_err(), "{blocked}, by size: {by_size}");
+                assert!(seg.seal().is_err(), "{blocked}: the retry");
+
+                fs::remove_dir(dir.join(blocked)).unwrap();
+                assert_eq!(seg.seal().unwrap().end, 1);
+                assert_eq!(read_head(&dir.join(HEAD_NAME)), Some(1));
+                if partitions > 0 {
+                    assert_eq!(read_pphead(&dir.join(PPHEAD_NAME)), Some(vec![1, 0]));
+                }
+                let sealed = list_sealed(&dir).unwrap();
+                assert_eq!(sealed.len(), 1);
+                assert_eq!(fs::read(&sealed[0].1).unwrap(), b"{}\n");
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// #4537: like a failed write, a failed directory sync fails the seal and
+    /// every later one until it succeeds.
+    #[test]
+    fn a_seal_fails_until_its_directory_is_synced() {
+        for by_size in [true, false] {
+            let dir = temp_dir("head-dir-sync");
+            let mut seg = full_segment(&dir, 0);
+            seg.sync_dir = |_| Err(io::Error::other("no sync"));
+            let first = if by_size {
+                seg.maybe_seal().map(|_| ())
+            } else {
+                seg.seal().map(|_| ())
+            };
+            assert!(first.is_err(), "by size: {by_size}");
+            assert!(seg.seal().is_err(), "the retry");
+            seg.sync_dir = crate::basecopy::strict_sync_dir;
+            assert_eq!(seg.seal().unwrap().end, 1);
+            assert_eq!(read_head(&dir.join(HEAD_NAME)), Some(1));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// Forcing a snapshot+rotate seals the active segment, persists a snapshot

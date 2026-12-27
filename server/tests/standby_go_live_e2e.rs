@@ -319,8 +319,13 @@ fn json(raw: &str) -> serde_json::Value {
 
 /// Creates one instance; its key when the server acknowledged it.
 fn create(port: u16) -> Option<String> {
-    let body = r#"{"processDefinitionId":"demo"}"#;
-    let (status, raw) = request(port, "POST", "/v2/process-instances", body)?;
+    create_of(port, "demo")
+}
+
+/// [`create`] for the process `id`.
+fn create_of(port: u16, id: &str) -> Option<String> {
+    let body = format!(r#"{{"processDefinitionId":"{id}"}}"#);
+    let (status, raw) = request(port, "POST", "/v2/process-instances", &body)?;
     (status == 200).then(|| {
         json(&raw)["processInstanceKey"]
             .as_str()
@@ -337,8 +342,13 @@ fn create_n(port: u16, n: usize) -> BTreeSet<String> {
 
 /// Activates up to `max` jobs and returns their keys.
 fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
+    activate_of(port, "demo-work", max, lock_ms)
+}
+
+/// [`activate`] for jobs of type `job_type`.
+fn activate_of(port: u16, job_type: &str, max: usize, lock_ms: u64) -> BTreeSet<String> {
     let body = format!(
-        r#"{{"type":"demo-work","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
+        r#"{{"type":"{job_type}","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
     let (status, raw) = request(port, "POST", "/v2/jobs/activation", &body).unwrap();
     assert_eq!(status, 200, "{raw}");
@@ -578,6 +588,25 @@ const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
+/// Deploys the BPMN model `xml` as the resource `name`.
+fn deploy(port: u16, name: &str, xml: &str) {
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"{name}\"\r\n\
+         Content-Type: application/xml\r\n\r\n{xml}\r\n--b--\r\n"
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let req = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+
 /// Every event of `dir` from the first: go-live moves the ones before its
 /// checkpoint to the cold archive.
 fn whole_journal(dir: &Path) -> Vec<Event> {
@@ -596,21 +625,7 @@ fn whole_journal(dir: &Path) -> Vec<Event> {
 fn timers_around_a_go_live_fire_once() {
     let pair = Pair::new("timers");
     let source = pair.source(&[]);
-    let body = format!(
-        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"waits.bpmn\"\r\n\
-         Content-Type: application/xml\r\n\r\n{TIMER_BPMN}\r\n--b--\r\n"
-    );
-    let mut stream = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
-    let req = format!(
-        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
-         Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).unwrap();
-    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
     let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
