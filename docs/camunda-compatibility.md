@@ -531,7 +531,8 @@ cannot be updated or deleted nor their authorizations deleted
   keeps the source flow id on a re-stamped flow, and a waiting flow taken
   before read-model schema 57, replayed from a journal tail, or whose arrival
   or migration the read model recovered from an engine snapshot is not
-  re-stamped. A flow whose origin is
+  re-stamped. Nor is one whose join fired or opened in events the read model
+  skipped that way: which of its tokens still wait is then unknown. A flow whose origin is
   unknown (taken before read-model schema 52, or replayed from a journal tail
   that cannot name its process) is shown only to a caller who may read every
   process.
