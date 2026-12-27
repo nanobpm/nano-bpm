@@ -72,6 +72,11 @@ impl Pair {
 
     /// Serves `dir` at the source's address.
     fn source_on(&self, dir: &Path, env: &[(&str, &str)]) -> Node {
+        self.source_with(&common::server_bin(), dir, env)
+    }
+
+    /// [`Pair::source_on`] run by the server binary `bin`.
+    fn source_with(&self, bin: &Path, dir: &Path, env: &[(&str, &str)]) -> Node {
         let internal = format!("127.0.0.1:{}", self.internal);
         let outbox = self.root.join("outbox");
         let mut all = vec![
@@ -80,7 +85,7 @@ impl Pair {
             ("NANOBPMN_INTERNAL_ADDR", internal.as_str()),
         ];
         all.extend_from_slice(env);
-        Node::boot(dir, &all)
+        Node::boot_with(bin, dir, &all)
     }
 
     fn command(&self, sub: &str, extra: &[&str], env: &[(&str, &str)]) -> Command {
@@ -186,7 +191,12 @@ struct Node {
 
 impl Node {
     fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        let mut command = common::server_command();
+        Self::spawn_with(&common::server_bin(), data, env)
+    }
+
+    /// [`Node::spawn`] with another server binary `bin`.
+    fn spawn_with(bin: &Path, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
+        let mut command = common::server_command_for(bin);
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
@@ -198,7 +208,12 @@ impl Node {
     }
 
     fn boot(data: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::spawn(data, env);
+        Self::boot_with(&common::server_bin(), data, env)
+    }
+
+    /// [`Node::boot`] with another server binary `bin`.
+    fn boot_with(bin: &Path, data: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = Self::spawn_with(bin, data, env);
         let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
         let (tx, ports) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -498,16 +513,13 @@ const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
-/// Timers that come due before, during and after the switch each fire once.
-#[test]
-fn timers_around_a_go_live_fire_once() {
-    let pair = Pair::new("timers");
-    let source = pair.source(&[]);
+/// Deploys one BPMN resource and checks that the server accepted it.
+fn deploy(port: u16, name: &str, xml: &str) {
     let body = format!(
-        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"waits.bpmn\"\r\n\
-         Content-Type: application/xml\r\n\r\n{TIMER_BPMN}\r\n--b--\r\n"
+        "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"{name}\"\r\n\
+         Content-Type: application/xml\r\n\r\n{xml}\r\n--b--\r\n"
     );
-    let mut stream = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let req = format!(
         "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\
@@ -518,6 +530,14 @@ fn timers_around_a_go_live_fire_once() {
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+
+/// Timers that come due before, during and after the switch each fire once.
+#[test]
+fn timers_around_a_go_live_fire_once() {
+    let pair = Pair::new("timers");
+    let source = pair.source(&[]);
+    deploy(source.port, "waits.bpmn", TIMER_BPMN);
     pair.attach();
 
     let (port, stop) = (source.port, Arc::new(AtomicBool::new(false)));
@@ -1336,4 +1356,499 @@ fn a_source_with_a_local_document_store_is_refused() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("DOCUMENT_STORE"), "{err}");
     assert_eq!(pair.leaders(), (true, false));
+}
+
+// ---------------------------------------------------------------------------
+// Move and upgrade of a loaded single node through a standby (#4335, ADR 0074
+// sections 1 to 6): a source with history and live job workers, user tasks,
+// timers and searches is attached, caught up and taken over, and the load
+// keeps running against the new node.
+// ---------------------------------------------------------------------------
+
+/// Each instance waits on a user task, then a timer, then a service task.
+const MOVE_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="m" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="moves" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review" />
+    <bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:userTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="t"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f3" sourceRef="wait" targetRef="work" />
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="move-work" /></bpmn:extensionElements><bpmn:incoming>f3</bpmn:incoming><bpmn:outgoing>f4</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="work" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f4</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg"><bpmndi:BPMNPlane id="pl" bpmnElement="moves">
+    <bpmndi:BPMNShape id="s1" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s2" bpmnElement="review"><dc:Bounds x="180" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s3" bpmnElement="wait"><dc:Bounds x="330" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s4" bpmnElement="work"><dc:Bounds x="410" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="s5" bpmnElement="end"><dc:Bounds x="560" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="e1" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="180" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e2" bpmnElement="f2"><di:waypoint x="280" y="118" /><di:waypoint x="330" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e3" bpmnElement="f3"><di:waypoint x="366" y="118" /><di:waypoint x="410" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="e4" bpmnElement="f4"><di:waypoint x="510" y="118" /><di:waypoint x="560" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+/// The newest published release whose server has no standby source side.
+/// While this build carries that version, no published release can be the
+/// source of a cross-release move.
+const LAST_RELEASE_WITHOUT_STANDBY_SOURCE: &str = "0.30.1";
+
+/// The previous release's server binary for the cross-release move.
+const PREVIOUS_RELEASE_BIN: &str = "NANOBPMN_PREVIOUS_RELEASE_BIN";
+
+/// Whether a published release can already be the source: true once this
+/// build's version moved past [`LAST_RELEASE_WITHOUT_STANDBY_SOURCE`].
+fn a_release_has_the_source_side(this_version: &str) -> bool {
+    this_version != LAST_RELEASE_WITHOUT_STANDBY_SOURCE
+}
+
+/// What the cross-release move does with the previous release's binary.
+#[derive(Debug, PartialEq)]
+enum CrossRelease {
+    Run(PathBuf),
+    Skip(&'static str),
+    Missing,
+}
+
+fn cross_release(this_version: &str, bin: Option<PathBuf>) -> CrossRelease {
+    match (bin, a_release_has_the_source_side(this_version)) {
+        (Some(bin), _) => CrossRelease::Run(bin),
+        (None, false) => CrossRelease::Skip(
+            "no published release contains the standby source side yet \
+             (v0.30.1 predates it); the cross-release move runs once one does",
+        ),
+        (None, true) => CrossRelease::Missing,
+    }
+}
+
+#[test]
+fn the_cross_release_move_is_skipped_only_while_no_release_has_the_source() {
+    let bin = PathBuf::from("/old/server");
+    assert!(matches!(
+        cross_release("0.30.1", None),
+        CrossRelease::Skip(_)
+    ));
+    assert_eq!(cross_release("0.31.0", None), CrossRelease::Missing);
+    assert_eq!(
+        cross_release("0.31.0", Some(bin.clone())),
+        CrossRelease::Run(bin.clone())
+    );
+    assert_eq!(
+        cross_release("0.30.1", Some(bin.clone())),
+        CrossRelease::Run(bin)
+    );
+}
+
+/// The instances the search API lists for `moves` in `state` (any when
+/// `None`), and the total it reports.
+fn moves_searched(port: u16, state: Option<&str>) -> (BTreeSet<String>, u64) {
+    let filter = match state {
+        Some(s) => format!(r#"{{"processDefinitionId":"moves","state":"{s}"}}"#),
+        None => r#"{"processDefinitionId":"moves"}"#.to_string(),
+    };
+    let body = format!(r#"{{"filter":{filter},"page":{{"limit":5000}}}}"#);
+    let (status, raw) = request(port, "POST", "/v2/process-instances/search", &body).unwrap();
+    assert_eq!(status, 200, "{raw}");
+    let v = json(&raw);
+    let items: Vec<String> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["processInstanceKey"].as_str().unwrap().to_string())
+        .collect();
+    let distinct: BTreeSet<String> = items.iter().cloned().collect();
+    assert_eq!(items.len(), distinct.len(), "an instance is listed twice");
+    (distinct, v["page"]["totalItems"].as_u64().unwrap_or(0))
+}
+
+/// The keys of the open user tasks of `moves`, when the node answers.
+fn open_user_tasks(port: u16) -> Option<Vec<String>> {
+    let body =
+        r#"{"filter":{"processDefinitionId":"moves","state":"CREATED"},"page":{"limit":100}}"#;
+    let (status, raw) = request(port, "POST", "/v2/user-tasks/search", body)?;
+    (status == 200).then(|| {
+        json(&raw)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["userTaskKey"].as_str().unwrap().to_string())
+            .collect()
+    })
+}
+
+/// The live load: who acknowledged what, against whichever node `target`
+/// names.
+#[derive(Default)]
+struct Acked {
+    instances: BTreeSet<String>,
+    user_tasks: BTreeSet<String>,
+    jobs: BTreeSet<String>,
+    /// Each acknowledged create, as time since the load started.
+    writes: Vec<Duration>,
+}
+
+struct Load {
+    target: Arc<std::sync::atomic::AtomicU16>,
+    stop_writes: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    writer: Option<std::thread::JoinHandle<Acked>>,
+    threads: Vec<std::thread::JoinHandle<Acked>>,
+}
+
+impl Load {
+    /// One writer creating instances, one user-task worker and one job
+    /// worker. Each asserts it never had one key acknowledged twice.
+    fn start(port: u16) -> Self {
+        let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
+        let stop_writes = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let began = Instant::now();
+        let writer = {
+            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop_writes));
+            std::thread::spawn(move || {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    let body = r#"{"processDefinitionId":"moves"}"#;
+                    if let Some((200, raw)) = request(port, "POST", "/v2/process-instances", body) {
+                        let key = json(&raw)["processInstanceKey"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert!(
+                            acked.instances.insert(key),
+                            "a create was acknowledged twice"
+                        );
+                        acked.writes.push(began.elapsed());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                acked
+            })
+        };
+        let users = {
+            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    for task in open_user_tasks(port).unwrap_or_default() {
+                        if acked.user_tasks.contains(&task) {
+                            continue; // not projected as completed yet
+                        }
+                        let path = format!("/v2/user-tasks/{task}/completion");
+                        if request(port, "POST", &path, "{}").is_some_and(|(s, _)| s == 204) {
+                            acked.user_tasks.insert(task);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                acked
+            })
+        };
+        let jobs = {
+            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut acked = Acked::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let port = target.load(Ordering::Relaxed);
+                    // A short lock: a job handed out just before the switch
+                    // whose completion met the fence is handed out again.
+                    let body = r#"{"type":"move-work","maxJobsToActivate":20,"timeout":2000,"requestTimeout":-1}"#;
+                    let Some((200, raw)) = request(port, "POST", "/v2/jobs/activation", body)
+                    else {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    for job in json(&raw)["jobs"].as_array().unwrap() {
+                        let key = job["jobKey"].as_str().unwrap().to_string();
+                        assert!(
+                            !acked.jobs.contains(&key),
+                            "a completed job was handed out again"
+                        );
+                        if complete(port, &key) == 204 {
+                            acked.jobs.insert(key);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                acked
+            })
+        };
+        Self {
+            target,
+            stop_writes,
+            stop,
+            writer: Some(writer),
+            threads: vec![users, jobs],
+        }
+    }
+
+    fn retarget(&self, port: u16) {
+        self.target.store(port, Ordering::Relaxed);
+    }
+
+    /// Stops creating instances and returns what was acknowledged; the
+    /// workers go on.
+    fn stop_writes(&mut self) -> Acked {
+        self.stop_writes.store(true, Ordering::Relaxed);
+        match self.writer.take() {
+            Some(w) => w.join().unwrap(),
+            None => Acked::default(),
+        }
+    }
+
+    fn finish(mut self) -> Acked {
+        let mut all = self.stop_writes();
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads {
+            let a = t.join().unwrap();
+            all.instances.extend(a.instances);
+            all.user_tasks.extend(a.user_tasks);
+            all.jobs.extend(a.jobs);
+            all.writes.extend(a.writes);
+        }
+        all
+    }
+}
+
+/// Moves a loaded node, served by `source_bin`, to a standby on this build.
+fn move_a_loaded_node(tag: &str, source_bin: &Path) {
+    let pair = Pair::new(tag);
+    let mut source = pair.source_with(source_bin, &pair.source_dir(), &[]);
+    deploy(source.port, "moves.bpmn", MOVE_BPMN);
+    // History: instances that ran to the end before the standby exists.
+    let mut load = Load::start(source.port);
+    until("some instances complete on the source", || {
+        moves_searched(source.port, Some("COMPLETED")).0.len() >= 5
+    });
+
+    pair.attach();
+    // The load keeps running through the catch-up and the go-live.
+    let args = [
+        "--new-leader",
+        LEADER,
+        "--ready-ms",
+        "50",
+        "--max-lag-events",
+        "100000000",
+    ];
+    let (code, out, err) = run(pair.command("go-live", &args, &[]));
+    assert_eq!(code, 0, "go-live: {err}");
+    assert!(out.contains("STANDBY_LEADING"), "{out}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+    // The history both sides hold at the fence is the same, row for row.
+    let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
+    let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+    for (table, rows) in &old {
+        assert_eq!(Some(rows), new.get(table), "table {table}");
+    }
+
+    // The load moves to the new node and keeps running there.
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    load.retarget(leader.port);
+    let at_switch = moves_searched(leader.port, None).0.len();
+    until("instances are created on the new node", || {
+        moves_searched(leader.port, None).0.len() > at_switch + 5
+    });
+    let written = load.stop_writes();
+    until("every instance completes on the new node", || {
+        let (all, _) = moves_searched(leader.port, None);
+        written.instances.is_subset(&all)
+            && moves_searched(leader.port, Some("COMPLETED")).0.len() >= all.len()
+    });
+    let mut acked = load.finish();
+    acked.instances.extend(written.instances);
+
+    // Search results and counts match the journal, and each other.
+    let (listed, total) = moves_searched(leader.port, None);
+    let (completed, completed_total) = moves_searched(leader.port, Some("COMPLETED"));
+    assert_eq!(listed, completed);
+    assert_eq!(total, listed.len() as u64, "the count matches the results");
+    assert_eq!(completed_total, total);
+    let after = create_n(leader.port, 1);
+    assert!(
+        after.is_disjoint(&acked.instances),
+        "a key was given out twice"
+    );
+    drop(leader);
+    drop(source);
+
+    // In the new node's journal: every instance once, and every user task,
+    // timer and job settled once.
+    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    assert_eq!(
+        end.events.len() as u64,
+        end.total_events,
+        "the whole journal"
+    );
+    let (mut created, mut finished) = (BTreeSet::new(), BTreeSet::new());
+    let (mut fired, mut jobs, mut tasks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for e in &end.events {
+        match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                assert!(created.insert(instance_key.to_string()), "created twice");
+            }
+            Event::ProcessInstanceCompleted { instance_key } => {
+                assert!(finished.insert(instance_key.to_string()), "completed twice");
+            }
+            Event::TimerTriggered { timer_key, .. } => {
+                assert!(fired.insert(*timer_key), "a timer fired twice");
+            }
+            Event::JobCompleted { job_key, .. } => {
+                assert!(jobs.insert(job_key.to_string()), "a job completed twice");
+            }
+            Event::UserTaskCompleted { user_task_key, .. } => {
+                assert!(
+                    tasks.insert(user_task_key.to_string()),
+                    "a task completed twice"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        acked.instances.is_subset(&created),
+        "an acknowledged create was lost"
+    );
+    assert!(
+        acked.jobs.is_subset(&jobs),
+        "an acknowledged job completion was lost"
+    );
+    assert!(
+        acked.user_tasks.is_subset(&tasks),
+        "an acknowledged task completion was lost"
+    );
+    assert!(listed.is_subset(&finished));
+    assert_eq!(fired.len(), listed.len(), "one timer per instance");
+    assert_eq!(jobs.len(), listed.len(), "one job per instance");
+    assert_eq!(tasks.len(), listed.len(), "one user task per instance");
+}
+
+/// The same release on both sides.
+#[test]
+fn a_loaded_node_moves_through_a_standby() {
+    move_a_loaded_node("move", &common::server_bin());
+}
+
+/// The source on the previous release, the standby on this one: an upgrade.
+/// Skipped, with the reason, until a published release has the source side;
+/// from then on it fails unless the previous release's binary is given in
+/// `NANOBPMN_PREVIOUS_RELEASE_BIN`.
+#[test]
+fn a_loaded_node_upgrades_through_a_standby() {
+    let bin = std::env::var_os(PREVIOUS_RELEASE_BIN).map(PathBuf::from);
+    match cross_release(env!("CARGO_PKG_VERSION"), bin) {
+        CrossRelease::Run(bin) => move_a_loaded_node("upgrade", &bin),
+        CrossRelease::Skip(why) => eprintln!("skipped: {why}"),
+        CrossRelease::Missing => panic!(
+            "a published release now has the standby source side: set \
+             {PREVIOUS_RELEASE_BIN} to its server binary, and move \
+             LAST_RELEASE_WITHOUT_STANDBY_SOURCE on"
+        ),
+    }
+}
+
+/// Manual large-data mode: rehearses a move on a copy of a real data
+/// directory. Run with
+/// `NANOBPMN_REHEARSAL_DATA_DIR=<dir> cargo test --test standby_go_live_e2e
+/// rehearse_a_move -- --ignored --nocapture`. The directory itself is never
+/// written: the source serves a copy. Reports the copy time, the catch-up
+/// time, the source's latency during the copy, and the write pause.
+#[test]
+#[ignore = "manual: needs NANOBPMN_REHEARSAL_DATA_DIR"]
+fn rehearse_a_move_on_a_copy_of_real_data() {
+    let from = PathBuf::from(
+        std::env::var_os("NANOBPMN_REHEARSAL_DATA_DIR")
+            .expect("set NANOBPMN_REHEARSAL_DATA_DIR to the data directory to rehearse on"),
+    );
+    let pair = Pair::new("rehearsal");
+    copy_dir(&from, &pair.source_dir());
+    let mut source = pair.source(&[]);
+    deploy(source.port, "moves.bpmn", MOVE_BPMN);
+    let load = Load::start(source.port);
+
+    // Source latency while the standby copies its base.
+    let copying = Arc::new(AtomicBool::new(true));
+    let probe = {
+        let (port, copying) = (source.port, Arc::clone(&copying));
+        std::thread::spawn(move || {
+            let mut took = Vec::new();
+            while copying.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                let body = r#"{"page":{"limit":10}}"#;
+                if request(port, "POST", "/v2/process-instances/search", body).is_some() {
+                    took.push(at.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            took
+        })
+    };
+    let began = Instant::now();
+    pair.attach();
+    let copy_time = began.elapsed();
+    copying.store(false, Ordering::Relaxed);
+    let mut latency = probe.join().unwrap();
+    latency.sort();
+
+    // Catch-up until the drain, then the paused handover.
+    let mut go = pair.command(
+        "go-live",
+        &["--new-leader", LEADER, "--ready-ms", "50"],
+        &[],
+    );
+    go.stdout(Stdio::piped());
+    let began = Instant::now();
+    let mut child = go.spawn().unwrap();
+    let (mut drained, mut leading) = (None, None);
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.starts_with("STANDBY_DRAINED") {
+            drained = Some(began.elapsed());
+        } else if line.starts_with("STANDBY_LEADING") {
+            leading = Some(began.elapsed());
+        }
+    }
+    assert!(child.wait().unwrap().success(), "go-live failed");
+    source.restarted();
+    let (drained, leading) = (drained.unwrap(), leading.unwrap());
+    // The writer moves on to the new node, so the pause it sees ends there.
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    load.retarget(leader.port);
+    let at_switch = moves_searched(leader.port, None).0.len();
+    until("a write is acknowledged by the new node", || {
+        moves_searched(leader.port, None).0.len() > at_switch
+    });
+    let acked = load.finish();
+    holds_all(leader.port, &acked.instances);
+
+    let pct = |p: usize| latency.get(latency.len().saturating_sub(1) * p / 100);
+    let pause = acked
+        .writes
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .max()
+        .unwrap_or_default();
+    println!("REHEARSAL copy_time={copy_time:?}");
+    println!("REHEARSAL catch_up_time={drained:?}");
+    println!(
+        "REHEARSAL source_latency_during_copy p50={:?} p99={:?} max={:?} samples={}",
+        pct(50),
+        pct(99),
+        latency.last(),
+        latency.len()
+    );
+    println!(
+        "REHEARSAL write_pause drain_to_lead={:?} longest_gap_between_acked_writes={pause:?}",
+        leading.saturating_sub(drained)
+    );
 }
