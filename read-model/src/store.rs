@@ -41,6 +41,8 @@ mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 #[cfg(test)]
+mod projection_work_tests;
+#[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
@@ -1981,7 +1983,9 @@ impl CaptureConnection {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = backend::open_connection(Some(path))?;
         conn.set_db_config(NO_CKPT, true)?;
+        backend::keep_temp_in_memory(&conn)?;
         attach_archive(&conn, archive)?;
+        backend::size_archive_cache(&conn, "terminal_archive")?;
         Ok(Self {
             conn,
             archive: file_identity(archive),
@@ -1993,6 +1997,27 @@ impl CaptureConnection {
     /// be lost.
     fn is_current(&self, archive: &Path) -> bool {
         self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// Turns `wal_autocheckpoint` off on a connection until dropped, so a small
+/// commit under the projection locks never copies the WAL back inline.
+struct AutoCheckpointOff<'a>(&'a Connection);
+
+impl<'a> AutoCheckpointOff<'a> {
+    fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for AutoCheckpointOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            backend::wal_autocheckpoint_pages(),
+        );
     }
 }
 
@@ -5003,7 +5028,7 @@ fn capture_terminal_hold(
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, max_rows);
+    let held = capture_attached_hold(conn, None, max_rows);
     detach_archive(conn);
     held
 }
@@ -5011,7 +5036,17 @@ fn capture_terminal_hold(
 /// [`capture_terminal_hold`] on a connection that already has the archive
 /// attached ([`attach_archive`], which also turned auto-checkpointing off, so
 /// neither commit below copies a WAL back under the projection locks).
-fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+///
+/// `shared` is the projection's connection when `conn` is not it. The hold's
+/// progress is then committed there: a commit by any OTHER connection makes
+/// SQLite drop a connection's whole page cache, so committing it on `conn`
+/// made the projection re-read its working set after every hold (#4571). It is
+/// locked only for that commit, so the copy itself blocks none of its readers.
+fn capture_attached_hold(
+    conn: &Connection,
+    shared: Option<&HeldMutex<Connection>>,
+    max_rows: usize,
+) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
@@ -5283,15 +5318,22 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
         // it must not copy back the main WAL inline (auto-checkpointing is off
-        // while the archive is attached); the projection's next commit does.
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // while the archive is attached, and turned off here on the shared
+        // connection); the projection's next commit does.
+        let guard = shared.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+        let progress_conn: &Connection = guard.as_deref().unwrap_or(conn);
+        let _no_checkpoint = match &guard {
+            Some(shared) => Some(AutoCheckpointOff::new(shared)?),
+            None => None,
+        };
+        progress_conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            let mut update = conn.prepare_cached(
+            let mut update = progress_conn.prepare_cached(
                 "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
             )?;
             let mut forget =
-                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+                progress_conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
             for &(key, stage, cursor) in &progress {
                 match stage {
                     Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
@@ -5299,16 +5341,18 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
                 };
             }
             for &key in &retracted {
-                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                progress_conn
+                    .prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, _, _)) = progress.last() {
-                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                progress_conn
+                    .prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
                     .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
             }
             Ok(())
         })();
-        commit_or_rollback(conn, body)?;
+        commit_or_rollback(progress_conn, body)?;
     }
     Ok(CaptureHold {
         rows: rows.saturating_add(cleared),
@@ -5665,7 +5709,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -8096,6 +8140,9 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        if path.is_some() {
+            backend::size_projection_cache(&conn)?;
+        }
         let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
@@ -8157,6 +8204,8 @@ impl ReadStore {
             store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            // Before the TEMP triggers below, which the change would drop.
+            backend::keep_temp_in_memory(&conn)?;
             // #4467: queue captures from the first write after open.
             if let Err(e) = ensure_terminal_capture(&conn) {
                 tracing::warn!(
@@ -9203,8 +9252,9 @@ impl ReadStore {
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
     /// and releasing the write lock around each one, so a large instance
     /// history never holds it for longer than one hold. The holds run on their
-    /// own connection ([`CaptureConnection`], #4515), so they neither block
-    /// readers of `conn` nor expire the projection's prepared statements.
+    /// own connection ([`CaptureConnection`], #4515), so they do not expire the
+    /// projection's prepared statements, and they block readers of `conn` only
+    /// for the small commit of each hold's progress (#4571).
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -9228,7 +9278,9 @@ impl ReadStore {
                 Some(c) => c,
                 None => CaptureConnection::open(path, archive)?,
             };
-            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Lock order: write lock, capture connection, shared connection.
+            let held =
+                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -9238,23 +9290,6 @@ impl ReadStore {
         })
     }
 
-    /// Runs one capture hold if enough work waits to be worth its fixed cost
-    /// (#4534). Every hold costs an archive fsync and, because it commits on
-    /// its own connection, empties the projection connection's page cache;
-    /// paying that per exported batch halved export throughput. The exporter
-    /// calls this after each [`Self::export_at_deferring_capture`]:
-    ///
-    /// - keeping up (`behind == false`): a hold runs once it can fill itself
-    ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
-    ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
-    /// - behind (more batches wait): the projection goes first, and captures
-    ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
-    ///   hold runs per batch.
-    ///
-    /// Deferring loses nothing: the queue commits in the projection's own
-    /// transaction, and eviction deletes only instances whose capture is
-    /// complete, capturing the queue itself first. Returns whether a hold ran
-    /// and left work.
     /// Where the last projected batch spent its time (#4571).
     pub fn last_export_stages(&self) -> ExportStages {
         *self
@@ -9279,6 +9314,22 @@ impl ReadStore {
         }
     }
 
+    /// Runs one capture hold if enough work waits to be worth its fixed cost
+    /// (#4534). Every hold costs an archive fsync; paying that per exported
+    /// batch halved export throughput. The exporter
+    /// calls this after each [`Self::export_at_deferring_capture`]:
+    ///
+    /// - keeping up (`behind == false`): a hold runs once it can fill itself
+    ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
+    ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
+    /// - behind (more batches wait): the projection goes first, and captures
+    ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
+    ///   hold runs per batch.
+    ///
+    /// Deferring loses nothing: the queue commits in the projection's own
+    /// transaction, and eviction deletes only instances whose capture is
+    /// complete, capturing the queue itself first. Returns whether a hold ran
+    /// and left work.
     pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.archive_path.is_none() {
@@ -47865,14 +47916,11 @@ mod terminal_capture_tests {
         wal.push("-wal");
         assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
         let before = std::fs::read(&archive).unwrap();
+        // The projection's connection commits the hold's progress (#4571).
         store
-            .capture_conn
-            .0
+            .conn
             .lock()
             .unwrap()
-            .as_ref()
-            .unwrap()
-            .conn
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -47892,7 +47940,15 @@ mod terminal_capture_tests {
             std::fs::read(&archive).unwrap() == before,
             "closing the failed connection checkpointed the archive"
         );
-        // Nothing is lost: the next holds finish the capture.
+        // The archive rows committed first, so the failed progress only makes
+        // the next hold copy them again.
+        assert_eq!(stage(&store, 30), Some(0));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.fail_hold")
+            .unwrap();
         while store.drain_terminal_captures(8).unwrap() {}
         assert_eq!(archived_vars(&store), VARS);
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
@@ -48072,14 +48128,14 @@ mod terminal_capture_tests {
     }
 
     /// #4534: the fixed cost of a capture hold (an archive commit with its
-    /// fsync, and a commit that empties the projection connection's page
-    /// cache) is paid once per full hold, not once per exported batch.
+    /// fsync) is paid once per full hold, not once per exported batch. #4571:
+    /// no hold empties the projection connection's page cache.
     #[test]
     fn paced_captures_commit_once_per_full_hold_not_per_batch() {
         let d = dir("paced-commits");
         let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64;
-        // The eager export pays both on every batch: the counters see them.
+        // The eager export pays the fsync on every batch: the counter sees it.
         // Its first batch also creates the archive.
         store
             .export(&completes(1).iter().collect::<Vec<_>>())
@@ -48087,11 +48143,12 @@ mod terminal_capture_tests {
         let eager = capture_commits(&store, 2..12, |s, e| {
             s.export(&e.iter().collect::<Vec<_>>()).unwrap();
         });
-        assert_eq!(eager, (10, 10));
+        // #4571: but none costs the projection its page cache.
+        assert_eq!(eager, (0, 10));
         let paced = capture_commits(&store, 100..100 + 2 * hold, |s, e| {
             export_paced(s, e, false);
         });
-        assert_eq!(paced, (2, 2), "holds in {} batches", 2 * hold);
+        assert_eq!(paced, (0, 2), "holds in {} batches", 2 * hold);
         assert_eq!(
             archived(&store, "SELECT COUNT(*) FROM process_instances"),
             11 + 2 * hold as i64
@@ -48116,7 +48173,7 @@ mod terminal_capture_tests {
         let captured = || archived(&store, "SELECT COUNT(*) FROM process_instances");
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as i64;
         assert_eq!(captured(), 1 + hold);
-        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (2, 2));
+        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (0, 2));
         assert_eq!(captured(), 1 + 3 * hold);
     }
 

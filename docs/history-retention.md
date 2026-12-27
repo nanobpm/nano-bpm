@@ -384,6 +384,16 @@ deletes nothing if no floor was recorded.
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
 
+### Projection memory per shard
+
+The projection connection of each open read-model shard has a page cache of up
+to 64 MiB (`NANOBPMN_READ_CACHE_KIB`, in KiB). SQLite fills it as pages are
+used, so a small store does not use the maximum. The connection that captures
+completed instances adds up to 16 MiB for the terminal archive. Statement
+journals of both connections stay in memory. If the cache is much smaller than
+the index pages the projection keeps touching, each event re-reads pages and
+costs more as the store grows (#4571).
+
 ### Reading the archive back
 
 Each record carries a `format` version (currently `1`). The read model keeps a
