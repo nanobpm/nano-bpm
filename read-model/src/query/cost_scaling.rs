@@ -47,6 +47,15 @@ pub enum CostShape {
     /// both values, every non-matching row exactly one of them (the
     /// adversarial history for an index on only one of the two fields).
     Pair { a: &'static str, b: &'static str },
+    /// A `$eq` on `eq` plus a one-sided range `op` on `range`, default key
+    /// order (#4577): the matching set carries both, every non-matching row
+    /// exactly one of them (the adversarial history for an index on only
+    /// one of the two fields, or one the planner prefers for the `$eq`).
+    EqRange {
+        eq: &'static str,
+        range: &'static str,
+        op: Op,
+    },
     /// No filter, sorted by `field`.
     Sort {
         field: &'static str,
@@ -61,6 +70,7 @@ impl CostShape {
         match self {
             Self::Filter { field, op } => format!("filter {field} {op:?}"),
             Self::Pair { a, b } => format!("filter {a} Eq + {b} Eq"),
+            Self::EqRange { eq, range, op } => format!("filter {eq} Eq + {range} {op:?}"),
             Self::Sort { field, descending } => {
                 format!("sort {field} {}", if *descending { "desc" } else { "asc" })
             }
@@ -103,6 +113,32 @@ pub fn pair_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
     for (i, a) in eq.iter().enumerate() {
         for b in &eq[i + 1..] {
             out.push(CostShape::Pair { a, b });
+        }
+    }
+    out
+}
+
+/// The one-sided range operators an [`CostShape::EqRange`] measures.
+pub const RANGE_OPS: &[Op] = &[Op::Gt, Op::Gte, Op::Lt, Op::Lte];
+
+/// Every `$eq` × one-sided range combination of `resource` (#4577): each
+/// field that pushes `$eq` with each other non-key field that pushes a
+/// range operator, per operator.
+pub fn eq_range_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
+    let mut out = Vec::new();
+    for eq in resource.fields.iter().filter(|f| f.ops.contains(&Op::Eq)) {
+        for range in resource
+            .fields
+            .iter()
+            .filter(|f| f.name != eq.name && f.ty != ColumnType::Key)
+        {
+            for op in RANGE_OPS.iter().filter(|op| range.ops.contains(op)) {
+                out.push(CostShape::EqRange {
+                    eq: eq.name,
+                    range: range.name,
+                    op: *op,
+                });
+            }
         }
     }
     out
@@ -229,8 +265,8 @@ fn unique_together(
 }
 
 /// The table column a field's declared column reads: the column itself, or
-/// the one table column an expression (`MAX(created_at_ms, 0)`) mentions
-/// monotonically. `None` when it reads no column or several.
+/// the one table column an expression (`MAX(created_at_ms, 0)`, or
+/// `IFNULL(MAX(end_ms, 0), -1)`) mentions monotonically. `None` when it reads no column or several.
 fn target_column<'a>(field: &FieldDecl, columns: &'a [Column]) -> Option<&'a Column> {
     if let Some(c) = columns.iter().find(|c| c.name == field.column) {
         return Some(c);
@@ -244,8 +280,11 @@ fn target_column<'a>(field: &FieldDecl, columns: &'a [Column]) -> Option<&'a Col
     let one = hits.next()?;
     // Only a clamp (`MAX(col, 0)`) is known to preserve the column's order
     // and equality on the non-negative values the fixture writes.
-    let clamp = field.column.trim().to_ascii_uppercase()
-        == format!("MAX({}, 0)", one.name.to_ascii_uppercase());
+    // `IFNULL(MAX(col, 0), -1)` (#4577: a nullable column read NOT NULL,
+    // absent as `-1`) reads the same on every value the fixture writes.
+    let expr = field.column.trim().to_ascii_uppercase();
+    let max = format!("MAX({}, 0)", one.name.to_ascii_uppercase());
+    let clamp = expr == max || expr == format!("IFNULL({max}, -1)");
     (hits.next().is_none() && clamp).then_some(one)
 }
 
@@ -325,9 +364,43 @@ fn guard_codes(resource: &ResourceDecl, field: &str) -> Option<(i64, Vec<i64>)> 
     Some((m, seen))
 }
 
-/// How many fixture variants `shape` is measured over: two per history code
-/// of a guarded filter (see [`guard_codes`]; each code is measured as the
-/// history and, swapped, as the matching side), two for a sort (distinct
+/// Every `(matching, history)` orientation of a guarded field's codes: each
+/// history code of [`guard_codes`] against the guard's code, then the same
+/// pairs swapped, so a query matching the uncovered side (`= 0` of an
+/// `IN (1)` guard, which cannot use the guard's partial indexes) is measured
+/// too. The one definition every guarded fixture picks its codes from. Empty
+/// for an unguarded field.
+pub(crate) fn guard_sides(resource: &ResourceDecl, field: &str) -> Vec<(i64, i64)> {
+    let Some((m, history)) = guard_codes(resource, field) else {
+        return Vec::new();
+    };
+    let forward = history.iter().map(|x| (m, *x));
+    forward.chain(history.iter().map(|x| (*x, m))).collect()
+}
+
+/// The presence floor `field op 0` the gateway writes for `$exists: true`,
+/// when `op` is the one it uses: `> 0` over an absent value stored as `0`,
+/// `>= 0` over a NULL the column reads as a negative sentinel
+/// (`IFNULL(.., -1)`, #4577). Returns the stored absent cell. The compiler
+/// plans bounds `<= 0` without the range hint (#3983), so this plan gets its
+/// own fixture: fixed present rows over growing absent history.
+fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> {
+    if !zero_floor_field(resource, field) {
+        return None;
+    }
+    let sentinel = resource
+        .field(field)
+        .is_some_and(|f| f.column.starts_with("IFNULL("));
+    match op {
+        Op::Gt => Some(Cell::Int(0)),
+        Op::Gte if sentinel => Some(Cell::Null),
+        _ => None,
+    }
+}
+
+/// How many fixture variants `shape` is measured over: one per orientation
+/// of a guarded `$eq` side ([`guard_sides`]; a pair crosses both sides'),
+/// two for a presence floor ([`presence_floor`]), two for a sort (distinct
 /// values, then two growing tie groups), one otherwise. A shape is flat only
 /// when every variant is.
 pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
@@ -338,18 +411,20 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
         CostShape::Filter {
             field,
             op: Op::Eq | Op::In | Op::Neq | Op::NotIn,
-        } => guard_codes(resource, field).map_or(1, |(_, h)| h.len().saturating_mul(2).max(1)),
-        // A lower bound is also measured as a presence floor (`> 0`): the
-        // compiler plans bounds `<= 0` without the range hint (#3983), so
-        // that plan gets its own fixture of zero-valued history.
-        CostShape::Filter { field, op: Op::Gt } if zero_floor_field(resource, field) => 2,
+        } => guard_sides(resource, field).len().max(1),
+        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => 2,
         CostShape::Filter { .. } => 1,
         // A seeded side is measured with each of `1` and `0` as its
         // matching value, crossed with every guard variant.
         CostShape::Pair { a, b } => {
-            let n = |f| guard_codes(resource, f).map_or(1, |(_, h)| h.len().max(1));
+            let n = |f| guard_sides(resource, f).len().max(1);
             let sides = if pair_seeded(resource, a, b) { 2 } else { 1 };
-            n(a).max(n(b)).saturating_mul(sides)
+            n(a).saturating_mul(n(b)).saturating_mul(sides)
+        }
+        CostShape::EqRange { eq, .. } => {
+            let n = guard_sides(resource, eq).len().max(1);
+            let sides = if resource.seed(eq).is_some() { 2 } else { 1 };
+            n.saturating_mul(sides)
         }
     }
 }
@@ -394,16 +469,16 @@ fn pair_fixture(
     } else {
         (variant, false)
     };
+    // Every orientation of `a` crossed with every orientation of `b`.
+    let a_sides = guard_sides(resource, a.name).len().max(1);
+    let (va, vb) = (variant % a_sides, variant / a_sides);
     // (matching cell, non-matching cell of row i) for one field.
-    let side = |f: &FieldDecl, t: &Column| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
+    let side = |f: &FieldDecl, t: &Column, variant: usize| -> (Cell, Box<dyn Fn(usize) -> Cell>) {
         if t.seed.is_some() {
             let (m, x) = if false_side { (0, 1) } else { (1, 0) };
             return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
-        if let Some((m, h)) = guard_codes(resource, f.name)
-            && let Some(x) = h.get(variant.min(h.len().saturating_sub(1)))
-        {
-            let x = *x;
+        if let Some(&(m, x)) = guard_sides(resource, f.name).get(variant) {
             return (Cell::Int(m), Box::new(move |_| Cell::Int(x)));
         }
         let ty = f.ty;
@@ -413,8 +488,8 @@ fn pair_fixture(
             (band(ty, false, 0), Box::new(move |_| band(ty, true, 0)))
         }
     };
-    let (ma, xa) = side(a, &ta);
-    let (mb, xb) = side(b, &tb);
+    let (ma, xa) = side(a, &ta, va);
+    let (mb, xb) = side(b, &tb, vb);
     let matching = if ta.unique || tb.unique || joint_unique {
         1
     } else {
@@ -469,6 +544,77 @@ fn pair_fixture(
     })
 }
 
+/// The fixture of a [`CostShape::EqRange`]: `MATCHING` rows carry the `$eq`
+/// value and an in-range value; the history alternates rows carrying only
+/// the `$eq` value (out of range) and rows carrying only an in-range value.
+#[allow(clippy::too_many_arguments, reason = "one fixture's inputs")]
+fn eq_range_fixture(
+    resource: &ResourceDecl,
+    eq: &FieldDecl,
+    te: Column,
+    tr: Column,
+    range: &'static str,
+    op: Op,
+    n: usize,
+    variant: usize,
+) -> Result<Fixture, CostError> {
+    if te.name == tr.name {
+        return Err(CostError::Unseedable(
+            "both fields read the same column".into(),
+        ));
+    }
+    if tr.unique || tr.seed.is_some() {
+        return Err(CostError::Unseedable(
+            "the range side cannot repeat its in-range values".into(),
+        ));
+    }
+    let plan = shape_plan(resource, &CostShape::Filter { field: range, op }, &tr, n, 0)?;
+    let in_range = |i: usize| -> Cell {
+        plan.matching
+            .get(i % plan.matching.len().max(1))
+            .cloned()
+            .unwrap_or(Cell::Filler)
+    };
+    let (variant, false_side) = if te.seed.is_some() {
+        (variant / 2, variant % 2 == 1)
+    } else {
+        (variant, false)
+    };
+    let (me, xe): (Cell, Box<dyn Fn(usize) -> Cell>) = if te.seed.is_some() {
+        let (m, x) = if false_side { (0, 1) } else { (1, 0) };
+        (Cell::Int(m), Box::new(move |_| Cell::Int(x)))
+    } else if let Some(&(m, x)) = guard_sides(resource, eq.name).get(variant) {
+        (Cell::Int(m), Box::new(move |_| Cell::Int(x)))
+    } else {
+        let ty = eq.ty;
+        if te.unique {
+            (band(ty, false, 0), Box::new(move |i| band(ty, true, i)))
+        } else {
+            (band(ty, false, 0), Box::new(move |_| band(ty, true, 0)))
+        }
+    };
+    let matching = if te.unique { 1 } else { MATCHING };
+    let mut rows: Vec<Vec<Cell>> = (0..matching)
+        .map(|i| vec![me.clone(), in_range(i)])
+        .collect();
+    for i in 0..n {
+        // A unique `$eq` column can never repeat its matching value.
+        let out_of_range = plan.non_matching.get(i).cloned().unwrap_or(Cell::Filler);
+        rows.push(if i % 2 == 0 && !te.unique {
+            vec![me.clone(), out_of_range]
+        } else {
+            vec![xe(i), in_range(i)]
+        });
+    }
+    let mut predicates = vec![Predicate::new(eq.name, Op::Eq, vec![me.value()])];
+    predicates.extend(plan.predicate);
+    Ok(Fixture {
+        targets: vec![te, tr],
+        rows,
+        predicates,
+    })
+}
+
 /// Value of the "low" (`lo = true`) or "high" band at position `i`. Integer
 /// bands are disjoint and ordered (low < high); text bands are `m…` (high)
 /// and `a…` (low), so `m*` matches only the high band.
@@ -490,7 +636,9 @@ fn shape_plan(
     variant: usize,
 ) -> Result<Plan, CostError> {
     let (field, op) = match *shape {
-        CostShape::Pair { .. } => return Err(failed("a pair has its own fixture")),
+        CostShape::Pair { .. } | CostShape::EqRange { .. } => {
+            return Err(failed("a pair has its own fixture"));
+        }
         CostShape::Sort { .. } if target.seed.is_some() => {
             return Err(CostError::Unseedable(
                 "an expression field is not sortable".into(),
@@ -534,17 +682,10 @@ fn shape_plan(
         });
     }
     // A field with literal guards (#3978) is only ever filtered on the
-    // stored codes the guards partition: match the first guard's first code
-    // against one history code per variant (see [`guard_codes`]).
-    if let Some((m, h)) = guard_codes(resource, f.name)
-        && matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
-        && let Some(x) = h.get(variant % h.len().max(1))
+    // stored codes the guards partition, one orientation per variant.
+    if matches!(op, Op::Eq | Op::In | Op::Neq | Op::NotIn)
+        && let Some(&(m, x)) = guard_sides(resource, f.name).get(variant)
     {
-        // Variants past `h.len()` swap the roles: a fixed set of rows holds
-        // the history code and the growing history holds the guard's code,
-        // so a query matching the uncovered side (`= 0` of an `IN (1)`
-        // guard) is measured too.
-        let (m, x) = if variant >= h.len() { (*x, m) } else { (m, *x) };
         // `=`/`IN` name the matching code, `!=`/`NOT IN` the history's.
         let pick = if matches!(op, Op::Eq | Op::In) { m } else { x };
         return Ok(Plan {
@@ -553,13 +694,14 @@ fn shape_plan(
             predicate: Some(Predicate::new(field, op, vec![Value::Int(pick)])),
         });
     }
-    // The zero-floor variant: fixed positive matches over growing
-    // zero-valued history (an absent value stored as `0`), queried as the
-    // presence floor `> 0` (`$exists: true`).
-    if variant == 1 && op == Op::Gt && zero_floor_field(resource, field) {
+    // The presence-floor variant: fixed present matches over growing absent
+    // history (`$exists: true`).
+    if variant == 1
+        && let Some(absent) = presence_floor(resource, field, op)
+    {
         return Ok(Plan {
             matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
-            non_matching: (0..n).map(|_| Cell::Int(0)).collect(),
+            non_matching: (0..n).map(|_| absent.clone()).collect(),
             predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
         });
     }
@@ -661,6 +803,7 @@ fn sort_ty(resource: &ResourceDecl, shape: &CostShape) -> ColumnType {
     let name = match shape {
         CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => *field,
         CostShape::Pair { a, .. } => *a,
+        CostShape::EqRange { eq, .. } => *eq,
     };
     resource.field(name).map_or(ColumnType::Integer, |f| f.ty)
 }
@@ -997,6 +1140,11 @@ pub fn shape_cost_window(
                     || unique_together(conn, resource.table, &ta.name, &tb.name).map_err(failed)?;
                 pair_fixture(resource, joint, fa, fb, ta, tb, n, variant)?
             }
+            CostShape::EqRange { eq, range, op } => {
+                let (fe, te) = target_of(eq)?;
+                let (_, tr) = target_of(range)?;
+                eq_range_fixture(resource, fe, te, tr, range, *op, n, variant)?
+            }
             CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
                 let (_, target) = target_of(field)?;
                 let plan = shape_plan(resource, shape, &target, n, variant)?;
@@ -1022,7 +1170,7 @@ pub fn shape_cost_window(
                 field: (*field).into(),
                 descending: *descending,
             }),
-            CostShape::Filter { .. } | CostShape::Pair { .. } => None,
+            CostShape::Filter { .. } | CostShape::Pair { .. } | CostShape::EqRange { .. } => None,
         };
         let predicates = fixture.predicates;
         let mut total = 0u64;
@@ -1230,6 +1378,104 @@ mod tests {
                 "{:?}",
                 Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)])
             )
+        );
+    }
+
+    /// #4664 review: a guarded `$eq` side is measured in every orientation in
+    /// the range and pair fixtures too, so `hasFailedWithRetriesLeft = 0`
+    /// (outside the partial composite indexes) is covered, not only `= 1`,
+    /// and a pair of guarded fields crosses both sides' orientations.
+    #[test]
+    fn combined_shapes_measure_every_guard_orientation() {
+        use std::collections::BTreeSet;
+
+        use crate::query::resources::jobs::JOBS;
+        let column = |name: &str| Column {
+            name: name.into(),
+            integer: true,
+            not_null: true,
+            has_default: false,
+            unique: false,
+            seed: None,
+        };
+        let field = |name: &str| JOBS.field(name).unwrap();
+        let (retries, state) = ("hasFailedWithRetriesLeft", "state");
+        let first = |f: &Fixture, k: usize| f.rows[0][k].clone();
+
+        let shape = CostShape::EqRange {
+            eq: retries,
+            range: "creationTime",
+            op: Op::Gte,
+        };
+        let matched: Vec<Cell> = (0..variant_count(&JOBS, &shape))
+            .map(|v| {
+                let f = eq_range_fixture(
+                    &JOBS,
+                    field(retries),
+                    column("r"),
+                    column("t"),
+                    "creationTime",
+                    Op::Gte,
+                    4,
+                    v,
+                )
+                .unwrap();
+                first(&f, 0)
+            })
+            .collect();
+        assert_eq!(matched, [Cell::Int(1), Cell::Int(0)]);
+
+        let shape = CostShape::Pair {
+            a: state,
+            b: retries,
+        };
+        let crossed: BTreeSet<String> = (0..variant_count(&JOBS, &shape))
+            .map(|v| {
+                let f = pair_fixture(
+                    &JOBS,
+                    false,
+                    field(state),
+                    field(retries),
+                    column("s"),
+                    column("r"),
+                    4,
+                    v,
+                )
+                .unwrap();
+                format!("{:?}", (first(&f, 0), first(&f, 1)))
+            })
+            .collect();
+        let want: BTreeSet<String> = guard_sides(&JOBS, state)
+            .iter()
+            .flat_map(|(s, _)| [0, 1].map(|r| format!("{:?}", (Cell::Int(*s), Cell::Int(r)))))
+            .collect();
+        assert_eq!(crossed, want);
+    }
+
+    /// #4664 review: `endTime >= 0` (its `$exists: true`) is measured over
+    /// growing NULL-end history with a fixed set of present ends.
+    #[test]
+    fn a_sentinel_field_is_measured_as_a_presence_floor() {
+        use crate::query::resources::jobs::JOBS;
+        let shape = CostShape::Filter {
+            field: "endTime",
+            op: Op::Gte,
+        };
+        assert_eq!(variant_count(&JOBS, &shape), 2);
+        let target = Column {
+            name: "end_ms".into(),
+            integer: true,
+            not_null: false,
+            has_default: false,
+            unique: false,
+            seed: None,
+        };
+        let p = shape_plan(&JOBS, &shape, &target, 4, 1).unwrap();
+        assert_eq!(p.non_matching, vec![Cell::Null; 4]);
+        assert!(!p.matching.contains(&Cell::Null));
+        assert_eq!(
+            p.predicate,
+            Some(Predicate::new("endTime", Op::Gte, vec![Value::Int(0)]))
         );
     }
 
