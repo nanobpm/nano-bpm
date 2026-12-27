@@ -835,7 +835,7 @@ fn a_migration_restamping_waiting_flows_matches_an_older_source() {
     exec(
         &old,
         "UPDATE sequence_flow_ids_taken SET process_definition_id = 'A'; \
-         DROP TABLE join_waiting_flows; \
+         DROP TABLE join_waiting_flows; DROP TABLE join_last_take; \
          UPDATE meta SET v = 56 WHERE k = 'schema_version';",
     );
     let (a, b) = digest_pair(&old, &new);
@@ -846,6 +846,99 @@ fn a_migration_restamping_waiting_flows_matches_an_older_source() {
     )));
     exec(&new, "UPDATE sequence_flow_ids_taken SET flow_id = 'other'");
     let (a, b) = digest_pair(&old, &new);
+    assert_eq!(a.mismatches(&b), vec!["sequence_flow_ids_taken"]);
+}
+
+/// #4207 review: which take came last and which tokens are parked at a join
+/// is per-store tracking: a store that reseeded forgets the take and re-keys
+/// (or drops) the tokens. At one schema version its history still equals that
+/// of a peer that never reseeded.
+#[test]
+fn reseeding_one_store_does_not_change_its_flow_history() {
+    use nanobpmn_engine_core::{Engine, Event, IncomingFlow, ProcessBuilder};
+    let arrival = |from: &str| Event::ParallelJoinTokenArrived {
+        instance_key: 1,
+        element_id: "join".to_string(),
+        scope: Some(0),
+        flow: Some(IncomingFlow {
+            from: from.to_string(),
+            ordinal: 0,
+        }),
+    };
+    let take = |from: &str, id: &str| Event::SequenceFlowTaken {
+        instance_key: 1,
+        from: from.to_string(),
+        to: "join".to_string(),
+        flow_id: Some(id.to_string()),
+    };
+    let events = [
+        Event::ProcessDeployed {
+            deployment_key: 501,
+            process_definition_key: 500,
+            version: 1,
+            process: ProcessBuilder::new("A")
+                .start_event("a")
+                .parallel_gateway("join")
+                .end_event("e")
+                .connect("a", "join")
+                .connect("join", "e")
+                .build()
+                .unwrap(),
+        },
+        Event::ProcessInstanceCreated {
+            instance_key: 1,
+            process_id: "A".to_string(),
+            process_definition_key: 500,
+            version: 1,
+            variables: Default::default(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        },
+        take("a", "f_a"),
+        arrival("a"),
+        Event::ParallelJoinOpened {
+            instance_key: 1,
+            element_instance_key: 9001,
+            element_id: "join".to_string(),
+            scope: Some(0),
+        },
+    ];
+    let dir = TempDir::new("reseeded-peer");
+    let (live, reseeded) = (dir.file("live.sqlite"), dir.file("reseeded.sqlite"));
+    for path in [&live, &reseeded] {
+        let store = ReadStore::open(Some(path)).unwrap();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        if path == &reseeded {
+            let engine = Engine::replay(events.iter().cloned());
+            store.reset_for_reseed().unwrap();
+            store.seed_from_engine_state(engine.state()).unwrap();
+            store.advance_exported(events.len()).unwrap();
+        }
+    }
+    let (a, b) = digest_pair(&live, &reseeded);
+    assert_eq!(a.exported_position, b.exported_position);
+    let flow_tables = |d: &HistoryDigest| -> Vec<TableDigest> {
+        d.tables
+            .iter()
+            .filter(|t| t.table.contains("flow"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(flow_tables(&a), flow_tables(&b));
+    // Not about flows: a reseed also retains the XML of live definitions
+    // (#3206), which a peer holds only once the definition is deleted.
+    exec(&reseeded, "DELETE FROM retained_definition_xml");
+    let (a, b) = digest_pair(&live, &reseeded);
+    assert_eq!(a.mismatches(&b), Vec::<String>::new());
+    // The flow history itself is still compared.
+    exec(
+        &reseeded,
+        "UPDATE sequence_flow_ids_taken SET flow_id = 'x'",
+    );
+    let (a, b) = digest_pair(&live, &reseeded);
     assert_eq!(a.mismatches(&b), vec!["sequence_flow_ids_taken"]);
 }
 

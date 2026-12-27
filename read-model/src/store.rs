@@ -290,7 +290,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7212779684687587614;
+const SCHEMA_FINGERPRINT: i64 = 3434359157860947167;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -882,13 +882,19 @@ CREATE TABLE sequence_flow_ids_taken (
     flow_id      TEXT NOT NULL,
     -- Originating process id (#2704), as on `sequence_flows_taken`.
     process_definition_id TEXT NOT NULL DEFAULT '',
-    -- Journal position of the latest take (#4207), so the join arrival that
-    -- follows it finds the flow it came over. 0 = unknown.
-    last_taken_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_key, flow_id)
 );
-CREATE INDEX idx_sequence_flow_ids_taken_position
-    ON sequence_flow_ids_taken(instance_key, last_taken_position);
+-- The latest `SequenceFlowTaken` with a flow id this store projected (#4207):
+-- one row at most, so the join arrival recorded right after the take finds the
+-- flow it came over. Cleared when events are skipped. Like
+-- `join_waiting_flows` it is per-store tracking, not history: the history
+-- digest skips both (`digest::is_bookkeeping_table`).
+CREATE TABLE join_last_take (
+    id           INTEGER PRIMARY KEY CHECK (id = 0),
+    position     INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL,
+    flow_id      TEXT NOT NULL
+);
 -- Tokens parked at an open parallel / inclusive join (#4207), so a migration
 -- re-stamps the taken flows they came over with the target process, as Zeebe
 -- re-takes them (`ProcessInstanceMigrationSequenceFlowBehavior`).
@@ -3548,18 +3554,16 @@ fn rebuild_schema_queueing_retractions(
                 params![instance_key, source, target, origin],
             )?;
         }
-        // #4207 review: the reseed restarts the journal positions, so a
-        // carried take keeps no position (no later arrival links to it), and
-        // a carried token is re-keyed below every position, in its order:
-        // both are derived from the carried rows alone.
-        for (instance_key, flow_id, origin, _position) in &flow_ids {
+        for (instance_key, flow_id, origin) in &flow_ids {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id, last_taken_position) \
-                 VALUES (?1, ?2, ?3, 0)",
+                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
                 params![instance_key, flow_id, origin],
             )?;
         }
+        // #4207 review: the reseed restarts the journal positions, so a carried
+        // token is re-keyed below every position, in its order. The latest take
+        // (`join_last_take`) is not carried: no later arrival links to it.
         let carried = i64::try_from(join_waiting.len()).unwrap_or(i64::MAX);
         for (row, seq) in join_waiting.into_iter().zip(-carried..) {
             JoinWaitingRow {
@@ -3674,16 +3678,15 @@ fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String,
 }
 
 /// Every taken flow-id row on `conn` (#3241), read so a reseed can carry
-/// them: `(instance, flow id, origin, last position)`. A column from before
-/// #2704 / #4207 is carried as unknown (`''` / 0).
-fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, i64)>> {
+/// them. A carried row is `(instance, flow id, origin)`; a table from before
+/// the origin column (#2704) carries it as unknown (`''`).
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
     let table = "sequence_flow_ids_taken";
     let origin = column_or(conn, table, "process_definition_id", "''")?;
-    let position = column_or(conn, table, "last_taken_position", "0")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, flow_id, {origin}, {position} FROM {table}"
+        "SELECT instance_key, flow_id, {origin} FROM {table}"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
 }
 
@@ -3735,9 +3738,7 @@ impl JoinWaitingRow {
     }
 
     /// Parks this token under its `token_seq`: a new arrival's journal
-    /// position, or the key a row carried across a reseed already had, so the
-    /// table (and the history digest) depends on neither eviction nor reseed
-    /// timing.
+    /// position, or the key a reseed gave a carried row.
     fn park(&self, conn: &Connection) -> rusqlite::Result<()> {
         conn.cexecute(
             "INSERT INTO join_waiting_flows (token_seq, instance_key, scope_key, \
@@ -3778,9 +3779,7 @@ enum FlowOrigin {
 /// Projects one `SequenceFlowTaken` (#3206, #3241): the single canonical
 /// write shared by the live projection, the below-floor restore and the
 /// upgrade backfill. A flow with an id is recorded by id; a legacy event
-/// without one by its `(source, target)` pair. Idempotent. `position` is the
-/// take's journal position, or 0 when the caller does not know it; it is
-/// recorded only for a flow with an id (#4207).
+/// without one by its `(source, target)` pair. Idempotent.
 fn project_taken_flow(
     conn: &Connection,
     instance_key: Key,
@@ -3788,18 +3787,8 @@ fn project_taken_flow(
     to: &str,
     flow_id: Option<&str>,
     origin: FlowOrigin,
-    position: u64,
 ) -> rusqlite::Result<()> {
-    project_taken_flow_into(
-        conn,
-        "main",
-        instance_key,
-        from,
-        to,
-        flow_id,
-        origin,
-        position,
-    )
+    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id, origin)
 }
 
 /// [`project_taken_flow`] into the database attached as `schema` (`main`,
@@ -3810,10 +3799,6 @@ fn project_taken_flow(
 /// took the flow (#2704), and only a migration of a token parked at a join
 /// changes a known stamp (#4207): a re-projection (a replay, or the same flow
 /// taken again after a migration) only fills an unknown (`''`) stamp.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the event's fields plus where and how to record them"
-)]
 fn project_taken_flow_into(
     conn: &Connection,
     schema: &str,
@@ -3822,9 +3807,7 @@ fn project_taken_flow_into(
     to: &str,
     flow_id: Option<&str>,
     origin: FlowOrigin,
-    position: u64,
 ) -> rusqlite::Result<()> {
-    let position = i64::try_from(position).unwrap_or(i64::MAX);
     let origin: String = match origin {
         FlowOrigin::Unknown => String::new(),
         FlowOrigin::Known(id) => id,
@@ -3846,12 +3829,10 @@ fn project_taken_flow_into(
         Some(id) => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id, last_taken_position) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}, \
-                 last_taken_position = MAX(last_taken_position, excluded.last_taken_position)"
+                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, id, origin, position],
+            params![instance_key as i64, id, origin],
         )?,
         None => conn.cexecute(
             &format!(
@@ -3884,21 +3865,31 @@ fn drop_join_rows(
     Ok(())
 }
 
-/// The `meta` key of the take floor (#4207): the cursor at the latest
-/// skipped-events gap. A take at or below it was projected before the gap,
-/// so an arrival after the gap never links to it (the take it came over may
-/// be among the skipped events).
-const JOIN_TAKE_FLOOR_KEY: &str = "join_take_floor";
-
-/// Deletes every parked token (#4207): this store skipped events, so any join
-/// may have fired unseen. Raises the take floor to `cursor`, so no later
-/// arrival links to a take projected before the gap.
-fn drop_all_join_rows(conn: &Connection, cursor: i64) -> rusqlite::Result<()> {
+/// Forgets every parked token and the latest take (#4207): this store skipped
+/// events, so any join may have fired unseen, and an arrival after the gap may
+/// have come over a skipped take.
+fn drop_all_join_rows(conn: &Connection) -> rusqlite::Result<()> {
     conn.cexecute("DELETE FROM join_waiting_flows", [])?;
+    conn.cexecute("DELETE FROM join_last_take", [])?;
+    Ok(())
+}
+
+/// Remembers the live-projected take at `position` (#4207) for the join
+/// arrival that may follow it.
+fn remember_take(
+    conn: &Connection,
+    instance_key: Key,
+    flow_id: &str,
+    position: u64,
+) -> rusqlite::Result<()> {
     conn.cexecute(
-        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
-         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
-        params![JOIN_TAKE_FLOOR_KEY, cursor],
+        "INSERT OR REPLACE INTO join_last_take (id, position, instance_key, flow_id) \
+         VALUES (0, ?1, ?2, ?3)",
+        params![
+            i64::try_from(position).unwrap_or(i64::MAX),
+            instance_key as i64,
+            flow_id
+        ],
     )?;
     Ok(())
 }
@@ -3979,15 +3970,9 @@ fn project_join_event(conn: &Connection, event: &Event, position: u64) -> rusqli
     Ok(())
 }
 
-/// The flow of instance `?1` whose latest take is at journal position `?2`
-/// (#4207). It runs for every join arrival, so
-/// `idx_sequence_flow_ids_taken_position` must serve it.
-const FLOW_TAKEN_AT_SQL: &str = "SELECT flow_id FROM sequence_flow_ids_taken \
-     WHERE instance_key = ?1 AND last_taken_position = ?2";
-
 /// Parks one arrived token (#4207). The engine records an arrival right after
-/// the take it came over, so the taken flow is the one whose latest take is
-/// at the preceding journal `position`. Returns `false`, parking nothing,
+/// the take it came over, so the taken flow is the latest take, if that is at
+/// the preceding journal `position`. Returns `false`, parking nothing,
 /// when this store holds no such take by flow id. A take without an id (a
 /// legacy event) is such a case: its endpoints name no flow in the target
 /// definition, so there is nothing to re-stamp.
@@ -4000,19 +3985,12 @@ fn park_join_token(
     position: u64,
 ) -> rusqlite::Result<bool> {
     let taken_at = i64::try_from(position.saturating_sub(1)).unwrap_or(i64::MAX);
-    let floor: i64 = conn
+    let taken_flow_id: Option<String> = conn
         .cquery_row(
-            "SELECT v FROM meta WHERE k = ?1",
-            params![JOIN_TAKE_FLOOR_KEY],
+            "SELECT flow_id FROM join_last_take WHERE position = ?1 AND instance_key = ?2",
+            params![taken_at, ik],
             |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or(0);
-    if taken_at <= floor {
-        return Ok(false);
-    }
-    let taken_flow_id: Option<String> = conn
-        .cquery_row(FLOW_TAKEN_AT_SQL, params![ik, taken_at], |r| r.get(0))
         .optional()?;
     let Some(taken_flow_id) = taken_flow_id else {
         return Ok(false);
@@ -4873,6 +4851,11 @@ fn retract_history_tree(
                 params![k as i64],
             )?;
         }
+        // #4207: the latest take is tracking, not history, but it names a flow.
+        conn.execute(
+            "DELETE FROM main.join_last_take WHERE instance_key = ?1",
+            params![k as i64],
+        )?;
         // #4467: a capture in progress must not continue (or resurrect) a
         // deleted instance; the outbox retracts what it already copied.
         forget_terminal_captures(conn, "?1", params![k as i64])?;
@@ -9470,7 +9453,7 @@ impl ReadStore {
         // #4207: the skipped events may have fired any join. A reseed plants
         // the cursor from 0, over rows it already matched to the engine state.
         if cursor > n as i64 {
-            drop_all_join_rows(&tx, cursor)?;
+            drop_all_join_rows(&tx)?;
         }
         // #4455 review: the cursor moved without a batch time, so no recorded
         // clock covers the skipped range. Re-anchor the clock coverage at the
@@ -9938,7 +9921,7 @@ impl ReadStore {
                 "read-model export batch starts beyond the cursor; appending it \
                  at the cursor so no event is dropped (#3611)"
             );
-            drop_all_join_rows(&tx, base)?;
+            drop_all_join_rows(&tx)?;
         }
         let events = events.get(window.skip..).unwrap_or(&[]);
         let base = window.from as i64;
@@ -10173,15 +10156,7 @@ impl ReadStore {
                     flow_id,
                 } = event
                 {
-                    project_taken_flow(
-                        &conn,
-                        *instance_key,
-                        from,
-                        to,
-                        flow_id.as_deref(),
-                        origin,
-                        0,
-                    )?;
+                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
                 }
             }
             Ok(())
@@ -10266,15 +10241,7 @@ impl ReadStore {
                     |r| r.get(0),
                 )?;
                 if live {
-                    project_taken_flow(
-                        conn,
-                        *instance_key,
-                        from,
-                        to,
-                        flow_id.as_deref(),
-                        origin,
-                        0,
-                    )?;
+                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
                     continue;
                 }
                 if !archived {
@@ -10296,7 +10263,6 @@ impl ReadStore {
                         to,
                         flow_id.as_deref(),
                         origin,
-                        0,
                     )?;
                 }
             }
@@ -19657,8 +19623,10 @@ fn project_event(
                 to,
                 flow_id.as_deref(),
                 FlowOrigin::Current,
-                position,
             )?;
+            if let Some(flow_id) = flow_id {
+                remember_take(tx, *instance_key, flow_id, position)?;
+            }
         }
         Event::ParallelJoinTokenArrived { .. }
         | Event::ParallelJoinOpened { .. }
@@ -34706,8 +34674,8 @@ mod element_instance_tests {
     }
 
     /// #4207 review: the reseed restarts journal positions, so it re-keys
-    /// carried tokens below them, in order (the history digest hashes the
-    /// keys); a later arrival parks behind, keyed by its position.
+    /// carried tokens below them, in order; a later arrival parks behind,
+    /// keyed by its position.
     #[test]
     fn reseed_keeps_parked_token_sequence_keys() {
         let store = ReadStore::open(None).unwrap();
@@ -34897,9 +34865,8 @@ mod element_instance_tests {
     }
 
     /// #4207 review: a parked token is keyed by its arrival's journal
-    /// position, never by an auto-assigned sequence, so the table (and the
-    /// history digest) does not depend on which earlier tokens were evicted
-    /// before it arrived.
+    /// position, never by an auto-assigned sequence, so its key does not
+    /// depend on which earlier tokens were evicted before it arrived.
     #[test]
     fn a_parked_token_is_keyed_by_its_arrival_position() {
         let keys = |store: &ReadStore| -> Vec<i64> {
@@ -34965,25 +34932,35 @@ mod element_instance_tests {
         assert_eq!((&*stamps["f_10"], &*stamps["f_20"]), ("p", "B"));
     }
 
-    /// #4207 review: every join arrival looks its take up, so the lookup must
-    /// not scan the instance's flow history.
+    /// #4207 review: every join arrival looks its take up, so the store keeps
+    /// only the latest one, however long the flow history is. Deleting the
+    /// instance's history clears it.
     #[test]
-    fn a_join_arrival_finds_its_take_through_the_position_index() {
-        let store = ReadStore::open(None).unwrap();
-        let conn = store.conn.lock().unwrap();
-        let plan: String = conn
-            .query_row(
-                &format!("EXPLAIN QUERY PLAN {}", crate::store::FLOW_TAKEN_AT_SQL),
-                [1, 2],
-                |r| r.get(3),
-            )
+    fn only_the_latest_take_is_remembered_until_its_history_is_deleted() {
+        let last = |store: &ReadStore| -> Vec<(i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT position, flow_id FROM join_last_take")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let store = store_with_parked_tokens();
+        assert_eq!(last(&store), vec![(10, "f_o".to_string())]);
+        store
+            .export(&[
+                &join_take(INST, "a", "join", "f_1"),
+                &join_take(INST, "a", "join", "f_2"),
+            ])
             .unwrap();
-        assert!(
-            plan.contains(
-                "idx_sequence_flow_ids_taken_position (instance_key=? AND last_taken_position=?)"
-            ),
-            "{plan}"
-        );
+        assert_eq!(last(&store), vec![(13, "f_2".to_string())]);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: INST }])
+            .unwrap();
+        assert_eq!(last(&store), vec![]);
+        assert_eq!(parked_tokens(&store), vec![]);
     }
 
     /// #4207 (R9305): a token that arrived in events the store skipped leaves
@@ -42017,8 +41994,7 @@ mod history_deletion_tests {
             conn.execute_batch(
                 "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
                  ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
-                 DROP INDEX idx_sequence_flow_ids_taken_position;
-                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN last_taken_position;
+                 DROP TABLE join_last_take;
                  DROP TABLE join_waiting_flows;
                  INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
                  INSERT INTO sequence_flow_ids_taken VALUES (1, 'f1');
@@ -42043,18 +42019,13 @@ mod history_deletion_tests {
                 process_definition_id: String::new(),
             }]
         );
-        let indexed: i64 = store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master \
-                 WHERE name = 'idx_sequence_flow_ids_taken_position'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(indexed, 1, "the join arrival lookup is indexed (#4207)");
+        let conn = store.conn.lock().unwrap();
+        for table in ["join_last_take", "join_waiting_flows"] {
+            assert!(
+                super::table_exists(&conn, table).unwrap(),
+                "{table} (#4207)"
+            );
+        }
     }
 
     /// #3206: `SequenceFlowTaken` projects the distinct `(source, target)`
@@ -42498,6 +42469,11 @@ mod history_deletion_tests {
             .map(Result::unwrap)
             .collect();
         for table in tables {
+            // One row of tracking (#4207), cleared by its own statement:
+            // `only_the_latest_take_is_remembered_until_its_history_is_deleted`.
+            if table == "join_last_take" {
+                continue;
+            }
             let mut cols = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
                 .unwrap();

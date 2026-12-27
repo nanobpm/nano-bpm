@@ -249,6 +249,10 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         // #4467: the terminal-archive capture queue is per-store progress,
         // not projected history.
         || name == "terminal_capture"
+        // #4207: which take came last and which tokens are parked at a join is
+        // per-store tracking, dropped or re-keyed by a gap or a reseed.
+        || name == "join_last_take"
+        || name == "join_waiting_flows"
         || name.starts_with("sqlite_")
         || name.starts_with("__")
         || name.starts_with(DERIVED_PREFIX)
