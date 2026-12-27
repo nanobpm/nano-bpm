@@ -26920,10 +26920,17 @@ impl ServerImpl {
         // is already established it never re-promotes `p` at a climbing epoch
         // while the metric merely lags. The budget comfortably exceeds the raft
         // election ceiling (`NANOBPMN_RAFT_ELECTION_MAX_MS`, default 1s).
-        part.wait_for_self_leadership(std::time::Duration::from_millis(
-            LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
-        ))
-        .await;
+        if let Err(e) = part
+            .wait_for_self_leadership(std::time::Duration::from_millis(
+                LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS,
+            ))
+            .await
+        {
+            tracing::warn!(
+                "leader-durable: node {me} could not promote itself leader of partition {p} (epoch {epoch}): {e}"
+            );
+            return None;
+        }
         tracing::info!(
             "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
         );
@@ -43413,6 +43420,12 @@ async fn main() {
                                             failure = Some(format!(
                                                 "var store checkpoint failed (partition {pid}): {e}"
                                             ));
+                                            drop(ups);
+                                            handle
+                                                .with(move |journal| {
+                                                    journal.requeue_lean_delta(&upserts, &forgets)
+                                                })
+                                                .await;
                                             break;
                                         }
                                         if (pid as usize) < covered.len() {
@@ -43477,8 +43490,8 @@ async fn main() {
                         // placeholder is serialized as-is). Non-lean path (#1463):
                         // stream the combined snapshot off the engine thread so no
                         // partition's cold set is held in RAM.
-                        let write_result = if varstore.is_some() {
-                            seglog::write_multi_snapshot_lean(&shared.dir, entries)
+                        let write_result = if let Some(vs) = &varstore {
+                            seglog::write_multi_snapshot_lean(&shared.dir, entries, vs)
                         } else {
                             let write_dir = shared.dir.clone();
                             tokio::task::spawn_blocking(move || {
