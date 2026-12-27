@@ -1450,6 +1450,10 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
 ];
 
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[];
+
 #[cfg(test)]
 mod tests {
     use nanobpmn_engine_core::{Event, IncidentKind};
