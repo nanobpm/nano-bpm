@@ -201,7 +201,28 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
          Ok(())
      }
  
-@@ -1482,6 +1510,19 @@
+@@ -1329,6 +1357,20 @@
+                         }
+                     }
+ 
++                    replication::Response::LogsMissing {
++                        target,
++                        request_id,
++                        session_id,
++                    } => {
++                        // A task of a stepped-down leader may still be running while this node, as a
++                        // follower, purges logs. The session check drops its report.
++                        if self.does_replication_session_match(&session_id, "ReplicationLogsMissing")
++                            && self.engine.leader.is_some()
++                        {
++                            self.engine.replication_handler().handle_missing_logs(target, request_id);
++                        }
++                    }
++
+                     replication::Response::StorageError { error } => {
+                         tracing::error!(
+                             error = display(&error),
+@@ -1482,6 +1524,19 @@
                  return;
              }
  
@@ -443,6 +464,57 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs thir
  
          tracing::debug!(
              snapshot_last_log_id = debug(self.state.snapshot_meta.last_log_id.clone()),
+diff -ruN third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
+--- third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
++++ third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
+@@ -328,6 +328,47 @@
+         }
+     }
+ 
++    /// Replicate to `target` by snapshot, because the logs of the request in flight are gone from the
++    /// local log store.
++    ///
++    /// If the current snapshot does not cover the missing logs, build one that does. The next
++    /// heartbeat then retries.
++    #[tracing::instrument(level = "debug", skip_all)]
++    pub(crate) fn handle_missing_logs(&mut self, target: C::NodeId, request_id: RequestId) {
++        let snapshot_last = self.state.snapshot_last_log_id().cloned();
++
++        let Some(p) = self.leader.progress.get_mut(&target) else {
++            return;
++        };
++
++        let first_missing = match &p.inflight {
++            Inflight::Logs { log_id_range, .. } if p.inflight.is_my_id(request_id) => log_id_range.prev.next_index(),
++            _ => {
++                tracing::debug!("ignore stale missing-logs report: {}, progress: {}", request_id, p);
++                return;
++            }
++        };
++
++        if let Some(inflight) = p.fallback_to_snapshot(first_missing, snapshot_last) {
++            Self::send_to_target(self.output, &target, inflight);
++        } else {
++            tracing::error!(
++                "log {} needed by target={} is missing and not covered by the current snapshot({})",
++                first_missing,
++                target,
++                self.state.snapshot_last_log_id().display()
++            );
++
++            // A snapshot can only cover applied logs.
++            if self.state.io_applied().next_index() > first_missing {
++                self.snapshot_handler().trigger_snapshot();
++            }
++        }
++
++        // The logs are no longer in use by this target.
++        self.try_purge_log();
++    }
++
+     /// Update replication streams to reflect replication progress change.
+     #[tracing::instrument(level = "debug", skip_all)]
+     pub(crate) fn rebuild_replication_streams(&mut self) {
 diff -ruN third_party/openraft-0.9.24/src/error.rs third_party/openraft-0.9.24/src/error.rs
 --- third_party/openraft-0.9.24/src/error.rs
 +++ third_party/openraft-0.9.24/src/error.rs
@@ -674,6 +746,32 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/open
              self.inflight.conflict(request_id, conflict)?;
          }
  
+@@ -235,6 +261,25 @@
+         Ok(&self.inflight)
+     }
+ 
++    /// Give up the inflight logs starting at `first_missing`, and send a snapshot instead.
++    ///
++    /// Return `None` and leave nothing inflight if the snapshot does not cover `first_missing`.
++    pub(crate) fn fallback_to_snapshot(
++        &mut self,
++        first_missing: u64,
++        snapshot_last: Option<LogId<NID>>,
++    ) -> Option<&Inflight<NID>> {
++        self.inflight = Inflight::None;
++
++        if snapshot_last.next_index() <= first_missing {
++            return None;
++        }
++
++        self.curr_inflight_id += 1;
++        self.inflight = Inflight::snapshot(snapshot_last).with_id(self.curr_inflight_id);
++        Some(&self.inflight)
++    }
++
+     /// Return the index range(`[start,end]`) of the first log in the next AppendEntries.
+     ///
+     /// The returned range is left close and right close.
 diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/openraft-0.9.24/src/progress/entry/tests.rs
 --- third_party/openraft-0.9.24/src/progress/entry/tests.rs
 +++ third_party/openraft-0.9.24/src/progress/entry/tests.rs
@@ -775,6 +873,29 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/op
  /// LogStateReader impl for testing
  struct LogState {
      last: Option<LogId<u64>>,
+@@ -320,3 +411,22 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn test_fallback_to_snapshot() -> anyhow::Result<()> {
++    // The snapshot covers the first missing log: send it with a new request id.
++    let mut pe = ProgressEntry::empty(20).with_curr_inflight_id(3);
++    pe.inflight = inflight_logs(5, 10).with_id(3);
++    let snapshot = Inflight::snapshot(Some(log_id(6))).with_id(4);
++    assert_eq!(Some(&snapshot), pe.fallback_to_snapshot(6, Some(log_id(6))));
++    assert_eq!(snapshot, pe.inflight);
++
++    // It does not: nothing is left in flight, so a later retry is possible.
++    for snapshot_last in [None, Some(log_id(5))] {
++        pe.inflight = inflight_logs(5, 10).with_id(4);
++        assert_eq!(None, pe.fallback_to_snapshot(6, snapshot_last));
++        assert_eq!(Inflight::None, pe.inflight);
++    }
++
++    Ok(())
++}
 diff -ruN third_party/openraft-0.9.24/src/progress/inflight/mod.rs third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 --- third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 +++ third_party/openraft-0.9.24/src/progress/inflight/mod.rs
@@ -878,7 +999,34 @@ diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.2
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
-@@ -429,10 +429,10 @@
+@@ -396,11 +396,23 @@
+                 // limited_get_log_entries will return logs smaller than the range [start, end).
+                 let logs = self.log_reader.limited_get_log_entries(start, end).await?;
+ 
+-                let first = logs.first().map(|x| x.get_log_id().clone()).unwrap();
+-                let last = logs.last().map(|x| x.get_log_id().clone()).unwrap();
++                // The logs may have been purged after RaftCore chose the range. Sending what is
++                // left would panic (nothing left) or leave a gap on the follower (head lost).
++                let Some((first, last)) = Self::contiguous_bounds(&logs, start) else {
++                    tracing::warn!(
++                        target = display(&self.target),
++                        "logs [{}..{}) to replicate are no longer in the log store, got {} entries; \
++                        ask RaftCore to replicate by snapshot",
++                        start,
++                        end,
++                        logs.len(),
++                    );
++                    self.send_logs_missing(request_id);
++                    return Ok(None);
++                };
+ 
+                 debug_assert!(
+-                    !logs.is_empty() && logs.len() <= (end - start) as usize,
++                    logs.len() <= (end - start) as usize,
+                     "expect logs ⊆ [{}..{}) but got {} entries, first: {}, last: {}",
+                     start,
+                     end,
+@@ -429,10 +441,10 @@
              payload=%payload.summary(),
              now = debug(leader_time),
              "start sending append_entries, timeout: {:?}",
@@ -891,7 +1039,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          let option = RPCOption::new(the_timeout);
          let res = C::timeout(the_timeout, self.network.append_entries(payload, option)).await;
  
-@@ -481,11 +481,36 @@
+@@ -481,11 +493,36 @@
                      sender_vote: self.session_id.vote_ref().clone(),
                  }))
              }
@@ -933,6 +1081,80 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
  
                  Ok(None)
+@@ -493,6 +530,30 @@
+         }
+     }
+ 
++    /// Return the first and last log id of `logs`, if they are contiguous from index `start`.
++    ///
++    /// A log reader is allowed to return only the first few of the requested logs, but never none
++    /// of them, nor to skip one.
++    fn contiguous_bounds(logs: &[C::Entry], start: u64) -> Option<(LogIdOf<C>, LogIdOf<C>)> {
++        let contiguous = logs.iter().zip(start..).all(|(ent, index)| ent.get_log_id().index == index);
++        if !contiguous {
++            return None;
++        }
++        Some((logs.first()?.get_log_id().clone(), logs.last()?.get_log_id().clone()))
++    }
++
++    /// Inform RaftCore that the logs of a request are gone from the local log store.
++    /// RaftCore will then replicate to this target by snapshot.
++    fn send_logs_missing(&mut self, request_id: RequestId) {
++        let _ = self.tx_raft_core.send(Notify::Network {
++            response: Response::LogsMissing {
++                target: self.target.clone(),
++                request_id,
++                session_id: self.session_id.clone(),
++            },
++        });
++    }
++
+     /// Send the error result to RaftCore.
+     /// RaftCore will then submit another replication command.
+     fn send_progress_error(&mut self, request_id: RequestId, err: RPCError<C::NodeId, C::Node>) {
+diff -ruN third_party/openraft-0.9.24/src/replication/response.rs third_party/openraft-0.9.24/src/replication/response.rs
+--- third_party/openraft-0.9.24/src/replication/response.rs
++++ third_party/openraft-0.9.24/src/replication/response.rs
+@@ -46,6 +46,21 @@
+         session_id: ReplicationSessionId<C::NodeId>,
+     },
+ 
++    /// The logs a replication request refers to are not in the local log store any more, e.g., they
++    /// are purged after the request is submitted. Nothing is sent to the target.
++    ///
++    /// The target has to be replicated by snapshot.
++    LogsMissing {
++        /// The ID of the target node the logs should have been sent to.
++        target: C::NodeId,
++
++        /// The id of the request that can not be served.
++        request_id: RequestId,
++
++        /// In which session this message is sent. See [`Response::Progress`].
++        session_id: ReplicationSessionId<C::NodeId>,
++    },
++
+     /// [`StorageError`] error has taken place locally(not on remote node) when replicating, and
+     /// [`RaftCore`](`crate::core::RaftCore`) needs to shutdown. Sent by a replication task
+     /// [`crate::replication::ReplicationCore`].
+@@ -85,6 +100,17 @@
+                 )
+             }
+ 
++            Self::LogsMissing {
++                target,
++                request_id,
++                session_id,
++            } => {
++                format!(
++                    "ReplicationLogsMissing: target: {}, id: {}, session_id: {}",
++                    target, request_id, session_id
++                )
++            }
++
+             Self::StorageError { error } => format!("ReplicationStorageError: {}", error),
+ 
+             Self::HigherVote {
 diff -ruN third_party/openraft-0.9.24/src/storage/helper.rs third_party/openraft-0.9.24/src/storage/helper.rs
 --- third_party/openraft-0.9.24/src/storage/helper.rs
 +++ third_party/openraft-0.9.24/src/storage/helper.rs

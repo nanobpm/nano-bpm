@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+/// #4552: logs compacted between choosing a range to replicate and reading it.
+mod compacted_while_sending;
 /// #3133: identity replication across failover and snapshot recovery.
 mod identity_replication;
 /// #4497: a gap in the durable log is never applied across.
