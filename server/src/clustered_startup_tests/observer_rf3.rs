@@ -2177,6 +2177,21 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
         "a node that is not the promoted observer refuses the hand-back"
     );
+    // Accepted limit (ADR 0072): a returning voter that is disk-backed, or
+    // that does not say, refuses the whole hand-back and nothing changes.
+    use crate::observer_hand_back::ObserverHandBackError;
+    let disk = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(&nodes[0], disk.path());
+    assert_hand_back_refused(observer, ObserverHandBackError::DiskBacked { node: 0 }).await;
+    *nodes[0]
+        .rebuild_depth_probe
+        .promotion_data_root
+        .lock()
+        .expect("probe lock") = None;
+    let authoritative = &nodes[0].lineage_discovery_authoritative;
+    authoritative.store(false, std::sync::atomic::Ordering::Release);
+    assert_hand_back_refused(observer, ObserverHandBackError::StorageUnknown { node: 0 }).await;
+    authoritative.store(true, std::sync::atomic::Ordering::Release);
     let handed = observer
         .hand_back_observer_promotion()
         .await
@@ -2476,6 +2491,10 @@ fn cluster_admin_cli_parses_hand_back() {
             "https://dr.example.com/debug/cluster/hand-back".to_string()
         ))
     );
+    assert!(
+        crate::CLUSTER_ADMIN_USAGE.contains("Limit: in-memory nodes only"),
+        "the help states the accepted limit"
+    );
     for bad in [
         &["cluster", "hand-back", "--url"][..],
         &["cluster", "hand-back", "--generation", "1"],
@@ -2616,6 +2635,48 @@ fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
         .expect("probe lock") = Some(root.to_path_buf());
 }
 
+/// #4104: the promoted observer refuses the hand-back with `want`, as a 409
+/// naming the recovery path, and no membership, promotion marker or
+/// completed-promotion record changes.
+async fn assert_hand_back_refused(
+    observer: &ServerImpl,
+    want: crate::observer_hand_back::ObserverHandBackError,
+) {
+    async fn state(observer: &ServerImpl) -> impl PartialEq + std::fmt::Debug + use<> {
+        let members: Vec<_> = (0..3u64)
+            .map(|p| {
+                let part = observer.raft_registry().get(p).expect("promoted group");
+                let membership = part.raft.metrics().borrow().membership_config.clone();
+                (observer.i_lead_raft(p), membership)
+            })
+            .collect();
+        let marker = observer.observer_promotion_root().map(|root| {
+            std::fs::read(crate::promoted_lineage::marker_path(&root)).expect("promotion marker")
+        });
+        let completed = observer
+            .observer_promotion
+            .lock()
+            .await
+            .as_ref()
+            .map(|d| (d.generation, d.report.len()));
+        assert!(completed.is_some(), "the promotion record stands");
+        (members, marker, completed)
+    }
+    let before = state(observer).await;
+    assert_eq!(
+        observer.hand_back_observer_promotion().await.err(),
+        Some(want)
+    );
+    let resp = crate::observer_hand_back_handler(observer.clone()).await;
+    assert_eq!(resp.status(), http::StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .expect("body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("re-form the cluster"), "{body}");
+    assert_eq!(state(observer).await, before, "a refusal changes nothing");
+}
+
 /// #3703: a manually promoted observer persists its lineage. Its writes and
 /// its sole-voter role survive a restart of the node, and a promotion that
 /// failed part-way leaves no committed marker, so the node stays an
@@ -2712,6 +2773,12 @@ async fn promoted_observer_lineage_survives_a_restart() {
         .expect("committed marker");
     assert_eq!(marker.node, u64::from(OBSERVER));
     assert_eq!(marker.generation, 1);
+    // #4104 accepted limit: a disk-backed promoted observer never hands back.
+    assert_hand_back_refused(
+        observer,
+        crate::observer_hand_back::ObserverHandBackError::DiskBacked { node: observer_id },
+    )
+    .await;
     assert!(
         !crate::adopted_lineage::is_recorded(root.path(), 0),
         "the committed promotion retires the earlier adoption"

@@ -40960,7 +40960,13 @@ async fn observer_hand_back_handler(server: ServerImpl) -> Response {
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
     let (status, body) = match outcome {
         Ok(parts) => (StatusCode::OK, serde_json::json!({ "partitions": parts })),
-        Err(e @ (E::NotPromoted | E::InProgress | E::NoCaughtUpVoter { .. })) => (
+        Err(
+            e @ (E::NotPromoted
+            | E::InProgress
+            | E::NoCaughtUpVoter { .. }
+            | E::DiskBacked { .. }
+            | E::StorageUnknown { .. }),
+        ) => (
             StatusCode::CONFLICT,
             serde_json::json!({ "detail": e.to_string() }),
         ),
@@ -42425,6 +42431,9 @@ recover that lineage.\n\n\
 hand-back, run against the promoted observer once the voters returned, hands the vote of every\n\
 promoted partition back to a caught-up returning voter (the observer stays a learner). Refused,\n\
 with nothing changed, while any promoted partition has no caught-up returning voter.\n\
+Limit: in-memory nodes only. It is also refused when the promoted observer or a returning voter\n\
+has a data directory (or a returning voter does not say): voting then stays with the promoted\n\
+observer until you re-form the cluster (ADR 0072, Accepted limits).\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
 /// Parses `cluster promote-observer --generation <N> [--url <u>]` (or
@@ -42591,7 +42600,7 @@ fn gateway_usage() -> String {
          {name} [OPTIONS]\n  \
          {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n  \
          {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n  \
-         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters\n\n\
+         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters (in-memory nodes only)\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \

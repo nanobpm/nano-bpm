@@ -166,14 +166,12 @@ never promotes itself.
   `nanobpm-gateway-rest-server cluster hand-back [--url <observer base URL>]`. For every partition
   the observer leads through the published promotion, it changes the voters to the most
   caught-up non-observer learner (the same choice as `voters_without_observers`; the observer
-  stays a learner) and retires that partition from the durable promotion marker, so a restart
-  never resumes the promoted lineage. All-or-nothing preflight: it is refused (409), with nothing
-  changed, on a node that leads no promoted partition or while any promoted partition has no
-  caught-up returning voter. A membership change that fails part-way returns 500 listing the
-  partitions already handed back; a retry hands back the rest. A change that times out or errors
-  after it committed (this node no longer votes) counts as moved, and its marker entry is still
-  retired. A marker entry whose vote already moved (an earlier hand-back that failed to retire it)
-  is retired by the next hand-back even though the observer no longer leads that partition.
+  stays a learner). All-or-nothing preflight: it is refused (409), with nothing changed, on a node
+  that leads no promoted partition, while any promoted partition has no caught-up returning voter,
+  and on **disk-backed nodes** (see *Accepted limits*). A membership change that fails part-way
+  returns 500 listing the partitions already handed back; a retry hands back the rest. A change
+  that times out or errors after it committed (the committed membership excludes this node) counts
+  as moved.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
@@ -361,6 +359,19 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
 
 - **Lag per observer and partition** in metrics and the console topology:
   https://github.com/nanobpm/nano-bpm/issues/3591.
+
+## Accepted limits
+
+- **The operator hand-back works on in-memory nodes only**
+  (https://github.com/nanobpm/nano-bpm/issues/4104). It is refused (409) before anything changes
+  when the promoted observer or any selected returning voter keeps its Raft log on disk, or when a
+  returning voter does not report whether it does (`raftLogOnDisk` in its `PromotionLineages`
+  answer: unreachable, still recovering, or an older version). There is no force option. A
+  disk-backed returning voter holds a durable adoption record, so if the vote were moved directly
+  it would discard its log at its next restart, although it had become the sole voter. The
+  recovery path is the one that existed before the command: voting stays with the promoted
+  observer, which keeps serving, until the operator re-forms the cluster. https://github.com/nanobpm/nano-bpm/issues/4673
+  adds the durable protocol and lifts this limit.
 
 ## Consequences
 
