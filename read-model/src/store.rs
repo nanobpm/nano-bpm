@@ -3771,14 +3771,16 @@ impl JoinWaitingRow {
         rows.collect()
     }
 
-    /// Parks this token behind every token already parked (`token_seq` is
-    /// assigned here).
+    /// Parks this token. A new arrival (`token_seq` 0) is assigned a key
+    /// behind every token already parked; a row carried across a reseed keeps
+    /// its key, so the table (and the history digest) is unchanged by it.
     fn park(&self, conn: &Connection) -> rusqlite::Result<()> {
         conn.cexecute(
-            "INSERT INTO join_waiting_flows (instance_key, scope_key, join_element_id, \
-             source_element_id, flow_ordinal, taken_flow_id, taken_source_element_id, \
-             taken_target_element_id, process_definition_key, join_instance_key) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO join_waiting_flows (token_seq, instance_key, scope_key, \
+             join_element_id, source_element_id, flow_ordinal, taken_flow_id, \
+             taken_source_element_id, taken_target_element_id, process_definition_key, \
+             join_instance_key) \
+             VALUES (NULLIF(?11, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 self.instance_key,
                 self.scope,
@@ -3789,7 +3791,8 @@ impl JoinWaitingRow {
                 self.taken_source,
                 self.taken_target,
                 self.definition_key,
-                self.join_instance
+                self.join_instance,
+                self.token_seq
             ],
         )?;
         Ok(())
@@ -3983,6 +3986,14 @@ fn project_join_opened(
     scope: Option<Key>,
     element_instance_key: Key,
 ) -> rusqlite::Result<()> {
+    // Tokens a legacy (pre-#1580) arrival parked scope-less belong to the
+    // scope this open names, as in the engine (`rekey_unresolved_join`): a
+    // firing in another scope must not consume them.
+    conn.cexecute(
+        "UPDATE join_waiting_flows SET scope_key = ?2 \
+         WHERE instance_key = ?1 AND join_element_id = ?3 AND scope_key = -1 AND ?2 != -1",
+        params![instance_key as i64, join_scope_key(scope), join],
+    )?;
     conn.cexecute(
         &format!("UPDATE join_waiting_flows SET join_instance_key = ?4 WHERE {JOIN_ROWS}"),
         params![
@@ -34668,6 +34679,91 @@ mod element_instance_tests {
                 "reseed={reseed}"
             );
         }
+    }
+
+    /// #4207 review: a reseed carries parked tokens with their `token_seq`
+    /// keys (the history digest hashes them); a later arrival parks behind.
+    #[test]
+    fn reseed_keeps_parked_token_sequence_keys() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "a", "join", "f_2"),
+                &join_arrival("a", "join", 0),
+                &join_fired("join"),
+            ])
+            .unwrap();
+        let seqs = |store: &ReadStore| -> Vec<i64> {
+            let conn = store.conn.lock().unwrap();
+            crate::store::JoinWaitingRow::load(&conn, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.token_seq)
+                .collect()
+        };
+        assert_eq!(seqs(&store), vec![2]);
+        store.reset_for_reseed().unwrap();
+        assert_eq!(seqs(&store), vec![2], "the reseed keeps the key");
+        store
+            .export(&[
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_3"),
+                &join_arrival("a", "join", 0),
+            ])
+            .unwrap();
+        assert_eq!(seqs(&store), vec![2, 3]);
+    }
+
+    /// #4207 review: a scoped open binds tokens a legacy (scope-less)
+    /// arrival parked to its scope, as the engine does, so a firing of the
+    /// same join in another scope consumes its own token, not the legacy one.
+    #[test]
+    fn a_scoped_open_binds_legacy_tokens_to_its_scope() {
+        let arrive = |scope: Option<Key>| Event::ParallelJoinTokenArrived {
+            instance_key: INST,
+            element_id: "join".to_string(),
+            scope,
+            flow: Some(nanobpmn_engine_core::IncomingFlow {
+                from: "a".to_string(),
+                ordinal: 0,
+            }),
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_legacy"),
+                &arrive(None),
+                &Event::ParallelJoinOpened {
+                    instance_key: INST,
+                    element_instance_key: 9001,
+                    element_id: "join".to_string(),
+                    scope: Some(10),
+                },
+                &join_take(INST, "a", "join", "f_scoped"),
+                &arrive(Some(20)),
+                &Event::ParallelJoinFired {
+                    instance_key: INST,
+                    element_id: "join".to_string(),
+                    scope: Some(20),
+                },
+                &join_migrated(INST, "B", &[]),
+            ])
+            .unwrap();
+        let stamps = flow_stamps(&store);
+        assert_eq!(
+            (&*stamps["f_legacy"], &*stamps["f_scoped"]),
+            ("B", "p"),
+            "the scope-20 firing consumes its own token"
+        );
     }
 
     /// #4207 review: a token arriving in a slot a migration carried, over a
