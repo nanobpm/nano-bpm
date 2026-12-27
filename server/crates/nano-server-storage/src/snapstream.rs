@@ -440,7 +440,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 /// Off Unix std cannot open a directory handle, so there is nothing to sync.
 pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    File::open(sync_dir_of(path))?.sync_all()?;
+    crate::seglog::sync_file(&File::open(sync_dir_of(path))?)?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
@@ -471,7 +471,7 @@ fn promote_snapshot_with(
     path: &Path,
     dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
-    f.sync_all()?;
+    crate::seglog::sync_file(&f)?;
     ensure_path_names_handle(tmp, &f)?;
     std::fs::rename(tmp, path)?;
     // Re-check after the rename: a swap between the check and the rename must
