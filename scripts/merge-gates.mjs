@@ -34,6 +34,19 @@ export function readMergeGates() {
   };
 }
 
+/**
+ * The check names a job can post: its `name` (else its id), or both branches of
+ * a `${{ cond && 'A' || 'B' }}` name (#4660). Any other expression is returned
+ * as written.
+ */
+export function jobCheckNames(id, job) {
+  const name = job?.name ?? id;
+  const branches = String(name).match(
+    /^\$\{\{ [^'"|&]+(?:'[^']*')? && '([^']+)' \|\| '([^']+)' \}\}$/,
+  );
+  return branches ? [branches[1], branches[2]] : [name];
+}
+
 export function assertLocalGates({ protocol, workflow, workflows, mergify }) {
   const names = protocol.requiredChecks.map(({ name }) => name);
   assert.ok(names.length > 0, "The merge protocol must require CI checks");
@@ -42,7 +55,7 @@ export function assertLocalGates({ protocol, workflow, workflows, mergify }) {
     names.length,
     "Required checks must be unique",
   );
-  const jobs = Object.values(workflow.jobs);
+  const jobs = Object.entries(workflow.jobs);
   for (const { name, acceptedConclusions } of protocol.requiredChecks) {
     assert.ok(
       typeof name === "string" && name.trim() === name && name.length > 0,
@@ -52,7 +65,7 @@ export function assertLocalGates({ protocol, workflow, workflows, mergify }) {
       `${name} is interpreted as @app/check by Mergify`,
     );
     assert.equal(
-      jobs.filter((job) => job.name === name).length,
+      jobs.filter(([id, job]) => jobCheckNames(id, job).includes(name)).length,
       1,
       `Required check ${name} must identify exactly one CI job`,
     );
@@ -109,7 +122,7 @@ export function runsOnPullRequests(workflow) {
 
 /**
  * Every job of every pull-request workflow, as `{ workflow, name }` with the
- * check name (`name`, else the job id). #3307 widened the classification from
+ * check names (`jobCheckNames`). #3307 widened the classification from
  * ci.yml to these, since any of them posts a check on a PR. ci.yml is always
  * included, even when a fixture strips its triggers.
  */
@@ -118,10 +131,9 @@ export function pullRequestJobs({ workflow, workflows }) {
   return Object.entries(all)
     .filter(([file, wf]) => file === "ci.yml" || runsOnPullRequests(wf))
     .flatMap(([file, wf]) =>
-      Object.entries(wf.jobs ?? {}).map(([id, job]) => ({
-        workflow: file,
-        name: job?.name ?? id,
-      })),
+      Object.entries(wf.jobs ?? {}).flatMap(([id, job]) =>
+        jobCheckNames(id, job).map((name) => ({ workflow: file, name })),
+      ),
     );
 }
 

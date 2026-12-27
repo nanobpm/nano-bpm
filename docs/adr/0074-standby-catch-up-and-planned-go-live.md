@@ -225,10 +225,18 @@ The standby reports lag in events and bytes, and `ready` only when:
   would reject a valid upgrade. The read-model digest is therefore computed over a schema-normalized
   history projection: the `meta` table and other storage bookkeeping are excluded, and each table
   contributes only the columns both release schemas define, with columns a migration backfills
-  compared after the same backfill runs on both sides. Same-release checks use the full digest.
+  compared after the same backfill runs on both sides. Checks at one schema version and one set of
+  hashing rules use the full digest.
   At one schema version, the full digest hashes the columns the store repairs on every open
   (`UNGATED_REPAIRS`) as their repaired values, so a copy not yet opened by the current release
-  still matches.
+  still matches. Two releases at one schema version may still hash differently, so the full digest is
+  also keyed on a hashing-rules version (`HISTORY_DIGEST_RULES`,
+  https://github.com/nanobpm/nano-bpm/issues/4418). When the rules differ, the comparison uses the
+  normalized projection, which leaves the repaired columns out, and is a partial match at most. A
+  test pins the digests of a fixed history, so a change to the rules fails until the version is
+  bumped. The base copy's manifest records the source's rules. It holds only the full digest, so the
+  standby refuses a copy digested under other rules and names both versions; a release that bumps
+  the rules must keep computing the older ones if it is to accept copies from older sources.
   **(open)** I3 (https://github.com/nanobpm/nano-bpm/issues/4332) defines both projections. The
   engine's are in `engine-core/src/digest.rs` (`full_engine_digest`, `neutral_engine_digest`). The
   read model's is in `read-model/src/digest.rs`: each version-gated migration declares the columns
