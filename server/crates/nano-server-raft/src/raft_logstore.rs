@@ -1078,6 +1078,16 @@ impl RaftLogStore {
         self.append_entries(entries.iter().cloned())
     }
 
+    /// Test-only: puts every appended entry in its own segment, so each purged
+    /// entry is one segment unlink.
+    #[cfg(test)]
+    pub(crate) fn roll_every_entry_for_test(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seg_max_bytes = 1;
+    }
+
     /// Test-only: whether an append would DEFER its `fsync` (coalesce onto the
     /// async cadence) rather than fsync inline right now, given the store's mode,
     /// `coalesce_capable`, and the live recovery-relief flag. Mirrors the exact
