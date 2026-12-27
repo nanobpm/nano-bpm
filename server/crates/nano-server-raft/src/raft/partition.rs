@@ -76,6 +76,9 @@ pub struct RaftPartition {
     /// This member's recent chain digests and divergence latch (#1664),
     /// shared with its state machine and batcher.
     digest: DigestLedger,
+    /// The applied metadata, shared with the state machine: the applied, so
+    /// provably committed, membership ([`applied_membership`](Self::applied_membership)).
+    sm_meta: Arc<Mutex<super::state_machine::SmMeta>>,
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
     recovering: Arc<AtomicBool>,
@@ -189,6 +192,7 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -220,6 +224,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -286,6 +291,7 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(true));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -321,6 +327,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -592,6 +599,7 @@ impl RaftPartition {
         let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
         let published_builds = state_machine.published_builds();
         let sm_halt = state_machine.halt_handle();
+        let sm_meta = state_machine.meta_handle();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -655,6 +663,7 @@ impl RaftPartition {
             orphan_stop,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
+            sm_meta,
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
@@ -1450,6 +1459,18 @@ impl RaftPartition {
     /// volatile (in-memory-log) partition. Read by the compaction governor.
     pub fn log_bytes(&self) -> i64 {
         self.log_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The membership this member last APPLIED. Applied implies committed, so
+    /// unlike the metrics' `membership_config` (the EFFECTIVE one) it is never
+    /// a merely appended entry, and a later uncommitted one does not hide it.
+    /// Readable after a core shutdown.
+    pub fn applied_membership(&self) -> openraft::StoredMembership<NodeId, BasicNode> {
+        self.sm_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_membership()
+            .clone()
     }
 
     /// Whether this group's committed membership is a JOINT config (more than one

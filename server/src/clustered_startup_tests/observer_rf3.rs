@@ -3202,6 +3202,82 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4104 review: a bystander decides from the COMMITTED membership. Observer B
+/// applied the committed hand-back `[0]`, then receives an uncommitted
+/// learner-only membership (same voter) before its next follow tick, and voter
+/// 0 is lost. B still moves the register, so A, now a reachable learner, does
+/// not block B's promotion. Red before the fix: only the effective membership
+/// was read, whose entry is not applied, so B kept naming A the incumbent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncommitted_learner_change_does_not_hide_a_committed_hand_back() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    lose_every_voter(&nodes).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let report = a.promote_observer(1).await.expect("A is promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let promoted = registers_of(a);
+    assert!(
+        eventually(|| registers_of(b) == promoted).await,
+        "B follows A's lineage"
+    );
+    for o in [3, 4] {
+        set_link(&nodes, 0, o, true).await;
+    }
+    assert!(applies_every_log(b, a).await, "B catches up");
+    assert!(applies_every_log(&nodes[0], a).await, "voter 0 catches up");
+    hand_back_to_voter_0(&nodes).await;
+    assert!(applies_every_log(b, &nodes[0]).await, "B follows voter 0");
+    for o in [3, 4] {
+        set_link(&nodes, 0, o, false).await;
+    }
+    assert_eq!(registers_of(b), promoted, "B has not ticked yet");
+
+    for p in 0..3u64 {
+        let leader = nodes[0].raft_registry().get(p).expect("voter 0's group");
+        let (last, membership) = {
+            let m = leader.raft.metrics();
+            let m = m.borrow();
+            (
+                m.last_applied.expect("applied"),
+                m.membership_config.membership().clone(),
+            )
+        };
+        let mut members: std::collections::BTreeMap<u64, _> =
+            membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
+        members.insert(9, openraft::BasicNode::default());
+        let learner_only = openraft::Entry::<crate::raft::RaftConfig> {
+            log_id: openraft::LogId::new(last.leader_id, last.index + 1),
+            payload: openraft::EntryPayload::Membership(openraft::Membership::new(
+                vec![std::collections::BTreeSet::from([0])],
+                members,
+            )),
+        };
+        append_as(b, p, &leader, vec![learner_only], Some(last)).await;
+        let part = b.raft_registry().get(p).expect("B's member");
+        assert!(
+            eventually(|| {
+                let m = part.raft.metrics();
+                let m = m.borrow();
+                m.membership_config.log_id().map(|l| l.index) == Some(last.index + 1)
+                    && m.last_applied == Some(last)
+            })
+            .await,
+            "B holds the learner change of partition {p} uncommitted"
+        );
+    }
+
+    let report = b
+        .promote_observer(2)
+        .await
+        .expect("B is promoted although A, now a learner, is reachable");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    shutdown_cluster(&nodes, Vec::new()).await;
+}
+
 /// #4104 review: a hand-back whose final membership was appended but never
 /// committed is still owed. OpenRaft then no longer reports the observer as
 /// leader of p0, so a retry must not skip it: it fails naming p0, touches no

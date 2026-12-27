@@ -178,7 +178,9 @@ never promotes itself.
   observer to the new voter at the next epoch. No message carries this. Every node derives it from
   the replicated membership (`moved_vote_register`), because nodes other than the two involved read
   the register too. Only the new voter moves it on its own appended entry (it is the only voter of
-  that configuration); every other node waits until the final membership is committed. A final
+  that configuration); every other node decides from its committed (applied) membership alone, so
+  it waits until the final membership is committed, and a later uncommitted change (say, a learner
+  addition) does not hide a hand-back that did commit. A final
   entry that is only appended does not prove the new voter holds it: it may still self-promote a
   fresh log at the same epoch, and a bystander that never learns of the commit keeps its old
   register, so that announcement rebuilds it as a receiver. So, if the new voter is lost as well, another observer can be promoted while

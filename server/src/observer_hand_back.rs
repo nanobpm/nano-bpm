@@ -167,36 +167,58 @@ pub(crate) fn admit_returning_voter(
 /// The register `(epoch, leader)` a partition's promotion identity moves to
 /// once an operator hand-back moved its vote, or `None` when it did not move.
 /// `register` names a promoted observer (`leader_is_observer`) and
-/// `sole_voter` is the only voter, if there is exactly one, of the local
-/// member of THAT lineage (`sole_is_observer`: a configured observer).
+/// `sole_voter` is the [`vote_holder`] of the local member of THAT lineage
+/// (`sole_is_observer`: a configured observer).
 ///
 /// The identity goes to the new voter at the superseding epoch `epoch + 1`,
 /// as an automatic hand-off does. Every node derives the same value, since
-/// only the operator hand-back moves a promoted observer's vote. The new
-/// voter itself (`i_am_new_voter`) may move on its own appended entry: it is
-/// the only voter of that configuration, so its log holds the entry. Every
-/// other node must see the change `committed`. A lone new voter in its log
-/// only proves the joint configuration committed, not that the new voter
-/// holds the final entry: it may still self-promote a FRESH log at the same
-/// `epoch + 1`, and a bystander that had moved early would take that
-/// announcement for a duplicate and keep the abandoned log. A bystander that
-/// never learns of the commit keeps its old register, so the new voter's
-/// announcement wins and rebuilds it as a receiver. Total.
+/// only the operator hand-back moves a promoted observer's vote. Total.
 pub(crate) fn moved_vote_register(
     register: (u64, u64),
     leader_is_observer: bool,
     sole_voter: Option<u64>,
     sole_is_observer: bool,
-    i_am_new_voter: bool,
-    committed: bool,
 ) -> Option<(u64, u64)> {
     let (epoch, leader) = register;
     let voter = sole_voter?;
-    if !leader_is_observer || sole_is_observer || voter == leader || (!i_am_new_voter && !committed)
-    {
+    if !leader_is_observer || sole_is_observer || voter == leader {
         return None;
     }
     Some((epoch.checked_add(1)?, voter))
+}
+
+/// The sole voter node `me` may act on, from the only voter (if exactly one)
+/// of its latest LOGGED membership (`effective_sole`) and of its COMMITTED
+/// one (`committed_sole`).
+///
+/// The new voter itself may move on its own appended entry: it is the only
+/// voter of that configuration, so its log holds the entry. Every other node
+/// decides from the committed membership alone, in both directions. An
+/// appended lone new voter only proves the joint configuration committed, not
+/// that the new voter holds the final entry: it may still self-promote a
+/// FRESH log at the same next epoch, and a bystander that had moved early
+/// would take that announcement for a duplicate and keep the abandoned log.
+/// Conversely, a later uncommitted membership (say, a learner addition) does
+/// not undo a committed hand-back. A bystander that never learns of the commit
+/// keeps its old register, so the new voter's announcement wins and rebuilds
+/// it as a receiver. Total.
+pub(crate) fn vote_holder(
+    me: u64,
+    effective_sole: Option<u64>,
+    committed_sole: Option<u64>,
+) -> Option<u64> {
+    if effective_sole == Some(me) {
+        Some(me)
+    } else {
+        committed_sole
+    }
+}
+
+/// The only voter of `membership`, if it has exactly one.
+fn sole_voter_of(membership: &openraft::Membership<u64, openraft::BasicNode>) -> Option<u64> {
+    let mut voters = membership.voter_ids();
+    let first = voters.next();
+    first.filter(|_| voters.next().is_none())
 }
 
 /// One tick of a promoted lineage's step-down fence for a partition.
@@ -307,26 +329,17 @@ impl ServerImpl {
         let Some(part) = self.raft.get(p) else {
             return;
         };
-        let (sole_voter, committed) = {
-            let metrics = part.raft.metrics();
-            let m = metrics.borrow();
-            let mut voters = m.membership_config.membership().voter_ids();
-            let first = voters.next();
-            (
-                first.filter(|_| voters.next().is_none()),
-                crate::promoted_lineage_server::membership_provably_committed(
-                    m.membership_config.log_id().as_ref().map(|l| l.index),
-                    m.last_applied.as_ref().map(|l| l.index),
-                ),
-            )
-        };
+        // The metrics only publish the EFFECTIVE membership, which may be a
+        // later uncommitted one: the committed one is the applied one.
+        let effective_sole =
+            sole_voter_of(part.raft.metrics().borrow().membership_config.membership());
+        let committed_sole = sole_voter_of(part.applied_membership().membership());
+        let sole_voter = vote_holder(me, effective_sole, committed_sole);
         let Some((epoch, voter)) = moved_vote_register(
             register,
             true,
             sole_voter,
             sole_voter.is_some_and(is_observer),
-            sole_voter == Some(me),
-            committed,
         ) else {
             return;
         };
@@ -639,22 +652,27 @@ mod tests {
 
     #[test]
     fn the_promotion_identity_moves_with_the_vote() {
-        // The new voter moves on its own appended entry.
-        for committed in [false, true] {
-            assert_eq!(
-                moved_vote_register((7, 3), true, Some(0), false, true, committed),
-                Some((8, 0))
-            );
-        }
-        // Every other node (the old leader included) waits for the commit.
         assert_eq!(
-            moved_vote_register((7, 3), true, Some(0), false, false, false),
-            None
-        );
-        assert_eq!(
-            moved_vote_register((7, 3), true, Some(0), false, false, true),
+            moved_vote_register((7, 3), true, Some(0), false),
             Some((8, 0))
         );
+    }
+
+    #[test]
+    fn only_the_new_voter_acts_on_an_appended_membership() {
+        // The new voter (0) moves on its own appended entry.
+        for committed in [None, Some(3), Some(0)] {
+            assert_eq!(vote_holder(0, Some(0), committed), Some(0));
+        }
+        // Every other node (the old leader included) decides from the
+        // committed membership, whatever is appended after it.
+        for me in [2, 3, 4] {
+            for effective in [None, Some(0), Some(1)] {
+                for committed in [None, Some(3), Some(0)] {
+                    assert_eq!(vote_holder(me, effective, committed), committed);
+                }
+            }
+        }
     }
 
     #[test]
@@ -667,14 +685,7 @@ mod tests {
             ((u64::MAX, 3), true, Some(0), false), // no superseding epoch
         ] {
             assert_eq!(
-                moved_vote_register(
-                    register,
-                    leader_is_observer,
-                    sole,
-                    sole_is_observer,
-                    false,
-                    true
-                ),
+                moved_vote_register(register, leader_is_observer, sole, sole_is_observer),
                 None
             );
         }
