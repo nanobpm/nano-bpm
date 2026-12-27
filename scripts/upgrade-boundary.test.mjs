@@ -242,15 +242,22 @@ test("standby-ref follows the published release, not HEAD's version (#4335)", ()
     }
     assert.ok(!existsSync(resolve(f.dir, "out")));
 
-    // Published: the same HEAD version now has a source, across a boundary too.
+    // Tagged in this clone only: not a release, so HEAD is never its own source.
     git("tag", "v0.3.0");
+    const local = f.run(["standby-ref"], "0.3.0");
+    assert.equal(local.status, 0, local.stderr);
+    assert.equal(local.stdout, "");
+    assert.match(local.stderr, /newest release v0\.2\.0 has no standby source side yet/);
+
+    // Published: the same HEAD version now has a source, across a boundary too.
+    git("push", "-q", "origin", "v0.3.0");
     const r = f.run(["standby-ref"], "0.3.0");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim(), "v0.3.0");
 
     // No release tags (a shallow clone) is an error, never a skip.
     git("tag", "-d", "v0.1.0", "v0.2.0", "v0.3.0");
-    git("push", "-q", "origin", ":v0.1.0", ":v0.2.0");
+    git("push", "-q", "origin", ":v0.1.0", ":v0.2.0", ":v0.3.0");
     const none = f.run(["standby-ref"], "0.3.0");
     assert.notEqual(none.status, 0);
     assert.match(none.stderr, /no release tag in HEAD's history/);
@@ -300,6 +307,44 @@ test("a failed tag refresh is an error, never a skip or a stale release", () => 
       assert.equal(ok.status, 0, `${args[0]}: ${ok.stderr}`);
     }
   } finally { f.cleanup(); }
+});
+
+test("no command chooses a tag that origin does not have", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const add = (path, text) => {
+      mkdirSync(dirname(resolve(f.dir, path)), { recursive: true });
+      writeFileSync(resolve(f.dir, path), text);
+    };
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n}\n");
+    add("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
+    git("add", "-A");
+    git("commit", "-qm", "a release every command accepts");
+    git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
+    // The same content under a newer tag that was never pushed.
+    git("commit", "-q", "--allow-empty", "-m", "unpublished");
+    git("tag", "v0.2.2");
+    add("engine-core/src/event.rs", "pub enum Event {\n    Old,\n    EnforcementPolicyFenced,\n}\n");
+    git("commit", "-qam", "HEAD");
+
+    const refs = [["old-ref", "feat-y"], ["tls-ref"], ["downgrade-ref"], ["standby-ref"]];
+    for (const [when, want] of [["before", "v0.2.1"], ["after", "v0.2.2"]]) {
+      if (when === "after") git("push", "-q", "origin", "v0.2.2");
+      for (const args of refs) {
+        const r = f.run(args, "0.2.5");
+        assert.equal(r.status, 0, `${args[0]}: ${r.stderr}`);
+        assert.equal(r.stdout.trim(), want, `${args[0]} ${when} v0.2.2 is published`);
+      }
+    }
+  } finally { f.cleanup(); }
+});
+
+test("the harness lists release tags from origin only, in one place", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  assert.doesNotMatch(sh, /\btag (--list|-l)\b/);
+  assert.equal(sh.match(/ls-remote --/g)?.length, 1);
 });
 
 test("the marker standby-ref looks for is in this tree", () => {
@@ -378,6 +423,7 @@ test("a tag carrying the feature is never misread as lacking it (SIGPIPE under p
     writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + "// filler\n".repeat(400_000));
     git("commit", "-qam", "big");
     git("tag", "v0.2.1");
+    git("push", "-q", "origin", "v0.2.1");
     for (let i = 0; i < 5; i++) {
       const r = f.run(["old-ref"], "0.2.5");
       assert.equal(r.status, 0, r.stderr);
@@ -397,6 +443,7 @@ for (const what of ["blob", "tree"]) {
       writeFileSync(resolve(f.dir, featRel), 'const F: &[&str] = &["feat-x"]; // unique\n');
       git("commit", "-qam", "unique");
       git("tag", "v0.2.1");
+      git("push", "-q", "origin", "v0.2.1");
       const oid = what === "blob"
         ? git("rev-parse", `v0.2.1:${featRel}`).trim()
         : git("rev-parse", `v0.2.1:${dirname(featRel)}`).trim();

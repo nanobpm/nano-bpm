@@ -128,20 +128,38 @@ ref_has_feature() {
   ref_file_contains "$1" "$FEATURES_SRC" "\"$2\""
 }
 
-# Refreshes the release tags. A failure is an error: from stale tags a command
-# could report a skip, or test an older release, although a newer one that
-# qualifies is published. To run offline, pass REF where the command takes one.
-fetch_release_tags() {
-  git -C "$ROOT" fetch --quiet --tags origin >&2 && return 0
-  echo "::error::could not refresh the release tags from origin; not choosing a release from stale tags" >&2
-  return 1
+# Prints the published release tags in HEAD's history, newest first. Published
+# means origin has the tag: `fetch --tags` keeps tags that exist only in this
+# clone, and one of those could make a command test HEAD against itself. Any
+# failure is an error: from stale tags a command could report a skip, or test an
+# older release, although a newer one that qualifies is published. The tags are
+# listed before the fetch, so every listed tag is present after it. Capture the
+# output (`tags=$(release_tags) || return 1`): a `for` over it hides a failure.
+# To run offline, pass REF where the command takes one.
+release_tags() {
+  local listing ref tag rc
+  if ! listing="$(git -C "$ROOT" ls-remote --tags --refs --sort=-v:refname origin 'refs/tags/v[0-9]*')" ||
+    ! git -C "$ROOT" fetch --quiet --tags origin >&2; then
+    echo "::error::could not refresh the release tags from origin; not choosing a release from stale tags" >&2
+    return 1
+  fi
+  while read -r _ ref; do
+    [ -n "$ref" ] || continue
+    tag="${ref#refs/tags/}"
+    rc=0
+    git -C "$ROOT" merge-base --is-ancestor "$ref" HEAD || rc=$?
+    case "$rc" in
+      0) echo "$tag" ;;
+      1) ;;
+      *) echo "::error::could not check whether $tag is in HEAD's history" >&2; return 1 ;;
+    esac
+  done <<<"$listing"
 }
 
 cmd_old_ref() {
-  local feature="$1" tag
-  fetch_release_tags || return 1
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  local feature="$1" tag tags
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
     if ! ref_has_feature "$tag" "$feature"; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
@@ -303,10 +321,9 @@ cmd_run() {
 # "the release operators run today links with this build". Prints nothing
 # (with a notice) when the newest release cannot roll onto HEAD.
 cmd_tls_ref() {
-  local tag boundary rc
-  fetch_release_tags || return 1
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  local tag tags boundary rc
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
     rc=0
     boundary=$(check_straddle "$tag") || rc=$?
     case "$rc" in
@@ -362,16 +379,15 @@ event_has_variant() {
   if grep -qxF "$variant" <<<"$names"; then echo yes; else echo no; fi
 }
 cmd_downgrade_ref() {
-  local variant="${1:-$DOWNGRADE_VARIANT}" tag
-  fetch_release_tags || return 1
+  local variant="${1:-$DOWNGRADE_VARIANT}" tag tags
+  tags=$(release_tags) || return 1
   local has
   has=$(event_has_variant HEAD "$variant") || return 1
   if [ "$has" != yes ]; then
     echo "::error::HEAD's Event enum has no '$variant' variant" >&2
     return 1
   fi
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  for tag in $tags; do
     has=$(event_has_variant "$tag" "$variant") || return 1
     if [ "$has" = no ]; then
       echo "$tag"
@@ -401,14 +417,13 @@ cmd_downgrade_run() {
 STANDBY_SRC=server/src/standby/handover.rs
 STANDBY_MARK='"/standby/v1/handover/drain"'
 cmd_standby_ref() {
-  local tag
-  fetch_release_tags || return 1
+  local tag tags
+  tags=$(release_tags) || return 1
   if ! ref_file_contains HEAD "$STANDBY_SRC" "$STANDBY_MARK"; then
     echo "::error::HEAD's $STANDBY_SRC has no $STANDBY_MARK: update the standby source marker" >&2
     return 1
   fi
-  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
-    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+  for tag in $tags; do
     if ref_file_contains "$tag" "$STANDBY_SRC" "$STANDBY_MARK"; then
       echo "$tag"
     else
