@@ -502,7 +502,7 @@ install -m 755 marker "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"`);
 });
 
 test("CI caches the old binary by commit, not by a tag that can move (#4568)", () => {
-  const yml = readFileSync(resolve(root, ".github/workflows/upgrade-harness-nightly.yml"), "utf8");
+  const yml = readFileSync(resolve(root, ".github/workflows/upgrade-harness.yml"), "utf8");
   const keys = yml.match(/key: upgrade-harness-old-bin-.*/g);
   assert.ok(keys?.length >= 4);
   for (const key of keys) assert.match(key, /steps\.old\.outputs\.commit \}\}$/);

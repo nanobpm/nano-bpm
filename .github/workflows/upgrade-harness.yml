@@ -1,0 +1,318 @@
+# Mixed-binary upgrade harness for capability latches (#2052), as a reusable
+# workflow with two callers (#4660):
+#
+#   * ci.yml `upgrade-harness`: Mergify batches whose changes match the
+#     `upgradeharness` path filter, and PRs that opt in with the
+#     `ci:upgrade-harness` label. The required `merge-gates (CI job
+#     classification)` check needs it, so a failure blocks the batch.
+#   * upgrade-harness-nightly.yml: the nightly and manual runs.
+#
+# Runs a real 3-node Raft cluster that mixes the previous release's server
+# binary with this build and checks the latch contract: no latch and no
+# divergence while an old member is present, the latch only after a full
+# rolling upgrade, recovery on both sides of it, and rollback refusal. All
+# logic lives in scripts/upgrade-harness.sh + server/tests/upgrade_e2e.rs, so a
+# run reproduces locally with `scripts/upgrade-harness.sh run <dir>`. No retries.
+#
+# Job timeouts stay below Mergify's 90 min `checks_timeout`, so a hung leg fails
+# the batch with a log. The longest leg measured 27 min (December 2026).
+
+name: Upgrade harness (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Old release tag (default: newest tag predating the capability)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }}${{ matrix.tag && format(' @ {0}', matrix.tag) || '' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per capability latch under test. `allow-unreleased`: when
+        # no release lacking the latch can roll onto HEAD (it landed in the
+        # same cycle as an upgrade boundary), use the newest main commit
+        # before it as the previous build (#2404), instead of skipping.
+        include:
+          - feature: message-correlation-ack-v1
+            allow-unreleased: ''
+          - feature: start-dispatch-ack-v1
+            allow-unreleased: '1'
+          # #3177: ad-hoc script tools (#2906) across the upgrade.
+          - feature: adhoc-script-tools-v1
+            allow-unreleased: '1'
+          # #4063: staged scope-teardown announcements (#3698, cluster
+          # version 20), the RELEASE.md 1e2 check against the previous release.
+          - feature: scope-teardown-stages-v1
+            allow-unreleased: ''
+          # #4103 (RELEASE.md section 1e2): staged signal recipient output
+          # (#3611 / #4052, cluster version 21) across the upgrade, with a
+          # really oversized recipient, restart replay, a snapshot install
+          # and rollback refusal.
+          - feature: signal-output-staging-v1
+            allow-unreleased: ''
+          # #4222 (RELEASE.md section 1e2): ad-hoc sub-process output
+          # mappings (cluster version 22) across the upgrade.
+          - feature: adhoc-container-outputs-v1
+            allow-unreleased: '1'
+          # #4237 (RELEASE.md section 1e2): the capability activation latch
+          # (cluster version 23) across the upgrade.
+          - feature: capability-activation-latch-v1
+            allow-unreleased: ''
+          # #3954: the engine enforcement setting (#4083) turned on across a
+          # rolling upgrade. The setting is not a cluster capability, so
+          # `old-ref` cannot derive the release: pin the newest one that has
+          # the replicated policy (authz-enforcement-policy-v3) but not the
+          # setting. The test checks both properties of the binary itself.
+          - feature: engine-authorization-enforcement
+            allow-unreleased: ''
+            tag: v0.27.0
+          # #3954 case 2 (#3519): a cluster that already enforces engine
+          # grants, rolled onto HEAD, which leaves engine-checked commands to
+          # the engine. Not a capability `old-ref` can derive either: pin the
+          # newest release that ships the enforcement setting but not
+          # authz-caller-retention-v1. The test checks both on the binary.
+          - feature: engine-authorization-delegation
+            allow-unreleased: ''
+            tag: v0.29.0
+          # #4128: sequence-flow ids across a rolling upgrade. Not a
+          # capability: v0.24.0 started writing them without a new one.
+          # HEAD must match a release that drops them (before v0.24.0) and
+          # one that writes them (v0.24.0 to v0.27.0), so both are pinned.
+          - feature: sequence-flow-ids
+            allow-unreleased: ''
+            tag: v0.21.0
+          - feature: sequence-flow-ids
+            allow-unreleased: ''
+            tag: v0.27.0
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the old release tag
+        id: old
+        env:
+          INPUT_TAG: ${{ inputs.tag || matrix.tag }}
+          NANO_UPGRADE_FEATURE: ${{ matrix.feature }}
+          NANO_UPGRADE_ALLOW_UNRELEASED: ${{ matrix.allow-unreleased }}
+        run: |
+          tag="$INPUT_TAG"
+          [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh old-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            commit=$(git rev-parse --verify "$tag^{commit}")
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache the old release binary
+        # Empty tag: no release lacking the feature can roll to HEAD across the
+        # upgrade-boundaries.json ledger (#2132); the run step then skips.
+        if: steps.old.outputs.tag != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the upgrade scenarios
+        env:
+          NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          NANO_UPGRADE_FEATURE: ${{ matrix.feature }}
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-harness-logs-${{ matrix.feature }}${{ matrix.tag && format('-{0}', matrix.tag) || '' }}
+          path: ${{ runner.temp }}/upgrade/runs/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # /cluster TLS interop with the previous release (#2742): the newest
+  # rolling-upgradable release (pinned to ecdsa-p384, #2912) next to HEAD,
+  # HEAD with ecdsa-p384 and with its default mldsa65 +
+  # NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true.
+  cluster-tls-interop:
+    name: cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the old release tag
+        id: old
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh tls-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            commit=$(git rev-parse --verify "$tag^{commit}")
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache the old release binary
+        if: steps.old.outputs.tag != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the cluster TLS interop scenarios
+        env:
+          NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh tls-run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-tls-interop-logs
+          path: ${{ runner.temp }}/upgrade/runs/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Downgrade refusal with a real previous-release binary (#4005): this build
+  # writes fenced, snapshotted storage on a single node; the newest release
+  # whose Event enum predates the fence record (derived from git, cached by
+  # tag) must refuse it fail closed, without serving it and without changing
+  # the journal or snapshot. The in-process counterpart with a frozen reader
+  # contract is crates/nano-server-storage/tests/cross_release_recovery.rs.
+  downgrade-refusal:
+    name: downgrade-refusal (previous release binary over HEAD's fenced storage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the previous release
+        # Always derived: the dispatch `tag` input names a capability baseline,
+        # which may already know the fence record.
+        id: old
+        run: |
+          tag=$(scripts/upgrade-harness.sh downgrade-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify "$tag^{commit}")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Cache the previous release binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the downgrade refusal scenario
+        env:
+          NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh downgrade-run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
+      - name: Upload server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: downgrade-refusal-logs
+          path: ${{ runner.temp }}/upgrade/runs/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Planned go-live and no-write rollback with an older source (#4568): the
+  # newest release that has `standby go-live` (until one exists, the commit that
+  # added it) hands over to HEAD under load, takes the lead back, and each build
+  # respects the other's fence.
+  standby-go-live:
+    name: standby-go-live (older source -> HEAD, go-live and rollback)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the older source
+        # Always derived: the dispatch `tag` input names a capability baseline,
+        # which may predate go-live.
+        id: old
+        run: |
+          tag=$(scripts/upgrade-harness.sh go-live-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify "$tag^{commit}")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Cache the older binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.commit }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the cross-release go-live scenarios
+        env:
+          OLD_REF: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh go-live-run "$RUNNER_TEMP/upgrade" "$OLD_REF"

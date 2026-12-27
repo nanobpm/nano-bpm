@@ -12,7 +12,7 @@
 //!
 //! The `cross_release_*` tests (#4568) run the source on an older build. They
 //! are ignored unless `scripts/upgrade-harness.sh go-live-run` provides it
-//! (nightly, `upgrade-harness-nightly.yml`).
+//! (`upgrade-harness.yml`, nightly and on merge batches).
 
 #![cfg(unix)]
 #![allow(
