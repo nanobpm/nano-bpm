@@ -15,6 +15,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
 mod usage_metrics_rf3;
 
@@ -832,6 +833,53 @@ async fn deployment_seed_emits_suspension_before_any_definition() {
     let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
     let d = batch_of(&|e| matches!(e, Event::ProcessDeployed { .. }));
     assert!(s <= d, "suspension batch {s} after definition batch {d}");
+}
+
+/// #4560: `/debug/instances` counts cold-spilled instances, so a replica that
+/// shed its dormant instances reports the same `instances`/`jobs` as one that
+/// did not, while a replica that really lacks an instance does not.
+#[test]
+fn instances_debug_counts_include_cold_spilled_instances() {
+    let replica = |instances: usize| {
+        let mut j = Journal::in_memory_partition(0);
+        let store = varspill::VarSpillStore::open(None).expect("in-memory store");
+        j.set_cold_spill(Arc::new(store), 1, 0);
+        for _ in 0..instances {
+            deploy_and_create(&mut j);
+        }
+        j
+    };
+    let counts = |j: &Journal| {
+        let summary = instances_debug_summary(j, 0);
+        let (counts, _) = summary.split_once(" activated_idx=").expect("summary");
+        counts.trim().to_string()
+    };
+    let resident = replica(3);
+    let mut spilled = replica(3);
+    assert_eq!(spilled.force_cold_spill_all(), 3);
+    assert!(spilled.state().instances.is_empty(), "precondition: cold");
+
+    let expected = r#"instances={"Active": 3} jobs={"Created": 3}"#;
+    assert_eq!(counts(&resident), expected);
+    assert_eq!(counts(&spilled), expected);
+    assert!(instances_debug_summary(&spilled, 0).contains(" cold_instances=3\n"));
+
+    let mut lacking = replica(2);
+    assert_ne!(counts(&lacking), expected);
+    assert_eq!(lacking.force_cold_spill_all(), 2);
+    assert_ne!(
+        counts(&lacking),
+        expected,
+        "spilling must not hide the loss"
+    );
+
+    // Paged back in: counted once, as resident.
+    let jobs = spilled.activate_jobs("demo-work", "w", 1, 1_000, 0);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        counts(&spilled),
+        r#"instances={"Active": 3} jobs={"Activated": 1, "Created": 2}"#
+    );
 }
 
 /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill

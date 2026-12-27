@@ -32113,7 +32113,7 @@ impl ServerImpl {
                 let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
                     // until rebuilt from disk — the tick skips it whole.
-                    if journal.is_fenced() {
+                    if journal.refuses_writes() {
                         return (false, Vec::new());
                     }
                     // Without Raft this journal is the partition's only
@@ -32218,7 +32218,7 @@ impl ServerImpl {
                 // `operationReference`.
                 let keys = handle
                     .with(|journal| {
-                        if journal.is_fenced() {
+                        if journal.refuses_writes() {
                             Vec::new()
                         } else {
                             journal.pending_fanout_keys()
@@ -32228,7 +32228,7 @@ impl ServerImpl {
                 for key in keys {
                     let (events, operation_reference) = handle
                         .with(move |journal| {
-                            if journal.is_fenced() {
+                            if journal.refuses_writes() {
                                 (Vec::new(), None)
                             } else {
                                 journal.continue_fanout(key, now)
@@ -39924,6 +39924,111 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
         .expect("peers debug response builds")
 }
 
+/// One partition's part of [`instances_debug_body`]. `instances` and `jobs`
+/// count everything this member holds, cold-spilled instances included (#4560):
+/// each member spills on its own memory pressure, so resident-only counts would
+/// make replicas that agree look divergent. Every other figure, and the sample,
+/// covers resident state only; `cold_instances` says how many are not in it.
+fn instances_debug_summary(journal: &Journal, now: u64) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let s = journal.engine().state();
+    let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for state in journal.held_instance_states() {
+        let label = match state {
+            ProcessInstanceState::Active => "Active",
+            ProcessInstanceState::Completed => "Completed",
+            ProcessInstanceState::Terminated => "Terminated",
+            ProcessInstanceState::Terminating => "Terminating",
+            ProcessInstanceState::Suspended => "Suspended",
+        };
+        *inst_states.entry(label).or_default() += 1;
+    }
+    let mut active_no_job = 0usize; // Active instance, no owning job at all
+    let mut active_with_incident = 0usize;
+    let mut sample = String::new();
+    let mut sampled = 0usize;
+    for inst in s.instances.values() {
+        if !matches!(inst.state, ProcessInstanceState::Active) {
+            continue;
+        }
+        if !inst.incidents.is_empty() {
+            active_with_incident += 1;
+        }
+        // Jobs owned by this instance and their live state.
+        let job_keys = s.jobs_by_instance.get(&inst.key);
+        let has_job = job_keys.is_some_and(|js| !js.is_empty());
+        if !has_job {
+            active_no_job += 1;
+        }
+        if sampled < 20 {
+            sampled += 1;
+            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
+            let jobs: Vec<String> = job_keys
+                .map(|js| {
+                    js.iter()
+                        .filter_map(|k| s.jobs.get(k))
+                        .map(|j| {
+                            let due = j
+                                .deadline
+                                .map(|d| if d <= now { "DUE" } else { "future" })
+                                .unwrap_or("none");
+                            format!(
+                                "{:?}(act={} dl={:?} due={} worker={:?})",
+                                j.state, j.activated, j.deadline, due, j.worker
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                sample,
+                "    inst={} elems={:?} incidents={} jobs={:?}",
+                inst.key,
+                elems,
+                inst.incidents.len(),
+                jobs
+            );
+        }
+    }
+    let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for state in journal.held_job_states() {
+        let label = match state {
+            nanobpmn_engine_core::JobState::Created => "Created",
+            nanobpmn_engine_core::JobState::Activated => "Activated",
+            nanobpmn_engine_core::JobState::Failed => "Failed",
+            nanobpmn_engine_core::JobState::Errored => "Errored",
+            nanobpmn_engine_core::JobState::Canceled => "Canceled",
+            nanobpmn_engine_core::JobState::Completed => "Completed",
+        };
+        *job_states.entry(label).or_default() += 1;
+    }
+    let activated_due = s
+        .activated_jobs
+        .iter()
+        .filter(|k| {
+            s.jobs
+                .get(*k)
+                .and_then(|j| j.deadline)
+                .is_some_and(|d| d <= now)
+        })
+        .count();
+    let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
+    format!(
+        "  instances={inst_states:?} jobs={job_states:?} \
+         activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
+         active_no_job={active_no_job} active_with_incident={active_with_incident} \
+         active_incidents_total={} cold_instances={}\n{sample}",
+        s.activated_jobs.len(),
+        s.incidents
+            .values()
+            .filter(|i| matches!(i.state, IncidentState::Active))
+            .count(),
+        journal.cold_count(),
+    )
+}
+
 /// Diagnostic dump of non-terminal instance / job state, per partition this node
 /// hosts (owned or replica). Characterizes "wedged" instances that remain
 /// `Active` after load drains: for each partition it reports state histograms
@@ -39935,7 +40040,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
 async fn instances_debug_body(server: &ServerImpl) -> Response {
-    use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
     let now = now_millis();
@@ -39955,100 +40059,7 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             continue;
         };
         let summary = handle
-            .with(move |journal| {
-                let s = journal.engine().state();
-                let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
-                let mut active_no_job = 0usize; // Active instance, no owning job at all
-                let mut active_with_incident = 0usize;
-                let mut sample = String::new();
-                let mut sampled = 0usize;
-                for inst in s.instances.values() {
-                    let label = match inst.state {
-                        ProcessInstanceState::Active => "Active",
-                        ProcessInstanceState::Completed => "Completed",
-                        ProcessInstanceState::Terminated => "Terminated",
-                        ProcessInstanceState::Terminating => "Terminating",
-                        ProcessInstanceState::Suspended => "Suspended",
-                    };
-                    *inst_states.entry(label).or_default() += 1;
-                    if !matches!(inst.state, ProcessInstanceState::Active) {
-                        continue;
-                    }
-                    if !inst.incidents.is_empty() {
-                        active_with_incident += 1;
-                    }
-                    // Jobs owned by this instance and their live state.
-                    let job_keys = s.jobs_by_instance.get(&inst.key);
-                    let has_job = job_keys.is_some_and(|js| !js.is_empty());
-                    if !has_job {
-                        active_no_job += 1;
-                    }
-                    if sampled < 20 {
-                        sampled += 1;
-                        let elems: Vec<String> =
-                            inst.active.values().map(|e| e.to_string()).collect();
-                        let jobs: Vec<String> = job_keys
-                            .map(|js| {
-                                js.iter()
-                                    .filter_map(|k| s.jobs.get(k))
-                                    .map(|j| {
-                                        let due = j
-                                            .deadline
-                                            .map(|d| if d <= now { "DUE" } else { "future" })
-                                            .unwrap_or("none");
-                                        format!(
-                                            "{:?}(act={} dl={:?} due={} worker={:?})",
-                                            j.state, j.activated, j.deadline, due, j.worker
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let _ = writeln!(
-                            sample,
-                            "    inst={} elems={:?} incidents={} jobs={:?}",
-                            inst.key,
-                            elems,
-                            inst.incidents.len(),
-                            jobs
-                        );
-                    }
-                }
-                let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
-                for j in s.jobs.values() {
-                    let label = match j.state {
-                        nanobpmn_engine_core::JobState::Created => "Created",
-                        nanobpmn_engine_core::JobState::Activated => "Activated",
-                        nanobpmn_engine_core::JobState::Failed => "Failed",
-                        nanobpmn_engine_core::JobState::Errored => "Errored",
-                        nanobpmn_engine_core::JobState::Canceled => "Canceled",
-                        nanobpmn_engine_core::JobState::Completed => "Completed",
-                    };
-                    *job_states.entry(label).or_default() += 1;
-                }
-                let activated_due = s
-                    .activated_jobs
-                    .iter()
-                    .filter(|k| {
-                        s.jobs
-                            .get(*k)
-                            .and_then(|j| j.deadline)
-                            .is_some_and(|d| d <= now)
-                    })
-                    .count();
-                let activatable: usize = s.activatable_jobs.values().map(|set| set.len()).sum();
-                format!(
-                    "  instances={inst_states:?} jobs={job_states:?} \
-                     activated_idx={} activated_due={activated_due} activatable_idx={activatable} \
-                     active_no_job={active_no_job} active_with_incident={active_with_incident} \
-                     active_incidents_total={}\n{sample}",
-                    s.activated_jobs.len(),
-                    s.incidents
-                        .values()
-                        .filter(|i| matches!(i.state, IncidentState::Active))
-                        .count(),
-                )
-            })
+            .with(move |journal| instances_debug_summary(journal, now))
             .await;
         let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
     }
@@ -40317,6 +40328,7 @@ const ENFORCEMENT_METRICS_REFRESH_BOUND: std::time::Duration =
 async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
+    body.push_str(&metrics::active_backlog_text(server.active_backlog()));
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.
@@ -42702,20 +42714,19 @@ async fn main() {
     // `standby follow` (or another node) on any of them is refused, including
     // a read-model directory split from the journal's by `NANOBPMN_READ_DB`
     // (#4455 review).
-    let _data_dir_locks: Vec<std::fs::File> = serving_lock_dirs(
-        journal_path.as_deref(),
-        db_path.as_deref(),
-        partition_count_from_env() as u64,
-    )
-    .iter()
-    .map(|dir| {
-        nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir).unwrap_or_else(|e| {
-            tracing::error!("refusing to start: {e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
+    let (journal, db) = (journal_path.as_deref(), db_path.as_deref());
+    let data_dirs = serving_lock_dirs(journal, db, partition_count_from_env() as u64);
+    // A source that handed over (#4333) only says where the new leader is.
+    if standby::serve_if_fenced(&data_dirs, security_config.public_tls.clone()).await {
+        return;
+    }
+    let _data_dir_locks: Vec<std::fs::File> = data_dirs
+        .iter()
+        .map(|dir| {
+            base_copy_trigger::lock_for_serving(dir, journal, db)
+                .unwrap_or_else(|e| standby::refuse_boot(&e.to_string()))
         })
-    })
-    .collect();
+        .collect();
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
@@ -43169,7 +43180,8 @@ async fn main() {
             }
 
             if let Some(shared) = seg_shared.clone() {
-                base_copy_trigger::register(Arc::clone(&shared), server.store.clone());
+                let engine = server.engine.all()[0].clone();
+                base_copy_trigger::register(Arc::clone(&shared), server.store.clone(), engine);
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
@@ -43480,6 +43492,10 @@ async fn main() {
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
+                            // Never compact or prune after a failed write: a failed
+                            // post-rename dir sync leaves either the old or the new
+                            // msnapshot.bin after a crash, and replay from the old
+                            // one needs the prefix the new one covers (#4066).
                             continue;
                         }
                         let exported = store.exported_watermarks(num_partitions as usize);
@@ -44557,7 +44573,6 @@ async fn main() {
                 // point (and how much headroom is left) rather than only a 0/1 LED.
                 crate::metrics::set_admission_signals(
                     monitor_server.engine.pending_create_queue() as i64,
-                    monitor_server.active_backlog(),
                     monitor_server.mem_pressure_bytes.load(Ordering::Relaxed) as i64,
                     monitor_server.runnable_backlog.load(Ordering::Relaxed) as i64,
                 );

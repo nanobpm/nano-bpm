@@ -396,11 +396,23 @@ where
                 // limited_get_log_entries will return logs smaller than the range [start, end).
                 let logs = self.log_reader.limited_get_log_entries(start, end).await?;
 
-                let first = logs.first().map(|x| x.get_log_id().clone()).unwrap();
-                let last = logs.last().map(|x| x.get_log_id().clone()).unwrap();
+                // The logs may have been purged after RaftCore chose the range. Sending what is
+                // left would panic (nothing left) or leave a gap on the follower (head lost).
+                let Some((first, last)) = Self::contiguous_bounds(&logs, start) else {
+                    tracing::warn!(
+                        target = display(&self.target),
+                        "logs [{}..{}) to replicate are no longer in the log store, got {} entries; \
+                        ask RaftCore to replicate by snapshot",
+                        start,
+                        end,
+                        logs.len(),
+                    );
+                    self.send_logs_missing(request_id);
+                    return Ok(None);
+                };
 
                 debug_assert!(
-                    !logs.is_empty() && logs.len() <= (end - start) as usize,
+                    logs.len() <= (end - start) as usize,
                     "expect logs ⊆ [{}..{}) but got {} entries, first: {}, last: {}",
                     start,
                     end,
@@ -516,6 +528,30 @@ where
                 Ok(None)
             }
         }
+    }
+
+    /// Return the first and last log id of `logs`, if they are contiguous from index `start`.
+    ///
+    /// A log reader is allowed to return only the first few of the requested logs, but never none
+    /// of them, nor to skip one.
+    fn contiguous_bounds(logs: &[C::Entry], start: u64) -> Option<(LogIdOf<C>, LogIdOf<C>)> {
+        let contiguous = logs.iter().zip(start..).all(|(ent, index)| ent.get_log_id().index == index);
+        if !contiguous {
+            return None;
+        }
+        Some((logs.first()?.get_log_id().clone(), logs.last()?.get_log_id().clone()))
+    }
+
+    /// Inform RaftCore that the logs of a request are gone from the local log store.
+    /// RaftCore will then replicate to this target by snapshot.
+    fn send_logs_missing(&mut self, request_id: RequestId) {
+        let _ = self.tx_raft_core.send(Notify::Network {
+            response: Response::LogsMissing {
+                target: self.target.clone(),
+                request_id,
+                session_id: self.session_id.clone(),
+            },
+        });
     }
 
     /// Send the error result to RaftCore.

@@ -69,7 +69,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV};
+use nano_server_raft::raft::{
+    DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
+    HOLD_REGISTRATION_ENV,
+};
 
 const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
@@ -271,6 +274,12 @@ impl Cluster {
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
+        // #4560: a release before this fix leaves cold-spilled instances out
+        // of `/debug/instances`, so it must keep every instance resident for
+        // `assert_same_engine_states` to compare it with its peers.
+        if bin == Bin::Old {
+            cmd.env("NANOBPMN_COLD_SPILL", "0");
+        }
         #[cfg(unix)]
         if bin == Bin::Old {
             use std::os::unix::process::CommandExt;
@@ -1341,8 +1350,8 @@ fn assert_recovered_from_checkpoint(c: &Cluster, id: usize, checkpoint: &[(usize
 /// After a post-latch restart from snapshot + journal, member `id` must have
 /// caught up and agree with EVERY peer over the committed prefix. Per
 /// partition: the actual leader is resolved through `/debug/raft` (agreed by
-/// the restarted member and the leader itself) and its applied index captured
-/// as the target; the restarted member must locally APPLY up to that target,
+/// every member at one term, see [`CatchUpTarget`]) and its applied index
+/// captured as the target; the restarted member must locally APPLY up to that target,
 /// and its on-disk log must equal every peer's — whole `payload.Normal` per
 /// index (items plus `digest` / `digest_cutover`), compared BY LOG INDEX so a
 /// purged log prefix still aligns — at every index up to the committed floor
@@ -1379,25 +1388,20 @@ fn restarted_matches_prefix(
     use std::collections::BTreeMap;
     for p in 0..PARTITIONS as usize {
         let deadline = Instant::now() + limit;
-        let mut target: Option<i128> = None;
+        let mut target = CatchUpTarget::default();
         let mut last = String::from("no /debug/raft answer yet");
         let mut last_drive: Option<Instant> = None;
         loop {
             let mut starved = false;
             let done = (|| {
-                let mine = raft_status(c, id)?[p];
-                if target.is_none() {
-                    let leader = usize::try_from(mine.0).ok().filter(|l| *l < NODES)?;
-                    let theirs = raft_status(c, leader)?[p];
-                    if theirs.0 != mine.0 {
-                        last = format!("leader disagreement: {} vs {}", mine.0, theirs.0);
-                        return None;
-                    }
-                    target = Some(theirs.1);
-                }
-                let want = target?;
-                if mine.1 < want {
-                    last = format!("applied {} < leader's applied {want}", mine.1);
+                let views: Vec<LeaderView> = leader_views(c)?.iter().map(|m| m[p]).collect();
+                let Some(want) = target.agreed(&views) else {
+                    last = format!("no agreed leader, [leader, term, applied]: {views:?}");
+                    return None;
+                };
+                let applied = views[id][2];
+                if applied < want {
+                    last = format!("applied {applied} < leader's applied {want}");
                     return None;
                 }
                 let floor = committed_floor(c)?[p];
@@ -1586,6 +1590,86 @@ fn shared_interval_classifies_starved_matching_and_differing_logs() {
         shared_interval(&log(&[(5, 5), (6, 7)]), &log(&[(5, 5), (6, 6)])),
         SharedInterval::Differs(5)
     );
+}
+
+/// #4539: a member on this build is SIGKILLed while it installs a snapshot
+/// streamed by peers on the previous release. The member is stopped while
+/// its old peers purge their logs past it, then restarted with
+/// [`DEBUG_PARK_INSTALL_ENV`], so its first install parks after the body is
+/// received and before it is published; the harness waits for
+/// [`DEBUG_INSTALL_PARKED_LINE`] (an observable install state, not a sleep)
+/// and kills the process there. Restarted without the hook, the member must
+/// boot, catch up by snapshot install and agree with its peers.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn member_killed_mid_snapshot_install_from_an_old_peer_recovers() {
+    let mut c = Cluster::new("kill-mid-install");
+    c.env.extend(PURGE_TUNING);
+    c.env.push(("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"));
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_on_every_partition(&c, 0, "demo");
+    assert_visible_everywhere(&mut c, &keys);
+
+    // The old peers purge past the stopped member, so it can only catch up
+    // from a snapshot one of them streams.
+    let lagging = NODES - 1;
+    let up: Vec<usize> = (0..lagging).collect();
+    let behind = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
+    kill_and_await_reelection(&mut c, lagging);
+    drive_until_purged_past(&c, &up, lagging, &behind, &mut keys);
+    await_tip_snapshots(&c, &up, &mut keys);
+
+    // Upgrade boot with the park armed; kill it once an install is in flight.
+    c.env.push((DEBUG_PARK_INSTALL_ENV, "1"));
+    c.start(lagging, Bin::New);
+    c.env.retain(|(k, _)| *k != DEBUG_PARK_INSTALL_ENV);
+    let parked_boot = c.last_boot(lagging);
+    wait_for(
+        &format!("node {lagging} to park a snapshot install from an old peer"),
+        Duration::from_secs(180),
+        || strip_ansi(&c.log_of_boot(lagging, parked_boot)).contains(DEBUG_INSTALL_PARKED_LINE),
+        &c,
+    );
+    assert!(
+        c.running(lagging),
+        "node {lagging} exited while its install was parked\n{}",
+        tail(&c.log_of_boot(lagging, parked_boot))
+    );
+    c.kill(lagging);
+
+    // The crashed member boots again, catches up and agrees with its peers.
+    c.env.push(("RUST_LOG", INSTALL_LOG_FILTER));
+    c.start(lagging, Bin::New);
+    wait_ready(&c, lagging);
+    wait_caught_up(&c, lagging);
+    let log = strip_ansi(&c.log_of_boot(lagging, c.last_boot(lagging)));
+    assert!(
+        log.contains(SNAPSHOT_INSTALLED),
+        "node {lagging}: no snapshot install after the mid-install crash\n{}",
+        tail(&log)
+    );
+    for p in 0..PARTITIONS {
+        let installed = raft_last_purged(&c.members[lagging].data, p)
+            .expect("the restarted member purged its log through an installed snapshot");
+        assert!(
+            i128::from(installed) > behind[p as usize],
+            "partition {p}: node {lagging} purged only through {installed}, not past its \
+             applied {}: it did not catch up by snapshot install",
+            behind[p as usize]
+        );
+    }
+    assert_restarted_matches_prefix(&c, lagging, Some(&mut keys));
+    keys.extend(create_instances(&c, lagging, PARTITIONS as usize));
+    assert_visible_everywhere(&mut c, &keys);
+    assert_same_engine_states(&c, "after the mid-install crash");
+    c.assert_no_divergence("after the mid-install crash");
 }
 
 /// #4452 (the #4445 cause, on purpose): a member that catches up by snapshot
@@ -4251,21 +4335,27 @@ fn await_tip_snapshots(c: &Cluster, up: &[usize], keys: &mut Vec<String>) {
 /// (`applied`, `snapshot`, `purged`, ...; -1 when none). `None` while the
 /// member does not answer.
 fn raft_field(c: &Cluster, id: usize, key: &str) -> Option<Vec<i128>> {
+    let fields = raft_fields(c, id, [key])?;
+    Some(fields.into_iter().map(|[v]| v).collect())
+}
+
+/// [`raft_field`] for several fields, all read from the same answer.
+fn raft_fields<const N: usize>(c: &Cluster, id: usize, keys: [&str; N]) -> Option<Vec<[i128; N]>> {
     let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
     if code != 200 {
         return None;
     }
-    let mut out = vec![-1i128; PARTITIONS as usize];
+    let mut out = vec![[-1i128; N]; PARTITIONS as usize];
     for line in body.lines() {
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                 .and_then(|v| v.parse::<i128>().ok())
         };
-        if let (Some(p), Some(v)) = (field("partition"), field(key))
+        if let Some(p) = field("partition")
             && let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p))
         {
-            *slot = v;
+            *slot = keys.map(|k| field(k).unwrap_or(-1));
         }
     }
     Some(out)
@@ -4837,7 +4927,8 @@ fn engine_state_summary_ignores_only_finished_instances() {
 }
 
 /// Per partition, the instance and job state counts member `id` holds in its
-/// engine (`/debug/instances`, the `instances={..} jobs={..}` part).
+/// engine (`/debug/instances`, the `instances={..} jobs={..}` part),
+/// cold-spilled instances included.
 fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     let (code, body) = request(c.port(id), "GET", "/debug/instances", None)?;
     if code != 200 {
@@ -4861,6 +4952,63 @@ fn engine_states(c: &Cluster, id: usize) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether every member answered, for every partition, with the same states.
+fn engine_states_agree(members: &[Option<Vec<String>>]) -> bool {
+    members.windows(2).all(|w| w[0] == w[1])
+        && members
+            .first()
+            .is_some_and(|m| m.as_ref().is_some_and(|s| s.iter().all(|p| !p.is_empty())))
+}
+
+/// #4560: each member sheds dormant instances to disk on its own memory
+/// pressure. One that did still compares equal to peers that did not; one that
+/// holds fewer instances does not.
+#[test]
+#[cfg_attr(
+    target_env = "msvc",
+    ignore = "memory::resident_bytes() is None on MSVC, so memory pressure never triggers a cold spill"
+)]
+fn a_cold_spilled_member_holds_the_same_engine_states_as_its_peers() {
+    let mut c = Cluster::new("cold-spilled-member");
+    let spilling = NODES - 1;
+    for id in 0..NODES {
+        c.env = if id == spilling {
+            // Any process is above 1 MiB: this member sheds every dormant
+            // instance on its next tick.
+            vec![
+                ("NANOBPMN_COLD_SPILL", "1"),
+                ("NANOBPMN_COLD_SPILL_MB", "1"),
+            ]
+        } else {
+            vec![("NANOBPMN_COLD_SPILL", "0")]
+        };
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    create_on_every_partition(&c, 0, "demo");
+    wait_for(
+        "the memory-pressed member to shed its dormant instances",
+        Duration::from_secs(60),
+        || {
+            c.log_of_boot(spilling, c.last_boot(spilling))
+                .contains("cold spill: shed")
+        },
+        &c,
+    );
+    assert_same_engine_states(&c, "one member cold-spilled");
+
+    let mut states: Vec<_> = (0..NODES).map(|id| engine_states(&c, id)).collect();
+    assert!(engine_states_agree(&states), "{states:?}");
+    let lacking = states[spilling].as_mut().unwrap();
+    assert!(lacking[0].contains("\"Active\""), "{lacking:?}");
+    lacking[0] = "instances={} jobs={}".into();
+    assert!(!engine_states_agree(&states), "{states:?}");
+}
+
 /// Every running member holds the same instance and job states on every
 /// partition (polled while followers apply the tail).
 fn assert_same_engine_states(c: &Cluster, phase: &str) {
@@ -4870,12 +5018,7 @@ fn assert_same_engine_states(c: &Cluster, phase: &str) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let last: Vec<Option<Vec<String>>> = live.iter().map(|&j| engine_states(c, j)).collect();
-        if last.iter().all(Option::is_some)
-            && last.windows(2).all(|w| w[0] == w[1])
-            && last[0]
-                .as_ref()
-                .is_some_and(|s| s.iter().all(|p| !p.is_empty()))
-        {
+        if engine_states_agree(&last) {
             return;
         }
         assert!(
@@ -4962,30 +5105,129 @@ fn assert_marked_entries_agree(c: &Cluster, p: u64) {
     );
 }
 
+/// One member's view of one partition: `[leader, term, applied]`.
+type LeaderView = [i128; 3];
+
+/// Every member's [`LeaderView`] of every partition, `[member][partition]`.
+/// `None` while any member does not answer.
+fn leader_views(c: &Cluster) -> Option<Vec<Vec<LeaderView>>> {
+    (0..NODES)
+        .map(|id| raft_fields(c, id, ["leader", "term", "applied"]))
+        .collect()
+}
+
+/// The applied index a restarted member has to reach on one partition, bound
+/// to the leadership it was read under.
+#[derive(Default)]
+struct CatchUpTarget(Option<LeaderView>);
+
+impl CatchUpTarget {
+    /// The index to reach, or `None` unless every member names the same leader
+    /// at the same term. A member that led before it was killed resumes with
+    /// its old vote and names itself, so neither its own view nor its answer as
+    /// that leader is enough (#4564). The index is read once per leadership and
+    /// again when the leader or the term changes.
+    fn agreed(&mut self, views: &[LeaderView]) -> Option<i128> {
+        let &[leader, term, _] = views.first()?;
+        if term < 0 || views.iter().any(|v| v[..2] != [leader, term]) {
+            return None;
+        }
+        let current = *views.get(usize::try_from(leader).ok()?)?;
+        let read = self.0.filter(|t| t[..2] == current[..2]);
+        Some(self.0.insert(read.unwrap_or(current))[2])
+    }
+}
+
+/// A target needs one leadership named by all, is kept while that leadership
+/// lasts, and is read again under the next one.
+#[test]
+fn catch_up_target_follows_the_agreed_leadership() {
+    let mut target = CatchUpTarget::default();
+    // Node 2 still names itself at its old term.
+    assert_eq!(target.agreed(&[[0, 8, 100], [0, 8, 90], [2, 7, 10]]), None);
+    // The same leader at two terms, and no leader or term known.
+    assert_eq!(target.agreed(&[[2, 8, 100], [2, 8, 90], [2, 7, 10]]), None);
+    assert_eq!(target.agreed(&[[-1, 8, 100]; 3]), None);
+    assert_eq!(target.agreed(&[[0, -1, 100]; 3]), None);
+    // Agreed: the leader's index, kept while it moves on.
+    assert_eq!(
+        target.agreed(&[[0, 8, 100], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    assert_eq!(
+        target.agreed(&[[0, 8, 120], [0, 8, 90], [0, 8, 10]]),
+        Some(100)
+    );
+    // A new term, then a new leader.
+    assert_eq!(
+        target.agreed(&[[0, 9, 130], [0, 9, 90], [0, 9, 10]]),
+        Some(130)
+    );
+    assert_eq!(
+        target.agreed(&[[1, 10, 130], [1, 10, 140], [1, 10, 10]]),
+        Some(140)
+    );
+}
+
 /// Waits until member `id` has applied, on every partition, at least what
-/// the partition's leader had applied when the wait started.
+/// the partition's agreed leader had applied ([`CatchUpTarget`]).
 fn wait_caught_up(c: &Cluster, id: usize) {
     wait_all_partitions_led(c);
-    let mut target: Vec<Option<i128>> = vec![None; PARTITIONS as usize];
+    let mut targets: Vec<CatchUpTarget> = (0..PARTITIONS).map(|_| <_>::default()).collect();
     wait_for(
         &format!("node {id} to catch up with every partition leader"),
         Duration::from_secs(180),
         || {
-            let Some(mine) = raft_status(c, id) else {
+            let Some(all) = leader_views(c) else {
                 return false;
             };
-            (0..PARTITIONS as usize).all(|p| {
-                if target[p].is_none() {
-                    target[p] = usize::try_from(mine[p].0)
-                        .ok()
-                        .filter(|l| *l < NODES)
-                        .and_then(|leader| raft_status(c, leader))
-                        .map(|s| s[p].1);
-                }
-                target[p].is_some_and(|want| mine[p].1 >= want)
+            targets.iter_mut().enumerate().all(|(p, target)| {
+                let views: Vec<LeaderView> = all.iter().map(|m| m[p]).collect();
+                target
+                    .agreed(&views)
+                    .is_some_and(|want| views[id][2] >= want)
             })
         },
         c,
+    );
+}
+
+/// #4564: a restarted member that led before it was killed first reports itself
+/// as leader, at its old term. That view must not count as caught up: the wait
+/// lasts until the member applied what the current leader had.
+#[test]
+fn catching_up_ignores_a_restarted_members_stale_self_leadership() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let c = Cluster::new("stale-leader");
+    let view = |node: usize, leader: u64, term: u64, applied: u64| -> String {
+        (0..PARTITIONS)
+            .map(|p| {
+                format!("partition={p} node={node} term={term} leader={leader} applied={applied}\n")
+            })
+            .collect()
+    };
+    for peer in [0, 1] {
+        stub_ingress(&c, peer, move |_| view(peer, 0, 8, 100));
+    }
+    let served = Arc::new(AtomicU64::new(0));
+    let last_applied = Arc::clone(&served);
+    let mut polls = 0;
+    stub_ingress(&c, 2, move |_| {
+        polls += 1;
+        let (leader, term, applied) = match polls {
+            1..=4 => (2, 7, 10),
+            5..=6 => (0, 8, 10),
+            _ => (0, 8, 100),
+        };
+        last_applied.store(applied, Ordering::SeqCst);
+        view(2, leader, term, applied)
+    });
+    wait_caught_up(&c, 2);
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        100,
+        "node 2 counted as caught up before it applied the leader's index"
     );
 }
 

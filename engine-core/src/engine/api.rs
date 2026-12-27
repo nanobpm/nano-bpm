@@ -107,6 +107,42 @@ impl Engine {
             .collect()
     }
 
+    /// The journal form of every soft (leader-local) activation held now, so a
+    /// planned handover can make them durable before its fence position
+    /// (#4333): the next leader then honours each lock instead of handing the
+    /// job out again at once. A lock whose deadline was moved since is its
+    /// original grant followed by the move, so replay keeps the activation's
+    /// own timeout. Pure read; the locks stay as they are.
+    pub fn soft_activation_events(&self) -> Vec<Event> {
+        self.activated_leases()
+            .into_iter()
+            .filter_map(|(key, deadline)| Some((key, deadline, self.state.jobs.get(&key)?)))
+            .flat_map(|(key, deadline, job)| {
+                let granted = job
+                    .activated_at
+                    .zip(job.activation_timeout)
+                    .map_or(deadline, |(at, timeout)| at.saturating_add(timeout));
+                let grant = Event::JobActivated {
+                    job_key: key,
+                    instance_key: job.instance_key,
+                    durable: false,
+                    worker: job.attribution_worker().unwrap_or_default(),
+                    deadline: granted,
+                    activated_at: job.activated_at,
+                    fetch_variables: Vec::new(),
+                    lease_token: job.lease_token.clone(),
+                };
+                let moved = (granted != deadline).then_some(Event::JobTimeoutUpdated {
+                    job_key: key,
+                    instance_key: job.instance_key,
+                    deadline,
+                    operation_reference: None,
+                });
+                std::iter::once(grant).chain(moved)
+            })
+            .collect()
+    }
+
     /// Stamps the authoritative terminal attribution (#963) onto a
     /// `CompleteJob` / `FailJob` / `ThrowJobError` about to be **proposed** for
     /// replication, resolved from THIS (proposing) engine's live state. Every
