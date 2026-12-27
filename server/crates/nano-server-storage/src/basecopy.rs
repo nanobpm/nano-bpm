@@ -190,7 +190,7 @@ pub fn classify(name: &str) -> Option<Disposition> {
         || name == "external"
         || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
         || name == crate::handover::HANDOVER_NAME
-        || name == crate::handover::DRAINS_NAME
+        || name == crate::handover::ABORTS_NAME
         || name.ends_with(".promotion-formed-epoch")
     {
         return Some(NotMoved);

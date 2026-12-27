@@ -84,23 +84,25 @@ struct FenceRequest {
 enum FenceAnswer {
     /// The fence is durable.
     Proven { ticket: Ticket },
-    /// This ticket is not fenced and never will be. Only the data directory
-    /// that announced its drain may say so ([`not_fenced`]).
+    /// This ticket is not fenced and never will be: its abort is on record
+    /// ([`not_fenced`]).
     Never { ticket: Ticket, why: String },
-    /// Another data directory answers at the source's address.
-    Stranger,
+    /// This data directory holds neither the fence nor the abort. It may be a
+    /// source that restarted during the drain, another node, or a backup of a
+    /// source that is fenced.
+    Unknown,
 }
 
 /// The answer for a ticket that the source in `dir` did not fence.
 fn not_fenced(dir: &Path, ticket: Ticket, why: &str) -> Result<FenceAnswer, Refusal> {
     Ok(
-        if handover::drained(dir, &ticket.attempt).map_err(unavailable)? {
+        if handover::aborted(dir, &ticket.attempt).map_err(unavailable)? {
             FenceAnswer::Never {
                 ticket,
                 why: why.into(),
             }
         } else {
-            FenceAnswer::Stranger
+            FenceAnswer::Unknown
         },
     )
 }
@@ -237,14 +239,8 @@ async fn drain(req: DrainRequest) -> Result<Ticket, Refusal> {
                 "an earlier fence write is in doubt; restart the source",
             ));
         }
-        // Before the pause: a restarted source must still know this attempt.
-        let (dir, noted) = (source.shared.dir.clone(), attempt.clone());
-        tokio::task::spawn_blocking(move || handover::note_drain(&dir, &noted))
-            .await
-            .map_err(unavailable)?
-            .map_err(unavailable)?;
         if state.phase == SourcePhase::Draining {
-            state.phase = source_step(state.phase, SourceAction::Abort);
+            resume(&mut state).await;
         }
         state.phase = source_step(state.phase, SourceAction::BeginDrain);
         if state.phase != SourcePhase::Draining {
@@ -333,6 +329,8 @@ async fn abort(attempt: &str) -> bool {
     true
 }
 
+/// Ends the current drain unfenced: the source serves again, then records the
+/// abort. Without that record the standby keeps its ticket.
 async fn resume(state: &mut Drain) {
     state.phase = source_step(state.phase, SourceAction::Abort);
     state.ready = None;
@@ -340,6 +338,11 @@ async fn resume(state: &mut Drain) {
         && let Ok((source, _)) = crate::base_copy_trigger::registered()
     {
         let _ = source.engine.try_with(|j| j.release_handover_hold()).await;
+        let (dir, attempt) = (source.shared.dir.clone(), state.attempt.clone());
+        let noted = tokio::task::spawn_blocking(move || handover::note_abort(&dir, &attempt)).await;
+        if let Err(e) = noted.unwrap_or_else(|e| Err(io::Error::other(e))) {
+            tracing::warn!("the aborted go-live could not be recorded: {e}");
+        }
     }
 }
 
@@ -986,12 +989,14 @@ fn prove_fence(
                     handover::forget_applied(dir).map_err(failed)?;
                     return Err(failed(why));
                 }
-                Ok(FenceAnswer::Stranger) => {
+                Ok(FenceAnswer::Unknown) => {
                     return Err((
                         EXIT_UNKNOWN,
-                        "another data directory answers at the source's address, so it is \
-                         unknown whether the source is fenced; this node does not lead. Start \
-                         the source on its own data directory and run the command again"
+                        "the node at the source's address does not know whether this go-live \
+                         was fenced; this node does not lead. If that node runs on a backup or \
+                         another data directory, start the source on its own and run the \
+                         command again. If it is the source itself, it restarted before the \
+                         fence and serves on: remove this data directory and attach again"
                             .into(),
                     ));
                 }

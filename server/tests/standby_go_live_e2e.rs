@@ -619,8 +619,9 @@ fn crash(point: &str, on_source: bool, fenced: bool) {
             // An aborted attempt is told so once, then tails again.
             1 => {}
             // A source that restarted without a fence keeps no segments for
-            // the old copy: the documented answer is a new one.
-            3 => {
+            // the old copy, and cannot prove that it is not a backup of a
+            // fenced one: the documented answer is a new copy.
+            3 | 5 => {
                 assert!(on_source && on_a, "{point}: {err}");
                 std::fs::remove_dir_all(pair.standby_dir()).unwrap();
                 pair.attach();
@@ -742,9 +743,10 @@ fn a_go_live_asks_only_its_own_source() {
 }
 
 /// The fence reply is lost, and another data directory answers at the source's
-/// own address: an unrelated one, or a restored backup of the source from
-/// before the drain. Neither knows whether the source is fenced, so its answer
-/// must not discard the ticket that can still prove it.
+/// own address: an unrelated one, or a restored backup of the source, from
+/// before the drain or from between the drain and the fence. None knows
+/// whether the source is fenced, so its answer must not discard the ticket
+/// that can still prove it.
 #[test]
 fn another_directory_at_the_sources_address_ends_no_go_live() {
     let pair = Pair::new("replaced");
@@ -767,7 +769,12 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     );
     source.died();
     drop(go_live);
-    for dir in [&unrelated, &backup] {
+    // The fence is the only write after the drain, so without it this is a
+    // backup taken between the two.
+    let drained = pair.root.join("drained");
+    copy_dir(&pair.source_dir(), &drained);
+    std::fs::remove_file(drained.join(handover::HANDOVER_NAME)).unwrap();
+    for dir in [&unrelated, &backup, &drained] {
         let _replacement = pair.source_on(dir, &[]);
         let (code, _, err) = pair.go_live(&[]);
         let record = pair.record(&pair.standby_dir());
@@ -777,7 +784,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
             dir.display()
         );
         assert_eq!(code, 5, "{err}");
-        assert!(err.contains("another data directory"), "{err}");
+        assert!(err.contains("does not know whether"), "{err}");
     }
     let _source = pair.source(&[]);
     let (code, _, err) = pair.go_live(&[]);
@@ -785,6 +792,30 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     assert_eq!(pair.leaders(), (false, true));
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+}
+
+/// An abort is proven also after the source restarted: the standby drops the
+/// aborted ticket instead of asking for its fence forever.
+#[test]
+fn an_abort_outlives_the_source_process() {
+    let pair = Pair::new("aborted");
+    let mut source = pair.source(&[("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000")]);
+    create_n(source.port, 5);
+    pair.attach();
+    pair.go_live(&[(CRASH, "standby-applied")]);
+    let record = pair.record(&pair.standby_dir());
+    assert!(matches!(record, Some(Record::Applied { .. })), "{record:?}");
+    until("the abort is on disk", || {
+        pair.source_dir().join(handover::ABORTS_NAME).exists()
+    });
+    create_n(source.port, 1);
+    source.kill();
+    let _source = pair.source(&[]);
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("was aborted"), "{err}");
+    assert_eq!(pair.record(&pair.standby_dir()), None);
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 fn copy_dir(from: &Path, to: &Path) {
