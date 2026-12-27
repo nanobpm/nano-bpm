@@ -22,6 +22,13 @@
   fill: #fee2e2 !important;
 }
 
+/* The selected element (#4583): a halo, so it shows on top of the active and
+ * incident strokes. Child combinator: a sub-process does not mark its content. */
+.nano-selected > .djs-visual {
+  filter: drop-shadow(0 0 2px #2563eb) drop-shadow(0 0 3px #2563eb)
+    drop-shadow(0 0 4px #2563eb);
+}
+
 /* Agent-session badge (BpmnViewer `badges`, #1314): a pill on the element's
  * top-right corner that opens the session scrubber. Fixed light colours for
  * the same reason as the markers above. */
