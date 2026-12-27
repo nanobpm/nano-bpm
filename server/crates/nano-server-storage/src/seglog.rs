@@ -3852,6 +3852,16 @@ fn decompose_multi_entries(
 /// stores, control_only)` per owned partition. `control_only` marks a lean
 /// checkpoint (a variable-spilled placeholder is serialized as-is, never
 /// resolved — the authoritative var store holds the payload).
+///
+/// **Failed post-rename directory sync (#4066).** If the directory fsync after
+/// the `msnapshot.bin` rename fails, the new fsynced checkpoint stays in place
+/// and the error is returned. A crash may then leave either the old or the new
+/// checkpoint; both are whole. The caller MUST NOT run [`compact_multi`] (or
+/// prune the cold archive) after an `Err`, so the journal prefix the new
+/// checkpoint covers is retained and [`recover_multi`] rebuilds the full
+/// history from either one. The maintenance tick honours this by skipping
+/// compaction on any write error; see
+/// `failed_multi_dir_sync_recovers_from_old_or_new_checkpoint`.
 pub fn write_multi_snapshot_streaming(
     dir: &Path,
     entries: Vec<(
@@ -3870,7 +3880,30 @@ pub fn write_multi_snapshot_streaming(
             base_ids.insert(*partition, id);
         }
     }
-    write_multi_snapshot_streaming_based(dir, entries, &base_ids)
+    write_multi_snapshot_streaming_based(
+        dir,
+        entries,
+        &base_ids,
+        crate::snapstream::sync_rename_dir,
+    )
+}
+
+/// [`write_multi_snapshot`] with an injected post-rename directory barrier, so
+/// tests can fail the dir sync after the rename (#4066).
+#[cfg(test)]
+fn write_multi_snapshot_with_barrier(
+    dir: &Path,
+    entries: Vec<(u64, u64, EngineSnapshot)>,
+    dir_barrier: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let entries = decompose_multi_entries(entries, false);
+    let mut base_ids = crate::snapstream::MultiBaseIds::new();
+    for (partition, covered, ..) in &entries {
+        if let Some(id) = floor_stamp(dir, Some(*partition), *covered)? {
+            base_ids.insert(*partition, id);
+        }
+    }
+    write_multi_snapshot_streaming_based(dir, entries, &base_ids, dir_barrier)
 }
 
 /// [`write_multi_snapshot_streaming`] with explicit per-partition rebase-floor
@@ -3887,12 +3920,19 @@ fn write_multi_snapshot_streaming_based(
         bool,
     )>,
     base_ids: &crate::snapstream::MultiBaseIds,
+    dir_barrier: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
     let format_version =
         multi_snapshot_format_version(entries.iter().map(|(_, _, capture, ..)| capture.state()));
     let header_line = snapshot_envelope_header_line(dir, format_version)?;
-    crate::snapstream::write_multi_streaming_snapshot(&final_path, &header_line, entries, base_ids)
+    crate::snapstream::write_multi_streaming_snapshot_with(
+        &final_path,
+        &header_line,
+        entries,
+        base_ids,
+        dir_barrier,
+    )
 }
 
 /// Replaces (or adds) ONE partition's entry in the combined snapshot, keeping
@@ -3933,7 +3973,12 @@ pub fn upsert_multi_snapshot_entry(
     // Serialized as-is (`control_only`): a stored lean entry keeps its spilled
     // placeholders verbatim (the var store holds the payload), and the adopted
     // snapshot is self-contained, so nothing needs resolving.
-    write_multi_snapshot_streaming_based(dir, decompose_multi_entries(entries, true), &base_ids)
+    write_multi_snapshot_streaming_based(
+        dir,
+        decompose_multi_entries(entries, true),
+        &base_ids,
+        crate::snapstream::sync_rename_dir,
+    )
 }
 
 /// Loads the combined per-partition snapshot, as a map from global partition id
@@ -7142,6 +7187,107 @@ pub(crate) mod tests {
             vec![key],
         );
         assert!(reopened.instance(key).is_some(), "no data loss");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Recursively copies `src` into a fresh `dst` (test fixture cloning).
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for e in fs::read_dir(src).unwrap().flatten() {
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir_all(&e.path(), &to);
+            } else {
+                fs::copy(e.path(), &to).unwrap();
+            }
+        }
+    }
+
+    /// #4066: when the directory sync after the `msnapshot.bin` rename fails,
+    /// the write errors, the new fsynced checkpoint stays in place, and the
+    /// caller does not compact. A crash may leave EITHER the old or the new
+    /// checkpoint; recovery from each must rebuild the full history.
+    #[test]
+    fn failed_multi_dir_sync_recovers_from_old_or_new_checkpoint() {
+        let dir = temp_dir("multi-dirsync-fail");
+        let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        let (keys, old_bytes) = {
+            let (writer, recovery) =
+                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                    .expect("open multi");
+            let seg = Arc::clone(&recovery.shared);
+            let mut engines: std::collections::BTreeMap<u64, Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = crate::journal::Journal::from_engine_shared(
+                0,
+                engines.remove(&0).unwrap(),
+                true,
+                &writer,
+            );
+            let mut j1 = crate::journal::Journal::from_engine_shared(
+                1,
+                engines.remove(&1).unwrap(),
+                true,
+                &writer,
+            );
+            j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+            j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+            let deploy = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+            j1.install_deployment(&deploy).unwrap();
+            let mut keys: Vec<(u64, nanobpmn_engine_core::Key)> = Vec::new();
+            let mut create = |j: &mut crate::journal::Journal, p: u64| {
+                let events = j.apply_synced(Command::create_instance("demo")).unwrap();
+                keys.push((p, events.iter().find_map(|e| e.instance_key()).unwrap()));
+            };
+            create(&mut j0, 0);
+            create(&mut j1, 1);
+
+            // The OLD checkpoint: written, synced, and compacted normally.
+            let (s0, c0) = j0.snapshot_and_rotate().unwrap();
+            let (s1, c1) = j1.snapshot_and_rotate().unwrap();
+            write_multi_snapshot(&dir, vec![(0, c0, s0), (1, c1, s1)]).expect("old checkpoint");
+            let _ = compact_multi(&seg, &[c0, c1], &[u64::MAX; 2]);
+            let old_bytes = fs::read(dir.join(MULTI_SNAP_NAME)).unwrap();
+
+            create(&mut j0, 0);
+            create(&mut j1, 1);
+
+            // The NEW checkpoint: the rename lands, the dir sync fails.
+            let (s0, c0) = j0.snapshot_and_rotate().unwrap();
+            let (s1, c1) = j1.snapshot_and_rotate().unwrap();
+            let err =
+                write_multi_snapshot_with_barrier(&dir, vec![(0, c0, s0), (1, c1, s1)], |_| {
+                    Err(io::Error::other("injected dir sync failure"))
+                })
+                .expect_err("a failed dir barrier is surfaced");
+            assert!(err.to_string().contains("injected dir sync failure"));
+            let new_bytes = fs::read(dir.join(MULTI_SNAP_NAME)).unwrap();
+            assert_ne!(new_bytes, old_bytes, "the new checkpoint stays in place");
+            // The caller contract: no compact_multi after an Err.
+            (keys, old_bytes)
+        };
+
+        let check = |d: &Path, which: &str| {
+            let recovery = recover_multi(d, &[0, 1], 2, None).expect("recover");
+            let engines: std::collections::BTreeMap<u64, Engine> =
+                recovery.engines.into_iter().collect();
+            for (p, key) in &keys {
+                assert!(
+                    engines[p].instance(*key).is_some(),
+                    "{which} checkpoint: partition {p} lost instance {key}"
+                );
+            }
+        };
+        // Crash outcome 1: the new checkpoint survived.
+        let new_dir = temp_dir("multi-dirsync-fail-new");
+        let _ = fs::remove_dir_all(&new_dir);
+        copy_dir_all(&dir, &new_dir);
+        check(&new_dir, "new");
+        // Crash outcome 2: the directory entry rolled back to the old one.
+        fs::write(dir.join(MULTI_SNAP_NAME), &old_bytes).unwrap();
+        check(&dir, "old");
+
+        let _ = fs::remove_dir_all(&new_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
