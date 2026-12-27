@@ -27,6 +27,9 @@ pub(crate) mod interleave {
         NextChunk,
         /// Before the accepted waits are projected to the response.
         Projection,
+        /// After a search read open message subscription rows, before it
+        /// turns them into entries.
+        OpenSubscriptionsRead,
     }
 
     type Hook = Box<dyn FnMut(Point)>;
@@ -35,15 +38,29 @@ pub(crate) mod interleave {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
-    /// Runs `f` with `hook` called at each point this thread reaches.
-    pub(crate) fn with<R>(hook: impl FnMut(Point) + 'static, f: impl FnOnce() -> R) -> R {
-        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-        let out = f();
-        HOOK.with(|h| *h.borrow_mut() = None);
-        out
+    /// Removes the hook when dropped.
+    pub(crate) struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            HOOK.with(|h| *h.borrow_mut() = None);
+        }
     }
 
-    pub(super) fn reach(point: Point) {
+    /// Calls `hook` at each point this thread reaches while the guard lives.
+    #[must_use]
+    pub(crate) fn install(hook: impl FnMut(Point) + 'static) -> Installed {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        Installed
+    }
+
+    /// Runs `f` with `hook` called at each point this thread reaches.
+    pub(crate) fn with<R>(hook: impl FnMut(Point) + 'static, f: impl FnOnce() -> R) -> R {
+        let _installed = install(hook);
+        f()
+    }
+
+    pub(in crate::search) fn reach(point: Point) {
         HOOK.with(|h| {
             if let Some(hook) = h.borrow_mut().as_mut() {
                 hook(point);

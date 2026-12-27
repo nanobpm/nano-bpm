@@ -635,9 +635,42 @@ fn col_count(cols: &str) -> usize {
     cols.split(',').count()
 }
 
+/// Open subscription rows with their owning instances, all read in ONE
+/// snapshot (#4136 review). A migration rewrites a subscription's `element_id`
+/// and its instance's process together, so a caller may only authorize and
+/// label a row by the instance held here; never re-read it by key.
+pub struct OpenSubscriptions {
+    pub rows: Vec<MessageSubscriptionRow>,
+    /// The instances projected on this shard, by key. A subscription routed
+    /// to the message partition has its instance on another shard: absent.
+    pub instances: std::collections::HashMap<u64, ProcessInstanceRow>,
+}
+
+/// Attaches the owning instances of `rows` from `conn`'s snapshot.
+fn with_instances(
+    conn: &Connection,
+    rows: Vec<MessageSubscriptionRow>,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let keys: Vec<u64> = rows.iter().map(|r| r.instance_key).collect();
+    let instances = process_instances_by_keys(conn, &keys)?
+        .into_iter()
+        .map(|i| (i.key, i))
+        .collect();
+    Ok(OpenSubscriptions { rows, instances })
+}
+
 /// The open subscriptions matching `predicates`, in storage (signed
 /// subscription-key) order, under `budget` (see [`candidate_keys`]).
 pub fn open_subscriptions(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+) -> Result<OpenSubscriptions, ReadModelError> {
+    with_instances(conn, open_subscription_rows(conn, predicates, budget)?)
+}
+
+/// The rows of [`open_subscriptions`].
+fn open_subscription_rows(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
@@ -1586,14 +1619,15 @@ pub fn open_subscriptions_in_order(
     conn: &Connection,
     predicates: &[Predicate],
     walk: SubscriptionWalk<'_>,
-) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
-    subscriptions_in_order(
+) -> Result<OpenSubscriptions, ReadModelError> {
+    let rows = subscriptions_in_order(
         conn,
         (&MESSAGE_SUBSCRIPTIONS, MESSAGE_SUBSCRIPTION_COLS, None),
         predicates,
         walk,
         map_message_subscription,
-    )
+    )?;
+    with_instances(conn, rows)
 }
 
 /// The instance-scoped correlations matching `predicates`, in `walk` order
@@ -1698,16 +1732,36 @@ pub fn latest_settled_correlations(
 }
 
 /// The open subscription `subscription_key` on this shard, by primary key
-/// (the row a `searchMessageSubscriptions` cursor may name).
+/// (the row a `searchMessageSubscriptions` cursor may name): at most one row.
 pub fn open_subscription_by_key(
     conn: &Connection,
     subscription_key: u64,
-) -> Result<Option<MessageSubscriptionRow>, ReadModelError> {
+) -> Result<OpenSubscriptions, ReadModelError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM {OPEN} WHERE subscription_key = ?"
     ))?;
-    let mut rows = stmt.query_map([subscription_key as i64], map_message_subscription)?;
-    Ok(rows.next().transpose()?)
+    let rows = stmt
+        .query_map([subscription_key as i64], map_message_subscription)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    with_instances(conn, rows)
+}
+
+/// The `(definition key, element id)` pairs whose definition, projected on
+/// this shard, declares the element.
+pub fn declared_elements(
+    conn: &Connection,
+    pairs: &std::collections::BTreeSet<(u64, String)>,
+) -> Result<std::collections::BTreeSet<(u64, String)>, ReadModelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM definition_elements WHERE process_definition_key = ? AND element_id = ?",
+    )?;
+    let mut out = std::collections::BTreeSet::new();
+    for (key, element_id) in pairs {
+        if stmt.exists(rusqlite::params![*key as i64, element_id])? {
+            out.insert((*key, element_id.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// The correlation `(message_key, subscription_key)` on this shard, by

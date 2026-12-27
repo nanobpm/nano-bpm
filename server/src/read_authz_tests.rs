@@ -2445,3 +2445,290 @@ async fn hidden_audit_categories_never_exhaust_a_restricted_search() {
         assert_eq!(field_values(&page, "category"), ["USER_TASKS"], "{body}");
     }
 }
+
+/// The event migrating `instance` to `target`, mapping element `from` to
+/// `to`.
+fn migration_event(
+    server: &ServerImpl,
+    instance: u64,
+    target: &str,
+    (from, to): (&str, &str),
+) -> nanobpmn_engine_core::Event {
+    let key = server
+        .store
+        .process_definitions()
+        .into_iter()
+        .find(|d| d.process_id == target)
+        .expect("the target is deployed")
+        .key;
+    serde_json::from_value(serde_json::json!({
+        "ProcessInstanceMigrated": {
+            "instance_key": instance,
+            "target_process_id": target,
+            "target_process_definition_key": key,
+            "element_mappings": [[from, to]],
+        }
+    }))
+    .expect("a migration event")
+}
+
+/// `(processDefinitionId, elementId)` of each open row of a search answer.
+fn open_rows(response: &serde_json::Value) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = response["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|i| i["messageSubscriptionState"] == "CREATED")
+        .map(|i| {
+            let text = |k: &str| i[k].as_str().expect("a string").to_string();
+            (text("processDefinitionId"), text("elementId"))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+async fn open_subscription_search(s: &ServerImpl, body: &serde_json::Value) -> serde_json::Value {
+    use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
+    let q = Some(serde_json::from_value(body.clone()).expect("a query"));
+    let r = ok!(
+        s.search_message_subscriptions_impl(&q),
+        Resp::Status200_TheMessageSubscriptionSearchResult
+    );
+    serde_json::to_value(r).expect("json")
+}
+
+/// #4136 review: a `pb` -> `pa` migration projected after a `pa`-only search
+/// read an open subscription never shows the `pb` element id labelled `pa`:
+/// each row is judged by the process its instance ran in the snapshot the row
+/// was read in, on the walked and the in-memory path and in the statistics.
+#[tokio::test]
+async fn a_migration_during_a_subscription_search_never_reveals_the_source_element() {
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Stats;
+
+    use crate::search::agent_wait::interleave::{self, Point};
+
+    let walked = serde_json::json!({});
+    let in_memory = serde_json::json!({ "sort": [{ "field": "messageName" }] });
+    for body in [Some(walked), Some(in_memory), None] {
+        let f = fixture().await;
+        let s = &f.server;
+        seed_agents_and_messages(&f);
+        process_grant(
+            &f,
+            ResourceMatcher::Id("pa".into()),
+            PermissionType::ReadProcessInstance,
+        )
+        .await;
+        let store = Arc::clone(&s.store.shards()[0].1);
+        // `pa` also declares `late`, the element `pb`'s `work` maps to.
+        store
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT INTO definition_elements \
+                     SELECT key, 'late', 'SERVICE_TASK', NULL FROM process_definitions \
+                     WHERE process_id = 'pa'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("target element");
+        let migrated = migration_event(s, f.instances["pb"], "pa", ("work", "late"));
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&reached);
+        let hook = interleave::install(move |point| {
+            if point == Point::OpenSubscriptionsRead && !seen.replace(true) {
+                store.export(&[&migrated]).expect("migration projects");
+            }
+        });
+        match &body {
+            Some(body) => {
+                let during = as_alice(open_subscription_search(s, body)).await;
+                assert_eq!(
+                    open_rows(&during),
+                    [("pa".to_string(), "work".to_string())],
+                    "{body}"
+                );
+            }
+            None => {
+                let r = as_alice(async {
+                    ok!(
+                        s.get_process_definition_message_subscription_statistics_impl(&None),
+                        Stats::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult
+                    )
+                })
+                .await;
+                let r = serde_json::to_value(r).expect("json");
+                assert_eq!(r["items"][0]["activeSubscriptions"], 1, "{r}");
+            }
+        }
+        assert!(reached.get(), "{body:?}: the migration was interleaved");
+        drop(hook);
+        // The next search reads the migrated row whole.
+        let after = as_alice(open_subscription_search(s, &serde_json::json!({}))).await;
+        assert_eq!(
+            open_rows(&after),
+            [
+                ("pa".to_string(), "late".to_string()),
+                ("pa".to_string(), "work".to_string())
+            ]
+        );
+    }
+}
+
+/// #4136 review: a subscription on the message partition has its instance on
+/// another shard, which no snapshot covers, and a migration leaves its
+/// element id alone. A `pa`-only caller sees it only if `pa` declares the
+/// element, whenever the migration lands; a caller who may read every process
+/// sees every row.
+#[tokio::test]
+async fn a_migrated_subscription_on_the_message_partition_hides_its_source_element() {
+    use nanobpmn_engine_core::Event;
+
+    use crate::search::agent_wait::interleave::{self, Point};
+
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let secret = ProcessBuilder::new("pb")
+        .start_event("s")
+        .service_task("secret", "w")
+        .end_event("e")
+        .connect("s", "secret")
+        .connect("secret", "e")
+        .build()
+        .expect("valid model");
+    let names = ["pa", "pb"]
+        .map(|id| (id.to_string(), format!("{id}.bpmn")))
+        .into_iter()
+        .collect();
+    server
+        .deploy_resources_locally(
+            vec![service("pa"), secret],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut instances = Vec::new();
+    for id in ["pa", "pb"] {
+        let (key, _) = server
+            .create_for_stream(Some(id.into()), None, Default::default())
+            .await
+            .expect("instance starts");
+        instances.push(key);
+    }
+    let mut projected = false;
+    for _ in 0..500 {
+        if instances
+            .iter()
+            .all(|k| server.store.process_instance(*k).is_some())
+        {
+            projected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(projected, "the read model projects the instances");
+    for (n, (instance, element)) in instances.iter().zip(["work", "secret"]).enumerate() {
+        let owner = server.store.shard_for(*instance).expect("an owner");
+        let (_, message_shard) = server
+            .store
+            .shards()
+            .into_iter()
+            .find(|(_, s)| !Arc::ptr_eq(s, &owner))
+            .expect("another shard");
+        message_shard
+            .export(&[&Event::MessageSubscriptionCreated {
+                subscription_key: 9_200_001 + n as u64,
+                instance_key: *instance,
+                element_instance_key: *instance + 1,
+                element_id: element.to_string(),
+                message_name: "m".to_string(),
+                correlation_key: "k".to_string(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            }])
+            .expect("subscription projects");
+    }
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let f = Fixture {
+        server,
+        instances: Default::default(),
+    };
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let s = &f.server;
+    let row = |p: &str, e: &str| (p.to_string(), e.to_string());
+    let bodies = [
+        serde_json::json!({}),
+        serde_json::json!({ "sort": [{ "field": "messageName" }] }),
+    ];
+
+    // Migrated after the first read, then already migrated.
+    let owner = s.store.shard_for(instances[1]).expect("an owner");
+    let migrated = migration_event(s, instances[1], "pa", ("secret", "work"));
+    // This in-memory cluster projects a deployment on the deploying shard only;
+    // the migration projects against its own shard's copy.
+    let target = s
+        .store
+        .process_definitions()
+        .into_iter()
+        .find(|d| d.process_id == "pa")
+        .expect("pa is deployed")
+        .key as i64;
+    owner
+        .with_read_conn(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO process_definitions (process_id, key, version, xml) \
+                 VALUES ('pa', ?1, 1, '')",
+                [target],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO definition_elements VALUES (?1, 'work', 'SERVICE_TASK', NULL)",
+                [target],
+            )?;
+            Ok(())
+        })
+        .expect("target definition");
+    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&reached);
+    let hook = interleave::install(move |point| {
+        if point == Point::OpenSubscriptionsRead && !seen.replace(true) {
+            owner.export(&[&migrated]).expect("migration projects");
+        }
+    });
+    for body in &bodies {
+        let r = as_alice(open_subscription_search(s, body)).await;
+        assert_eq!(open_rows(&r), [row("pa", "work")], "{body}");
+        assert_eq!(r["page"]["totalItems"], 1, "{body}");
+    }
+    assert!(reached.get(), "the migration was interleaved");
+    drop(hook);
+
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in &bodies {
+        let r = as_alice(open_subscription_search(s, body)).await;
+        assert_eq!(
+            open_rows(&r),
+            [row("pa", "secret"), row("pa", "work")],
+            "{body}"
+        );
+    }
+}

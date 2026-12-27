@@ -295,6 +295,12 @@ process-instance search still loads every instance before filtering
   there and is hidden. Nothing leaks, and a caller who may read every
   process sees every row. Follow-up:
   https://github.com/nanobpm/nano-bpm/issues/4692.
+- **Open message subscriptions and migration.** Each row is judged and
+  reported by the process its instance ran in the snapshot the row was read
+  in. In a multi-partition cluster a subscription held on another partition
+  than its instance keeps its element id when the instance migrates: a caller
+  limited to certain processes sees such a row only if the instance's current
+  process declares that element.
 - **Gets** of a row the caller cannot read answer `403` with Camunda's
   `Unauthorized to perform operation '<PERMISSION>' on resource '<TYPE>'`
   detail, as Camunda does (`ResourceAccessDeniedException`). A row forwarded

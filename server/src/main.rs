@@ -18353,8 +18353,11 @@ impl ServerImpl {
             crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
         }
         let filter = filter.as_ref();
-        let matched = match self.matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
-        {
+        let matched = match self.matched_message_subscriptions(
+            filter,
+            SubscriptionHistory::Exclude,
+            !visible.is_all(),
+        ) {
             Ok(m) => m,
             Err(n) => return Ok(search::message_subscriptions::narrow_response!(n, Resp)),
         };

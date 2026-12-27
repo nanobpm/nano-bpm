@@ -159,7 +159,7 @@ fn layer_matches_the_in_memory_reference_for_every_operator_field_and_sort() {
 fn candidate_readers_return_exactly_the_matching_rows_in_key_order() {
     with_seeded(|c| {
         for p in predicates(&MESSAGE_SUBSCRIPTIONS) {
-            let got: Vec<i64> = open_subscriptions(c, vec![p.clone()], 1000)?
+            let got: Vec<i64> = open_subscription_rows(c, vec![p.clone()], 1000)?
                 .iter()
                 .map(|r| r.subscription_key as i64)
                 .collect();
@@ -258,7 +258,7 @@ fn every_declared_filter_is_served_by_an_index_never_a_table_scan() {
 fn a_filter_wider_than_the_budget_fails_closed() {
     with_seeded(|c| {
         assert!(matches!(
-            open_subscriptions(c, vec![], 10),
+            open_subscription_rows(c, vec![], 10),
             Err(ReadModelError::RowBudgetExceeded { budget: 10 })
         ));
         assert!(matches!(
@@ -267,7 +267,7 @@ fn a_filter_wider_than_the_budget_fails_closed() {
         ));
         // One match over the budget fails closed ...
         assert!(matches!(
-            open_subscriptions(c, vec![], N as usize - 1),
+            open_subscription_rows(c, vec![], N as usize - 1),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         assert!(matches!(
@@ -275,7 +275,10 @@ fn a_filter_wider_than_the_budget_fails_closed() {
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         // ... while exactly `budget` matches fit.
-        assert_eq!(open_subscriptions(c, vec![], N as usize)?.len(), N as usize);
+        assert_eq!(
+            open_subscription_rows(c, vec![], N as usize)?.len(),
+            N as usize
+        );
         assert_eq!(
             correlations(c, vec![], N as usize, false)?.len(),
             N as usize
@@ -355,7 +358,7 @@ fn high_partition_keys_are_matched_by_their_stored_bits() {
              VALUES (?1, ?1, ?1, 'e', 'm', 'c', 0)",
             [high as i64],
         )?;
-        let got = open_subscriptions(
+        let got = open_subscription_rows(
             c,
             vec![Predicate::new(
                 "messageSubscriptionKey",
@@ -454,7 +457,7 @@ fn filter_lists_over_the_parameter_bound_in_combination_are_rejected() {
     );
     with_seeded(|c| {
         assert!(matches!(
-            open_subscriptions(c, preds, 10),
+            open_subscription_rows(c, preds, 10),
             Err(ReadModelError::InvalidValue { reason, .. }) if reason == TOO_MANY_VALUES
         ));
         // Exactly at the bound still reads.
@@ -463,7 +466,7 @@ fn filter_lists_over_the_parameter_bound_in_combination_are_rejected() {
             Op::In,
             ints(MAX_CANDIDATE_PARAMS - 1),
         )];
-        assert!(open_subscriptions(c, at, 10_000).is_ok());
+        assert!(open_subscription_rows(c, at, 10_000).is_ok());
         Ok(())
     });
 }
@@ -1048,7 +1051,7 @@ fn assert_name_key_search_uses_composite(c: &Connection) -> Result<(), ReadModel
             Predicate::new("correlationKey", Op::Eq, vec![Value::Text("k7".into())]),
         ]
     };
-    assert_eq!(open_subscriptions(c, name_key(), 10)?.len(), 1);
+    assert_eq!(open_subscription_rows(c, name_key(), 10)?.len(), 1);
     assert_eq!(correlations(c, name_key(), 10, false)?.len(), 1);
     Ok(())
 }

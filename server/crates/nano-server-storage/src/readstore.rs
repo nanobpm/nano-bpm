@@ -1162,6 +1162,33 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// The `(definition key, element id)` pairs whose definition declares the
+    /// element. A definition may be projected on the deploying partition's
+    /// shard only, so every definition shard is asked for the pairs the
+    /// earlier ones did not know. What a definition key declares never
+    /// changes, so the shards need no common snapshot.
+    pub fn declared_elements(
+        &self,
+        pairs: std::collections::BTreeSet<(Key, String)>,
+    ) -> Result<std::collections::BTreeSet<(Key, String)>, nanobpmn_read_model::query::ReadModelError>
+    {
+        let mut missing = pairs;
+        let mut out = std::collections::BTreeSet::new();
+        for shard in self.definition_shards() {
+            if missing.is_empty() {
+                break;
+            }
+            let found = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::message_subscriptions::declared_elements(
+                    c, &missing,
+                )
+            })?;
+            missing.retain(|p| !found.contains(p));
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
     /// Every deployed version of the process ids in `process_ids`, read keyed
     /// by `process_id` on each definition shard's read connection (one
     /// transaction per shard, no full definition load). Rows are the

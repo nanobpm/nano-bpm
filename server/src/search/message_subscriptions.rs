@@ -477,10 +477,14 @@ impl ServerImpl {
     /// it keeps its pre-migration unbounded reach until remove-loaders-guard
     /// bounds it, so it reads through the same pushed-down path with an
     /// effectively unlimited budget.
+    ///
+    /// `restricted`: the caller may not read every process (#4136), see
+    /// [`Self::open_entries`].
     pub(crate) fn matched_message_subscriptions(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let mut pushed = Pushed::open(filter);
         // No search budget applies here, so a filter whose lists cannot be
@@ -490,7 +494,7 @@ impl ServerImpl {
         if pushed.value_count().saturating_add(1) > layer::MAX_CANDIDATE_PARAMS {
             pushed = Pushed::default();
         }
-        self.matched_with(filter, pushed, history, usize::MAX)
+        self.matched_with(filter, pushed, history, usize::MAX, restricted)
     }
 
     /// [`Self::matched_message_subscriptions`] under an explicit per-shard
@@ -502,8 +506,9 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        self.matched_with(filter, Pushed::open(filter), history, budget)
+        self.matched_with(filter, Pushed::open(filter), history, budget, restricted)
     }
 
     fn matched_with(
@@ -512,6 +517,7 @@ impl ServerImpl {
         pushed: Pushed,
         history: SubscriptionHistory,
         budget: usize,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let wants = SourceWants::of(filter, history);
         let pinned = if wants.open {
@@ -519,33 +525,28 @@ impl ServerImpl {
         } else {
             None
         };
-        let subs = match pinned {
-            None => Vec::new(),
-            Some(preds) => {
-                let mut subs = Vec::new();
-                for (_, shard) in self.store.shards() {
-                    subs.extend(
-                        shard
-                            .with_read_conn(|c| layer::open_subscriptions(c, preds.clone(), budget))
-                            .map_err(narrow)?,
-                    );
-                }
-                subs
+        // Every open subscription key, including rows the instance join drops
+        // because their instance is not yet visible: the settled-history
+        // exclusion must cover all open subscriptions, or an instance that
+        // becomes visible mid-read would surface a still-open one as
+        // `CORRELATED`.
+        let mut open_keys = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        if let Some(preds) = pinned {
+            for (_, shard) in self.store.shards() {
+                let open = shard
+                    .with_read_conn(|c| layer::open_subscriptions(c, preds.clone(), budget))
+                    .map_err(narrow)?;
+                open_keys.extend(open.rows.iter().map(|s| s.subscription_key));
+                entries.extend(self.open_entries(&shard, open, restricted)?);
             }
-        };
+        }
         let start_subs = if wants.start {
             self.start_subscription_rows(&pushed, budget, None)?
         } else {
             Vec::new()
         };
 
-        // Every open subscription key, collected BEFORE the instance join drops
-        // rows whose instance is not yet visible: the settled-history exclusion
-        // must cover all open subscriptions, or an instance that becomes
-        // visible mid-read would surface a still-open one as `CORRELATED`.
-        let open_keys: std::collections::HashSet<u64> =
-            subs.iter().map(|s| s.subscription_key).collect();
-        let mut entries = self.open_entries(subs)?;
         if wants.settled {
             let membership = if wants.created {
                 OpenMembership::Read(&open_keys)
@@ -589,8 +590,9 @@ impl ServerImpl {
         Ok(start)
     }
 
-    /// The open (`CREATED`, `PROCESS_EVENT`) entries of `subs`, in `subs`
-    /// order, joined to their owning instance by key.
+    /// The open (`CREATED`, `PROCESS_EVENT`) entries of `open`, read on
+    /// `shard`, in row order, each labelled with the process its instance ran
+    /// in the snapshot its row was read in (#4136 review).
     ///
     /// A subscription whose owning instance is not yet projected (eventual
     /// consistency / shard ordering) is skipped. Emitting a row with an empty
@@ -598,15 +600,71 @@ impl ServerImpl {
     /// Zeebe-parity output; surfacing the subscription only once its instance
     /// join resolves keeps definition attributes and the subscription atomic,
     /// so a partially-populated row can never escape.
+    ///
+    /// A subscription routed to the message partition has its instance on
+    /// another shard, which no snapshot covers, and a migration does not
+    /// rewrite its element id. A `restricted` caller sees such a row only if
+    /// the process it is labelled with declares the element, so an id of a
+    /// process it may not read never escapes.
     fn open_entries(
         &self,
-        subs: Vec<readstore::MessageSubscriptionRow>,
+        shard: &ReadStore,
+        open: layer::OpenSubscriptions,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
-        Ok(subs
+        #[cfg(test)]
+        super::agent_wait::interleave::reach(
+            super::agent_wait::interleave::Point::OpenSubscriptionsRead,
+        );
+        let layer::OpenSubscriptions {
+            rows,
+            mut instances,
+        } = open;
+        // Rows whose instance this shard does not hold. An instance this shard
+        // owns but did not yet project stays absent: re-reading it would pair
+        // the row with a later snapshot.
+        let mut foreign = std::collections::HashSet::new();
+        for (owner, keys) in by_owning_shard(
+            &self.store,
+            rows.iter()
+                .map(|r| r.instance_key)
+                .filter(|k| !instances.contains_key(k))
+                .collect::<std::collections::BTreeSet<u64>>(),
+            |k| *k,
+        ) {
+            if std::ptr::eq(Arc::as_ptr(&owner), shard) {
+                continue;
+            }
+            foreign.extend(keys);
+        }
+        instances.extend(instances_by_key(&self.store, foreign.iter().copied())?);
+        let declaration = |sub: &readstore::MessageSubscriptionRow| {
+            let inst = instances.get(&sub.instance_key)?;
+            let definition = inst.process_definition_key.parse::<u64>().ok()?;
+            Some((definition, sub.element_id.clone()))
+        };
+        let declared = if restricted {
+            self.store
+                .declared_elements(
+                    rows.iter()
+                        .filter(|r| foreign.contains(&r.instance_key))
+                        .filter_map(declaration)
+                        .collect(),
+                )
+                .map_err(narrow)?
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        Ok(rows
             .into_iter()
             .filter_map(|sub| {
                 let inst = instances.get(&sub.instance_key)?;
+                if restricted
+                    && foreign.contains(&sub.instance_key)
+                    && !declaration(&sub).is_some_and(|d| declared.contains(&d))
+                {
+                    return None;
+                }
                 Some(MsgSubEntry {
                     subscription_key: sub.subscription_key,
                     process_definition_id: inst.process_definition_id.clone(),
@@ -875,24 +933,26 @@ impl ServerImpl {
                 models::MessageSubscriptionSearchQueryResult::new(response, Vec::new()),
             ));
         }
-        let read = match self.subscription_page(filter, &sort, page_request, None) {
-            // Hidden rows may have spent the budget: read again under scan
-            // admission, charging only the rows the caller may read (#4136).
-            Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
-                let server = self.clone();
-                let body = scoped.clone();
-                super::scan_blocking(move || {
-                    server.subscription_page(
-                        body.as_ref().and_then(|q| q.filter.as_ref()),
-                        &sort,
-                        body.as_ref().and_then(|q| q.page.as_ref()),
-                        Some(&visible),
-                    )
-                })
-                .await?
-            }
-            read => read,
-        };
+        let read =
+            match self.subscription_page(filter, &sort, page_request, None, !visible.is_all()) {
+                // Hidden rows may have spent the budget: read again under scan
+                // admission, charging only the rows the caller may read (#4136).
+                Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if !visible.is_all() => {
+                    let server = self.clone();
+                    let body = scoped.clone();
+                    super::scan_blocking(move || {
+                        server.subscription_page(
+                            body.as_ref().and_then(|q| q.filter.as_ref()),
+                            &sort,
+                            body.as_ref().and_then(|q| q.page.as_ref()),
+                            Some(&visible),
+                            true,
+                        )
+                    })
+                    .await?
+                }
+                read => read,
+            };
         let page = match read {
             Ok(page) => page,
             Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
@@ -1872,6 +1932,8 @@ struct SubWalk<'a> {
     budget: usize,
     /// As [`CorrWalk::scope`], over entries.
     scope: Option<&'a ReadScope>,
+    /// See [`ServerImpl::open_entries`].
+    restricted: bool,
 }
 
 /// The entries of one chunk of a restricted walk (#4136) that count against
@@ -1911,13 +1973,15 @@ impl ServerImpl {
     /// `scope` is `None` on the first attempt, where every row read counts
     /// against the candidate budget. A restricted caller's retry passes its
     /// scope, under scan admission: only rows it may read count, so hidden
-    /// rows never fail the search (#4136).
+    /// rows never fail the search (#4136). `restricted` is whether the caller
+    /// may not read every process, on either attempt.
     fn subscription_page(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page_request: Option<&models::SearchQueryPageRequest>,
         scope: Option<&ReadScope>,
+        restricted: bool,
     ) -> Result<MsgSubPage, CorrPageError> {
         let pushed = Pushed::open(filter);
         // A sort every source can be walked in (#4142) reads only the page's
@@ -1937,9 +2001,11 @@ impl ServerImpl {
                 sort,
                 walk_order,
                 page_request,
-                (CANDIDATE_BUDGET, scope),
+                (CANDIDATE_BUDGET, scope, restricted),
             ),
-            (None, None) => self.subscription_page_in_memory(filter, sort, page_request),
+            (None, None) => {
+                self.subscription_page_in_memory(filter, sort, page_request, restricted)
+            }
             (None, Some(scope)) => self.subscription_page_scoped(
                 filter,
                 &pushed,
@@ -2006,6 +2072,7 @@ impl ServerImpl {
                 backwards: false,
                 budget,
                 scope: Some(scope),
+                restricted: true,
             };
             for (_, shard) in self.store.shards() {
                 let all = (usize::MAX, usize::MAX);
@@ -2024,11 +2091,13 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
+        restricted: bool,
     ) -> Result<MsgSubPage, CorrPageError> {
         let matched = self.matched_message_subscriptions_within(
             filter,
             SubscriptionHistory::Include,
             CANDIDATE_BUDGET,
+            restricted,
         )?;
         page_subscriptions(matched, sort, page)
     }
@@ -2054,22 +2123,22 @@ impl ServerImpl {
         };
         match walk.source {
             SubSource::Open => {
-                let mut rows = shard
+                let mut open = shard
                     .with_read_conn(|c| {
                         layer::open_subscriptions_in_order(c, walk.predicates, read)
                     })
                     .map_err(narrow)?;
-                let returned = rows.len();
-                rows.truncate(in_budget);
-                let last = rows.last().map(|r| layer::SubscriptionPos {
+                let returned = open.rows.len();
+                open.rows.truncate(in_budget);
+                let last = open.rows.last().map(|r| layer::SubscriptionPos {
                     at: walk.order.open_value(r),
                     subscription_key: r.subscription_key,
                 });
                 Ok(SubChunk {
                     read: returned,
-                    kept_rows: rows.len(),
+                    kept_rows: open.rows.len(),
                     last,
-                    entries: self.open_entries(rows)?,
+                    entries: self.open_entries(shard, open, walk.restricted)?,
                 })
             }
             SubSource::Settled => {
@@ -2214,7 +2283,7 @@ impl ServerImpl {
     fn subscription_cursor_entry(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
-        (wants_open, settled): (bool, Option<&[Predicate]>),
+        (wants_open, settled, restricted): (bool, Option<&[Predicate]>, bool),
         starts: &[MsgSubEntry],
         key: u64,
         field: &'static str,
@@ -2224,16 +2293,16 @@ impl ServerImpl {
             return Ok(e.clone());
         }
         for (_, shard) in self.store.shards() {
-            let row = shard
+            let open = shard
                 .with_read_conn(|c| layer::open_subscription_by_key(c, key))
                 .map_err(narrow)?;
-            if let Some(row) = row {
+            if !open.rows.is_empty() {
                 // Still open: never a settled row.
                 if !wants_open {
                     return Err(invalid());
                 }
                 return self
-                    .open_entries(vec![row])?
+                    .open_entries(&shard, open, restricted)?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2274,7 +2343,7 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::SubscriptionOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        (budget, scope): (usize, Option<&ReadScope>),
+        (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
@@ -2290,7 +2359,7 @@ impl ServerImpl {
         let cursor_entry = |key: u64, field: &'static str| {
             self.subscription_cursor_entry(
                 filter,
-                (wants.open, settled_preds.as_deref()),
+                (wants.open, settled_preds.as_deref(), restricted),
                 &starts,
                 key,
                 field,
@@ -2366,6 +2435,7 @@ impl ServerImpl {
                         backwards,
                         budget,
                         scope,
+                        restricted,
                     },
                     from.clone(),
                     (keep, count_upto),
@@ -2393,6 +2463,7 @@ impl ServerImpl {
                             backwards: false,
                             budget,
                             scope,
+                            restricted,
                         },
                         None,
                         (0, budget.saturating_add(1)),
@@ -3150,6 +3221,7 @@ mod tests {
                         backwards: false,
                         budget: CANDIDATE_BUDGET,
                         scope: None,
+                        restricted: false,
                     },
                     None,
                     (usize::MAX, usize::MAX),
@@ -3263,12 +3335,12 @@ mod tests {
                     sort,
                     order,
                     page.as_ref(),
-                    (budget, None),
+                    (budget, None, false),
                 )
                 .ok()
                 .expect("walked page");
             let reference = server
-                .subscription_page_in_memory(filter, sort, page.as_ref())
+                .subscription_page_in_memory(filter, sort, page.as_ref(), false)
                 .ok()
                 .expect("reference page");
             assert_eq!(
@@ -3321,7 +3393,7 @@ mod tests {
         let server = ServerImpl::default();
         seed_subscriptions(&server, 40, 90);
         let all = server
-            .subscription_page_in_memory(None, &[], None)
+            .subscription_page_in_memory(None, &[], None, false)
             .ok()
             .expect("reference page");
         let states: std::collections::BTreeSet<String> = all
@@ -3424,7 +3496,7 @@ mod tests {
                 &[],
                 (layer::SubscriptionOrder::SubscriptionKey, false),
                 Some(&p),
-                (300, None),
+                (300, None, false),
             )
         };
         let bounded = page(3).ok().expect("page satisfied within the budget");
@@ -3460,9 +3532,9 @@ mod tests {
                     &[],
                     (layer::SubscriptionOrder::SubscriptionKey, false),
                     Some(&p),
-                    (CANDIDATE_BUDGET, None),
+                    (CANDIDATE_BUDGET, None, false),
                 );
-                let reference = server.subscription_page_in_memory(filter, &[], Some(&p));
+                let reference = server.subscription_page_in_memory(filter, &[], Some(&p), false);
                 assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
                 assert!(matches!(reference, Err(CorrPageError::Cursor(_))));
             }
