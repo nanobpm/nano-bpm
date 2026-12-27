@@ -48,13 +48,18 @@ export const msFmt: TraceTimeFmt = {
 /// The shared trace timeline: one lane per element instance with its lifetime
 /// track, the job's queue (warn) / service (ok) segments, and an incident
 /// table. Used by both the production Traces tab and the modeler's in-browser
-/// test-run trace (which passes a step formatter).
+/// test-run trace (which passes a step formatter). With `onSelectElement` each
+/// row's element id is a button that selects that exact element instance.
 export function TraceTimeline({
   trace,
   fmt = msFmt,
+  onSelectElement,
+  selectedElementInstanceKey = null,
 }: {
   trace: InstanceTrace;
   fmt?: TraceTimeFmt;
+  onSelectElement?: (el: TraceElement) => void;
+  selectedElementInstanceKey?: string | null;
 }) {
   const { t0, span } = useMemo(() => {
     const t0 = trace.startedAt;
@@ -109,6 +114,8 @@ export function TraceTimeline({
             fmt={fmt}
             now={now}
             traceEndedAt={trace.endedAt}
+            onSelect={onSelectElement}
+            selected={el.elementInstanceKey === selectedElementInstanceKey}
           />
         ))}
       </div>
@@ -165,12 +172,16 @@ function ElementRow({
   fmt,
   now,
   traceEndedAt,
+  onSelect,
+  selected,
 }: {
   el: TraceElement;
   pct: (t: number) => number;
   fmt: TraceTimeFmt;
   now: number;
   traceEndedAt: number | null;
+  onSelect?: (el: TraceElement) => void;
+  selected: boolean;
 }) {
   const job = el.job;
   const start = el.enteredAt;
@@ -187,12 +198,30 @@ function ElementRow({
   } · ${fmt.duration(el.durationMs)} · ${headline.title}`;
 
   return (
-    <div className="flex items-center gap-3">
+    <div
+      className={`flex items-center gap-3 ${selected ? "rounded bg-hover" : ""} ${
+        onSelect ? "cursor-pointer hover:bg-hover" : ""
+      }`}
+      // The whole lane is a pointer target; the button below is the keyboard
+      // and screen-reader one, and its click bubbles up to here.
+      onClick={onSelect && (() => onSelect(el))}
+    >
       <div
         className="w-44 shrink-0 truncate font-mono text-xs text-fg-muted"
         title={lifetimeTitle}
       >
-        {el.elementId}
+        {onSelect ? (
+          <button
+            type="button"
+            aria-pressed={selected}
+            aria-label={`Show variables of ${el.elementId} ${el.elementInstanceKey}`}
+            className="rounded text-accent-strong hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+          >
+            {el.elementId}
+          </button>
+        ) : (
+          el.elementId
+        )}
         {el.incidents > 0 && <span className="ml-1 text-danger">⚠</span>}
       </div>
       <div
