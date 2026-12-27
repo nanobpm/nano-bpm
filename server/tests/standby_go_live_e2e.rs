@@ -1137,7 +1137,13 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
 #[test]
 fn a_rollback_without_writes_returns_the_lead() {
     let pair = Pair::new("rollback");
-    let mut source = pair.source(&[]);
+    // The source was never a standby: its read model may be elsewhere, and
+    // after the rollback it still starts with these settings.
+    let elsewhere = pair.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let db = elsewhere.join("read-model.sqlite");
+    let split = [("NANOBPMN_READ_DB", db.to_str().unwrap())];
+    let mut source = pair.source(&split);
     let mut acked = create_n(source.port, 5);
     pair.attach();
     let (code, _, err) = pair.go_live(&[]);
@@ -1164,9 +1170,10 @@ fn a_rollback_without_writes_returns_the_lead() {
     let (code, _, err) = rollback("rollback-resume", &old, &[]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(pair.leaders(), (true, false));
-    let source = pair.source(&[]);
+    let source = pair.source(&split);
     acked.extend(create_n(source.port, 1));
     holds_all(source.port, &acked);
+    assert!(!pair.source_dir().join("read-model.sqlite").exists());
 }
 
 #[test]
