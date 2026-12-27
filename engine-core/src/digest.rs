@@ -21,8 +21,9 @@ use std::io;
 
 use crate::engine::{Engine, EngineSnapshot};
 use crate::state::{
-    Incident, IncidentState, InstanceSnapshot, Job, JobState, MessageSubscription,
-    MessageSubscriptionState, ProcessInstance, ProcessInstanceState, State, Timer, TimerState,
+    BufferedMessage, DeferredMessageStart, Incident, IncidentState, InstanceSnapshot, Job,
+    JobState, MessageStartLockHolder, MessageSubscription, MessageSubscriptionState,
+    ProcessInstance, ProcessInstanceState, StartTimer, State, Timer, TimerKind, TimerState,
 };
 
 /// The digest format revision. Bump it if the hash or either projection
@@ -183,18 +184,19 @@ pub fn neutral_engine_digest(state: &State) -> Result<u128, serde_json::Error> {
 /// drops it), and terminal jobs, timers, incidents and subscriptions, which
 /// each side evicts on its own schedule once projected.
 ///
-/// Like [`neutral_engine_digest`] they hash only keys, states and instants, so
-/// peers on different releases agree on them.
+/// They hash only keys, states and plain field values, never a release-specific
+/// encoding, so peers on different releases agree on them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HandoverDigests {
     /// The live entities with their states. `Created` and `Activated` jobs
     /// count as one state here; `locks` tells them apart.
     pub engine: String,
-    /// What the engine goes on from: the key allocator, when each timer is due
-    /// and how often it still fires, the buffered messages with their sequence
-    /// counter, the message starts waiting for a correlation lock with those
-    /// locks, and the pending fan-outs and start dispatches. An allocator that
-    /// is behind issues keys twice.
+    /// What the engine goes on from: the key allocator, the timers with all
+    /// that decides when they fire, what that does and whether they re-arm,
+    /// the buffered messages with their sequence counter, the message starts
+    /// waiting for a correlation lock with those locks, and the pending
+    /// fan-outs and start dispatches. An allocator that is behind issues keys
+    /// twice.
     pub continuation: String,
     /// The job locks still held at the instant both sides name, with their
     /// deadlines. A lock the standby lacks is a job handed out twice.
@@ -263,26 +265,62 @@ impl HandoverDigest {
         )?;
         let rest = &mut self.continuation;
         rest.record(1, 0, &engine.last_local_key())?;
+        // Every record below names all the fields of its struct, without `..`:
+        // a new field does not compile until someone decides whether it counts.
         for t in state.start_timers.values() {
-            rest.record(3, t.timer_key, &(t.due_at, t.repetitions))?;
+            let StartTimer {
+                timer_key,
+                process_definition_key,
+                process_id,
+                start_element_id,
+                due_at,
+                interval_millis,
+                repeating,
+                repetitions,
+            } = t;
+            rest.record(
+                3,
+                *timer_key,
+                &(
+                    process_definition_key,
+                    process_id,
+                    start_element_id,
+                    due_at,
+                    interval_millis,
+                    repeating,
+                    repetitions,
+                ),
+            )?;
         }
         for m in state.buffered_messages.values() {
             // The message itself, not only its key: two buffers holding
             // different payloads under one key must not agree. Only plain
             // fields, so peers on different releases still agree.
+            let BufferedMessage {
+                key,
+                message_name,
+                correlation_key,
+                deadline,
+                message_id,
+                variables,
+                correlated_instances,
+                seq,
+                time_to_live,
+                business_id,
+            } = m;
             rest.record(
                 4,
-                m.key,
+                *key,
                 &(
-                    &m.message_name,
-                    &m.correlation_key,
-                    &m.message_id,
-                    &m.business_id,
-                    m.deadline,
-                    m.time_to_live,
-                    m.seq,
-                    &m.variables,
-                    m.correlated_instances.iter().collect::<Vec<_>>(),
+                    message_name,
+                    correlation_key,
+                    message_id,
+                    business_id,
+                    deadline,
+                    time_to_live,
+                    seq,
+                    variables,
+                    correlated_instances.iter().collect::<Vec<_>>(),
                 ),
             )?;
         }
@@ -294,19 +332,28 @@ impl HandoverDigest {
         for (process_id, queues) in state.message_start_deferred.iter() {
             for (correlation_key, queue) in queues.iter() {
                 for (place, m) in queue.iter().enumerate() {
+                    let DeferredMessageStart {
+                        message_key,
+                        message_name,
+                        start_element_id,
+                        process_definition_key,
+                        variables,
+                        business_id,
+                        deadline,
+                    } = m;
                     rest.record(
                         8,
-                        m.message_key,
+                        *message_key,
                         &(
                             process_id,
                             correlation_key,
                             place,
-                            &m.message_name,
-                            &m.start_element_id,
-                            m.process_definition_key,
-                            &m.variables,
-                            &m.business_id,
-                            m.deadline,
+                            message_name,
+                            start_element_id,
+                            process_definition_key,
+                            variables,
+                            business_id,
+                            deadline,
                         ),
                     )?;
                 }
@@ -318,15 +365,16 @@ impl HandoverDigest {
             }
         }
         for (instance_key, h) in state.message_start_lock_holders.iter() {
+            let MessageStartLockHolder {
+                lock_partition,
+                process_id,
+                correlation_key,
+                message_key,
+            } = h;
             rest.record(
                 10,
                 *instance_key,
-                &(
-                    h.lock_partition,
-                    &h.process_id,
-                    &h.correlation_key,
-                    h.message_key,
-                ),
+                &(lock_partition, process_id, correlation_key, message_key),
             )?;
         }
         // `start_dispatch_rr` is left out: only a Raft entry journals it, and
@@ -398,10 +446,30 @@ impl HandoverDigest {
             }
         }
         for t in timers {
-            if t.state == TimerState::Created && live(t.instance_key) {
-                self.engine.record(3, t.key, &t.state)?;
-                self.continuation
-                    .record(2, t.key, &(t.due_at, t.repetitions))?;
+            let Timer {
+                key,
+                instance_key,
+                element_instance_key,
+                element_id,
+                due_at,
+                state,
+                kind,
+                repetitions,
+            } = t;
+            if *state == TimerState::Created && live(*instance_key) {
+                self.engine.record(3, *key, state)?;
+                self.continuation.record(
+                    2,
+                    *key,
+                    &(
+                        instance_key,
+                        element_instance_key,
+                        element_id,
+                        due_at,
+                        timer_kind_parts(kind),
+                        repetitions,
+                    ),
+                )?;
             }
         }
         for i in incidents {
@@ -450,6 +518,25 @@ impl RecordSum {
         hasher.update_u64(self.records);
         hasher.update(&self.sum.to_le_bytes());
         hasher.finish()
+    }
+}
+
+/// What firing a timer does, as plain values: a number per kind, the element
+/// the kind names and whether firing interrupts. The numbers are compared
+/// between releases, so never reuse or change one.
+fn timer_kind_parts(kind: &TimerKind) -> (u8, Option<&str>, bool) {
+    match kind {
+        TimerKind::IntermediateCatch => (1, None, false),
+        TimerKind::InterruptingBoundary {
+            boundary_element_id,
+        } => (2, Some(boundary_element_id), true),
+        TimerKind::NonInterruptingBoundary {
+            boundary_element_id,
+        } => (3, Some(boundary_element_id), false),
+        TimerKind::EventSubProcess {
+            esp_element_id,
+            interrupting,
+        } => (4, Some(esp_element_id), *interrupting),
     }
 }
 
@@ -751,6 +838,119 @@ mod tests {
             [Some(what); 3],
             "buffer sequence, instance timer, start timer"
         );
+    }
+
+    /// #4339 review: every field that decides when a timer fires, what firing
+    /// does and whether it re-arms is a difference on its own.
+    #[test]
+    fn handover_digests_cover_every_timer_field() {
+        /// A field's name and how to change it.
+        type Change<'a, T> = (&'a str, &'a dyn Fn(&mut T));
+        let what = "continuation metadata (key allocator, timers, buffered messages, fan-outs)";
+        let engine = engine_with(1);
+        let instance_key = *engine.state().instances.keys().next().unwrap();
+        let start = StartTimer {
+            timer_key: 9_002,
+            process_definition_key: 1,
+            process_id: "p".into(),
+            start_element_id: "s".into(),
+            due_at: Some(T0 + 60_000),
+            interval_millis: 60_000,
+            repeating: true,
+            repetitions: Some(2),
+        };
+        let with_start = |change: &dyn Fn(&mut StartTimer)| {
+            let mut timer = start.clone();
+            change(&mut timer);
+            let mut state = engine.state().clone();
+            state.start_timers.insert(timer.timer_key, timer);
+            of_state(&engine, &state)
+        };
+        let base = with_start(&|_| {});
+        let changes: [Change<StartTimer>; 7] = [
+            ("repeating", &|t| t.repeating = false),
+            ("repetitions", &|t| t.repetitions = Some(1)),
+            ("interval_millis", &|t| t.interval_millis += 1),
+            ("due_at", &|t| t.due_at = None),
+            ("process_definition_key", &|t| t.process_definition_key = 2),
+            ("process_id", &|t| t.process_id = "q".into()),
+            ("start_element_id", &|t| t.start_element_id = "s2".into()),
+        ];
+        let missed =
+            |base: &HandoverDigests, other: HandoverDigests| base.difference(&other) != Some(what);
+        let mut unseen: Vec<&str> = Vec::new();
+        for (field, change) in changes {
+            if missed(&base, with_start(change)) {
+                unseen.push(field);
+            }
+        }
+
+        let timer = Timer {
+            key: 9_001,
+            instance_key,
+            element_instance_key: 1,
+            element_id: "t".into(),
+            due_at: T0 + 60_000,
+            state: TimerState::Created,
+            kind: TimerKind::EventSubProcess {
+                esp_element_id: "esp".into(),
+                interrupting: false,
+            },
+            repetitions: Some(2),
+        };
+        let with_timer = |change: &dyn Fn(&mut Timer)| {
+            let mut timer = timer.clone();
+            change(&mut timer);
+            let mut state = engine.state().clone();
+            state.timers.insert(timer.key, timer);
+            of_state(&engine, &state)
+        };
+        let base = with_timer(&|_| {});
+        let boundary = |interrupting: bool| {
+            let boundary_element_id = "esp".into();
+            if interrupting {
+                TimerKind::InterruptingBoundary {
+                    boundary_element_id,
+                }
+            } else {
+                TimerKind::NonInterruptingBoundary {
+                    boundary_element_id,
+                }
+            }
+        };
+        let changes: [Change<Timer>; 8] = [
+            ("timer due_at", &|t| t.due_at += 1),
+            ("timer repetitions", &|t| t.repetitions = Some(1)),
+            ("timer element_instance_key", &|t| {
+                t.element_instance_key = 2
+            }),
+            ("timer element_id", &|t| t.element_id = "t2".into()),
+            ("timer interrupting", &|t| {
+                t.kind = TimerKind::EventSubProcess {
+                    esp_element_id: "esp".into(),
+                    interrupting: true,
+                }
+            }),
+            ("timer esp_element_id", &|t| {
+                t.kind = TimerKind::EventSubProcess {
+                    esp_element_id: "esp2".into(),
+                    interrupting: false,
+                }
+            }),
+            ("timer kind", &|t| t.kind = boundary(false)),
+            ("timer catch kind", &|t| {
+                t.kind = TimerKind::IntermediateCatch
+            }),
+        ];
+        for (field, change) in changes {
+            if missed(&base, with_timer(change)) {
+                unseen.push(field);
+            }
+        }
+        if with_timer(&|t| t.kind = boundary(false)) == with_timer(&|t| t.kind = boundary(true)) {
+            unseen.push("timer boundary interrupting");
+        }
+        assert_eq!(unseen, Vec::<&str>::new(), "fields the digest misses");
     }
 
     /// #4339 review: a message start that waits for a correlation lock is a
