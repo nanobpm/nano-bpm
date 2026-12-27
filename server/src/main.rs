@@ -43,6 +43,8 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
+#[cfg(test)]
+mod owner_incident_lookup_tests;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -11587,12 +11589,13 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let parked = match self.parked_job_of_incident(incident_key).await {
+            Ok(parked) => parked,
+            // The owner lookup itself failed (e.g. the owner is down): surface that,
+            // not the engine's refusal, so a retryable 503 stays retryable.
+            Err(outcome) => return outcome,
+        };
+        let Some(job_key) = parked else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
@@ -11629,6 +11632,64 @@ impl ServerImpl {
 
         // Retry granted — the engine will now accept the resolution.
         self.resolve_incident_core(incident_key, None).await
+    }
+
+    #[cfg(any(test, feature = "console"))]
+    /// The job parked by a `JobNoRetries` incident, or `None` for any other
+    /// incident (or one not found). Only the static owner projects a partition
+    /// (#4661), so when this node does not have the incident it is read from the
+    /// owner through the by-key read routing (`read_route` + `forward_get`).
+    ///
+    /// A failed owner lookup (anything but 200 or 404) is an `Err` carrying the
+    /// outcome to surface: `Unavailable` for a 503, `Forbidden` for a denial,
+    /// `Internal` otherwise, never a silent `None`.
+    async fn parked_job_of_incident(
+        &self,
+        incident_key: u64,
+    ) -> Result<Option<u64>, ResolveIncidentOutcome> {
+        if let Some(i) = self.store.incident(incident_key) {
+            return Ok(i
+                .job_key
+                .filter(|_| matches!(i.kind, IncidentKind::JobNoRetries)));
+        }
+        let Some(node) = self.read_route(incident_key) else {
+            return Ok(None);
+        };
+        let (status, body) = self
+            .forward_get(node, crate::falcon::ReadKind::Incident, incident_key)
+            .await;
+        Self::classify_owner_incident_lookup(status, body.as_ref())
+    }
+
+    #[cfg(any(test, feature = "console"))]
+    /// Classify an owner's by-key incident read (#4661): 200 → the parked job
+    /// (if any), 404 → genuinely absent, any other status → an outcome to
+    /// propagate instead of the engine's refusal.
+    fn classify_owner_incident_lookup(
+        status: u16,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Option<u64>, ResolveIncidentOutcome> {
+        use ResolveIncidentOutcome as Out;
+        let detail =
+            || format!("incident lookup on the partition owner failed with status {status}");
+        match (status, body) {
+            (200, Some(body)) => Ok(Self::parked_job_from_incident_body(body)),
+            (404, _) => Ok(None),
+            (503, _) => Err(Out::Unavailable(detail())),
+            (s, _) if engine_forbidden::is_forbidden_status(s) => Err(Out::Forbidden(detail())),
+            _ => Err(Out::Internal(detail())),
+        }
+    }
+
+    #[cfg(any(test, feature = "console"))]
+    /// The parked job key of a peer's incident body (an `IncidentResult`, as
+    /// projected by `incident_result`), when the incident is a job exhaustion.
+    fn parked_job_from_incident_body(body: &serde_json::Value) -> Option<u64> {
+        let expected = serde_json::to_value(models::IncidentErrorTypeEnum::JobNoRetries).ok()?;
+        if body.get("errorType")? != &expected {
+            return None;
+        }
+        body.get("jobKey")?.as_str()?.parse().ok()
     }
 
     /// Surface-independent core of "merge variables into a scope". Mirrors
