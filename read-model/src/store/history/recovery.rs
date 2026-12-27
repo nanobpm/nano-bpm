@@ -1,0 +1,523 @@
+//! Opening the split, and proving who owns what after the hot store was lost,
+//! rebuilt or replaced (H5, H6, L5).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use nanobpmn_engine_core::{Event, Key};
+use rusqlite::{Connection, params};
+
+use super::projection::{Route, SplitBatch, next_queued};
+use super::split::{LogRange, Split, SplitConfig, is_visible};
+use super::{
+    HistoryError, HistoryStore, Ownership, Purge, PurgeReason, Scope, UnitId, codec, hot, sqlite,
+};
+use crate::store::{ReadStore, now_ms, terminal_state_predicate};
+
+fn unproven(why: impl Into<String>) -> HistoryError {
+    HistoryError::OwnershipUnproven(why.into())
+}
+
+/// A random, never-zero number for a new pair of stores.
+fn new_store_id() -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(now_ms());
+    ((h.finish() >> 1) as i64).max(1)
+}
+
+impl ReadStore {
+    /// Opens the store at `path` with the split and the embedded history next
+    /// to it. `log` is the part of the log that exists.
+    pub fn open_split(
+        path: &Path,
+        config: SplitConfig,
+        log: LogRange,
+        reserve: u64,
+        free_space: sqlite::FreeSpace,
+    ) -> Result<Self, HistoryError> {
+        let history = sqlite::SqliteHistory::beside(path, reserve, free_space);
+        Self::open_split_with(path, config, log, Box::new(history))
+    }
+
+    /// [`Self::open_split`] with any history store.
+    pub fn open_split_with(
+        path: &Path,
+        config: SplitConfig,
+        log: LogRange,
+        history: Box<dyn HistoryStore>,
+    ) -> Result<Self, HistoryError> {
+        let split = Split::new(history, config, log);
+        let mut store = Self::open_for_split(path)?;
+        store.join_history(&split)?;
+        store.split = Some(split);
+        Ok(store)
+    }
+
+    /// Brings the hot store and the history into one proven state.
+    fn join_history(&self, split: &Split) -> Result<(), HistoryError> {
+        let known = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if hot::is_split(&conn)? {
+                hot::control(&conn, "store_id")?
+            } else {
+                0
+            }
+        };
+        let ledger = split.store.confirmed()?;
+        let files = split.store.existing_segments()?;
+        let accept = split.config.accept_loss;
+        let recovered = match (known, ledger) {
+            (0, None) if !files.is_empty() => {
+                if !accept {
+                    return Err(unproven(
+                        "both ownership records are lost, and history files exist",
+                    ));
+                }
+                tracing::warn!("the operator accepted history files without an ownership record");
+                Some(self.adopt_files(split, &files)?)
+            }
+            (0, None) => None,
+            (0, Some(own)) => {
+                self.check_recoverable(split, &own)?;
+                Some(own)
+            }
+            (id, Some(own)) if own.store_id != id => {
+                return Err(unproven("the history belongs to another hot store"));
+            }
+            (_, Some(own)) => {
+                let committed = {
+                    let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    hot::control(&conn, "committed_seq")? as u64
+                };
+                // An older copy of the hot store was put back: it would hide,
+                // and rebuild, what the history already owns.
+                if committed < own.committed_seq {
+                    return Err(unproven("the hot store is older than the ownership record"));
+                }
+                split.confirmed.store(own.version, Ordering::Release);
+                None
+            }
+            // The mirror is written again below, from the primary record.
+            (_, None) => None,
+        };
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, |tx| {
+                hot::ensure(tx, split.config.partition)?;
+                if known == 0 {
+                    install(tx, split, recovered.as_ref())?;
+                }
+                let partition = hot::control(tx, "partition")?;
+                if partition as u64 != split.config.partition {
+                    return Err(unproven(format!("the store is partition {partition}'s")));
+                }
+                hot::mark_format(tx)?;
+                Ok(())
+            })?;
+        }
+        // Finish a creation or removal of a file that a crash interrupted.
+        let listed: Vec<u64> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::segments(&conn)?.into_iter().map(|s| s.id).collect()
+        };
+        for id in split.store.existing_segments()? {
+            if listed.contains(&id) {
+                // Brings its schema up to this build's.
+                split.store.describe_segment(id)?;
+            } else {
+                split.store.drop_segment(id)?;
+            }
+        }
+        self.confirm_split(split)?;
+        Ok(())
+    }
+
+    /// Whether the log can rebuild what only the lost hot store had.
+    fn check_recoverable(&self, split: &Split, own: &Ownership) -> Result<(), HistoryError> {
+        let log = split.log_range();
+        if log.floor > own.safe_position && !split.config.accept_loss {
+            return Err(unproven(format!(
+                "the hot store is lost and the log starts after position {}, but completed \
+                 instances only the hot store had need it from position {}",
+                log.floor, own.safe_position
+            )));
+        }
+        Ok(())
+    }
+
+    /// An ownership record derived from the files alone. It cannot know which
+    /// copies were released, deleted or expired.
+    fn adopt_files(&self, split: &Split, files: &[u64]) -> Result<Ownership, HistoryError> {
+        let mut own = Ownership {
+            store_id: new_store_id(),
+            epoch: 1,
+            version: 1,
+            ..Ownership::default()
+        };
+        for id in files {
+            let mut s = split.store.describe_segment(*id)?;
+            s.sealed = true;
+            own.committed_seq = own.committed_seq.max(s.last_seq);
+            own.next_segment = own.next_segment.max(id + 1);
+            own.segments.push(s);
+        }
+        own.next_seq = own.committed_seq + 1;
+        // Which copy of a unit counted is unknown: take the newest.
+        let mut copies: BTreeMap<UnitId, Vec<u64>> = BTreeMap::new();
+        for h in split.store.view(&own, Scope::All)?.units()? {
+            copies.entry(h.id).or_default().push(h.seq);
+            own.high_position = own.high_position.max(h.revision);
+        }
+        for (id, mut seqs) in copies {
+            seqs.sort_unstable();
+            seqs.pop();
+            own.purges.extend(seqs.pop().map(|upto_seq| Purge {
+                id,
+                upto_seq,
+                version: own.version,
+                reason: PurgeReason::Retracted,
+            }));
+        }
+        Ok(own)
+    }
+
+    /// Must succeed before the read model is wiped: completed instances the log
+    /// cannot bring back go to the history first (H6).
+    pub(in crate::store) fn drain_before_wipe(&self) -> Result<(), HistoryError> {
+        let Some(split) = &self.split else {
+            return Ok(());
+        };
+        if self.split_rebuilding()? {
+            // Everything here came from the log since the last wipe.
+            return Ok(());
+        }
+        let drained = loop {
+            match self.move_completed() {
+                Ok(m) if m.moved == 0 && !m.refused => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let own = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::ownership(&conn, None)?
+        };
+        if own.safe_position >= split.log_range().floor || split.config.accept_loss {
+            return Ok(());
+        }
+        let why = drained.err().map_or_else(
+            || "some still wait for another partition or a history file".to_string(),
+            |e| e.to_string(),
+        );
+        Err(HistoryError::Blocked(format!(
+            "the read model is not wiped: the log cannot rebuild completed instances that \
+             are not in the history yet ({why})"
+        )))
+    }
+
+    /// Starts a rebuild of the read model from the log. Until
+    /// [`Self::finish_split_rebuild`], reads of the split fail. Call it after
+    /// the reset and before the replay, with the log range set.
+    pub fn begin_split_rebuild(&self) -> Result<(), HistoryError> {
+        let Some(split) = &self.split else {
+            return Ok(());
+        };
+        let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        let log = split.log_range();
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, |tx| {
+                hot::set(tx, "rebuilding", 1)?;
+                let high = hot::control(tx, "high_position")? as u64;
+                if log.end < high {
+                    // The log lost events (H6): what follows is another
+                    // lineage, which may use the same positions and keys again.
+                    hot::set(tx, "epoch", hot::control(tx, "epoch")? + 1)?;
+                    hot::set(tx, "high_position", log.end as i64)?;
+                    retract_lost(tx, split, log)?;
+                }
+                Ok(())
+            })?;
+        }
+        self.confirm_split(split)?;
+        Ok(())
+    }
+
+    /// Ends a rebuild: the read model holds everything up to its cursor.
+    pub fn finish_split_rebuild(&self) -> Result<(), HistoryError> {
+        let Some(split) = &self.split else {
+            return Ok(());
+        };
+        let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, |tx| {
+                settle_seeded(tx, split)?;
+                hot::set(tx, "rebuilding", 0)?;
+                hot::set(tx, "recovering", 0)?;
+                Ok(())
+            })?;
+        }
+        self.confirm_split(split)?;
+        Ok(())
+    }
+
+    /// Whether a rebuild was started and not finished.
+    pub fn split_rebuilding(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.split.is_some() && hot::control(&conn, "rebuilding")? != 0)
+    }
+
+    /// Applies late changes that waited for a history file to come back.
+    pub(super) fn apply_queued_changes(&self, split: &Split) -> Result<(), HistoryError> {
+        let mut after = -1;
+        // A key whose first change still waits keeps the later ones waiting.
+        let mut waiting = BTreeSet::new();
+        loop {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((position, at, json)) = next_queued(&conn, after)? else {
+                return Ok(());
+            };
+            after = position;
+            let event: Event = serde_json::from_str(&json)
+                .map_err(|e| HistoryError::Database(format!("a queued change: {e}")))?;
+            let key = event.instance_key().unwrap_or(0);
+            if waiting.contains(&key) {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM split_changes WHERE position = ?1", [position])?;
+            let mut batch = SplitBatch::begin(&tx, split)?;
+            batch.ignore_queue();
+            // Queues it again, unchanged, while the file is still missing.
+            if batch.route(&tx, &event, position as u64, at as u64)? == Route::Project {
+                crate::store::project(&tx, &event, position as u64, at as u64)?;
+                batch.projected(&tx, &event)?;
+            }
+            let end = hot::exported(&tx)?;
+            batch.finish(&tx, end)?;
+            let again = tx
+                .prepare("SELECT 1 FROM split_changes WHERE position = ?1")?
+                .exists([position])?;
+            if again {
+                waiting.insert(key);
+            }
+            tx.commit()?;
+        }
+    }
+}
+
+/// Writes the first ownership record of a hot store: a fresh one, or the one
+/// recovered from the ledger.
+fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<(), HistoryError> {
+    hot::set(tx, "partition", split.config.partition as i64)?;
+    let Some(own) = own else {
+        hot::set(tx, "store_id", new_store_id())?;
+        hot::set(tx, "epoch", 1)?;
+        hot::set(tx, "next_seq", 1)?;
+        hot::set(tx, "next_segment", 1)?;
+        hot::set(tx, "high_position", hot::exported(tx)? as i64)?;
+        adopt_existing(tx, split)?;
+        return Ok(());
+    };
+    // Numbers the lost store took after its last confirmation may be in use in
+    // a file: skip past every one of them (H2).
+    let mut next_seq = own.next_seq.max(own.committed_seq + 1);
+    let mut next_segment = own.next_segment;
+    for id in split.store.existing_segments()? {
+        next_segment = next_segment.max(id + 1);
+        if own.segments.iter().any(|s| s.id == id) {
+            next_seq = next_seq.max(split.store.describe_segment(id)?.last_seq + 1);
+            split.store.discard_unreleased(id, own.committed_seq)?;
+        }
+    }
+    let version = own.version + 1;
+    for (k, v) in [
+        ("store_id", own.store_id),
+        ("epoch", own.epoch as i64),
+        ("version", version as i64),
+        ("committed_seq", own.committed_seq as i64),
+        ("next_seq", next_seq as i64),
+        ("next_segment", next_segment as i64),
+        ("high_position", own.high_position as i64),
+        ("expired_key", own.expired_key),
+        // Reads fail, and the log is kept, until the replay is complete.
+        ("rebuilding", 1),
+        ("recovering", 1),
+    ] {
+        hot::set(tx, k, v)?;
+    }
+    for s in &own.segments {
+        hot::put_segment(tx, s)?;
+    }
+    for (k, v) in &own.tombstones {
+        tx.execute(
+            "INSERT OR REPLACE INTO split_tombstones VALUES (?1, ?2)",
+            params![*k as i64, *v as i64],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) VALUES (?1, 0)",
+            [*k as i64],
+        )?;
+    }
+    for a in &own.answers {
+        super::exchange::put_answer(tx, a)?;
+    }
+    // A recalled instance was only in the lost store: its old copy counts
+    // again, and the log brings the change once more. Not when a newer copy
+    // was handed off since.
+    let lookup = Ownership {
+        purges: Vec::new(),
+        ..own.clone()
+    };
+    for p in &own.purges {
+        let superseded = p.reason == PurgeReason::Retracted || {
+            let scope = match p.id {
+                UnitId::Instance(k) => Scope::Instance(k),
+                UnitId::Correlation(..) => Scope::All,
+            };
+            let mut newer = false;
+            for h in split.store.view(&lookup, scope)?.find(p.id)? {
+                newer |= h.seq > p.upto_seq && h.seq <= own.committed_seq;
+            }
+            newer
+        };
+        if superseded {
+            let (kind, key, sub) = p.id.parts();
+            tx.execute(
+                "INSERT INTO split_purges VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    kind,
+                    key,
+                    sub,
+                    p.upto_seq as i64,
+                    p.version as i64,
+                    p.reason == PurgeReason::Recalled
+                ],
+            )?;
+        }
+    }
+    // Decision keys are minted from the hot table, which starts empty.
+    let mut minted = 0;
+    let view = split.store.view(&lookup, Scope::All)?;
+    for h in view.units()? {
+        if let Some(u) = view.read(h.id, h.seq)? {
+            minted = minted.max(max_decision_key(&u.rows));
+        }
+    }
+    hot::set(tx, "decision_key", minted)?;
+    Ok(())
+}
+
+fn max_decision_key(rows: &[super::TableRows]) -> i64 {
+    let Some(t) = rows.iter().find(|t| t.table == "decision_instances") else {
+        return 0;
+    };
+    let Some(i) = t.columns.iter().position(|c| c == "decision_instance_key") else {
+        return 0;
+    };
+    t.rows
+        .iter()
+        .filter_map(|r| match r.get(i) {
+            Some(super::Cell::Int(v)) => Some(*v),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Takes over a store from before the split (L5): its lineage, deletions and
+/// correlation definitions. Its completed instances move like any others.
+fn adopt_existing(tx: &Connection, split: &Split) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO split_ancestors
+         WITH RECURSIVE up(key, ancestor) AS (
+             SELECT key, parent_process_instance_key FROM process_instances
+             WHERE parent_process_instance_key IS NOT NULL
+             UNION
+             SELECT up.key, p.parent_process_instance_key FROM up
+             JOIN process_instances p ON p.key = up.ancestor
+             WHERE p.parent_process_instance_key IS NOT NULL
+         ) SELECT key, ancestor FROM up;
+         INSERT OR IGNORE INTO split_tombstones
+             SELECT key, 1 FROM deleted_process_instances;",
+    )?;
+    hot::set(tx, "version", 1)?;
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO split_answers_out \
+             SELECT d.message_key, d.subscription_key, d.instance_key, d.process_definition_key, \
+             COALESCE((SELECT group_concat(ancestor) FROM split_ancestors a \
+                       WHERE a.key = d.instance_key), '') \
+             FROM message_correlation_definitions d WHERE {}",
+            hot::foreign("d.message_key", split.config.partition)
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// Withdraws the copies that contain events the log lost.
+fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), HistoryError> {
+    let own = hot::ownership(tx, None)?;
+    let view = split.store.view(&own, Scope::All)?;
+    for h in view.units()? {
+        if h.revision <= log.end || !is_visible(tx, &own, &h)? {
+            continue;
+        }
+        // The replay rebuilds the instance as the log now has it, if the log
+        // still holds its beginning.
+        let created_lost = h.created > log.end;
+        let replayable = h.created > log.floor;
+        if !created_lost && !replayable && !split.config.accept_loss {
+            return Err(unproven(format!(
+                "process instance {} contains events the log lost, and the log no longer \
+                 reaches back to its creation",
+                h.instance_key
+            )));
+        }
+        if created_lost || replayable {
+            hot::purge(tx, h.id, PurgeReason::Retracted)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves instances a seed from the engine's state brought back although the
+/// history owns them, or although they were deleted.
+fn settle_seeded(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
+    let own = hot::ownership(tx, None)?;
+    let view = split.store.view(&own, Scope::All)?;
+    let hot_keys: Vec<(i64, bool)> = tx
+        .prepare(&format!(
+            "SELECT key, {} FROM process_instances",
+            terminal_state_predicate("state")
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (k, terminal) in hot_keys {
+        let id = UnitId::Instance(k as Key);
+        let mut doomed = hot::tombstoned(tx, k as Key, &hot::ancestors(tx, k as Key)?)?;
+        for h in view.find(id)? {
+            if is_visible(tx, &own, &h)? {
+                if terminal {
+                    doomed = true;
+                } else {
+                    // The engine runs it: the copy is from a lost lineage.
+                    hot::purge(tx, id, PurgeReason::Retracted)?;
+                }
+            }
+        }
+        if doomed {
+            codec::delete_rows(tx, id)?;
+            hot::forget(tx, k as Key)?;
+        }
+    }
+    Ok(())
+}

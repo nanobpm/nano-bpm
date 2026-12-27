@@ -1,0 +1,896 @@
+//! The invariants of ADR 0075 for the embedded store. Every test compares the
+//! split pair with a store that projected the same log without a split.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
+
+use super::split::{LogRange, Place, RetentionMode, SplitConfig};
+use super::{HistoryError, Scope, TableRows, UnitId, codec, hot};
+use crate::store::ReadStore;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A log and the pair of stores that project it.
+struct Rig {
+    dir: PathBuf,
+    log: Vec<Event>,
+    floor: u64,
+    config: SplitConfig,
+    store: Option<Arc<ReadStore>>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.store = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn created(key: Key, parent: Option<Key>) -> Event {
+    Event::ProcessInstanceCreated {
+        instance_key: key,
+        process_id: "p".to_string(),
+        variables: BTreeMap::from([("a".to_string(), Value::Int(1))]),
+        created_at: 5,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 42,
+        version: 1,
+        parent_process_instance_key: parent,
+        parent_element_instance_key: None,
+    }
+}
+
+fn completed(key: Key) -> Event {
+    Event::ProcessInstanceCompleted { instance_key: key }
+}
+
+fn deleted(key: Key) -> Event {
+    Event::ProcessInstanceHistoryDeleted { instance_key: key }
+}
+
+fn updated(key: Key, to: i64) -> Event {
+    Event::VariablesUpdated {
+        instance_key: key,
+        variables: BTreeMap::from([("a".to_string(), Value::Int(to))]),
+    }
+}
+
+impl Rig {
+    fn with(config: SplitConfig) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-split-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rig = Self {
+            dir,
+            log: Vec::new(),
+            floor: 0,
+            config,
+            store: None,
+        };
+        rig.open().unwrap();
+        rig
+    }
+
+    /// A copy of the closed pair, to start many cases from one state.
+    fn fork(&self) -> Self {
+        assert!(self.store.is_none());
+        let mut to = Self {
+            dir: self
+                .dir
+                .with_extension(format!("{}", NEXT.fetch_add(1, Ordering::Relaxed))),
+            log: self.log.clone(),
+            floor: self.floor,
+            config: self.config.clone(),
+            store: None,
+        };
+        std::fs::create_dir_all(&to.dir).unwrap();
+        for f in std::fs::read_dir(&self.dir).unwrap() {
+            let f = f.unwrap().path();
+            std::fs::copy(&f, to.dir.join(f.file_name().unwrap())).unwrap();
+        }
+        to.open().unwrap();
+        to
+    }
+
+    fn new() -> Self {
+        Self::with(SplitConfig::default())
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("shard.sqlite")
+    }
+
+    fn range(&self) -> LogRange {
+        LogRange {
+            floor: self.floor,
+            end: self.log.len() as u64,
+        }
+    }
+
+    fn store(&self) -> &Arc<ReadStore> {
+        self.store.as_ref().unwrap()
+    }
+
+    /// Opens the pair the way the server does: open, rebuild if asked, catch up.
+    fn open(&mut self) -> Result<(), HistoryError> {
+        self.store = None;
+        let store = ReadStore::open_split(
+            &self.path(),
+            self.config.clone(),
+            self.range(),
+            0,
+            Box::new(|| None),
+        )?;
+        self.store = Some(Arc::new(store));
+        if self.store().split_rebuilding()? {
+            self.replay()?;
+        } else {
+            self.catch_up();
+        }
+        Ok(())
+    }
+
+    fn replay(&self) -> Result<(), HistoryError> {
+        self.store().set_split_log_range(self.range());
+        self.store().begin_split_rebuild()?;
+        self.catch_up();
+        self.store().finish_split_rebuild()
+    }
+
+    fn rebuild(&self) -> Result<(), HistoryError> {
+        self.store().set_split_log_range(self.range());
+        self.store().reset()?;
+        self.replay()
+    }
+
+    fn catch_up(&self) {
+        let exported = || {
+            let conn = self.store().conn.lock().unwrap();
+            hot::exported(&conn).unwrap()
+        };
+        let skip = self.floor.saturating_sub(exported());
+        self.store().advance_exported(skip as usize).unwrap();
+        let base = exported();
+        let rest: Vec<&Event> = self.log.iter().skip(base as usize).collect();
+        if !rest.is_empty() {
+            self.store().export_at_time(None, &rest, 1_000).unwrap();
+        }
+    }
+
+    fn push(&mut self, events: impl IntoIterator<Item = Event>) {
+        for e in events {
+            self.log.push(e);
+            self.catch_up();
+        }
+    }
+
+    fn drain(&self) {
+        while self.store().move_completed().unwrap().moved > 0 {}
+    }
+
+    fn crash(&mut self) {
+        self.open().unwrap();
+    }
+
+    fn lose_hot(&mut self) {
+        self.store = None;
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(self.dir.join(format!("shard.sqlite{end}")));
+        }
+    }
+
+    fn files(&self, part: &str) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.ends_with(".sqlite")
+                    && name != "shard.sqlite"
+                    && name.contains("ledger") == (part == "ledger")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn places(&self) -> BTreeMap<Key, Place> {
+        let list = self
+            .store()
+            .split_view(Scope::All)
+            .unwrap()
+            .instances()
+            .unwrap();
+        let map: BTreeMap<_, _> = list.iter().copied().collect();
+        assert_eq!(
+            map.len(),
+            list.len(),
+            "an instance is in both stores: {list:?}"
+        );
+        map
+    }
+
+    /// Stops the store at the `n`th step with an error; counts all of them.
+    fn crash_at(&self, n: usize) -> Arc<AtomicUsize> {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        *self.store().split.as_ref().unwrap().on_step.lock().unwrap() =
+            Some(Box::new(move |name| {
+                if count.fetch_add(1, Ordering::Relaxed) == n {
+                    return Err(HistoryError::Database(format!("crash: {name}")));
+                }
+                Ok(())
+            }));
+        seen
+    }
+
+    fn on_step(&self, mut f: impl FnMut(&'static str) + Send + 'static) {
+        *self.store().split.as_ref().unwrap().on_step.lock().unwrap() =
+            Some(Box::new(move |name| {
+                f(name);
+                Ok(())
+            }));
+    }
+
+    fn no_hook(&self) {
+        *self.store().split.as_ref().unwrap().on_step.lock().unwrap() = None;
+    }
+
+    /// Every instance is there once, with exactly the rows of an unsplit store.
+    fn check(&self, context: &str) {
+        let plain = ReadStore::open(None).unwrap();
+        let all: Vec<&Event> = self.log.iter().collect();
+        plain.export_at_time(None, &all, 1_000).unwrap();
+        let conn = plain.conn.lock().unwrap();
+        let want: BTreeMap<Key, Vec<TableRows>> = conn
+            .prepare("SELECT key FROM process_instances")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|k| k.unwrap() as Key)
+            .map(|k| (k, codec::read_rows(&conn, UnitId::Instance(k)).unwrap()))
+            .collect();
+        let view = self.store().split_view(Scope::All).unwrap();
+        let got: BTreeMap<Key, Vec<TableRows>> = self
+            .places()
+            .keys()
+            .map(|k| {
+                let unit = view.read(UnitId::Instance(*k)).unwrap().unwrap().1;
+                (*k, unit.rows)
+            })
+            .collect();
+        assert_eq!(got, want, "{context}");
+    }
+
+    fn var(&self, key: Key) -> String {
+        let view = self.store().split_view(Scope::Instance(key)).unwrap();
+        format!("{:?}", view.read(UnitId::Instance(key)).unwrap().unwrap().1)
+    }
+}
+
+fn run(rig: &mut Rig, keys: std::ops::RangeInclusive<Key>) {
+    for k in keys {
+        rig.push([created(k, None), completed(k)]);
+    }
+}
+
+#[test]
+fn completed_instances_move_and_running_ones_stay() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=3);
+    rig.push([created(9, None)]);
+    rig.drain();
+    let p = rig.places();
+    assert_eq!(p[&1], Place::History);
+    assert_eq!(p[&9], Place::Hot);
+    rig.check("after a move");
+    rig.crash();
+    rig.check("after a restart");
+}
+
+/// Stops the mover at each of its steps, then does `after`.
+fn at_every_step(late_change: bool, after: fn(&mut Rig)) {
+    let mut start = Rig::with(SplitConfig {
+        batch_units: 2,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    run(&mut start, 1..=2);
+    start.drain();
+    // Work of every kind is pending: moves, a recall and a deletion.
+    start.push([updated(1, 7), deleted(2)]);
+    run(&mut start, 3..=5);
+    start.store = None;
+    for n in 0.. {
+        let mut rig = start.fork();
+        let seen = rig.crash_at(n);
+        while matches!(rig.store().move_completed(), Ok(m) if m.moved > 0) {}
+        let finished = seen.load(Ordering::Relaxed) <= n;
+        rig.no_hook();
+        if late_change {
+            // Only the hot store and the log have it.
+            rig.push([updated(3, 8)]);
+        }
+        after(&mut rig);
+        rig.check(&format!("stopped at step {n}"));
+        rig.drain();
+        rig.crash();
+        rig.check(&format!("stopped at step {n}, drained, restarted"));
+        if finished {
+            assert!(n > 20, "only {n} steps");
+            return;
+        }
+    }
+}
+
+fn lose_and_open(rig: &mut Rig) {
+    rig.lose_hot();
+    rig.open().unwrap();
+}
+
+#[test]
+fn a_crash_at_every_step_of_a_move() {
+    at_every_step(false, Rig::crash);
+}
+
+#[test]
+fn a_crash_at_every_step_of_a_move_with_a_late_change() {
+    at_every_step(true, Rig::crash);
+}
+
+#[test]
+fn the_loss_of_the_hot_store_at_every_step_of_a_move() {
+    at_every_step(false, lose_and_open);
+}
+
+#[test]
+fn the_loss_of_the_hot_store_at_every_step_of_a_move_with_a_late_change() {
+    at_every_step(true, lose_and_open);
+}
+
+#[test]
+fn a_rebuild_at_every_step_of_a_move() {
+    at_every_step(false, |rig| rig.rebuild().unwrap());
+}
+
+#[test]
+fn a_read_at_every_step_and_across_every_step_sees_each_instance_once() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    rig.push([updated(1, 7)]);
+    run(&mut rig, 3..=5);
+    let store = Arc::downgrade(rig.store());
+    let old = Arc::new(Mutex::new(Vec::new()));
+    let views = old.clone();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let count = steps.clone();
+    rig.on_step(move |name| {
+        let store = store.upgrade().unwrap();
+        let view = store.split_view(Scope::All).unwrap();
+        let keys: Vec<Key> = view.instances().unwrap().iter().map(|i| i.0).collect();
+        assert_eq!(keys, [1, 2, 3, 4, 5], "at {name}");
+        views.lock().unwrap().push((name, view));
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    rig.drain();
+    rig.no_hook();
+    assert!(steps.load(Ordering::Relaxed) > 10);
+    for (name, view) in old.lock().unwrap().drain(..) {
+        let keys: Vec<Key> = view.instances().unwrap().iter().map(|i| i.0).collect();
+        assert_eq!(keys, [1, 2, 3, 4, 5], "a view from {name}, read at the end");
+    }
+}
+
+/// Runs `between` after a read took its hot snapshot, before it opens the
+/// history, and returns what the read then sees.
+fn read_around(rig: &Rig, between: impl Fn(&ReadStore) + Send + 'static) -> Vec<Key> {
+    let store = Arc::downgrade(rig.store());
+    let mut done = false;
+    rig.on_step(move |name| {
+        if name == "view: hot snapshot open" && !std::mem::replace(&mut done, true) {
+            between(&store.upgrade().unwrap());
+        }
+    });
+    let view = rig.store().split_view(Scope::All).unwrap();
+    rig.no_hook();
+    view.instances().unwrap().iter().map(|i| i.0).collect()
+}
+
+#[test]
+fn a_batch_a_recall_or_an_expiry_between_the_two_snapshots_is_harmless() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    let moved = |s: &ReadStore| assert_eq!(s.move_completed().unwrap().moved, 2);
+    assert_eq!(read_around(&rig, moved), [1, 2]);
+    // The recall and the second hand-off remove the copy the read would use.
+    rig.log.push(updated(1, 9));
+    let seen = read_around(&rig, |s| {
+        s.export_at_time(None, &[&updated(1, 9)], 1_000).unwrap();
+        assert_eq!(s.move_completed().unwrap().moved, 1);
+    });
+    assert_eq!(seen, [1, 2]);
+    rig.check("after the recall");
+
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let seen = read_around(&rig, |s| {
+        assert_eq!(s.enforce_retention(None).unwrap().instances, 1);
+    });
+    assert_eq!(seen, [2], "expiry is not an error");
+}
+
+#[test]
+fn an_instance_that_changes_while_it_is_copied_is_not_handed_off() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    let store = Arc::downgrade(rig.store());
+    let mut done = false;
+    rig.on_step(move |name| {
+        if name == "copy synced, hot still owns" && !std::mem::replace(&mut done, true) {
+            let s = store.upgrade().unwrap();
+            s.export_at_time(None, &[&updated(1, 9)], 1_000).unwrap();
+        }
+    });
+    assert!(rig.store().move_completed().unwrap().refused);
+    rig.no_hook();
+    rig.log.push(updated(1, 9));
+    rig.check("refused");
+    rig.drain();
+    rig.check("moved with the change");
+}
+
+#[test]
+fn a_late_change_is_applied_once_and_never_leaves_a_fragment() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    rig.push([updated(2, 7)]);
+    assert_eq!(rig.places()[&2], Place::Hot);
+    rig.check("recalled");
+    // The old copy is still needed: retention waits.
+    assert_eq!(rig.store().enforce_retention(None).unwrap().segments, 0);
+    rig.drain();
+    rig.check("handed off again");
+    rig.store().enforce_retention(None).unwrap();
+    assert!(!rig.places().contains_key(&1));
+    rig.push([updated(1, 8)]);
+    assert!(
+        !rig.places().contains_key(&1),
+        "an expired instance came back"
+    );
+}
+
+#[test]
+fn a_replica_that_moved_at_another_time_has_the_same_rows_and_revision() {
+    let mut early = Rig::new();
+    run(&mut early, 1..=1);
+    early.drain();
+    early.push([updated(1, 7)]);
+    early.drain();
+    let mut late = Rig::new();
+    late.push(early.log.clone());
+    late.drain();
+    assert_eq!(early.var(1), late.var(1));
+}
+
+#[test]
+fn a_change_waits_for_a_missing_file_and_reads_name_it() {
+    for mode in [
+        RetentionMode::Off,
+        RetentionMode::Drop,
+        RetentionMode::Archive,
+    ] {
+        let mut rig = Rig::with(SplitConfig {
+            retention: mode,
+            ..SplitConfig::default()
+        });
+        run(&mut rig, 1..=1);
+        rig.drain();
+        let file = rig.files("segment").pop().unwrap();
+        let aside = file.with_extension("aside");
+        rig.store = None;
+        std::fs::rename(&file, &aside).unwrap();
+        rig.open().unwrap();
+        rig.push([updated(1, 7), updated(1, 8)]);
+        let err = rig
+            .store()
+            .split_view(Scope::All)
+            .err()
+            .unwrap()
+            .to_string();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(err.contains(&name), "{err}");
+        // The mover stops, and never makes an empty file in its place.
+        run(&mut rig, 2..=2);
+        assert!(rig.store().move_completed().is_err());
+        assert!(!file.exists());
+        rig.store = None;
+        std::fs::rename(&aside, &file).unwrap();
+        rig.open().unwrap();
+        rig.drain();
+        rig.check("the file is back");
+    }
+}
+
+#[test]
+fn deleting_a_tree_reaches_descendants_after_the_middle_expired() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 2,
+        ..SplitConfig::default()
+    });
+    rig.push([created(1, None), created(2, Some(1)), created(3, Some(2))]);
+    // The middle one and the root expire; the leaf is still held.
+    for k in [2, 1, 3] {
+        rig.push([completed(k)]);
+        rig.drain();
+    }
+    run(&mut rig, 4..=4);
+    rig.drain();
+    rig.store().enforce_retention(None).unwrap();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3, 4]);
+    rig.push([deleted(1)]);
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [4]);
+    rig.drain();
+    rig.crash();
+    rig.lose_hot();
+    rig.open().unwrap();
+    assert!(!rig.places().contains_key(&3), "the deletion was forgotten");
+}
+
+#[test]
+fn a_rebuild_does_not_undo_a_pending_deletion() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.drain();
+    rig.push([deleted(1)]);
+    rig.rebuild().unwrap();
+    rig.check("rebuilt");
+    rig.drain();
+    rig.check("removed");
+}
+
+#[test]
+fn lost_events_are_withdrawn_and_reused_positions_are_newer() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.push([updated(1, 7), created(3, None), completed(3)]);
+    rig.drain();
+    rig.check("before the loss");
+    // The log lost the update and all of instance 3.
+    rig.log.truncate(4);
+    rig.rebuild().unwrap();
+    rig.check("after the loss");
+    rig.push([updated(1, 8), created(3, None), completed(3)]);
+    rig.drain();
+    rig.check("new lineage");
+    rig.crash();
+    rig.check("new lineage, restarted");
+}
+
+#[test]
+fn an_intact_log_keeps_the_epoch_and_history_older_than_the_log() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let epoch = |rig: &Rig| {
+        let conn = rig.store().conn.lock().unwrap();
+        hot::control(&conn, "epoch").unwrap()
+    };
+    let before = epoch(&rig);
+    rig.rebuild().unwrap();
+    assert_eq!(epoch(&rig), before);
+    rig.check("rebuilt");
+}
+
+#[test]
+fn a_wipe_stops_when_the_log_cannot_replace_what_is_not_moved() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    rig.floor = 4;
+    rig.store().set_split_log_range(rig.range());
+    rig.crash_at(0);
+    let err = rig.store().reset().unwrap_err().to_string();
+    assert!(err.contains("not wiped"), "{err}");
+    rig.no_hook();
+    rig.check("nothing was lost");
+}
+
+#[test]
+fn recovery_stops_when_ownership_cannot_be_proven() {
+    // The log no longer holds what only the lost store had.
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    run(&mut rig, 2..=2);
+    rig.lose_hot();
+    rig.floor = 4;
+    let err = rig.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+
+    // Both records are gone; only the operator can go on.
+    rig.floor = 0;
+    for f in rig.files("ledger") {
+        std::fs::remove_file(f).unwrap();
+    }
+    let err = rig.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+    rig.config.accept_loss = true;
+    rig.open().unwrap();
+    rig.check("the loss was accepted");
+}
+
+#[test]
+fn an_older_hot_store_is_refused() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.crash();
+    rig.store = None;
+    let copy = rig.dir.join("backup");
+    let src = rusqlite::Connection::open(rig.path()).unwrap();
+    src.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    drop(src);
+    rig.open().unwrap();
+    rig.drain();
+    rig.lose_hot();
+    std::fs::rename(&copy, rig.path()).unwrap();
+    let err = rig.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+}
+
+#[test]
+fn every_step_of_retention_survives_a_crash_and_a_loss() {
+    let mut start = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut start, 1..=3);
+    start.drain();
+    start.store = None;
+    for loss in [false, true] {
+        for n in 0.. {
+            let mut rig = start.fork();
+            let seen = rig.crash_at(n);
+            let _ = rig.store().enforce_retention(None);
+            let finished = seen.load(Ordering::Relaxed) <= n;
+            rig.no_hook();
+            if loss {
+                rig.lose_hot();
+                rig.floor = rig.log.len() as u64;
+            }
+            rig.open().unwrap();
+            rig.store().enforce_retention(None).unwrap();
+            assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+            assert_eq!(rig.files("segment").len(), 1);
+            // No number is used twice.
+            run(&mut rig, 4..=4);
+            rig.drain();
+            assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3, 4]);
+            if finished {
+                assert!(n > 2, "only {n} steps");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn archive_mode_drops_only_what_the_sink_took() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        batch_units: 2,
+        retention: RetentionMode::Archive,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    assert_eq!(rig.store().enforce_retention(None).unwrap().segments, 0);
+    let mut refuse = |_: &[String]| Err(std::io::Error::other("down"));
+    assert!(rig.store().enforce_retention(Some(&mut refuse)).is_err());
+    rig.check("nothing was dropped");
+    let mut lines = Vec::new();
+    let mut take = |l: &[String]| {
+        lines.extend_from_slice(l);
+        Ok(())
+    };
+    let done = rig.store().enforce_retention(Some(&mut take)).unwrap();
+    assert_eq!((done.archived, done.instances), (2, 2));
+    assert!(lines[0].contains("\"instanceKey\":1"), "{}", lines[0]);
+    assert!(rig.places().is_empty());
+}
+
+#[test]
+fn a_full_disk_stops_the_move_and_loses_nothing() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.store = None;
+    let full = ReadStore::open_split(
+        &rig.path(),
+        rig.config.clone(),
+        rig.range(),
+        1 << 20,
+        Box::new(|| Some(1 << 20)),
+    )
+    .unwrap();
+    assert!(matches!(full.move_completed(), Err(HistoryError::NoRoom)));
+    rig.store = Some(Arc::new(full));
+    rig.check("not moved");
+}
+
+#[test]
+fn a_split_store_is_refused_without_the_split() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    rig.store = None;
+    let err = ReadStore::open(Some(&rig.path()))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("split"), "{err}");
+}
+
+#[test]
+fn a_store_from_before_the_split_is_taken_over() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.lose_hot();
+    for f in rig.files("ledger").into_iter().chain(rig.files("segment")) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let plain = ReadStore::open(Some(&rig.path())).unwrap();
+    rig.log = vec![
+        created(1, None),
+        created(2, Some(1)),
+        completed(2),
+        completed(1),
+        created(3, None),
+    ];
+    let all: Vec<&Event> = rig.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    drop(plain);
+    rig.open().unwrap();
+    rig.drain();
+    rig.check("migrated");
+    rig.push([deleted(1)]);
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+}
+
+/// Partition 0 holds the message, partition 1 the instance.
+fn remote(instance: Key, message: Key) -> (Event, Event) {
+    let subscription_key = compose_key(0, 700);
+    (
+        Event::RemoteMessageCorrelation {
+            subscription_key,
+            message_key: message,
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "e".into(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            variables: BTreeMap::new(),
+            delivery_key: 0,
+            ack_partition: None,
+        },
+        Event::MessageCorrelated {
+            subscription_key,
+            message_key: message,
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "e".into(),
+            variables: BTreeMap::new(),
+            boundary_element_id: None,
+        },
+    )
+}
+
+fn exchange(from: &Rig, to: &Rig, times: usize) {
+    let peer = to.config.partition;
+    while let Some(u) = from.store().split_update_for(peer, 10).unwrap() {
+        for _ in 0..times {
+            to.store().split_receive(&u).unwrap();
+        }
+        from.store().split_acknowledged(peer, &u).unwrap();
+    }
+}
+
+#[test]
+fn a_remote_correlation_outlives_its_instance_but_not_its_deletion() {
+    // The answer comes before or after the correlation, once or repeated.
+    for (answer_first, times) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+        let mut messages = Rig::new();
+        let mut instances = Rig::with(SplitConfig {
+            partition: 1,
+            segment_instances: 1,
+            batch_units: 1,
+            max_instances: 1,
+            ..SplitConfig::default()
+        });
+        let key = compose_key(1, 10);
+        let (sent, consumed) = remote(key, compose_key(0, 500));
+        instances.push([created(key, None), consumed, completed(key)]);
+        if answer_first {
+            exchange(&instances, &messages, times);
+        }
+        messages.push([
+            Event::MessageSubscriptionCreated {
+                subscription_key: compose_key(0, 700),
+                instance_key: key,
+                element_instance_key: key + 1,
+                element_id: "e".into(),
+                message_name: "m".to_string(),
+                correlation_key: "c".to_string(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            },
+            sent.clone(),
+        ]);
+        let found = |r: &Rig| {
+            r.store()
+                .split_view(Scope::All)
+                .unwrap()
+                .correlations()
+                .unwrap()
+        };
+        if !answer_first {
+            assert!(found(&messages).is_empty(), "no definition yet");
+            // The instance waits until its answer is stored elsewhere.
+            assert_eq!(instances.store().move_completed().unwrap().moved, 0);
+            exchange(&instances, &messages, times);
+        }
+        messages.drain();
+        let held = found(&messages);
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].1, held[0].2.as_str()), (Place::History, "42"));
+        // The instance expires, which is no deletion.
+        instances.drain();
+        instances.push([
+            created(compose_key(1, 20), None),
+            completed(compose_key(1, 20)),
+        ]);
+        instances.drain();
+        instances.store().enforce_retention(None).unwrap();
+        exchange(&instances, &messages, times);
+        assert_eq!(found(&messages).len(), 1);
+        // A deletion reaches it although the instance is no longer held.
+        instances.push([deleted(key)]);
+        exchange(&instances, &messages, times);
+        assert!(found(&messages).is_empty());
+        // A delivery still in flight brings nothing back.
+        messages.push([sent]);
+        assert!(found(&messages).is_empty());
+        messages.crash();
+        messages.lose_hot();
+        messages.open().unwrap();
+        assert!(found(&messages).is_empty());
+    }
+}

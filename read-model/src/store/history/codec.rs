@@ -1,0 +1,202 @@
+//! Moves a unit's rows between a SQLite file and [`TableRows`], the
+//! database-independent form [`super::HistoryStore`] speaks.
+
+use rusqlite::{Connection, params_from_iter, types::ValueRef};
+
+use super::{Cell, HistoryError, TableRows, UnitId};
+use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
+
+/// The table a remote correlation's only row is in.
+pub(super) const CORRELATIONS: &str = "correlated_message_subscriptions";
+
+/// `(table, WHERE clause, parameters)` of everything that belongs to `id`.
+fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
+    match id {
+        UnitId::Instance(k) => PROCESS_INSTANCE_HISTORY_TABLES
+            .iter()
+            .map(|(t, c)| (*t, format!("{c} = ?1"), vec![k as i64]))
+            .collect(),
+        UnitId::Correlation(m, s) => vec![(
+            CORRELATIONS,
+            "message_key = ?1 AND subscription_key = ?2".to_string(),
+            vec![m as i64, s as i64],
+        )],
+    }
+}
+
+/// Every row of `id` in `conn`; tables without one are left out.
+pub(super) fn read_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<Vec<TableRows>> {
+    let mut out = Vec::new();
+    for (table, filter, params) in parts_of(id) {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT * FROM main.{table} WHERE {filter} ORDER BY rowid"
+        ))?;
+        let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+        let mut rows = stmt.query(params_from_iter(params))?;
+        let mut found = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut cells = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                cells.push(match r.get_ref(i)? {
+                    ValueRef::Null => Cell::Null,
+                    ValueRef::Integer(v) => Cell::Int(v),
+                    ValueRef::Real(v) => Cell::Real(v),
+                    ValueRef::Text(v) => Cell::Text(String::from_utf8_lossy(v).into_owned()),
+                    ValueRef::Blob(v) => Cell::Blob(v.to_vec()),
+                });
+            }
+            found.push(cells);
+        }
+        if !found.is_empty() {
+            out.push(TableRows {
+                table: table.to_string(),
+                columns,
+                rows: found,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes every row of `id` from `conn`.
+pub(super) fn delete_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for (table, filter, params) in parts_of(id) {
+        n += conn
+            .prepare_cached(&format!("DELETE FROM main.{table} WHERE {filter}"))?
+            .execute(params_from_iter(params))?;
+    }
+    Ok(n)
+}
+
+/// Inserts `rows` into `conn`, which must not hold them.
+pub(super) fn write_rows(conn: &Connection, rows: &[TableRows]) -> rusqlite::Result<()> {
+    for t in rows {
+        let marks: Vec<String> = (1..=t.columns.len()).map(|i| format!("?{i}")).collect();
+        let mut stmt = conn.prepare_cached(&format!(
+            "INSERT INTO main.{} ({}) VALUES ({})",
+            t.table,
+            t.columns.join(", "),
+            marks.join(", ")
+        ))?;
+        for row in &t.rows {
+            stmt.execute(params_from_iter(row.iter().map(|c| match c {
+                Cell::Null => rusqlite::types::Value::Null,
+                Cell::Int(v) => rusqlite::types::Value::Integer(*v),
+                Cell::Real(v) => rusqlite::types::Value::Real(*v),
+                Cell::Text(v) => rusqlite::types::Value::Text(v.clone()),
+                Cell::Blob(v) => rusqlite::types::Value::Blob(v.clone()),
+            })))?;
+        }
+    }
+    Ok(())
+}
+
+/// One column of `table`'s first row.
+pub(super) fn cell<'a>(rows: &'a [TableRows], table: &str, column: &str) -> Option<&'a Cell> {
+    let t = rows.iter().find(|t| t.table == table)?;
+    let i = t.columns.iter().position(|c| c == column)?;
+    t.rows.first()?.get(i)
+}
+
+/// Serializes `rows`, to keep a copy a newer batch replaces in its own file.
+pub(super) fn encode(rows: &[TableRows]) -> Vec<u8> {
+    fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend((b.len() as u64).to_le_bytes());
+        out.extend(b);
+    }
+    let mut out = Vec::new();
+    out.extend((rows.len() as u64).to_le_bytes());
+    for t in rows {
+        bytes(&mut out, t.table.as_bytes());
+        out.extend((t.columns.len() as u64).to_le_bytes());
+        for c in &t.columns {
+            bytes(&mut out, c.as_bytes());
+        }
+        out.extend((t.rows.len() as u64).to_le_bytes());
+        for c in t.rows.iter().flatten() {
+            match c {
+                Cell::Null => out.push(0),
+                Cell::Int(v) => {
+                    out.push(1);
+                    out.extend(v.to_le_bytes());
+                }
+                Cell::Real(v) => {
+                    out.push(2);
+                    out.extend(v.to_le_bytes());
+                }
+                Cell::Text(v) => {
+                    out.push(3);
+                    bytes(&mut out, v.as_bytes());
+                }
+                Cell::Blob(v) => {
+                    out.push(4);
+                    bytes(&mut out, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads what [`encode`] wrote.
+pub(super) fn decode(data: &[u8]) -> Result<Vec<TableRows>, HistoryError> {
+    struct Input<'a>(&'a [u8]);
+    impl<'a> Input<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = self.0.split_at_checked(n)?;
+            self.0 = tail;
+            Some(head)
+        }
+        fn word(&mut self) -> Option<[u8; 8]> {
+            self.take(8)?.try_into().ok()
+        }
+        fn len(&mut self) -> Option<usize> {
+            usize::try_from(u64::from_le_bytes(self.word()?)).ok()
+        }
+        fn bytes(&mut self) -> Option<&'a [u8]> {
+            let n = self.len()?;
+            self.take(n)
+        }
+        fn text(&mut self) -> Option<String> {
+            String::from_utf8(self.bytes()?.to_vec()).ok()
+        }
+        fn cell(&mut self) -> Option<Cell> {
+            Some(match self.take(1)?.first()? {
+                0 => Cell::Null,
+                1 => Cell::Int(i64::from_le_bytes(self.word()?)),
+                2 => Cell::Real(f64::from_le_bytes(self.word()?)),
+                3 => Cell::Text(self.text()?),
+                4 => Cell::Blob(self.bytes()?.to_vec()),
+                _ => return None,
+            })
+        }
+        fn tables(&mut self) -> Option<Vec<TableRows>> {
+            let mut out = Vec::new();
+            for _ in 0..self.len()? {
+                let table = self.text()?;
+                let mut columns = Vec::new();
+                for _ in 0..self.len()? {
+                    columns.push(self.text()?);
+                }
+                let mut rows = Vec::new();
+                for _ in 0..self.len()? {
+                    let mut row = Vec::with_capacity(columns.len());
+                    for _ in 0..columns.len() {
+                        row.push(self.cell()?);
+                    }
+                    rows.push(row);
+                }
+                out.push(TableRows {
+                    table,
+                    columns,
+                    rows,
+                });
+            }
+            Some(out)
+        }
+    }
+    Input(data)
+        .tables()
+        .ok_or_else(|| HistoryError::Database("a replaced copy is corrupt".to_string()))
+}

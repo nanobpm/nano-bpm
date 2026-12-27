@@ -1,0 +1,337 @@
+//! Moves completed units from the hot store to the history, and removes from
+//! the history what was deleted, recalled or retracted.
+
+use nanobpmn_engine_core::Key;
+use rusqlite::{Connection, params};
+
+use super::split::{Split, is_movable, read_hot};
+use super::{
+    Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Segment, Unit, UnitId, codec, hot,
+};
+use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
+
+/// What one pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveSummary {
+    /// Units handed to the history.
+    pub moved: usize,
+    /// The batch was refused because one of its units changed meanwhile.
+    pub refused: bool,
+}
+
+/// The next units to move, oldest first.
+fn candidates(conn: &Connection, split: &Split) -> rusqlite::Result<Vec<UnitId>> {
+    let limit = split.config.batch_units as i64;
+    let mut out: Vec<UnitId> = conn
+        .prepare_cached(&format!(
+            "SELECT key FROM process_instances WHERE {} \
+             AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = process_instances.key) \
+             AND NOT EXISTS (SELECT 1 FROM split_answers_out o \
+                             WHERE o.instance_key = process_instances.key) \
+             ORDER BY end_date_ms, key LIMIT ?1",
+            evictable_terminal_predicate("state")
+        ))?
+        .query_map([limit], |r| {
+            Ok(UnitId::Instance(r.get::<_, i64>(0)? as Key))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let room = limit - out.len() as i64;
+    let remote: Vec<UnitId> = conn
+        .prepare_cached(
+            "SELECT a.message_key, a.subscription_key FROM split_answers_in a \
+             JOIN correlated_message_subscriptions c USING (message_key, subscription_key) \
+             LIMIT ?1",
+        )?
+        .query_map([room], |r| Ok(UnitId::from_parts(1, r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    out.extend(remote);
+    Ok(out)
+}
+
+/// A rough size on disk, for the free-space check.
+fn bytes_of(units: &[Unit]) -> u64 {
+    let cell = |c: &Cell| match c {
+        Cell::Text(t) => t.len() as u64 + 2,
+        Cell::Blob(b) => b.len() as u64 + 2,
+        _ => 8,
+    };
+    units
+        .iter()
+        .flat_map(|u| &u.rows)
+        .map(|t| t.rows.iter().flatten().map(cell).sum::<u64>() + 64 * t.rows.len() as u64)
+        .sum()
+}
+
+impl ReadStore {
+    /// Hands one batch to the history, then carries out pending removals.
+    /// Call it until it moves nothing. Safe to stop or crash at any point.
+    pub fn move_completed(&self) -> Result<MoveSummary, HistoryError> {
+        let (split, _) = self.split_on()?;
+        let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_queued_changes(split)?;
+        self.move_completed_locked(split)
+    }
+
+    pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
+        let units: Vec<Unit> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if hot::control(&conn, "rebuilding")? != 0 {
+                return Ok(MoveSummary::default());
+            }
+            candidates(&conn, split)?
+                .into_iter()
+                .filter_map(|id| read_hot(&conn, id).transpose())
+                .collect::<Result<_, _>>()?
+        };
+        if units.is_empty() {
+            self.apply_pending_removals(split)?;
+            return Ok(MoveSummary::default());
+        }
+        split.step("units read from hot")?;
+        // Deleting hot rows frees nothing for the history files, so the copy
+        // needs room of its own; indexes roughly double it.
+        if !split.store.has_room(bytes_of(&units).saturating_mul(3))? {
+            return Err(HistoryError::NoRoom);
+        }
+        // What a refused batch or a crash left must go first: the commit of a
+        // later number would release it. Only one segment can have any.
+        let (staged, committed) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let staging = hot::control(&conn, "staging_segment")? as u64;
+            let listed = hot::segments(&conn)?.into_iter().any(|s| s.id == staging);
+            (
+                listed.then_some(staging),
+                hot::control(&conn, "committed_seq")? as u64,
+            )
+        };
+        if let Some(id) = staged {
+            split.store.discard_unreleased(id, committed)?;
+        }
+        split.step("leftovers discarded")?;
+        let segment = self.open_segment_for(split)?;
+        // Taken for good before anything is staged under it (H2).
+        let (seq, version) = {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, |tx| {
+                let seq = hot::control(tx, "next_seq")?.max(1);
+                hot::set(tx, "next_seq", seq + 1)?;
+                hot::set(tx, "staging_segment", segment.id as i64)?;
+                Ok((seq as u64, hot::control(tx, "version")? as u64))
+            })?
+        };
+        split.step("sequence number taken")?;
+        let batch = Batch {
+            seq,
+            segment: segment.id,
+            units,
+        };
+        let moved = batch.units.len();
+        let handed = split.store.hand_off(&batch, version, &mut || {
+            split.step("copy synced, hot still owns")?;
+            self.release(&batch)
+        })?;
+        split.step("hot released, ledger behind")?;
+        self.confirm_split(split)?;
+        split.step("ledger confirmed")?;
+        self.apply_pending_removals(split)?;
+        Ok(match handed {
+            HandOff::Released => MoveSummary {
+                moved,
+                refused: false,
+            },
+            HandOff::Refused => MoveSummary {
+                moved: 0,
+                refused: true,
+            },
+        })
+    }
+
+    /// The commit that moves ownership. Declines when a unit is no longer what
+    /// was copied.
+    fn release(&self, batch: &Batch) -> Result<bool, HistoryError> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        hot::durably(&mut conn, |tx| {
+            if hot::control(tx, "rebuilding")? != 0 {
+                return Ok(false);
+            }
+            for u in &batch.units {
+                if !is_movable(tx, u.id)? || read_hot(tx, u.id)?.as_ref() != Some(u) {
+                    return Ok(false);
+                }
+            }
+            let Some(mut segment) = hot::segments(tx)?
+                .into_iter()
+                .find(|s| s.id == batch.segment)
+            else {
+                return Ok(false);
+            };
+            // Decision keys are minted as MAX + 1 of the hot table.
+            let minted: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(decision_instance_key), 0) FROM decision_instances",
+                [],
+                |r| r.get(0),
+            )?;
+            hot::set(
+                tx,
+                "decision_key",
+                minted.max(hot::control(tx, "decision_key")?),
+            )?;
+            for u in &batch.units {
+                codec::delete_rows(tx, u.id)?;
+                match u.id {
+                    UnitId::Instance(k) => {
+                        hot::forget(tx, k)?;
+                        segment.instances += 1;
+                    }
+                    UnitId::Correlation(m, s) => {
+                        tx.execute(
+                            "DELETE FROM split_answers_in \
+                             WHERE message_key = ?1 AND subscription_key = ?2",
+                            params![m as i64, s as i64],
+                        )?;
+                        hot::unpin_correlation(tx, u.id)?;
+                    }
+                }
+                segment.min_key = segment.min_key.min(u.instance_key as i64);
+                segment.max_key = segment.max_key.max(u.instance_key as i64);
+            }
+            segment.last_seq = batch.seq;
+            hot::put_segment(tx, &segment)?;
+            hot::set(tx, "committed_seq", batch.seq as i64)?;
+            Ok(true)
+        })
+    }
+
+    /// The newest segment, or a new one when that is full or there is none.
+    fn open_segment_for(&self, split: &Split) -> Result<Segment, HistoryError> {
+        let newest = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::segments(&conn)?.pop()
+        };
+        if let Some(s) = newest.filter(|s| !s.sealed) {
+            // Fails when the file is missing: it is never recreated empty.
+            let bytes = split.store.segment_bytes(s.id)?;
+            if bytes < split.config.segment_bytes && s.instances < split.config.segment_instances {
+                return Ok(s);
+            }
+        }
+        self.start_segment(split)
+    }
+
+    /// Creates and lists a segment, and seals the others.
+    pub(super) fn start_segment(&self, split: &Split) -> Result<Segment, HistoryError> {
+        let write = |body: &dyn Fn(&Connection) -> Result<Segment, HistoryError>| {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, body)
+        };
+        let now = now_ms() as i64;
+        // The number is taken for good first, so a file left by a crash before
+        // it is listed is never mistaken for a later one.
+        let segment = write(&|tx| {
+            let id = hot::control(tx, "next_segment")?.max(1);
+            hot::set(tx, "next_segment", id + 1)?;
+            Ok(Segment {
+                id: id as u64,
+                opened_ms: now,
+                min_key: i64::MAX,
+                max_key: i64::MIN,
+                ..Segment::default()
+            })
+        })?;
+        let store_id = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::control(&conn, "store_id")?
+        };
+        split.store.create_segment(segment.id, store_id, now)?;
+        split.step("segment created, not listed")?;
+        let mut sizes = Vec::new();
+        for id in split.store.existing_segments()? {
+            sizes.push((id, split.store.segment_bytes(id)?));
+        }
+        let segment = write(&|tx| {
+            for mut s in hot::segments(tx)?.into_iter().filter(|s| !s.sealed) {
+                s.sealed = true;
+                s.bytes = sizes.iter().find(|(id, _)| *id == s.id).map_or(0, |b| b.1);
+                hot::put_segment(tx, &s)?;
+            }
+            let fresh = Segment {
+                applied: hot::control(tx, "version")? as u64,
+                ..segment.clone()
+            };
+            hot::put_segment(tx, &fresh)?;
+            Ok(fresh)
+        })?;
+        split.step("segment listed, ledger behind")?;
+        self.confirm_split(split)?;
+        Ok(segment)
+    }
+
+    /// Removes void copies from the segments. Until this has run the hot
+    /// store's record hides them, so a crash or an unreadable file only delays
+    /// it. The record is mirrored first: what a lost hot store would forget is
+    /// never removed early.
+    pub(super) fn apply_pending_removals(&self, split: &Split) -> Result<(), HistoryError> {
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM split_purges) OR EXISTS ( \
+                   SELECT 1 FROM split_tombstones WHERE version > \
+                   (SELECT COALESCE(MIN(applied), ?1) FROM split_segments))",
+                [i64::MAX],
+                |r| r.get::<_, bool>(0),
+            )?
+        };
+        if !pending {
+            return Ok(());
+        }
+        self.confirm_split(split)?;
+        split.step("removals mirrored, not applied")?;
+        let own: Ownership = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut own = hot::ownership(&conn, None)?;
+            let oldest = own.segments.iter().map(|s| s.applied).min().unwrap_or(0);
+            own.tombstones = hot::ownership(&conn, Some(oldest))?.tombstones;
+            // The old copy of a recalled unit is all there is until the hot
+            // store has handed it off again.
+            let mut due = Vec::new();
+            for p in own.purges {
+                if p.reason == PurgeReason::Retracted || read_hot(&conn, p.id)?.is_none() {
+                    due.push(p);
+                }
+            }
+            own.purges = due;
+            own
+        };
+        let mut failed = None;
+        for s in &own.segments {
+            if let Err(e) = split.store.apply_removals(&own, s.id) {
+                tracing::warn!(segment = s.id, error = %e, "history removal is still pending");
+                failed = Some(e);
+                continue;
+            }
+            split.step("removals applied to a segment")?;
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE split_segments SET applied = ?2 WHERE id = ?1",
+                params![s.id as i64, own.version as i64],
+            )?;
+        }
+        if failed.is_none() {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            for p in &own.purges {
+                let (kind, key, sub) = p.id.parts();
+                conn.execute(
+                    "DELETE FROM split_purges \
+                     WHERE kind = ?1 AND key = ?2 AND sub = ?3 AND version = ?4",
+                    params![kind, key, sub, p.version as i64],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

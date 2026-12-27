@@ -1,0 +1,346 @@
+//! The projection's side of the split: what an event does to an instance the
+//! history owns (H3, H4, H6). Runs inside the projection's own transaction, so
+//! the ownership change, the event and the cursor commit together.
+
+use std::collections::HashMap;
+
+use nanobpmn_engine_core::{Event, Key};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::split::{Split, is_visible};
+use super::{
+    HeldUnit, HistoryError, HistoryView, Ownership, PurgeReason, Scope, UnitId, codec, hot,
+};
+use crate::store::{CORRELATION_PENDING_DDL, partition_of};
+
+/// What to do with an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::store) enum Route {
+    /// Project it.
+    Project,
+    /// Its effect is in the history already, or its instance is gone. Only the
+    /// audit trail, which is no part of the instance, still takes it.
+    Skip,
+}
+
+/// The bookkeeping of one hot instance this batch touched.
+struct Track {
+    /// Set by a creation in this batch.
+    created: Option<u64>,
+    revision: u64,
+}
+
+/// One projected batch.
+pub(in crate::store) struct SplitBatch<'a> {
+    split: &'a Split,
+    /// Positions up to here may be a replay.
+    high: u64,
+    /// The cursor before the batch.
+    base: u64,
+    expired: i64,
+    queued: bool,
+    /// Instances known to be hot.
+    hot: HashMap<Key, Track>,
+    /// Opened by the first lookup; the write lock keeps it current.
+    view: Option<(Ownership, Box<dyn HistoryView>)>,
+}
+
+/// Where an instance is that is not hot.
+enum Held {
+    Yes(HeldUnit),
+    No,
+    Unreadable(HistoryError),
+}
+
+impl<'a> SplitBatch<'a> {
+    pub(in crate::store) fn begin(conn: &Connection, split: &'a Split) -> rusqlite::Result<Self> {
+        Ok(Self {
+            split,
+            high: hot::control(conn, "high_position")? as u64,
+            base: hot::exported(conn)?,
+            expired: hot::control(conn, "expired_key")?,
+            queued: conn
+                .prepare_cached("SELECT 1 FROM split_changes")?
+                .exists([])?,
+            hot: HashMap::new(),
+            view: None,
+        })
+    }
+
+    /// For applying the queue itself, in order.
+    pub(super) fn ignore_queue(&mut self) {
+        self.queued = false;
+    }
+
+    fn is_hot(&self, conn: &Connection, key: Key) -> rusqlite::Result<bool> {
+        Ok(self.hot.contains_key(&key)
+            || conn
+                .prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?
+                .exists([key as i64])?)
+    }
+
+    fn track(&mut self, key: Key, position: u64, created: bool) {
+        let t = self.hot.entry(key).or_insert(Track {
+            created: None,
+            revision: position,
+        });
+        t.revision = position;
+        if created {
+            t.created = Some(position);
+        }
+    }
+
+    /// Looks `id` up in the history.
+    fn find(&mut self, conn: &Connection, id: UnitId, of: Key) -> Result<Held, HistoryError> {
+        // One view serves the batch when every segment is readable; otherwise
+        // each lookup opens those it needs.
+        if self.view.is_none() {
+            let own = hot::ownership(conn, None)?;
+            if own.segments.is_empty() {
+                return Ok(Held::No);
+            }
+            match self.split.store.view(&own, Scope::All) {
+                Ok(v) => self.view = Some((own, v)),
+                Err(HistoryError::Unreadable { .. }) => {
+                    // A segment whose range excludes the key cannot hold it.
+                    return match self.split.store.view(&own, Scope::Instance(of)) {
+                        Ok(v) => pick(conn, &own, v.as_ref(), id),
+                        Err(e @ HistoryError::Unreadable { .. }) => Ok(Held::Unreadable(e)),
+                        Err(e) => Err(e),
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match &self.view {
+            Some((own, v)) => pick(conn, own, v.as_ref(), id),
+            None => Ok(Held::No),
+        }
+    }
+
+    /// Decides what `event` at `position` does, taking its instance back from
+    /// the history first when it changes it.
+    pub(in crate::store) fn route(
+        &mut self,
+        conn: &Connection,
+        event: &Event,
+        position: u64,
+        now_ms: u64,
+    ) -> Result<Route, HistoryError> {
+        let Some(key) = event.instance_key() else {
+            return Ok(Route::Project);
+        };
+        if partition_of(key) != self.split.config.partition {
+            return Ok(Route::Project);
+        }
+        if let Event::ProcessInstanceHistoryDeleted { .. } = event {
+            // Hides every copy, here and in the history, from this commit on.
+            hot::tombstone(conn, key)?;
+            self.hot.clear();
+            return Ok(Route::Project);
+        }
+        let created = matches!(event, Event::ProcessInstanceCreated { .. });
+        // Later changes wait behind a queued one, to keep their order.
+        if self.queued
+            && conn
+                .prepare_cached("SELECT 1 FROM split_changes WHERE key = ?1")?
+                .exists([key as i64])?
+        {
+            queue(conn, key, event, position, now_ms)?;
+            return Ok(Route::Skip);
+        }
+        // A key is new when its creation is: nothing to look up, which keeps
+        // the common path free of the history.
+        if self.is_hot(conn, key)? || (created && position > self.high) {
+            self.track(key, position, created);
+            return Ok(Route::Project);
+        }
+        if hot::tombstoned(conn, key, &hot::ancestors(conn, key)?)? {
+            return Ok(Route::Skip);
+        }
+        match self.find(conn, UnitId::Instance(key), key)? {
+            Held::Yes(h) if position <= h.revision => Ok(Route::Skip),
+            Held::Yes(h) => {
+                self.recall(conn, &h)?;
+                self.track(key, position, false);
+                Ok(Route::Project)
+            }
+            Held::Unreadable(e) => {
+                tracing::warn!(instance = key, error = %e, "a late change waits for its history file");
+                queue(conn, key, event, position, now_ms)?;
+                self.queued = true;
+                Ok(Route::Skip)
+            }
+            // Expired. Its key is no higher than the highest that expired.
+            Held::No if !created && (key as i64) <= self.expired => Ok(Route::Skip),
+            Held::No => {
+                self.track(key, position, created);
+                Ok(Route::Project)
+            }
+        }
+    }
+
+    /// Takes an instance back to the hot store. The copy stays in the history,
+    /// hidden, until the instance is handed off again: until then it is what a
+    /// rebuild after the loss of the hot store starts from.
+    fn recall(&mut self, conn: &Connection, h: &HeldUnit) -> Result<(), HistoryError> {
+        let unit = match &self.view {
+            Some((_, v)) => v.read(h.id, h.seq)?,
+            None => {
+                let own = hot::ownership(conn, None)?;
+                self.split
+                    .store
+                    .view(&own, Scope::Instance(h.instance_key))?
+                    .read(h.id, h.seq)?
+            }
+        }
+        .ok_or_else(|| HistoryError::Database("a held unit has no rows".to_string()))?;
+        hot::purge(conn, h.id, PurgeReason::Recalled)?;
+        // The rows keep the keys they were given.
+        hot::set(conn, "recalling", 1)?;
+        codec::write_rows(conn, &unit.rows)?;
+        hot::set(conn, "recalling", 0)?;
+        for a in &h.ancestors {
+            conn.prepare_cached("INSERT OR IGNORE INTO split_ancestors VALUES (?1, ?2)")?
+                .execute(params![h.instance_key as i64, *a as i64])?;
+        }
+        conn.prepare_cached("INSERT OR REPLACE INTO split_instances VALUES (?1, ?2, ?3, ?3)")?
+            .execute(params![
+                h.instance_key as i64,
+                h.created as i64,
+                h.revision as i64
+            ])?;
+        Ok(())
+    }
+
+    /// Follows the projection of `event`.
+    pub(in crate::store) fn projected(
+        &mut self,
+        conn: &Connection,
+        event: &Event,
+    ) -> rusqlite::Result<()> {
+        if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+            conn.execute(
+                "DELETE FROM split_changes WHERE key = ?1 OR key IN \
+                 (SELECT key FROM split_ancestors WHERE ancestor = ?1)",
+                [*instance_key as i64],
+            )?;
+            hot::delete_tree(conn, *instance_key)?;
+        }
+        Ok(())
+    }
+
+    /// Records what the batch did, before it commits.
+    pub(in crate::store) fn finish(
+        mut self,
+        conn: &Connection,
+        end: u64,
+    ) -> Result<(), HistoryError> {
+        for (key, t) in std::mem::take(&mut self.hot) {
+            // Rows from before the split have no creation position and no pin.
+            conn.prepare_cached(
+                "INSERT INTO split_instances (key, created, revision, pin) \
+                 SELECT ?1, COALESCE(?2, 0), ?3, ?2 - 1 \
+                 WHERE EXISTS (SELECT 1 FROM process_instances WHERE key = ?1) \
+                 ON CONFLICT(key) DO UPDATE SET revision = excluded.revision",
+            )?
+            .execute(params![
+                key as i64,
+                t.created.map(|c| c as i64),
+                t.revision as i64
+            ])?;
+        }
+        self.settle_correlations(conn)?;
+        if end > self.high {
+            hot::set(conn, "high_position", end as i64)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the remote correlations this batch wrote again that the history
+    /// holds already, or whose instance was deleted before they arrived.
+    fn settle_correlations(&mut self, conn: &Connection) -> Result<(), HistoryError> {
+        conn.prepare_cached(CORRELATION_PENDING_DDL)?.execute([])?;
+        let written: Vec<(i64, i64, i64)> = conn
+            .prepare_cached(&format!(
+                "SELECT c.message_key, c.subscription_key, c.instance_key \
+                 FROM temp._correlation_pending p \
+                 JOIN main.correlated_message_subscriptions c USING (message_key, subscription_key) \
+                 WHERE {}",
+                hot::foreign("c.instance_key", self.split.config.partition)
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (m, s, instance) in written {
+            let id = UnitId::Correlation(m as Key, s as Key);
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO split_correlation_pins VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![m, s, self.base as i64])?;
+            let gone = hot::tombstoned(conn, instance as Key, &[])?
+                || match self.find(conn, id, instance as Key)? {
+                    Held::Yes(_) => true,
+                    Held::No => false,
+                    // Committing it could show it twice; the export retries.
+                    Held::Unreadable(e) => return Err(e),
+                };
+            if gone {
+                codec::delete_rows(conn, id)?;
+                hot::unpin_correlation(conn, id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the history owns correlation `id`.
+pub(super) fn holds_correlation(
+    conn: &Connection,
+    split: &Split,
+    id: UnitId,
+) -> Result<bool, HistoryError> {
+    let own = hot::ownership(conn, None)?;
+    let view = split.store.view(&own, Scope::All)?;
+    Ok(matches!(pick(conn, &own, view.as_ref(), id)?, Held::Yes(_)))
+}
+
+/// The one copy of `id` the history owns.
+fn pick(
+    conn: &Connection,
+    own: &Ownership,
+    view: &dyn HistoryView,
+    id: UnitId,
+) -> Result<Held, HistoryError> {
+    for h in view.find(id)? {
+        if is_visible(conn, own, &h)? {
+            return Ok(Held::Yes(h));
+        }
+    }
+    Ok(Held::No)
+}
+
+fn queue(
+    conn: &Connection,
+    key: Key,
+    event: &Event,
+    position: u64,
+    now_ms: u64,
+) -> Result<(), HistoryError> {
+    let json = serde_json::to_string(event).map_err(|e| HistoryError::Database(e.to_string()))?;
+    conn.prepare_cached("INSERT OR IGNORE INTO split_changes VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![position as i64, key as i64, now_ms as i64, json])?;
+    Ok(())
+}
+
+/// The oldest queued change whose file may be readable again.
+pub(super) fn next_queued(
+    conn: &Connection,
+    after: i64,
+) -> rusqlite::Result<Option<(i64, i64, String)>> {
+    conn.prepare_cached(
+        "SELECT position, now_ms, event FROM split_changes WHERE position > ?1 \
+         ORDER BY position LIMIT 1",
+    )?
+    .query_row([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .optional()
+}

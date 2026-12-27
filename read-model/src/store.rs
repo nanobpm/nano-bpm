@@ -39,6 +39,7 @@ mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
 mod export_window;
+pub mod history;
 mod open_waits;
 #[cfg(test)]
 mod statement_cache_tests;
@@ -1407,6 +1408,11 @@ fn list_user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
     let mut drop_sql = String::new();
     for name in list_user_tables(conn)? {
+        // The split's ownership record outlives the read model: no log can
+        // rebuild it (ADR 0075).
+        if name.starts_with("split_") {
+            continue;
+        }
         drop_sql.push_str(&format!(
             "DROP TABLE IF EXISTS \"{}\";",
             name.replace('"', "\"\"")
@@ -2400,6 +2406,11 @@ fn without_column(cols: &str, name: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// `meta` key naming a store format an older build must not write to.
+const REQUIRED_FORMAT_KEY: &str = "required_format";
+/// The format of a hot store whose completed instances are in the history.
+const SPLIT_FORMAT: i64 = 2;
 
 /// The next `decision_instance_key` of the live `decision_instances` table
 /// (#3871): one past the largest key held. An SQL expression, so projection
@@ -3459,6 +3470,7 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
@@ -3535,7 +3547,8 @@ fn rebuild_schema_queueing_retractions(
                 params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{k}"), k],
             )?;
         }
-        enqueue_archive_decision_retractions(conn, &pending_evaluations)
+        enqueue_archive_decision_retractions(conn, &pending_evaluations)?;
+        history::hot::after_wipe(conn)
     })();
     commit_or_rollback(conn, body)
 }
@@ -7063,14 +7076,51 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
             }
         }
     }
-    Ok(serde_json::json!({
+    Ok(archive_record(key as Key, tables))
+}
+
+/// The archive line of one instance.
+fn archive_record(key: Key, tables: serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::json!({
         "format": ARCHIVE_RECORD_FORMAT,
         // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
-        // back negative. Restore the public u64 identity.
-        "instanceKey": key as Key,
+        // back negative. The record carries the public u64 identity.
+        "instanceKey": key,
         "tables": tables,
     })
-    .to_string())
+    .to_string()
+}
+
+/// [`archive_line_for_instance`] for rows already read.
+fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
+    use history::Cell;
+    use rusqlite::types::ValueRef;
+    let mut tables = serde_json::Map::new();
+    for t in rows {
+        let name = if t.table == "jobs_cold" {
+            "jobs"
+        } else {
+            &t.table
+        };
+        let entry = tables
+            .entry(name)
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        for row in &t.rows {
+            let cells = row.iter().map(|c| {
+                sql_cell_json(match c {
+                    Cell::Null => ValueRef::Null,
+                    Cell::Int(v) => ValueRef::Integer(*v),
+                    Cell::Real(v) => ValueRef::Real(*v),
+                    Cell::Text(v) => ValueRef::Text(v.as_bytes()),
+                    Cell::Blob(v) => ValueRef::Blob(v),
+                })
+            });
+            if let Some(list) = entry.as_array_mut() {
+                list.push(t.columns.iter().cloned().zip(cells).collect());
+            }
+        }
+    }
+    archive_record(key, tables)
 }
 
 /// Streams the full records of `keys` to `hook` in sub-batches of at most
@@ -7894,6 +7944,8 @@ pub struct ReadStore {
     /// path, so the field is inert there.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
+    /// The history side (ADR 0075), when the split is on.
+    split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -7997,7 +8049,28 @@ impl ReadStore {
     /// with an additive migration (or cannot be read); a subsequent rebuild from
     /// the journal then repopulates it.
     pub fn open(path: Option<&Path>) -> rusqlite::Result<Self> {
+        if let Some(p) = path
+            && p.exists()
+        {
+            // Opened without the split, a split store would show half of the
+            // instances and hand off nothing (ADR 0075, L5).
+            let conn = backend::open_connection(path)?;
+            if history::hot::is_split(&conn)? {
+                return Err(history::HistoryError::Blocked(format!(
+                    "{} was split into a hot and a history store; switch the split on again, \
+                     or rebuild the read model (see docs/history-retention.md)",
+                    p.display()
+                ))
+                .into());
+            }
+        }
         Self::open_inner(path, true)
+    }
+
+    /// Opens the hot store of a split: without the terminal archive, whose
+    /// place the history takes.
+    fn open_for_split(path: &Path) -> rusqlite::Result<Self> {
+        Self::open_inner(Some(path), false)
     }
 
     /// Co-located durable terminal-audit archive path for a read-model file:
@@ -8040,6 +8113,7 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             total_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
+            split: None,
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
@@ -9023,6 +9097,7 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
             None => Vec::new(),
@@ -9094,6 +9169,7 @@ impl ReadStore {
     /// no journal replay re-derives them. Never use it before a replay from the
     /// journal start — see [`ReadStore::reset`].
     pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
+        self.drain_before_wipe()?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #2147: archive every correlation history row first, so write-through
@@ -9341,7 +9417,15 @@ impl ReadStore {
         // would leave a `DONE` capture stale, and eviction would accept it.
         let result = match enqueue.then(|| ensure_terminal_capture(&conn)) {
             Some(Err(e)) => Err(e),
-            _ => Self::export_in(&mut conn, base, events, archived, enqueue, now_ms),
+            _ => Self::export_in(
+                &mut conn,
+                base,
+                events,
+                archived,
+                enqueue,
+                now_ms,
+                self.split.as_ref(),
+            ),
         };
         if archived {
             detach_archive(&conn);
@@ -9412,8 +9496,12 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        split: Option<&history::split::Split>,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
+        let mut split = split
+            .map(|s| history::projection::SplitBatch::begin(&tx, s))
+            .transpose()?;
         let mut terminal_keys = Vec::new();
         let mut inflight_delta: i64 = 0;
         // #1347: each event's durable identity is its absolute, 1-based journal
@@ -9452,6 +9540,15 @@ impl ReadStore {
         };
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
+            if let Some(batch) = split.as_mut()
+                && batch.route(&tx, event, position, now)? == history::projection::Route::Skip
+            {
+                // The history has it. The audit trail is this store's own, and
+                // the engine may still hold the instance.
+                audit::project_audit(&tx, event, position, now)?;
+                terminal_keys.extend(event.terminal_instance_key());
+                continue;
+            }
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
@@ -9507,6 +9604,9 @@ impl ReadStore {
             // gauge (#3708).
             let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
+            if let Some(batch) = split.as_mut() {
+                batch.projected(&tx, event)?;
+            }
             inflight_delta += d;
             if let Some(k) = terminal {
                 terminal_keys.push(k);
@@ -9520,6 +9620,9 @@ impl ReadStore {
             "UPDATE meta SET v = v + ?1 WHERE k = 'exported_position'",
             params![events.len() as i64],
         )?;
+        if let Some(batch) = split {
+            batch.finish(&tx, base.max(0) as u64 + events.len() as u64)?;
+        }
         // #4331: the batch's projection time at the cursor it ends at, for a
         // standby tail. An overlap that moved no cursor keeps the first time.
         if !events.is_empty() {

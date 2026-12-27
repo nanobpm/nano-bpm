@@ -1,0 +1,417 @@
+//! The hot store's side of the split: the `split_*` tables, which hold the
+//! ownership record and survive every rebuild of the read model.
+
+use nanobpmn_engine_core::{Key, LOCAL_BITS, MAX_PARTITION_ID};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::sqlite::{answer_row, purge_row, segment_row, split_keys};
+use super::{HistoryError, Ownership, PurgeReason, Segment, UnitId};
+
+const DDL: &str = "
+CREATE TABLE IF NOT EXISTS split_control (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS split_segments (
+    id INTEGER PRIMARY KEY, sealed INTEGER NOT NULL, opened_ms INTEGER NOT NULL,
+    instances INTEGER NOT NULL, bytes INTEGER NOT NULL, min_key INTEGER NOT NULL,
+    max_key INTEGER NOT NULL, last_seq INTEGER NOT NULL, applied INTEGER NOT NULL
+);
+-- Per held instance: where the log created it, its last event, and the log
+-- position after which the log must be intact to rebuild it (NULL: unknown).
+CREATE TABLE IF NOT EXISTS split_instances (
+    key INTEGER PRIMARY KEY, created INTEGER NOT NULL, revision INTEGER NOT NULL, pin INTEGER
+);
+CREATE TABLE IF NOT EXISTS split_ancestors (
+    key INTEGER NOT NULL, ancestor INTEGER NOT NULL, PRIMARY KEY (key, ancestor)
+);
+CREATE INDEX IF NOT EXISTS idx_split_ancestors ON split_ancestors(ancestor);
+CREATE TABLE IF NOT EXISTS split_tombstones (key INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_split_tombstones ON split_tombstones(version);
+CREATE TABLE IF NOT EXISTS split_purges (
+    kind INTEGER NOT NULL, key INTEGER NOT NULL, sub INTEGER NOT NULL,
+    upto_seq INTEGER NOT NULL, version INTEGER NOT NULL, recalled INTEGER NOT NULL,
+    PRIMARY KEY (kind, key, sub)
+);
+-- Late events for an instance that may be in a listed but unreadable segment.
+CREATE TABLE IF NOT EXISTS split_changes (
+    position INTEGER PRIMARY KEY, key INTEGER NOT NULL, now_ms INTEGER NOT NULL,
+    event TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_split_changes ON split_changes(key);
+-- Consumption-time definitions the message's partition has not stored yet.
+CREATE TABLE IF NOT EXISTS split_answers_out (
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
+    PRIMARY KEY (message_key, subscription_key)
+);
+CREATE TABLE IF NOT EXISTS split_answers_in (
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
+    instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
+    PRIMARY KEY (message_key, subscription_key)
+);
+CREATE INDEX IF NOT EXISTS idx_split_answers_in ON split_answers_in(instance_key);
+-- The log must reach back to `pin` to bring a remote correlation again.
+CREATE TABLE IF NOT EXISTS split_correlation_pins (
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, pin INTEGER NOT NULL,
+    PRIMARY KEY (message_key, subscription_key)
+);
+CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+";
+
+/// The triggers live on read-model tables, so every rebuild drops them.
+fn triggers(partition: u64) -> String {
+    format!(
+        "
+DROP TRIGGER IF EXISTS split_lineage;
+CREATE TRIGGER split_lineage AFTER INSERT ON process_instances
+WHEN NEW.parent_process_instance_key IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO split_ancestors
+        SELECT NEW.key, NEW.parent_process_instance_key
+        UNION SELECT NEW.key, ancestor FROM split_ancestors
+              WHERE key = NEW.parent_process_instance_key;
+END;
+DROP TRIGGER IF EXISTS split_answer;
+CREATE TRIGGER split_answer AFTER INSERT ON message_correlation_definitions
+WHEN ((NEW.message_key >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}
+  AND NOT EXISTS (SELECT 1 FROM split_control WHERE k = 'recalling' AND v = 1)
+BEGIN
+    INSERT OR IGNORE INTO split_answers_out
+        SELECT NEW.message_key, NEW.subscription_key, NEW.instance_key,
+               NEW.process_definition_key,
+               COALESCE((SELECT group_concat(ancestor) FROM split_ancestors
+                         WHERE key = NEW.instance_key), '');
+END;
+-- Keys are minted as MAX + 1, and the largest may have moved to the history.
+DROP TRIGGER IF EXISTS split_decision_key;
+CREATE TRIGGER split_decision_key AFTER INSERT ON decision_instances
+WHEN NEW.decision_instance_key <= COALESCE(
+    (SELECT v FROM split_control WHERE k = 'decision_key'), 0)
+  AND NOT EXISTS (SELECT 1 FROM split_control WHERE k = 'recalling' AND v = 1)
+BEGIN
+    UPDATE decision_instances
+        SET decision_instance_key = 1 + (SELECT v FROM split_control WHERE k = 'decision_key')
+        WHERE eval_instance_key = NEW.eval_instance_key;
+END;
+"
+    )
+}
+
+/// SQL for "this message key belongs to another partition".
+pub(super) fn foreign(column: &str, partition: u64) -> String {
+    format!("(({column} >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}")
+}
+
+/// Creates what is missing. Idempotent.
+pub(super) fn ensure(conn: &Connection, partition: u64) -> rusqlite::Result<()> {
+    conn.execute_batch(DDL)?;
+    conn.execute_batch(&triggers(partition))
+}
+
+/// Whether the split owns part of this store.
+pub(in crate::store) fn is_split(conn: &Connection) -> rusqlite::Result<bool> {
+    crate::store::table_exists(conn, "split_control")
+}
+
+/// Called inside the transaction that is about to wipe the read-model tables:
+/// the old copy of an instance that was taken back counts again, because the
+/// newer rows go. The replay brings the late change once more.
+pub(in crate::store) fn before_wipe(conn: &Connection) -> rusqlite::Result<()> {
+    if is_split(conn)? && crate::store::table_exists(conn, "process_instances")? {
+        conn.execute(
+            "DELETE FROM split_purges WHERE recalled = 1 AND kind = 0 \
+             AND key IN (SELECT key FROM process_instances)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Called inside the transaction that wiped and recreated the read-model
+/// tables: forgets what described the wiped rows, keeps every ownership fact.
+pub(in crate::store) fn after_wipe(conn: &Connection) -> rusqlite::Result<()> {
+    if !is_split(conn)? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DELETE FROM split_instances; DELETE FROM split_ancestors; DELETE FROM split_changes; \
+         DELETE FROM split_correlation_pins;",
+    )?;
+    ensure(conn, control(conn, "partition")? as u64)?;
+    // Readers must not take the empty store for a complete one.
+    set(conn, "rebuilding", 1)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
+         SELECT key, 0 FROM split_tombstones",
+        [],
+    )?;
+    mark_format(conn)
+}
+
+/// Marks the store so that a build or a configuration without the split
+/// refuses it (L5).
+pub(super) fn mark_format(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![
+            crate::store::REQUIRED_FORMAT_KEY,
+            crate::store::SPLIT_FORMAT
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn control(conn: &Connection, k: &str) -> rusqlite::Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT v FROM split_control WHERE k = ?1")?
+        .query_row([k], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub(super) fn set(conn: &Connection, k: &str, v: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO split_control (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+    )?
+    .execute(params![k, v])?;
+    Ok(())
+}
+
+/// A new removal version, for a purge or tombstone written with it.
+pub(super) fn bump_version(conn: &Connection) -> rusqlite::Result<u64> {
+    let v = control(conn, "version")? + 1;
+    set(conn, "version", v)?;
+    Ok(v as u64)
+}
+
+pub(super) fn exported(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT v FROM main.meta WHERE k = 'exported_position'",
+        [],
+        |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
+    )
+}
+
+/// Runs `body` in a transaction that is synced to disk when it commits.
+pub(super) fn durably<T>(
+    conn: &mut Connection,
+    body: impl FnOnce(&Connection) -> Result<T, HistoryError>,
+) -> Result<T, HistoryError> {
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", super::sqlite::DURABLE)?;
+    let result = (|| {
+        let tx = conn.transaction()?;
+        let out = body(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    })();
+    conn.pragma_update(None, "synchronous", sync)?;
+    result
+}
+
+/// The ownership record, with the tombstones newer than `since`; `None` for no
+/// tombstones at all.
+pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
+    let n = |k: &str| control(conn, k).map(|v| v as u64);
+    let cursor = exported(conn)?;
+    // Terminal rows only this store has. Unknown pins cannot hold the log.
+    let terminal = crate::store::terminal_state_predicate("p.state");
+    let (unknown, pinned): (bool, Option<i64>) = conn
+        .prepare_cached(&format!(
+            "SELECT COALESCE(MAX(i.pin IS NULL), 0), MIN(i.pin) FROM process_instances p \
+             LEFT JOIN split_instances i ON i.key = p.key WHERE {terminal}"
+        ))?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let queued: Option<i64> =
+        conn.query_row("SELECT MIN(position) - 1 FROM split_changes", [], |r| {
+            r.get(0)
+        })?;
+    let correlations: Option<i64> =
+        conn.query_row("SELECT MIN(pin) FROM split_correlation_pins", [], |r| {
+            r.get(0)
+        })?;
+    let log_bound = [pinned, queued, correlations]
+        .into_iter()
+        .flatten()
+        .map(|p| p.max(0) as u64)
+        .fold(cursor, u64::min);
+    let recovering = n("recovering")? != 0;
+    let rebuilding = n("rebuilding")? != 0;
+    Ok(Ownership {
+        store_id: control(conn, "store_id")?,
+        epoch: n("epoch")?,
+        version: n("version")?,
+        committed_seq: n("committed_seq")?,
+        next_seq: n("next_seq")?,
+        next_segment: n("next_segment")?,
+        cursor,
+        high_position: n("high_position")?.max(cursor),
+        safe_position: if unknown || recovering { 0 } else { log_bound },
+        log_bound: if recovering || rebuilding {
+            0
+        } else {
+            log_bound
+        },
+        expired_key: control(conn, "expired_key")?,
+        segments: segments(conn)?,
+        purges: conn
+            .prepare_cached("SELECT * FROM split_purges")?
+            .query_map([], purge_row)?
+            .collect::<rusqlite::Result<_>>()?,
+        tombstones: match since {
+            Some(v) => conn
+                .prepare_cached("SELECT key, version FROM split_tombstones WHERE version > ?1")?
+                .query_map([v as i64], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<rusqlite::Result<_>>()?,
+            None => Default::default(),
+        },
+        answers: conn
+            .prepare_cached("SELECT * FROM split_answers_in")?
+            .query_map([], answer_row)?
+            .collect::<rusqlite::Result<_>>()?,
+    })
+}
+
+pub(super) fn segments(conn: &Connection) -> rusqlite::Result<Vec<Segment>> {
+    conn.prepare_cached("SELECT * FROM split_segments ORDER BY id")?
+        .query_map([], segment_row)?
+        .collect()
+}
+
+pub(super) fn put_segment(conn: &Connection, s: &Segment) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO split_segments VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            s.id as i64,
+            s.sealed,
+            s.opened_ms,
+            s.instances as i64,
+            s.bytes as i64,
+            s.min_key,
+            s.max_key,
+            s.last_seq as i64,
+            s.applied as i64
+        ],
+    )?;
+    Ok(())
+}
+
+/// Hides every copy of `id` up to now. A retraction is never softened.
+pub(super) fn purge(conn: &Connection, id: UnitId, reason: PurgeReason) -> rusqlite::Result<()> {
+    let (kind, key, sub) = id.parts();
+    let version = bump_version(conn)?;
+    conn.execute(
+        "INSERT INTO split_purges VALUES (?1, ?2, ?3, \
+         (SELECT COALESCE(MAX(v), 0) FROM split_control WHERE k = 'committed_seq'), ?4, ?5) \
+         ON CONFLICT(kind, key, sub) DO UPDATE SET upto_seq = excluded.upto_seq, \
+         version = excluded.version, recalled = MIN(recalled, excluded.recalled)",
+        params![
+            kind,
+            key,
+            sub,
+            version as i64,
+            reason == PurgeReason::Recalled
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn ancestors(conn: &Connection, key: Key) -> rusqlite::Result<Vec<Key>> {
+    conn.prepare_cached("SELECT ancestor FROM split_ancestors WHERE key = ?1 ORDER BY ancestor")?
+        .query_map([key as i64], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+        .collect()
+}
+
+/// Whether `key` or one of its `ancestors` was deleted.
+pub(super) fn tombstoned(conn: &Connection, key: Key, ancestors: &[Key]) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM split_tombstones WHERE key = ?1")?;
+    for k in std::iter::once(&key).chain(ancestors) {
+        if stmt.exists([*k as i64])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Records the deletion of `key`; `false` when it was recorded before.
+pub(super) fn tombstone(conn: &Connection, key: Key) -> rusqlite::Result<bool> {
+    if tombstoned(conn, key, &[])? {
+        return Ok(false);
+    }
+    let version = bump_version(conn)?;
+    conn.execute(
+        "INSERT INTO split_tombstones VALUES (?1, ?2)",
+        params![key as i64, version as i64],
+    )?;
+    Ok(true)
+}
+
+/// Removes the rows `key`'s deletion reaches here: its own, its descendants',
+/// and the remote correlations of all of them.
+pub(super) fn delete_tree(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+    let mut doomed: Vec<Key> = vec![key];
+    doomed.extend(
+        conn.prepare_cached("SELECT key FROM split_ancestors WHERE ancestor = ?1")?
+            .query_map([key as i64], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    let remote: Vec<(i64, i64, i64, String)> = conn
+        .prepare_cached(
+            "SELECT message_key, subscription_key, instance_key, ancestors FROM split_answers_in",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (m, s, k, ancestors) in remote {
+        if k as Key == key || split_keys(&ancestors).contains(&key) {
+            let id = UnitId::Correlation(m as Key, s as Key);
+            super::codec::delete_rows(conn, id)?;
+            unpin_correlation(conn, id)?;
+            conn.execute(
+                "DELETE FROM split_answers_in WHERE message_key = ?1 AND subscription_key = ?2",
+                params![m, s],
+            )?;
+        }
+    }
+    let unanswered: Vec<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT message_key, subscription_key FROM split_correlation_pins \
+             JOIN correlated_message_subscriptions USING (message_key, subscription_key) \
+             WHERE instance_key = ?1",
+        )?
+        .query_map([key as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (m, s) in unanswered {
+        let id = UnitId::Correlation(m as Key, s as Key);
+        super::codec::delete_rows(conn, id)?;
+        unpin_correlation(conn, id)?;
+    }
+    for k in doomed {
+        // The projection removed the root's rows, and then wrote the audit
+        // entry of the deletion, which outlives them.
+        if k != key {
+            super::codec::delete_rows(conn, UnitId::Instance(k))?;
+        }
+        forget(conn, k)?;
+    }
+    Ok(())
+}
+
+/// The log need not bring `id` again.
+pub(super) fn unpin_correlation(conn: &Connection, id: UnitId) -> rusqlite::Result<()> {
+    let (_, m, s) = id.parts();
+    conn.prepare_cached(
+        "DELETE FROM split_correlation_pins WHERE message_key = ?1 AND subscription_key = ?2",
+    )?
+    .execute([m, s])?;
+    Ok(())
+}
+
+/// Drops the bookkeeping of an instance this store no longer holds.
+pub(super) fn forget(conn: &Connection, key: Key) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM split_instances WHERE key = ?1")?
+        .execute([key as i64])?;
+    conn.prepare_cached("DELETE FROM split_ancestors WHERE key = ?1")?
+        .execute([key as i64])?;
+    Ok(())
+}
