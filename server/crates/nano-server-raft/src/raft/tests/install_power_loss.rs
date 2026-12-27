@@ -528,18 +528,28 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         .expect("the install parks");
 
     // In this order: a commit of entries the log already holds, an append by
-    // the same leader, then an append and commit by a new one.
-    let request = |term, prev, entries, commit| AppendEntriesRequest {
-        vote: Vote::new_committed(term, LEADER),
-        prev_log_id: Some(lid(prev)),
-        entries,
-        leader_commit: Some(lid(commit)),
-    };
+    // the same leader, then a new leader that replaces that uncommitted entry
+    // (which truncates the log), appends one more and commits both.
     let end = shape.log_end;
+    let request = |term, entries, commit| AppendEntriesRequest {
+        vote: Vote::new_committed(term, LEADER),
+        prev_log_id: Some(lid(end)),
+        entries,
+        leader_commit: Some(commit),
+    };
+    let new_lid = |index| LogId::new(openraft::CommittedLeaderId::new(100, LEADER), index);
+    let new_entry = |index| Entry::<RaftConfig> {
+        log_id: new_lid(index),
+        payload: EntryPayload::Blank,
+    };
     let requests = [
-        request(2, end, vec![], end),
-        request(2, end, vec![entry(end + 1)], end),
-        request(100, end + 1, vec![entry(end + 2)], end + 2),
+        request(2, vec![], lid(end)),
+        request(2, vec![entry(end + 1)], lid(end)),
+        request(
+            100,
+            vec![new_entry(end + 1), new_entry(end + 2)],
+            new_lid(end + 2),
+        ),
     ];
     let appends = tokio::spawn({
         let raft = raft.clone();
@@ -573,7 +583,7 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         let response = response.expect("append");
         assert!(matches!(response, AppendEntriesResponse::Success));
     }
-    let applied = || raft.metrics().borrow().last_applied == Some(lid(end + 2));
+    let applied = || raft.metrics().borrow().last_applied == Some(new_lid(end + 2));
     assert!(wait_until(10_000, applied).await, "applied");
     let calls = calls.all();
     assert_eq!(
@@ -581,12 +591,22 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         [Call::Purge(shape.covered), Call::InstallDone],
         "{calls:?}"
     );
-    for late in [
-        Call::Commit(end),
-        Call::Append(end + 1),
-        Call::Append(end + 2),
-        Call::Commit(end + 2),
-    ] {
+    // Everything held back then ran, with the log changes in request order.
+    let log_changes: Vec<_> = calls[2..]
+        .iter()
+        .filter(|call| !matches!(call, Call::Commit(_)))
+        .copied()
+        .collect();
+    assert_eq!(
+        log_changes,
+        [
+            Call::Append(end + 1),
+            Call::Truncate(end + 1),
+            Call::Append(end + 2),
+        ],
+        "{calls:?}"
+    );
+    for late in [Call::Commit(end), Call::Commit(end + 2)] {
         assert!(calls[2..].contains(&late), "{late:?} in {calls:?}");
     }
     raft.shutdown().await.expect("shutdown");
