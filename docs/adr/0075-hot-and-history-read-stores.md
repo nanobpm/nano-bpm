@@ -19,7 +19,7 @@ this ADR. The slice that depends on one must settle it first.
 | Local format | SQLite files per partition, rotated into buckets. Retention drops whole files. |
 | Existing formats | The terminal archive and `jobs_cold` are absorbed. NDJSON becomes the export record only. |
 | Queries | Always local by default. Both stores run the same compiled query, and the pages are merged. |
-| External sink | nano-exporter, one versioned record per instance plus patches and deletes, sent from a durable outbox in log order, with cumulative acknowledgement. |
+| External sink | nano-exporter, one versioned record per instance plus patches, deletes and remote correlations, sent from a durable outbox in log order, with cumulative acknowledgement. |
 | Sink replication | The acknowledgement can wait for N replicas of the target. |
 | Replicating our SQLite files | Rejected. |
 | Raft | Leader-only by default. With a sink and quorum replication, every voter projects. |
@@ -88,9 +88,15 @@ The mover reuses the pacing of today's terminal capture
 busy, with a cap on the queue. It replaces that capture, so each instance is still copied once.
 
 **Unit.** One process instance with all its rows from `PROCESS_INSTANCE_HISTORY_TABLES`. That list stays
-the single definition of what belongs to an instance. A called child moves independently of its parent.
-Its root and parent keys are resolved and stored in the record at hand-off, because the parent chain may
-later span both stores.
+the single definition of what belongs to an instance. A called child moves independently of its parent. The
+one exception is a correlation row on another partition than its instance (see *Remote correlations*).
+
+**Ancestor path.** Every instance stores the keys of all its ancestors, from its parent up to the root. The
+path is written when the instance is created, by appending the parent's key to the parent's path. The parent is
+on the same partition and still running then. The path moves with the instance, so finding a tree never
+depends on an intermediate row that retention may already have dropped. For instances older than the split,
+migration fills it from the parent links in the hot store and the terminal archive. It stops at the first
+missing link, as today's walk does.
 
 **Why not one transaction.** SQLite does not commit atomically across attached files in WAL mode if the
 host crashes, so `ATTACH` plus one `COMMIT` can lose or duplicate an instance.
@@ -132,10 +138,41 @@ is not a counter, so it does not depend on when a node handed the instance off.
 - If the bucket was already dropped, there is nothing to amend. The projector creates no local row, since a
   variable without its instance would be a fragment. With a sink, the change still reaches it as a `patch`
   (section 4). Without one, the only copy has expired, and the change is discarded and counted in a metric.
+- A change can also **remove** rows: `DeleteDecisionInstance` deletes one evaluation and leaves its instance. It
+  is an amendment like any other. The row deletion is queued in the hot store, hides the rows at once, and is
+  kept until history and any sink have applied it.
 
-**Explicit deletion.** The deletion tombstone commits in the hot store first and hides the instance at
-once. The history rows are then deleted, and the tombstone is kept until that delete and any sink
-delete (section 4) are acknowledged.
+**Explicit deletion.** `ProcessInstanceHistoryDeleted` names one instance and removes it with every
+descendant. Its tombstone commits in the hot store first and hides, at once, every instance that has the key as
+its own or in its ancestor path, in whichever store it is. The history rows are then deleted from every bucket.
+The tombstone is kept until that delete, any sink delete (section 4) and the other partitions (below) are done.
+The tombstone and the sink delete are written even if the instance is no longer held locally, because a
+descendant, a remote correlation or the sink's copy may outlive it.
+
+**Remote correlations.** A message can correlate on another partition than the instance's. That partition has
+the row in `correlated_message_subscriptions`, but neither the instance row nor its terminal event. Such a row
+is therefore a unit of its own, owned by the **message partition**:
+
+- It is complete when its correlation is projected and does not change afterwards, so it is eligible for the
+  mover at once. It uses the same batches, `seq` and read rule as instances. Its key is
+  `(message key, subscription key)`.
+- It carries its instance's key and ancestor path. The path travels in the subscription-open event as a new
+  field with `#[serde(default)]`.
+- It expires with its bucket on the message partition, independently of the instance.
+- When an instance history is deleted, its partition sends the deletion to every other partition as a routed,
+  replicated follow-up, and repeats it until each has committed it. Each then applies the same tombstone rule to
+  its own rows. The follow-up needs no list of descendants, which would differ between replicas.
+- A delivery still in flight could project a correlation after the deletion. The message partition therefore
+  keeps the tombstone until no open delivery names the deleted key or has it in its path, and a correlation that
+  matches a tombstone writes neither a row nor an outbox entry.
+- Rows older than the split have no path. For them, the deletion also carries the descendant keys that the
+  sending leader can still resolve. This is safe because the list is part of the replicated command and is not
+  computed when it is applied.
+
+This replaces the correlation GC. The GC infers a deletion from the instance's absence on its own partition,
+which bucket expiry would make true for every old instance.
+
+If the correlation is on the instance's own partition, the row belongs to the instance and moves with it.
 
 **Rebuilds.** Before any wipe, the mover drains the terminal queue. If it cannot, the wipe stops, as it does
 today when terminal capture fails. `handed_off_seq` is set to the highest `seq` in history in the same
@@ -161,19 +198,19 @@ voter that rebuilds from the intact replicated log keeps the epoch.
 
 **What stays hot.** Definitions, open messages, batch operations, standalone decision evaluations and
 audit entries with no instance. They grow too, but they need their own retention rule and are not part of
-this decision. Correlation history is stored on the message's partition. It moves to that partition's
-history store and expires with its bucket, which replaces the correlation GC.
+this decision.
 
 ### 2. Local history store: bucketed SQLite
 
 Each partition has its own history files: `history.p<N>.<bucket>.sqlite`, next to its shard. They use the
 read model's schema, migrations, row mappers and index declarations.
 
-**Buckets.** Instances are written to the newest bucket in hand-off order. A bucket is sealed when it
-reaches 1/16 of the partition's history budget or is 30 days old. Both numbers are starting values that
-slice 1 may tune. A catalogue in the hot store records each bucket's range of instance keys and end dates, so
-queries can skip buckets. The ranges are widened in the same transaction that advances `handed_off_seq`, so
-they always cover the rows a snapshot may read. Ranges of different buckets can overlap.
+**Buckets.** Instances are written to the newest bucket in hand-off order. A bucket is sealed when it reaches
+1/16 of the partition's history budget or is 30 days old. Both numbers are starting values that slice 1 may
+tune. A catalogue in the hot store records each bucket's range of instance keys and end dates, and separately
+the key and time ranges of its remote correlations, so queries can skip buckets. The ranges are widened in the
+same transaction that advances `handed_off_seq`, so they always cover the rows a snapshot may read. Ranges of
+different buckets can overlap.
 
 Buckets follow hand-off order rather than exact end date, so late hand-offs never reopen a sealed file.
 Amendments and explicit deletions may still write to one.
@@ -185,9 +222,13 @@ listed file missing treats that bucket as expired. The modes keep their meaning:
 | Mode | A sealed bucket is dropped when |
 |---|---|
 | `off` | never |
-| `archive` | over budget **and** the sink acknowledged every outbox entry of its instances |
+| `archive` | over budget **and** the sink acknowledged a full record of **every** unit still in it, and every later entry for them |
 | `drop` | over budget |
-| fixed cap | the newer buckets alone hold at least `n` instances |
+| fixed cap | the newer buckets alone hold at least `n` instances, counting the instance of a remote correlation as one |
+
+In `archive` mode the proof must be positive. A unit that never had an outbox entry (history from before the
+sink, a `partial` instance from section 6, or a range skipped after a reseed) is **not** acknowledged, and it
+keeps its whole bucket. The absence of pending entries proves nothing.
 
 Retention becomes coarser: up to one bucket more than the budget or cap can be kept. The budget now
 covers the hot store and all history, including what the terminal archive used today without a limit.
@@ -278,21 +319,45 @@ In-memory stores (no data directory, `engine-wasm`) stay unsplit.
 
 ### 4. External sink contract
 
-**Record.** Append-only NDJSON in three kinds. `instance` carries the whole instance, `patch` carries the rows
-one late event changed, and `delete` carries an explicit user deletion.
+**Record.** Append-only NDJSON in four kinds. `instance` carries the whole instance, `patch` carries the rows
+one late event changed or removed, `correlation` carries one remote correlation (section 1), and `delete`
+removes records.
 
 | Field | Meaning |
 |---|---|
 | `format` | Record version. Readers keep a decoder for every version ever written, as today |
-| `kind` | `instance`, `patch` or `delete` |
-| `clusterId`, `partition`, `instanceKey` | Identity |
+| `kind` | `instance`, `patch`, `correlation` or `delete` |
+| `clusterId`, `partition`, `instanceKey` | Identity. A `correlation` adds its message and subscription keys |
+| `ancestorKeys` | The ancestor path, for `instance` and `correlation` |
 | `position` | Position in the partition's replicated log of the event that caused this record |
-| `revision` | Position of the last event whose effect the record contains. Equal to `position` for `patch` and `delete` |
-| `tables` | The instance's rows (`instance`), or only the changed rows (`patch`) |
+| `revision` | Position of the last event whose effect the record contains. Equal to `position` for every kind but `instance` |
+| `tables` | All rows (`instance`, `correlation`), or only the changed rows (`patch`) |
+| `removed` | `patch` only: the rows to delete, as table and key |
+| `scope` | `delete` only: `tree` or `self` |
 
 The sink holds one current state per instance, and a higher revision replaces or patches the lower one. Without
-`delete`, data a user removed would survive in the sink. **Retention never sends a `delete`**: dropping a local
+deletions, data a user removed would survive in the sink. **Retention never sends one**: dropping a local
 bucket leaves the sink's copy alone.
+
+**Row removal.** A patch is built from everything the event did to the instance's rows, deletions included. For
+`DeleteDecisionInstance`, `removed` names `decision_instances` and the evaluation key, which covers every row of
+that evaluation. Keys in `removed` must be replicated ones, never numbers a store assigned itself, such as
+`decision_instance_key`. If the instance is still running, there is no patch: its record is built later without
+the rows. A standalone evaluation is not exported, so it needs none.
+
+**Delete scope.**
+
+| `scope` | Sent for | Removes |
+|---|---|---|
+| `tree` | A user deletion | Every `instance` and `correlation` whose `instanceKey` is the deleted key, or whose `ancestorKeys` contain it |
+| `self` | An instance retracted by a rebuild | That instance only. Its descendants are retracted, or kept, in their own right |
+
+One `tree` entry is enough for the whole tree, including descendants whose local buckets have expired and
+records whose intermediate parent never reached the sink. A `delete` applies only to records of its **own
+partition**, because positions of different partitions cannot be compared. Called children are on their parent's
+partition. For remote correlations, each message partition sends its own `tree` delete when it commits the
+routed deletion, at that position in its own log. A correlation from before the split has no `ancestorKeys`, so
+the partition adds a delete for each descendant key the routed deletion listed.
 
 A late change is **always** sent as a `patch`, whether or not the bucket is still held. What a node sends then
 does not depend on its own retention, and no node needs the full record again after dropping it. In `archive`
@@ -304,16 +369,19 @@ Raft index, or the partition's journal position without Raft. The epoch rises wh
 adoption starts a new log, or when a rebuild finds that the authoritative log lost events (section 1). A
 node-local value such as `seq` is not usable: another replica would number its batches differently.
 
-**Outbox.** The hot store holds a durable outbox. The transaction that projects an event also writes its entry:
-a terminal event adds `instance`, a late change adds `patch` with its rows, and a user deletion adds `delete`.
-Events are projected in log order, so once the projection has reached a position, every entry up to it exists.
-The mover has no part in this, so an instance it has not moved yet cannot be overtaken by a later record.
+**Outbox.** The hot store holds a durable outbox. The transaction that projects an event also writes its
+entry: a terminal event adds `instance`, a late change adds `patch` with its changed rows and removed keys, a
+remote correlation adds `correlation`, and a user deletion adds `delete`. An event that adds more than one
+entry numbers them by ordinal. Events are projected in log order, so once the projection has reached a
+position, every entry up to it exists. The mover has no part in this, so an instance it has not moved yet
+cannot be overtaken by a later record.
 
 - Entries are sent strictly in position order. The sender builds an `instance` record from whichever store owns
   the instance under the read rule. If it already contains a later change, its `revision` says so, and the
   sink ignores the patch that follows.
-- An entry whose instance was deleted in the meantime is skipped, because its `delete` follows. In `drop` mode
-  an entry whose bucket was dropped before it was sent is skipped, logged and counted.
+- An entry whose instance was deleted in the meantime, itself or through an ancestor, is skipped, because the
+  `delete` follows. In `drop` mode an entry whose bucket was dropped before it was sent is skipped, logged and
+  counted.
 - Each batch states the position it is complete **through**, which covers skipped entries.
 - An entry is removed only when it is `acked`. A wipe keeps the outbox, and a journal replay writes entries by
   position, so it repeats none.
@@ -323,8 +391,8 @@ The mover has no part in this, so an instance it has not moved yet cannot be ove
 
 Sending therefore follows completion closely, and dropping a bucket later needs no further I/O.
 
-After a rebuild that started a new epoch, the outbox first sends a `delete` for every retracted instance, then
-the rebuilt records, all in the new epoch. The sink then drops state that came from the lost events.
+After a rebuild that started a new epoch, the outbox first sends a `delete` with scope `self` for every retracted
+unit, then the rebuilt records, all in the new epoch. The sink then drops state that came from the lost events.
 
 **Acknowledgement.** The sink answers with two cumulative positions:
 
@@ -338,15 +406,15 @@ positions at startup and after a leader change, and continues after `accepted`. 
 `accepted` went back, the entries above `acked` are still in the outbox and are sent again.
 
 **Deduplication and fencing.** The sink stores its position per partition in the same transaction as the
-records, and skips positions it already has. Writes are upserts on `(clusterId, partition, instanceKey)`
-that apply only if `revision` is newer. A deleted instance leaves a marker with the revision of the `delete`, so
-a late resend cannot restore it, while a rebuilt instance from a newer epoch can. Only the partition leader
-sends. An epoch reservation answers a deposed leader's requests with `409`, reusing today's `/archive/epoch`
-mechanism.
+records, and skips positions it already has. Writes are upserts on the record's identity that apply only if
+`revision` is newer. A `delete` leaves a marker with its key, scope and revision. An older record that the
+marker covers, through its own key or its `ancestorKeys`, is not stored, so a late resend cannot restore it,
+while a rebuilt instance from a newer epoch can. Only the partition leader sends. An epoch reservation answers
+a deposed leader's requests with `409`, reusing today's `/archive/epoch` mechanism.
 
 A target that cannot store the position atomically with the data, such as Parquet on S3, writes
-content-addressed files and commits them with a manifest that holds the position. It stores patches as rows with
-their `revision`, and readers or a compaction job apply them.
+content-addressed files and commits them with a manifest that holds the position. It stores patches, removed
+keys and delete markers as rows with their `revision`, and readers or a compaction job apply them.
 
 **Permanent rejection.** `/ingest` counts a batch rejected with a `4xx` as dropped and moves on. The
 history sink must not: the position stops, nothing after it is acknowledged, and an alert metric is
@@ -371,9 +439,11 @@ events. A node in `remote` mode has no local read model and so produces no histo
   source. If the target is unreachable, a query that needs it fails with `503`. It never returns a partial page.
 
 **Which store answers when proxying.** The target also holds every instance that is still local. The rule is
-membership, by instance key: **a target row is discarded if its instance is in the hot snapshot or in a retained
-bucket**, or has a pending tombstone or retraction. No position floor can express this, because a late change
-gives an instance in an old bucket a higher position than instances in newer buckets.
+membership, by instance key: **a target row is discarded if its instance is in the hot snapshot or in a
+retained bucket**, or if a pending tombstone, row deletion or retraction covers it. A tombstone also covers
+target rows through their `ancestorKeys`. For a remote correlation, membership is checked by its own key, on
+the message partition. No position floor can express this, because a late change gives an instance in an old
+bucket a higher position than instances in newer buckets.
 
 - The check does not depend on whether the local row matched the filter. Otherwise an older revision in the
   target could match a filter that the current local revision does not.
@@ -414,12 +484,13 @@ that contract in nano-exporter:
   degradation rejects new instances before the disk fills.
 - With `minSyncReplicas: 0`, losing the primary can lose history that the node has already deleted. The
   documentation must say so.
-- When the target has replicas, **one designated replica serves the proxied historical reads**, not the primary
-  and not the engine. The membership rule in section 4 applies unchanged, so an older revision on a lagging
-  replica never competes with a local one. With proxying on, a bucket is dropped, and a tombstone removed,
-  only once that replica has applied every outbox entry concerned. An instance then never vanishes between the
-  two. Another replica may take over only when it has applied as much. Until then, queries that need the
-  target get `503`. A patch to an instance whose bucket is already dropped appears when the replica applies it.
+- When the target has replicas, **one designated replica serves the proxied historical reads**, not the
+  primary and not the engine. The membership rule in section 4 applies unchanged, so an older revision on a
+  lagging replica never competes with a local one. With proxying on, a bucket is dropped, and a tombstone or
+  row deletion removed, only once that replica has applied every outbox entry concerned. An instance then
+  never vanishes between the two. Another replica may take over only when it has applied as much. Until then,
+  queries that need the target get `503`. A patch to an instance whose bucket is already dropped appears when
+  the replica applies it.
 
 ### 6. Defaults and migration
 
@@ -437,10 +508,19 @@ Migration is a one-off move in the background, by the normal mover, while the no
    because the read rule holds at every step. Rows that an earlier release already restored from the archive
    are searchable today, so they move as they are and stay searchable.
 3. Copy what only the terminal archive holds, directly into history. Correlation history goes to a normal
-   bucket. The `partial` instances go to a separate bucket marked `partial`, which is never a query source,
-   is not exported, and is the first to expire. The log reports how many there are.
+   bucket. The `partial` instances go to a separate bucket marked `partial`, which is never a query source and
+   is not exported. The log reports how many there are and their size.
 4. Delete the terminal archive once everything is copied and synced. `replay_terminal_archive` is not used
    on a split store.
+
+After step 4 the `partial` bucket is the only audit copy of its instances, so its retention follows the mode:
+
+| Mode | The `partial` bucket |
+|---|---|
+| `off`, `archive` | Kept. Only an explicit user deletion removes rows from it. In `archive` mode it is never acknowledged, so the rule in section 2 already keeps it |
+| `drop`, fixed cap | The first to expire, since the operator accepted losing history. The loss is logged and counted |
+
+A kept `partial` bucket is deducted from the history budget, as the terminal archive is today.
 
 Replay is not the primary path: the journal is compacted, so it cannot rebuild old history. Each step
 resumes after a restart. Progress is logged at start, at intervals (instances moved, remaining, rate) and
@@ -525,6 +605,9 @@ also identical is **(open)**. Slice 3 must compare records from two replicas byt
 - Downgrading past the release that added the refusal needs a backup.
 - Migration needs free disk space for a second copy of the retained history.
 - With a sink and quorum replication, followers do much more work.
+- Deleting an instance's history becomes a message to every partition, and message-subscription events grow by
+  the ancestor path.
+- In `off` and `archive` mode, the incomplete records from the old terminal archive stay on disk for good.
 
 ## Alternatives considered
 
@@ -549,7 +632,10 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
    **switched off**, because search would miss completed instances until slice 2. Acceptance:
    - crash and interleaving tests for section 1, including a replayed amendment, a change after the bucket was
      dropped, and a crash at each step of a retraction;
-   - migration tests with an interrupted archive recovery and with too little disk space;
+   - deletion tests for a tree whose intermediate instance has expired, and for a remote correlation that is
+     projected after the deletion;
+   - migration tests with an interrupted archive recovery and with too little disk space, and one that
+     `partial` instances survive every budget in `off` and `archive` mode;
    - a deterministic ratchet: hot-store pages, and pages written per completion, do not grow with the
      number of completed instances;
    - drain at 150k, 600k and 750k compared with the previous build in at least three runs each, since
@@ -557,7 +643,10 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
 2. **Query routing and merge**, with the three parity suites. The split becomes the default here, if
    slice 1's drain numbers show no regression.
 3. **Sink contract in nano-exporter.** Records, positions, fencing, `accepted`/`acked`, the replication
-   gate, deterministic projection and projection on voters. Tested with a leader change during export.
+   gate, deterministic projection and projection on voters. Tested with a leader change during export, and with
+   a deletion of one evaluation, of a tree and of its remote correlations, before and after local expiry. A guard
+   test requires every event that can remove a row from `PROCESS_INSTANCE_HISTORY_TABLES` after the instance
+   ended to produce a `removed` key or a `delete`.
 4. **Postgres target**, including replica progress by LSN and the opt-in query proxy.
 5. **Parquet target** on S3-compatible storage.
 
