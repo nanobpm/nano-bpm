@@ -1042,7 +1042,17 @@ impl ActiveSegment {
         let per_partition_start = self.shared.per_partition_starts();
 
         // An empty active segment has nothing to seal; just report the boundary.
+        // A crash between an earlier seal's rename and its head files left them
+        // behind. The caller may compact every sealed segment next, so repair
+        // them now (#4537).
         if end == start {
+            if read_head(&self.shared.head_path()).unwrap_or(0) != start
+                || (!per_partition_start.is_empty()
+                    && read_pphead(&self.shared.pphead_path()).as_ref()
+                        != Some(&per_partition_start))
+            {
+                self.write_heads(start, &per_partition_start);
+            }
             return Ok(SealInfo {
                 end,
                 per_partition_end,
@@ -1067,9 +1077,8 @@ impl ActiveSegment {
         fsync_dir(&self.shared.dir);
 
         self.shared.active_start.store(end, Ordering::Release);
-        write_head(&self.shared.head_path(), end);
-        // Advance the per-partition active start to this seal's end and persist
-        // it, so `base_p` survives even once every sealed segment is compacted.
+        // Advance the per-partition active start to this seal's end; persisted
+        // below, so `base_p` survives even once every sealed segment is compacted.
         if !per_partition_end.is_empty() {
             for (slot, v) in self
                 .shared
@@ -1079,8 +1088,9 @@ impl ActiveSegment {
             {
                 slot.store(*v, Ordering::Release);
             }
-            write_pphead(&self.shared.pphead_path(), &per_partition_end);
         }
+        // Not before the sealed name above is durable.
+        self.write_heads(end, &per_partition_end);
 
         self.shared
             .sealed
@@ -1098,6 +1108,16 @@ impl ActiveSegment {
             per_partition_end,
         })
     }
+
+    /// Records durably where the active segment starts. Once every sealed
+    /// segment is compacted, only these files say so.
+    fn write_heads(&self, start: u64, per_partition_start: &[u64]) {
+        write_head(&self.shared.head_path(), start);
+        if !per_partition_start.is_empty() {
+            write_pphead(&self.shared.pphead_path(), per_partition_start);
+        }
+        fsync_dir(&self.shared.dir);
+    }
 }
 
 /// fsync a directory so a contained rename/create is durable. Best-effort:
@@ -1109,13 +1129,25 @@ pub(crate) fn fsync_dir(dir: &Path) {
     }
 }
 
+/// Replaces the small position file `path` through `tmp`, its content synced
+/// before the rename. The name is durable once the caller has synced the
+/// directory. Best-effort, like [`fsync_dir`].
+fn replace_synced(path: &Path, tmp: &Path, bytes: &[u8]) {
+    let write = || -> io::Result<()> {
+        let mut f = File::create(tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    };
+    if write().is_ok() {
+        let _ = fs::rename(tmp, path);
+    }
+}
+
 /// Atomically (tmp + rename) writes the active-segment start index to the head
 /// file, so it is recoverable even when every sealed segment has been compacted.
 fn write_head(path: &Path, active_start: u64) {
     let tmp = path.with_extension("head.tmp");
-    if fs::write(&tmp, active_start.to_string().as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    replace_synced(path, &tmp, active_start.to_string().as_bytes());
 }
 
 fn read_head(path: &Path) -> Option<u64> {
@@ -1142,9 +1174,7 @@ fn decode_counts(s: &str) -> Option<Vec<u64>> {
 /// Atomically writes a sealed segment's per-partition START counts sidecar.
 fn write_pp_meta(path: &Path, per_partition_start: &[u64]) {
     let tmp = path.with_extension("ppmeta.tmp");
-    if fs::write(&tmp, encode_counts(per_partition_start).as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    replace_synced(path, &tmp, encode_counts(per_partition_start).as_bytes());
 }
 
 fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
@@ -1155,9 +1185,11 @@ fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
 /// `base_p` is recoverable when every sealed segment has been compacted.
 fn write_pphead(path: &Path, per_partition_active_start: &[u64]) {
     let tmp = path.with_extension("pphead.tmp");
-    if fs::write(&tmp, encode_counts(per_partition_active_start).as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    replace_synced(
+        path,
+        &tmp,
+        encode_counts(per_partition_active_start).as_bytes(),
+    );
 }
 
 fn read_pphead(path: &Path) -> Option<Vec<u64>> {

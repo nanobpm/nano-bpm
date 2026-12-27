@@ -284,3 +284,48 @@ fn a_checkpoint_leaves_only_the_later_records_to_replay() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #4537: a crash between a seal's rename and its head file leaves the head
+/// behind. The next checkpoint must bring it up to date before it compacts the
+/// sealed segments, the only other record of where the journal starts.
+#[test]
+fn a_checkpoint_repairs_a_head_left_behind_by_a_crash() {
+    use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+    let dir = std::env::temp_dir().join(format!("nano-tail-stale-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .unwrap();
+    let records: Vec<Record> = Engine::new()
+        .apply_command(Command::DeployProcess(demo))
+        .unwrap()
+        .into_iter()
+        .map(|event| Record {
+            event,
+            operation_reference: None,
+        })
+        .collect();
+    let position = records.len() as u64;
+    {
+        let recovery = seglog::recover(&dir).unwrap().1;
+        let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+        append_records(&mut seg, &records).unwrap();
+        seg.seal().unwrap();
+    }
+    std::fs::remove_file(dir.join(seglog::HEAD_NAME)).unwrap();
+
+    let (engine, recovery) = seglog::recover(&dir).unwrap();
+    assert_eq!(recovery.total_events, position);
+    let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
+    checkpoint(&mut seg, &engine, position).unwrap();
+
+    let recovery = seglog::recover(&dir).unwrap().1;
+    assert_eq!(recovery.first_index, position, "compacted");
+    assert_eq!(recovery.total_events, position);
+    let _ = std::fs::remove_dir_all(&dir);
+}

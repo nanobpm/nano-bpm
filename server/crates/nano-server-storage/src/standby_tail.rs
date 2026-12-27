@@ -353,7 +353,8 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
 /// before it, like the server's periodic checkpoint. A start then replays only
 /// what follows, not everything since the base copy (#4537). `engine` has
 /// applied the whole journal. Events the read model has not projected (from
-/// `projected` on) stay in the journal.
+/// `projected` on) stay in the journal; `projected` must be durable there
+/// (`ReadStore::sync_exported_position`), or a power loss drops both copies.
 pub fn checkpoint(
     seg: &mut ActiveSegment,
     engine: &nanobpmn_engine_core::Engine,

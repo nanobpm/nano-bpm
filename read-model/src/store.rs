@@ -8654,6 +8654,40 @@ impl ReadStore {
         v.max(0) as usize
     }
 
+    /// [`Self::exported_position`], once everything projected up to it would
+    /// survive a power loss. The store commits without a sync
+    /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
+    /// journal. Before the journal is compacted, use this position: the events
+    /// before it are gone afterwards (#4537).
+    #[cfg(feature = "native")]
+    pub fn sync_exported_position(&self) -> std::io::Result<usize> {
+        // The position first: the sync covers every commit before it.
+        let position = self.exported_position();
+        let Some(path) = &self.path else {
+            return Ok(position);
+        };
+        // A commit is in the WAL until a checkpoint, which syncs both files,
+        // has copied it. Only the WAL is opened here: closing a descriptor of
+        // the database file would drop this process's locks on it.
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        match std::fs::OpenOptions::new().write(true).open(&wal) {
+            Ok(f) => f.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(position)
+    }
+
     /// The recorded export batches ending after journal position `after`, in
     /// order, as `(end_position, now_ms)`: each batch covers the positions
     /// after the previous batch's end through its own (ADR 0074 section 3,
@@ -44909,6 +44943,23 @@ mod exporting_state_tests {
                 .unwrap()
                 .as_nanos()
         )))
+    }
+
+    /// #4537: the position that compaction may rely on is the projected one,
+    /// with or without a WAL file, and in memory.
+    #[test]
+    fn sync_exported_position_reports_the_projected_position() {
+        let memory = ReadStore::open(None).unwrap();
+        memory.advance_exported(2).unwrap();
+        assert_eq!(memory.sync_exported_position().unwrap(), 2);
+
+        let db = tmp_db("sync");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        s.advance_exported(5).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
+        drop(s);
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.sync_exported_position().unwrap(), 5);
     }
 
     /// A pause and its compaction hold survive a reopen; a resume is durably

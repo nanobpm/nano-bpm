@@ -1536,7 +1536,9 @@ fn follow_blocking(
         })? {
             Next::Stop => return Ok(()),
             Next::Checkpoint => {
-                let projected = store.exported_position() as u64;
+                // Durable first: compaction drops the events that would
+                // rebuild it after a power loss.
+                let projected = store.sync_exported_position().map_err(|e| other(&e))? as u64;
                 standby_tail::checkpoint(&mut seg, &engine, projected).map_err(|e| other(&e))?;
                 continue;
             }

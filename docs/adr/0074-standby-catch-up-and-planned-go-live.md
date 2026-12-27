@@ -602,6 +602,8 @@ What keeps the pause short:
   pause. A start with a 1.9 GB tail took about 46 s. `go-live` now writes a snapshot and compacts
   the standby's journal once its lag is low, while the source still serves
   (`standby_tail::checkpoint`). Older events are in the standby's cold archive.
+  Compaction removes what would rebuild the read model and the journal's start position, so both are
+  synced to disk first: a power loss may not take them back.
 - **No settlement backfill from the cold archive** under a single-node snapshot whose writer already
   folded it (snapshot format 5 or later). Decoding 1.4 GB of archive took 28 s of a 33 s start
   (before https://github.com/nanobpm/nano-bpm/pull/4579 made that read lighter; not measured since).
