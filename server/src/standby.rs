@@ -462,10 +462,21 @@ pub(crate) fn restore_source_state(dir: &Path) {
             source_state::SourceState::fresh()
         }
     };
+    let local = local_info();
+    let state = if state.served > 0 && !state.served_by(&local) {
+        tracing::warn!(
+            "the standby source restarted with another release or configuration; a new \
+             journal identity is used and any standby must take a new base copy"
+        );
+        source_state::SourceState::fresh()
+    } else {
+        state
+    };
     let source_state::SourceState {
         journal,
         served,
         hold: restored,
+        ..
     } = state;
     if JOURNAL_ID.set(journal).is_err() || STATE_DIR.set(dir.to_path_buf()).is_err() {
         tracing::warn!("the standby source state was already loaded");
@@ -550,6 +561,7 @@ fn store_state(hold: &Option<Hold>, served: u64) -> io::Result<()> {
             acked: h.acked,
             released: h.released,
         }),
+        attach: Some(local_info()),
     };
     source_state::store(dir, &state)
 }

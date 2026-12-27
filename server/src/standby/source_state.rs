@@ -23,6 +23,7 @@ use std::io;
 use std::path::Path;
 
 use nano_server_storage::basecopy_transfer::write_atomic;
+use nano_server_storage::standby_attach::AttachInfo;
 use nano_server_storage::standby_tail::SOURCE_STATE_NAME;
 
 /// The hold as kept on disk.
@@ -43,6 +44,11 @@ pub(crate) struct SourceState {
     /// The hold to install again at boot, before the first compaction.
     #[serde(default)]
     pub(crate) hold: Option<DurableHold>,
+    /// The release and configuration that served this journal. A source
+    /// restarted with another one starts a new identity: following sends
+    /// only tail requests, which never run the attach compatibility checks.
+    #[serde(default)]
+    pub(crate) attach: Option<AttachInfo>,
 }
 
 impl SourceState {
@@ -52,7 +58,15 @@ impl SourceState {
             journal: uuid::Uuid::new_v4().simple().to_string(),
             served: 0,
             hold: None,
+            attach: None,
         }
+    }
+
+    /// Whether this identity may be kept by a source running as `local`:
+    /// only when it was served by exactly the same release and
+    /// configuration. Pure and total.
+    pub(crate) fn served_by(&self, local: &AttachInfo) -> bool {
+        self.attach.as_ref() == Some(local)
     }
 }
 
@@ -81,8 +95,11 @@ pub(crate) fn store(dir: &Path, state: &SourceState) -> io::Result<()> {
 /// Whether everything served up to `served` survived: the recovered journal
 /// ends at `journal_head`, and the read model, before it catches up, at
 /// `projected`. Pure and total.
+/// A read model ahead of the journal is also a loss: recovery rebuilds it
+/// from the surviving journal with new history timestamps, so a standby may
+/// hold timestamps the source no longer has.
 pub(crate) fn served_survived(served: u64, journal_head: u64, projected: u64) -> bool {
-    served <= journal_head && served <= projected
+    served <= journal_head && served <= projected && projected <= journal_head
 }
 
 /// Checks the state of `dir` against what recovery found, and durably gives
@@ -155,6 +172,9 @@ mod tests {
             (120, 110, true),
             (99, 100, false),
             (100, 99, false),
+            // Only the unserved journal suffix rolled back: the read model
+            // is rebuilt with new timestamps, so the identity still ends.
+            (100, 120, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let state = SourceState {
@@ -164,6 +184,7 @@ mod tests {
                     acked: 90,
                     released: false,
                 }),
+                attach: None,
             };
             store(dir.path(), &state).unwrap();
             check_continuity(dir.path(), journal_head, projected).unwrap();
@@ -186,6 +207,23 @@ mod tests {
         std::fs::write(dir.path().join(SOURCE_STATE_NAME), b"{not json").unwrap();
         check_continuity(dir.path(), 5, 5).unwrap();
         assert!(load(dir.path()).unwrap().is_some());
+    }
+
+    /// An identity is kept only by the release and configuration that
+    /// served it: a newer release or another durability starts afresh.
+    #[test]
+    fn an_identity_is_kept_only_by_the_same_release_and_configuration() {
+        let local = crate::standby::local_info();
+        let mut state = SourceState::fresh();
+        assert!(!state.served_by(&local), "no recorded configuration");
+        state.attach = Some(local.clone());
+        assert!(state.served_by(&local));
+        let mut newer = local.clone();
+        newer.release = "999.0.0".into();
+        assert!(!state.served_by(&newer));
+        let mut durability = local.clone();
+        durability.durability = format!("{}-other", local.durability);
+        assert!(!state.served_by(&durability));
     }
 
     #[test]

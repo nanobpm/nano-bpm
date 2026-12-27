@@ -585,6 +585,16 @@ fn bad_attaches_are_refused_with_a_clear_error() {
     assert!(!dest.exists());
 }
 
+/// When the newest snapshot of a data directory was written, if any.
+fn newest_snapshot(dir: &Path) -> Option<SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot."))
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max()
+}
+
 /// Every sealed and active journal segment of a data directory, in bytes.
 fn journal_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -953,10 +963,22 @@ fn a_standby_follows_a_source_restarted_on_the_same_directory() {
     env.push(("NANOBPMN_INTERNAL_ADDR", addr.as_str()));
     let source = Source::boot(&data, &outbox, &env);
     assert_eq!(source.standby_url, url, "the same URL");
-    for _ in 0..3 {
+    // Wait for two snapshots written after the restart, with writes before
+    // each: the tick of the first one compacted before the second began,
+    // so the restored hold was really tested by a compaction.
+    let mut since = SystemTime::now();
+    for _ in 0..2 {
         load(source.port, 20, 10);
+        let started = Instant::now();
+        let newest = loop {
+            if let Some(t) = newest_snapshot(&data).filter(|t| *t > since) {
+                break t;
+            }
+            assert!(started.elapsed() < BUDGET, "no snapshot after the restart");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        since = newest;
     }
-    std::thread::sleep(Duration::from_millis(600));
 
     let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
     assert_eq!(code, 0, "follow after the source restarted: {stderr}");
