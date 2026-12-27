@@ -3,8 +3,8 @@
 
 use super::{
     admit_announcement, admit_listener_start, admit_recipient, admit_record, admit_registration,
-    admit_teardown_start, plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk,
-    plan_stage_clear, truncate, RecipientTeardown,
+    admit_teardown_start, plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk, truncate,
+    RecipientTeardown,
 };
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
@@ -261,45 +261,4 @@ fn teardown_start_metadata_fits_the_budget() {
     }
     kani::cover!(delivered > 0 && !admits);
     kani::cover!(delivered > 0 && admits);
-}
-
-/// #4055: `plan_stage_clear` is total, clears at least one leftover
-/// announcement stage whenever any is left (so the chain of chunks ends),
-/// never more than there are, and exceeds the budget only with a single
-/// oversized first stage.
-#[kani::proof]
-#[kani::unwind(5)]
-fn stage_clear_fits_the_budget_and_progresses() {
-    let len: usize = kani::any();
-    kani::assume(len <= 4);
-    let mut bytes = [0u64; 4];
-    let mut i = 0;
-    while i < 4 {
-        bytes[i] = kani::any();
-        i += 1;
-    }
-    let bytes = &bytes[..len];
-    let budget: u64 = kani::any();
-    let n = plan_stage_clear(bytes, budget);
-    assert!(n <= len);
-    assert!(len == 0 || n >= 1);
-    if n > 1 {
-        let mut total: u128 = 0;
-        let mut j = 0;
-        while j < n {
-            total += u128::from(bytes[j]);
-            j += 1;
-        }
-        assert!(total <= u128::from(budget));
-    }
-    if n < len && n > 0 {
-        let mut total: u128 = 0;
-        let mut j = 0;
-        while j <= n {
-            total += u128::from(bytes[j]);
-            j += 1;
-        }
-        assert!(total > u128::from(budget));
-    }
-    kani::cover!(n > 1 && n < len);
 }

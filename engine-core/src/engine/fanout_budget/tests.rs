@@ -323,35 +323,3 @@ fn admit_teardown_start_lets_the_first_recipient_go_and_bounds_later_ones() {
     assert!(!admit_teardown_start(5, 6, 10, 1));
     assert!(!admit_teardown_start(u64::MAX, 1, u64::MAX, 2));
 }
-
-/// #4055: `plan_stage_clear` clears the longest prefix that fits the
-/// budget, at least one stage when any is left, and matches the exhaustive
-/// specification over small inputs.
-#[test]
-fn plan_stage_clear_fits_or_progresses() {
-    use super::plan_stage_clear as plan;
-    assert_eq!(plan(&[], 10), 0);
-    assert_eq!(plan(&[11], 10), 1);
-    assert_eq!(plan(&[4, 6, 1], 10), 2);
-    assert_eq!(plan(&[u64::MAX, 1], u64::MAX), 1);
-    let values = [0u64, 1, 5, 10, u64::MAX];
-    for a in values {
-        for b in values {
-            for c in values {
-                for budget in values {
-                    let bytes = [a, b, c];
-                    let mut expected = 0usize;
-                    let mut total: u128 = 0;
-                    for (i, x) in bytes.iter().enumerate() {
-                        total += u128::from(*x);
-                        if i > 0 && total > u128::from(budget) {
-                            break;
-                        }
-                        expected = i + 1;
-                    }
-                    assert_eq!(plan(&bytes, budget), expected, "{bytes:?} {budget}");
-                }
-            }
-        }
-    }
-}

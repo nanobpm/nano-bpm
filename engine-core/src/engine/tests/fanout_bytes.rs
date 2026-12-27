@@ -3290,9 +3290,8 @@ fn stage_clear_events(out: &[Event], stages: &BTreeSet<Key>) -> Vec<Event> {
 /// Red/green for #4055: a teardown that accumulated many announcement
 /// stages finalizes with every command within the byte budget. Without the
 /// capability the finalizing command clears every stage at once and
-/// overshoots; with it the stages outlive the teardown record and are
-/// cleared in byte-admitted batches by chunks of their own, one chunk
-/// proposed per teardown per round. The journal keeps the #3698 invariants
+/// overshoots; with it the teardown's own chunks clear the spent stages in
+/// byte-admitted batches before the trigger is delivered. The journal keeps the #3698 invariants
 /// and replays to the same state.
 #[test]
 fn many_teardown_stages_are_cleared_within_the_budget() {
@@ -3323,7 +3322,17 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
             stages.len()
         );
         let mut clearing = 0usize;
+        let mut delivered = false;
         for out in &commands {
+            assert!(!delivered || stage_clear_events(out, &stages).is_empty());
+            if correlated(out) > 0 {
+                // The delivering command clears only the stages announcing
+                // what the trigger itself terminates: the scope and the
+                // reserved member.
+                delivered = true;
+                assert!(stage_clear_events(out, &stages).len() <= 2);
+                continue;
+            }
             let clears = stage_clear_events(out, &stages);
             if clears.is_empty() {
                 continue;
@@ -3337,12 +3346,19 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
             );
         }
         assert!(clearing > 2, "the stages were cleared across commands");
-        // The stages add no no-op chunk to the ones the legacy run has
-        // (the chunks that wait on their recipient's teardown).
-        let no_ops = |cs: &[Vec<Event>]| cs.iter().filter(|c| c.is_empty()).count();
-        assert_eq!(no_ops(&commands), no_ops(&legacy), "no no-op stage chunk");
         assert_sibling_teardown_journal("incremental", &log);
         assert!(engine.state().pending_fanouts.is_empty());
+        // The interrupted instance finishes like the legacy run's: an event
+        // sub-process whose body drains in the delivering command must not
+        // be left active and empty by a stage that outlives the delivery.
+        let finished = |e: &Engine| {
+            e.state()
+                .instances
+                .values()
+                .all(|i| i.state == ProcessInstanceState::Completed)
+        };
+        assert!(finished(&legacy_engine), "the legacy instance completes");
+        assert!(finished(&engine), "the instance completes");
         let replayed = Engine::replay(log.iter().cloned());
         assert_eq!(replayed.state().instances, engine.state().instances);
         assert_eq!(
@@ -3352,11 +3368,14 @@ fn many_teardown_stages_are_cleared_within_the_budget() {
     }
 }
 
-/// #4055: a finished teardown's leftover stages keep the scope halted and
-/// its announcements suppressed until the last one is cleared, and the tick
-/// lists one chunk per teardown, not one per stage.
+/// #4055: a teardown whose recipient is gone clears its stages a
+/// byte-admitted batch per chunk, then its own record: only the teardown is
+/// ever listed, the scope stays halted until the record goes, and a chunk
+/// sizes just the batch plus one lookahead, not the whole backlog.
 #[test]
-fn leftover_stages_keep_the_scope_halted_until_the_last_is_cleared() {
+fn a_finished_teardown_clears_its_stages_in_batches_then_itself() {
+    use crate::engine::fanout::STAGE_CLEARS_SIZED;
+    const STAGES: u64 = 9;
     let mut engine = engine_with(&catch(), 0, 8 * 1024);
     engine.set_capability_activation_envelope(vec![
         crate::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY.into()
@@ -3369,58 +3388,49 @@ fn leftover_stages_keep_the_scope_halted_until_the_last_is_cleared() {
         .unwrap();
     let instance_key = *engine.state().instances.keys().next().unwrap();
     let scope = 2;
-    let stage = |announced: Key| crate::state::FanoutContinuation::ScopeTeardown {
-        instance_key,
-        scope_element_instance_key: scope,
-        subscription_key: 10,
-        signal_key: 0,
-        operation_reference: None,
-        announced: vec![announced],
-    };
-    let record = |engine: &mut Engine, key: Key, continuation| {
+    // Teardown 10 with its stages, and an unrelated teardown's stage 40.
+    let records = std::iter::once((10, 10))
+        .chain((11..11 + STAGES).map(|key| (key, 10)))
+        .chain([(30, 30), (40, 30)]);
+    for (key, subscription_key) in records {
         crate::state::apply(
             &mut engine.state,
             &Event::FanoutContinuationRecorded {
                 partition: 0,
                 key,
-                continuation,
+                continuation: crate::state::FanoutContinuation::ScopeTeardown {
+                    instance_key,
+                    scope_element_instance_key: if subscription_key == 10 { scope } else { 3 },
+                    subscription_key,
+                    signal_key: 0,
+                    operation_reference: None,
+                    announced: vec![key + 100],
+                },
             },
         );
-    };
-    for key in [11, 12, 13] {
-        record(&mut engine, key, stage(key + 100));
     }
-    record(
-        &mut engine,
-        20,
-        crate::state::FanoutContinuation::ScopeTeardown {
-            instance_key,
-            scope_element_instance_key: 3,
-            subscription_key: 30,
-            signal_key: 0,
-            operation_reference: None,
-            announced: vec![],
-        },
-    );
-    // Stage 20's teardown (30) is gone too: one key per finished teardown.
-    assert_eq!(engine.pending_fanout_keys(), vec![11, 20]);
-    assert!(engine.scope_teardown_halts(instance_key, scope));
-    // A budget fitting two clears: two chunks finish the teardown's stages.
     let one = engine.emission_bytes(&Event::FanoutContinuationCleared {
         partition: engine.partition_id,
         key: 11,
     });
     engine.set_fanout_byte_budget(2 * one);
-    let out = engine
-        .apply_command(Command::ContinueFanout { key: 11 })
-        .unwrap();
-    assert_eq!(stage_clears(&out), 2);
+    let mut left = usize::try_from(STAGES).unwrap();
+    while left > 0 {
+        assert_eq!(engine.pending_fanout_keys(), vec![10, 30]);
+        assert!(engine.scope_teardown_halts(instance_key, scope));
+        STAGE_CLEARS_SIZED.with(|c| c.set(0));
+        let out = engine
+            .apply_command(Command::ContinueFanout { key: 10 })
+            .unwrap();
+        assert_eq!(stage_clears(&out), left.min(2));
+        assert!(STAGE_CLEARS_SIZED.with(std::cell::Cell::get) <= 3);
+        left -= left.min(2);
+    }
     assert!(engine.scope_teardown_halts(instance_key, scope));
-    assert_eq!(engine.pending_fanout_keys(), vec![13, 20]);
     let out = engine
-        .apply_command(Command::ContinueFanout { key: 13 })
+        .apply_command(Command::ContinueFanout { key: 10 })
         .unwrap();
     assert_eq!(stage_clears(&out), 1);
     assert!(!engine.scope_teardown_halts(instance_key, scope));
-    assert_eq!(engine.pending_fanout_keys(), vec![20]);
+    assert_eq!(engine.pending_fanout_keys(), vec![30]);
 }

@@ -286,10 +286,9 @@ pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continu
 /// teardown also requires it of every peer (its snapshot and journal carry
 /// announcement-stage records an older reader would misread).
 pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
-/// Incremental scope-teardown stage cleanup (#4055): a finished staged
-/// scope teardown leaves its announcement stages pending (the scope stays
-/// halted until the last is cleared) and clears them a byte-admitted batch
-/// per `ContinueFanout` chunk, where a previous release clears them all in
+/// Incremental scope-teardown stage cleanup (#4055): a staged scope
+/// teardown clears its spent announcement stages a byte-admitted batch per
+/// `ContinueFanout` chunk, before its trigger is delivered, where a previous release clears them all in
 /// the command that clears the teardown, so replicas would journal different
 /// commands. Activated only through the generic one-way latch
 /// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`], #4237): once every member
