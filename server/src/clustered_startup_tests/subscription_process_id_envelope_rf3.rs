@@ -11,9 +11,9 @@
 //! routed subscription opening while node 2 withholds the capability and
 //! shows no replica applies an id-bearing subscription (none latches
 //! `subscription_process_id_latched`), and nothing requires the envelope
-//! capability. Positive control: once node 2 upgrades, the next routed
-//! opening carries the process id on every replica, so the negative half
-//! observed the gate, not a path that never sets the bit.
+//! capability. Positive control: once node 2 upgrades and the gate opens,
+//! the next routed opening carries the process id on every replica, so the
+//! negative half observed the gate, not a path that never sets the bit.
 
 use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE;
 
@@ -70,11 +70,11 @@ async fn subscription(node: &ServerImpl, p: u64, key: &str) -> Option<Option<Str
 /// to partition 1 (so its canonical subscription is opened there by a
 /// routed entry), and waits until every replica of both partitions holds
 /// the subscription. Returns the process id each of them recorded.
-async fn open_routed(nodes: [&ServerImpl; 3], skip: usize) -> Vec<Option<String>> {
+async fn open_routed(nodes: [&ServerImpl; 3], nth: usize) -> Vec<Option<String>> {
     let key = (0..)
         .map(|i| format!("spie-rf3-{i}"))
         .filter(|k| nanobpmn_engine_core::subscription_partition(k, 3) == 1)
-        .nth(skip)
+        .nth(nth)
         .expect("a key hashing to partition 1");
     let mut vars = std::collections::BTreeMap::new();
     vars.insert("key".to_string(), Value::Str(key.clone()));
@@ -108,6 +108,30 @@ async fn open_routed(nodes: [&ServerImpl; 3], skip: usize) -> Vec<Option<String>
         }
     }
     panic!("the routed subscription for {key} never reached every replica: {last:?}");
+}
+
+/// Waits until the envelope gate is open on every replica of both partitions,
+/// asked through the exact predicate the batcher stamps entries with. After
+/// it, the very next routed opening must carry the process id, whichever
+/// replica leads.
+async fn await_envelope_gate_open(nodes: [&ServerImpl; 3]) {
+    let mut closed = Vec::new();
+    for _ in 0..500 {
+        closed.clear();
+        for (i, n) in nodes.iter().enumerate() {
+            for p in [0u64, 1] {
+                let part = n.raft_registry().get(p).expect("replica");
+                if !part.capability_gate_open(SPIE).await {
+                    closed.push((i, p));
+                }
+            }
+        }
+        if closed.is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the envelope gate never opened on (node, partition) {closed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -148,8 +172,9 @@ async fn a_member_lacking_the_envelope_capability_never_applies_the_bit() {
         );
     }
 
-    // Positive control: node 2 upgrades and re-handshakes; the next routed
-    // opening carries the process id on every replica.
+    // Positive control: node 2 upgrades and re-handshakes. Once the gate
+    // is open, a single routed opening carries the process id on every
+    // replica (no retries: they would hide a propagation failure).
     n2.withheld_cluster_features
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -162,16 +187,12 @@ async fn a_member_lacking_the_envelope_capability_never_applies_the_bit() {
             }
         }
     }
-    let mut upgraded = Vec::new();
-    for skip in 1..50 {
-        upgraded = open_routed(nodes, skip).await;
-        if upgraded.iter().all(|id| id.as_deref() == Some(CATCHER)) {
-            break;
-        }
-    }
+    await_agreed_leaders(&nodes).await;
+    await_envelope_gate_open(nodes).await;
+    let upgraded = open_routed(nodes, 1).await;
     assert!(
         upgraded.iter().all(|id| id.as_deref() == Some(CATCHER)),
-        "the upgraded group never carried the process id: {upgraded:?}"
+        "the first opening after the upgrade lacks the process id: {upgraded:?}"
     );
     for (i, n) in nodes.iter().enumerate() {
         assert!(

@@ -48,4 +48,5 @@ this: in an RF=3 group where one member withholds
 `subscription-process-id-envelope-v1`, a routed opening commits and applies
 on every replica without the process id, no replica latches an id-bearing
 subscription, and nothing requires the envelope capability. Once that member
-upgrades, the next routed opening carries the process id on every replica.
+upgrades and every member sees its capability, the next routed opening carries
+the process id on every replica.
