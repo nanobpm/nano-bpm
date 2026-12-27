@@ -3017,7 +3017,11 @@ mod windows_tests {
     /// it releases the project hold (the slot's waiter place) and the
     /// live-process budget ticket. Otherwise a new op could start while the
     /// old children still hold the project's files.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// Current-thread runtime on purpose: the detached teardown cannot run
+    /// before this test next awaits, so the "holds are taken" assertions right
+    /// after the cancellation cannot race a teardown that already finished.
+    #[tokio::test]
     async fn cancelled_op_stops_descendants_before_releasing_holds() {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{
@@ -3039,30 +3043,27 @@ mod windows_tests {
         // Launcher (cmd.exe running the `.cmd` shim) -> child (powershell)
         // -> grandchild (ping). The child records both pids, then lingers.
         let script = dir.join("worker.ps1");
-        std::fs::write(
-            &script,
+        let script_body = [
+            "$g = Start-Process -PassThru -NoNewWindow -FilePath ping \
+             -ArgumentList '-n','300','127.0.0.1'"
+                .to_string(),
             format!(
-                "$g = Start-Process -PassThru -NoNewWindow -FilePath ping                  -ArgumentList '-n','300','127.0.0.1'
-                 Set-Content -Path '{}' -Value $g.Id
-                 Set-Content -Path '{}' -Value $PID
-                 Start-Sleep -Seconds 300
-",
-                grandchild_pid.display(),
-                child_pid.display()
+                "Set-Content -Path '{}' -Value $g.Id",
+                grandchild_pid.display()
             ),
-        )
-        .unwrap();
+            format!("Set-Content -Path '{}' -Value $PID", child_pid.display()),
+            "Start-Sleep -Seconds 300".to_string(),
+        ]
+        .join("\r\n");
+        std::fs::write(&script, script_body).unwrap();
         let shim = dir.join("urban.cmd");
-        std::fs::write(
-            &shim,
-            format!(
-                "@echo off
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}"
-",
-                script.display()
-            ),
-        )
-        .unwrap();
+        // `<NUL`: the child must not wait on the worker's open stdin pipe.
+        let shim_body = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive \
+             -ExecutionPolicy Bypass -File \"{}\" <NUL\r\n",
+            script.display()
+        );
+        std::fs::write(&shim, shim_body).unwrap();
 
         let lim = DataGatewayLimiter::with_timeout(2, 8, Duration::from_secs(10));
         let slot = lim.workers.slot_for(&dir);
