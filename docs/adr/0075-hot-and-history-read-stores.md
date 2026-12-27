@@ -19,7 +19,7 @@ this ADR. The slice that depends on one must settle it first.
 | Local format | SQLite files per partition, rotated into buckets. Retention drops whole files. |
 | Existing formats | The terminal archive and `jobs_cold` are absorbed. NDJSON becomes the export record only. |
 | Queries | Always local by default. Both stores run the same compiled query, and the pages are merged. |
-| External sink | nano-exporter, one versioned record per instance, cumulative acknowledgement by position. |
+| External sink | nano-exporter, one versioned record per instance plus patches and deletes, sent from a durable outbox in log order, with cumulative acknowledgement. |
 | Sink replication | The acknowledgement can wait for N replicas of the target. |
 | Replicating our SQLite files | Rejected. |
 | Raft | Leader-only by default. With a sink and quorum replication, every voter projects. |
@@ -100,7 +100,7 @@ batch's `seq`. The hot store's `meta` table holds `handed_off_seq`, the last bat
 
 1. Delete any history rows with `seq > handed_off_seq`, left by a crash.
 2. Copy batch `n = handed_off_seq + 1` into the history store and commit with `synchronous=FULL`.
-3. In **one hot transaction**, check that the instances did not change since the copy, delete their rows
+3. In **one hot transaction**, check that no instance's `revision` changed since the copy, delete their rows
    and set `handed_off_seq = n`. If one changed, roll back and repeat from step 1.
 
 **Read rule.** A query opens its hot snapshot first and reads `handed_off_seq = c` from it. It then opens
@@ -120,18 +120,44 @@ in a power failure, the delete and `handed_off_seq` are lost together, and step 
 The mover's decision (what to discard, copy or commit from `c` and the stored `seq`) is a pure kernel as
 `AGENTS.md` describes, with an exhaustive test over every interleaving of the steps, a crash and a read.
 
-**Changes after hand-off.** Terminal instances are not strictly immutable: a late `VariablesUpdated` can
-still project onto one. Such an event amends the history row and increments its `revision`. The history
-commit comes first and the hot export cursor second, so a crash replays an idempotent amendment.
+**Changes after hand-off.** Terminal instances are not strictly immutable: `SetVariables` does not reject
+a terminal instance, so a late `VariablesUpdated` can still project onto one. Every instance row, hot or
+history, therefore stores a `revision`: the log position (section 4) of the last event applied to it. It
+is not a counter, so it does not depend on when a node handed the instance off.
+
+- An amendment applies only if the event's position is higher than the stored `revision`. The rows and the
+  new `revision` commit in one history transaction.
+- The history commit comes first and the hot export cursor second. After a crash between them, the replayed
+  event is not newer than `revision`, so it changes nothing.
+- If the bucket was already dropped, there is nothing to amend. The projector creates no local row, since a
+  variable without its instance would be a fragment. With a sink, the change still reaches it as a `patch`
+  (section 4). Without one, the only copy has expired, and the change is discarded and counted in a metric.
 
 **Explicit deletion.** The deletion tombstone commits in the hot store first and hides the instance at
 once. The history rows are then deleted, and the tombstone is kept until that delete and any sink
 delete (section 4) are acknowledged.
 
-**Rebuilds.** A wipe or reseed of the hot store never touches the history store. Before a wipe, the mover
-drains the terminal queue. If it cannot, the wipe stops, as it does today when terminal capture fails.
-After a wipe, `handed_off_seq` is reset to the highest `seq` in history, because that may be the only
-copy, and the rebuild skips instances history already holds.
+**Rebuilds.** Before any wipe, the mover drains the terminal queue. If it cannot, the wipe stops, as it does
+today when terminal capture fails. `handed_off_seq` is set to the highest `seq` in history in the same
+transaction as the wipe. Pending tombstones, retractions and outbox entries (section 4) survive the wipe. What
+happens to history depends on what the hot store is rebuilt from:
+
+| Rebuilt from | Authority | History |
+|---|---|---|
+| Engine snapshot (`reset_for_reseed`) | History, for terminal instances. The snapshot cannot rebuild them | Kept. The reseed skips instances history already holds |
+| Journal (`reset_for_replay`) | The journal, for every instance it creates | Those instances are retracted and rebuilt. Instances created before the replay's start are kept, since history may be their only copy |
+
+A journal rebuild cannot keep the old rows of an instance it recreates: they may hold changes from events the
+journal has lost. Retraction is crash-safe and extends what `reset_for_replay` does for the terminal archive:
+
+1. The transaction that wipes the hot store also queues the keys of the recreated instances for retraction.
+2. A queued key hides that instance's history rows from every read, like a tombstone.
+3. The history rows are deleted and committed, and then the queue entries are removed. Only then does the
+   replay start, so it can never retract a row it has rebuilt. A crash repeats this step.
+
+If the **authoritative** log itself lost events, the rebuild also starts a new lineage epoch (section 4) and
+stamps the replayed events with it. New events that reuse a lost log index then still compare as newer. A Raft
+voter that rebuilds from the intact replicated log keeps the epoch.
 
 **What stays hot.** Definitions, open messages, batch operations, standalone decision evaluations and
 audit entries with no instance. They grow too, but they need their own retention rule and are not part of
@@ -145,8 +171,9 @@ read model's schema, migrations, row mappers and index declarations.
 
 **Buckets.** Instances are written to the newest bucket in hand-off order. A bucket is sealed when it
 reaches 1/16 of the partition's history budget or is 30 days old. Both numbers are starting values that
-slice 1 may tune. A catalogue in the hot store records each bucket's range of keys, end dates and
-positions, so queries can skip buckets.
+slice 1 may tune. A catalogue in the hot store records each bucket's range of instance keys and end dates, so
+queries can skip buckets. The ranges are widened in the same transaction that advances `handed_off_seq`, so
+they always cover the rows a snapshot may read. Ranges of different buckets can overlap.
 
 Buckets follow hand-off order rather than exact end date, so late hand-offs never reopen a sealed file.
 Amendments and explicit deletions may still write to one.
@@ -158,7 +185,7 @@ listed file missing treats that bucket as expired. The modes keep their meaning:
 | Mode | A sealed bucket is dropped when |
 |---|---|
 | `off` | never |
-| `archive` | over budget **and** the sink acknowledged every record in it |
+| `archive` | over budget **and** the sink acknowledged every outbox entry of its instances |
 | `drop` | over budget |
 | fixed cap | the newer buckets alone hold at least `n` instances |
 
@@ -211,10 +238,14 @@ that declaration, not from per-handler code.
 2. The pages are merged by the full sort key, with the entity key as the final tie-breaker.
 3. The first `limit` rows are returned.
 
-A source is skipped when its catalogue range cannot match. For key and end-date sorts, buckets are opened
-in range order only until the page is full. Other sorts read every bucket, which is why the number of
-buckets is bounded. Buckets are separate connections, not `ATTACH`ed, because SQLite attaches at most 10
-databases by default.
+A source is skipped when its catalogue range cannot match the filter. A full page is **not** a reason to stop:
+bucket ranges overlap, so with buckets `[1, 100]` and `[2, 3]`, ascending keys and `limit` 2, the first bucket
+fills the page but the answer is `1, 2`. For instance-key and end-date sorts, buckets are opened in range
+order. Reading stops only when `limit + 1` merged rows exist **and** the range of every unopened bucket lies
+strictly after the last of them in sort order. The extra row is included because it decides whether there is a
+next page. An equal bound or an unknown range means the bucket must be opened. Other sorts read every bucket,
+which is why the number of buckets is bounded. Buckets are separate connections, not `ATTACH`ed, because SQLite
+attaches at most 10 databases by default.
 
 **Cursors.** The REST cursor carries only the entity key. The query reads that row's sort values
 (`cursor_sort_values`) and seeks from them. With the split, the router resolves the row **once**, across
@@ -223,7 +254,8 @@ store or bucket, so an instance that moves between two page requests keeps its p
 was dropped in between, the cursor behaves as it does today for an evicted instance. `searchBefore` runs
 the reversed order in every source and reverses the merged page.
 
-**Totals.** `totalItems` is the sum over the sources, using the same `c`. If any source stops at its
+**Totals.** `totalItems` is the sum over the sources, using the same `c`. It includes buckets the page did not
+need to open. If any source stops at its
 bound, the result is a lower bound with `hasMoreTotalItems: true`, as today.
 
 **Unsupported shapes.** Some filters still fall back to an in-memory matcher that loads whole tables. A
@@ -235,7 +267,7 @@ silently omits a store.
 
 1. **Placement test.** The same data is loaded into one store and into the split. Every search route, with
    its filters, sorts, cursors and totals, must answer identically for every placement of instances
-   (hot, mid-hand-off, history, several buckets). The single store is the oracle.
+   (hot, mid-hand-off, history, several buckets with overlapping ranges). The single store is the oracle.
 2. **Race test.** Pages are read while the mover runs. Walking all pages returns each unchanged instance
    exactly once.
 3. **Camunda test.** Search scenarios over a mix of active, completed and terminated instances join
@@ -246,46 +278,75 @@ In-memory stores (no data directory, `engine-wasm`) stay unsplit.
 
 ### 4. External sink contract
 
-**Record.** Append-only NDJSON in two kinds. `instance` carries the whole instance, and `delete` carries
-an explicit user deletion.
+**Record.** Append-only NDJSON in three kinds. `instance` carries the whole instance, `patch` carries the rows
+one late event changed, and `delete` carries an explicit user deletion.
 
 | Field | Meaning |
 |---|---|
 | `format` | Record version. Readers keep a decoder for every version ever written, as today |
-| `kind` | `instance` or `delete` |
+| `kind` | `instance`, `patch` or `delete` |
 | `clusterId`, `partition`, `instanceKey` | Identity |
-| `position` | Position in the partition's replicated log of the event that produced this record |
-| `revision` | `1` at hand-off. Higher after a late change |
-| `tables` | The instance's rows (`instance` only) |
+| `position` | Position in the partition's replicated log of the event that caused this record |
+| `revision` | Position of the last event whose effect the record contains. Equal to `position` for `patch` and `delete` |
+| `tables` | The instance's rows (`instance`), or only the changed rows (`patch`) |
 
-There is one current record per instance. A higher revision replaces the lower one. Without `delete`,
-data a user removed would survive in the sink. **Retention never sends a `delete`**: dropping a local
+The sink holds one current state per instance, and a higher revision replaces or patches the lower one. Without
+`delete`, data a user removed would survive in the sink. **Retention never sends a `delete`**: dropping a local
 bucket leaves the sink's copy alone.
 
-**When it is sent.** Once the instance is handed off, not when it is evicted. The sink therefore follows
-completion closely, and dropping a bucket later needs no further I/O.
+A late change is **always** sent as a `patch`, whether or not the bucket is still held. What a node sends then
+does not depend on its own retention, and no node needs the full record again after dropping it. In `archive`
+mode the sink has the full record before the bucket can be dropped, so a patch always finds its base. In `drop`
+mode it may not. The sink then ignores the patch and counts it, and never creates a partial instance.
 
 **Position.** `(lineage epoch, log index, event ordinal)`, compared in that order. The log index is the
 Raft index, or the partition's journal position without Raft. The epoch rises when a promotion or
-adoption starts a new log. A node-local value such as `seq` is not usable: another replica would number
-its batches differently.
+adoption starts a new log, or when a rebuild finds that the authoritative log lost events (section 1). A
+node-local value such as `seq` is not usable: another replica would number its batches differently.
 
-**Acknowledgement.** Batches go in position order. The sink answers with two cumulative positions:
+**Outbox.** The hot store holds a durable outbox. The transaction that projects an event also writes its entry:
+a terminal event adds `instance`, a late change adds `patch` with its rows, and a user deletion adds `delete`.
+Events are projected in log order, so once the projection has reached a position, every entry up to it exists.
+The mover has no part in this, so an instance it has not moved yet cannot be overtaken by a later record.
+
+- Entries are sent strictly in position order. The sender builds an `instance` record from whichever store owns
+  the instance under the read rule. If it already contains a later change, its `revision` says so, and the
+  sink ignores the patch that follows.
+- An entry whose instance was deleted in the meantime is skipped, because its `delete` follows. In `drop` mode
+  an entry whose bucket was dropped before it was sent is skipped, logged and counted.
+- Each batch states the position it is complete **through**, which covers skipped entries.
+- An entry is removed only when it is `acked`. A wipe keeps the outbox, and a journal replay writes entries by
+  position, so it repeats none.
+- A reseed from a snapshot can skip events that were never projected, so their entries are missing. A voter
+  then must not export until it has copied a peer's stores (section 7). A node without a peer cannot recover
+  them: it logs the skipped range, raises an alert metric and continues after it.
+
+Sending therefore follows completion closely, and dropping a bucket later needs no further I/O.
+
+After a rebuild that started a new epoch, the outbox first sends a `delete` for every retracted instance, then
+the rebuilt records, all in the new epoch. The sink then drops state that came from the lost events.
+
+**Acknowledgement.** The sink answers with two cumulative positions:
 
 - `accepted`: received, so the node need not resend it.
-- `acked`: durable to the configured level. **Only this allows the node to delete anything.**
+- `acked`: durable to the configured level. In `archive` mode, **only this allows the node to delete
+  anything.**
 
-Keeping them apart lets an acknowledgement wait for replicas (section 5) without holding a request open.
-The node asks for both positions at startup and after a leader change, and then continues from there.
+Both are safe as single numbers because the outbox has no gaps below what was sent. Keeping them apart lets
+an acknowledgement wait for replicas (section 5) without holding a request open. The node asks for both
+positions at startup and after a leader change, and continues after `accepted`. If the target failed over and
+`accepted` went back, the entries above `acked` are still in the outbox and are sent again.
 
 **Deduplication and fencing.** The sink stores its position per partition in the same transaction as the
 records, and skips positions it already has. Writes are upserts on `(clusterId, partition, instanceKey)`
-that apply only if `(position, revision)` is newer. A deleted instance leaves a marker so that a late
-resend cannot restore it. Only the partition leader sends. An epoch reservation answers a deposed
-leader's requests with `409`, reusing today's `/archive/epoch` mechanism.
+that apply only if `revision` is newer. A deleted instance leaves a marker with the revision of the `delete`, so
+a late resend cannot restore it, while a rebuilt instance from a newer epoch can. Only the partition leader
+sends. An epoch reservation answers a deposed leader's requests with `409`, reusing today's `/archive/epoch`
+mechanism.
 
 A target that cannot store the position atomically with the data, such as Parquet on S3, writes
-content-addressed files and commits them with a manifest that holds the position.
+content-addressed files and commits them with a manifest that holds the position. It stores patches as rows with
+their `revision`, and readers or a compaction job apply them.
 
 **Permanent rejection.** `/ingest` counts a batch rejected with a `4xx` as dropped and moves on. The
 history sink must not: the position stops, nothing after it is acknowledged, and an alert metric is
@@ -307,9 +368,21 @@ events. A node in `remote` mode has no local read model and so produces no histo
   retention has deleted an instance. Operators query the target directly.
 - **Proxying is opt-in, for targets that can run the search contract.** Postgres is the only one planned.
   nano-exporter compiles the same resource declarations to Postgres SQL and becomes one more merge
-  source. Dropped buckets define a position floor: below it the target answers, at or above it the local
-  store does, so nothing appears twice. If the target is unreachable, a query that needs it fails with
-  `503`. It never returns a partial page. Pending deletion tombstones are applied to its rows.
+  source. If the target is unreachable, a query that needs it fails with `503`. It never returns a partial page.
+
+**Which store answers when proxying.** The target also holds every instance that is still local. The rule is
+membership, by instance key: **a target row is discarded if its instance is in the hot snapshot or in a retained
+bucket**, or has a pending tombstone or retraction. No position floor can express this, because a late change
+gives an instance in an old bucket a higher position than instances in newer buckets.
+
+- The check does not depend on whether the local row matched the filter. Otherwise an older revision in the
+  target could match a filter that the current local revision does not.
+- Discarded rows do not count towards the page. The router keeps reading the target until it has enough
+  remaining rows or the target is exhausted.
+- `totalItems` counts only target rows that were read and kept. Unless the target was exhausted, it is a lower
+  bound with `hasMoreTotalItems: true`.
+- If a listed bucket file has gone missing, a proxied query starts again on a new hot snapshot, which no longer
+  lists it. Treating it as expired would hide instances the target can answer for.
 
 ### 5. Database replication: rejected for our files, supported behind the sink
 
@@ -341,9 +414,12 @@ that contract in nano-exporter:
   degradation rejects new instances before the disk fills.
 - With `minSyncReplicas: 0`, losing the primary can lose history that the node has already deleted. The
   documentation must say so.
-- When the target has replicas, **a replica serves the proxied historical reads**, not the primary and not
-  the engine. The position floor then advances only to what that replica has applied, and a bucket is
-  dropped only below it, so an instance never vanishes between the two.
+- When the target has replicas, **one designated replica serves the proxied historical reads**, not the primary
+  and not the engine. The membership rule in section 4 applies unchanged, so an older revision on a lagging
+  replica never competes with a local one. With proxying on, a bucket is dropped, and a tombstone removed,
+  only once that replica has applied every outbox entry concerned. An instance then never vanishes between the
+  two. Another replica may take over only when it has applied as much. Until then, queries that need the
+  target get `503`. A patch to an instance whose bucket is already dropped appears when the replica applies it.
 
 ### 6. Defaults and migration
 
@@ -352,18 +428,35 @@ defaults do not change.
 
 Migration is a one-off move in the background, by the normal mover, while the node serves:
 
-1. Finish any interrupted archive recovery (`replay_terminal_archive`), so the hot store is complete.
-2. Hand off the existing terminal instances in batches, oldest first. Search is correct throughout,
-   because the read rule holds at every step.
-3. Carry over what only the terminal archive holds: correlation history, and instances that retention
-   had already evicted. The latter lack jobs and element instances and are not searchable today. They go
-   into the oldest bucket marked `partial`, stay out of search results, and expire with it.
-4. Delete the terminal archive once everything is copied and synced.
+1. Classify before anything is moved. In one transaction, record the keys that exist only in the terminal archive
+   as `partial`. They lack jobs, element instances and incidents. `replay_terminal_archive` must **not** run
+   first, not even to finish an interrupted recovery: it restores these rows into the searchable hot store,
+   where they can no longer be told apart. After an interrupted recovery, every terminal instance found only in
+   the archive is therefore `partial`.
+2. Hand off the terminal instances in the hot store in batches, oldest first. Search is correct throughout,
+   because the read rule holds at every step. Rows that an earlier release already restored from the archive
+   are searchable today, so they move as they are and stay searchable.
+3. Copy what only the terminal archive holds, directly into history. Correlation history goes to a normal
+   bucket. The `partial` instances go to a separate bucket marked `partial`, which is never a query source,
+   is not exported, and is the first to expire. The log reports how many there are.
+4. Delete the terminal archive once everything is copied and synced. `replay_terminal_archive` is not used
+   on a split store.
 
 Replay is not the primary path: the journal is compacted, so it cannot rebuild old history. Each step
 resumes after a restart. Progress is logged at start, at intervals (instances moved, remaining, rate) and
-at the end, and exposed as a metric. The move needs free space for about one batch plus one bucket,
-since freed hot pages are reused. The hot file does not shrink without a `VACUUM`, which stays manual.
+at the end, and exposed as a metric.
+
+**Disk space.** The move needs room for a **second copy of the history**. Deleting hot rows frees pages inside
+the hot file, which later hot rows reuse, but it gives no space back to the filesystem for the history files.
+With retention `off`, 60 GiB of completed history needs about another 60 GiB, plus indexes and WAL. With a
+budget, buckets over it are dropped as the move proceeds, so the extra is about the budget, or more while
+`archive` mode waits for the sink.
+
+- Before it starts, the mover estimates the space needed and compares it with what is free above the disk
+  reserve. If it does not fit, the migration does not start, and the log states both numbers.
+- It checks again before each batch and pauses before it reaches the reserve. The node keeps serving, because a
+  half-finished move is a valid state. It continues when there is room.
+- The hot file shrinks only with a `VACUUM`, which stays manual and needs temporary space of its own.
 
 **Downgrade.** An older binary does not refuse a newer read model. `ensure_schema_on` migrates any version
 other than its own and keeps the higher version number, so it would open the split store and show no
@@ -392,8 +485,9 @@ instance needs the projection to exist before the failover.
 
 In the second case:
 
-- The leader replicates the `acked` position through the Raft log. A follower may drop a bucket only below
-  it. A follower's stale value is safe, because it only causes a resend.
+- Every voter fills its own outbox while projecting, so all outboxes hold the same entries.
+- The leader replicates the `acked` position through the Raft log. A follower removes outbox entries, and may
+  drop a bucket, only up to it. A stale value is safe, because it only keeps data longer.
 - A new leader first applies all committed entries and projects them, reserves an epoch, reads the sink's
   position and resumes. The sink discards what it already has.
 - A voter that rejoins through a snapshot lacks history for the gap. It must copy a peer's hot and history
@@ -405,8 +499,8 @@ In the second case:
 The cost is projection on every voter, roughly RF times the read-model CPU and disk writes. It is paid
 only when a sink is configured.
 
-**Prerequisite: deterministic projection.** Two replicas must produce the same record for the same
-position. They do not today: the projector stamps `endDate` from its own wall clock (ADR 0074, section 3).
+**Prerequisite: deterministic projection.** Two replicas must produce the same record for the same instance and
+`revision`. They do not today: the projector stamps `endDate` from its own wall clock (ADR 0074, section 3).
 The time must come from the replicated entry. Whether locally minted values such as variable keys are
 also identical is **(open)**. Slice 3 must compare records from two replicas byte for byte.
 
@@ -429,6 +523,7 @@ also identical is **(open)**. Slice 3 must compare records from two replicas byt
 - Reading a consistent result now depends on the snapshot order in section 1. All reads must go through
   one helper that enforces it, and a guard test must reject a direct open of a history file.
 - Downgrading past the release that added the refusal needs a backup.
+- Migration needs free disk space for a second copy of the retained history.
 - With a sink and quorum replication, followers do much more work.
 
 ## Alternatives considered
@@ -452,7 +547,9 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
 1. **Local split.** Mover, buckets, retention by file and migration. The downgrade refusal ships
    first, one release ahead. The split lands
    **switched off**, because search would miss completed instances until slice 2. Acceptance:
-   - crash and interleaving tests for section 1;
+   - crash and interleaving tests for section 1, including a replayed amendment, a change after the bucket was
+     dropped, and a crash at each step of a retraction;
+   - migration tests with an interrupted archive recovery and with too little disk space;
    - a deterministic ratchet: hot-store pages, and pages written per completion, do not grow with the
      number of completed instances;
    - drain at 150k, 600k and 750k compared with the previous build in at least three runs each, since
@@ -472,5 +569,8 @@ To be filed in the milestone **after this ADR is accepted**, in this order:
 - Whether an instance that completes on an interim leader reaches the returning owner's read model today.
   Followers do not project, so there may already be a gap. Slice 3 needs a test for it.
 - How a settled orphan-sweep retirement gets a `position`, since no event produced it and replicas may
-  settle it at different times.
+  settle it at different times. It must not enter the outbox below a position already sent. Slice 3 must
+  settle this, probably by replicating the settlement.
+- How history that existed before a sink was configured is sent. It has no outbox entries. A backfill must not
+  advance the acknowledged position, and `archive` mode must keep those buckets until it is done.
 - How standalone decision evaluations and audit entries without an instance should be retained.
