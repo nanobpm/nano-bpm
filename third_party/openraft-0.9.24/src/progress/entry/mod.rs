@@ -261,6 +261,25 @@ impl<NID: NodeId> ProgressEntry<NID> {
         Ok(&self.inflight)
     }
 
+    /// Give up the inflight logs starting at `first_missing`, and send a snapshot instead.
+    ///
+    /// Return `None` and leave nothing inflight if the snapshot does not cover `first_missing`.
+    pub(crate) fn fallback_to_snapshot(
+        &mut self,
+        first_missing: u64,
+        snapshot_last: Option<LogId<NID>>,
+    ) -> Option<&Inflight<NID>> {
+        self.inflight = Inflight::None;
+
+        if snapshot_last.next_index() <= first_missing {
+            return None;
+        }
+
+        self.curr_inflight_id += 1;
+        self.inflight = Inflight::snapshot(snapshot_last).with_id(self.curr_inflight_id);
+        Some(&self.inflight)
+    }
+
     /// Return the index range(`[start,end]`) of the first log in the next AppendEntries.
     ///
     /// The returned range is left close and right close.
