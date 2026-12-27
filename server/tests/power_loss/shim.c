@@ -12,7 +12,8 @@
  * In $PL_SHADOW:
  *   data/<inode>  the content at the last file sync
  *   dirs/<inode>  the entries at the last directory sync: "f|d <inode> <name>"
- *   pins/<inode>  a hard link, so that the inode number is not used again
+ *   pins/<inode>  a hard link, so that the inode number is not used again;
+ *                 statx (what Rust's std calls) leaves it out of the link count
  *   steps         every step that made something durable: "file|name <name>"
  *   cut           written when the power was cut
  *
@@ -35,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -244,6 +246,40 @@ int fdatasync(int fd) {
     if (simulated(fd)) return 0;
     if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
     return real(fd);
+}
+
+/* Whether the shim holds a pin of this very file. */
+static int pinned(const struct statx *st) {
+    char pin_path[PATH_MAX];
+    struct stat pin_st;
+    path_in_shadow(pin_path, "pins/%llu", (unsigned long long)st->stx_ino);
+    return lstat(pin_path, &pin_st) == 0 && pin_st.st_ino == st->stx_ino &&
+           pin_st.st_dev == makedev(st->stx_dev_major, st->stx_dev_minor);
+}
+
+/* The server refuses a base copy whose files have a second hard link, and must
+ * not see the pin as one. Only the pin is left out: any other link counts. */
+int statx(int dir, const char *restrict path, int flags, unsigned int mask,
+          struct statx *restrict st) {
+    static int (*real)(int, const char *restrict, int, unsigned int, struct statx *restrict);
+    unsigned long long known = 0;
+    if (!real)
+        real = (int (*)(int, const char *restrict, int, unsigned int,
+                        struct statx *restrict))dlsym(RTLD_NEXT, "statx");
+    for (;;) {
+        int rc = real(dir, path, flags, mask, st);
+        if (rc || !getenv("PL_SHADOW") || !S_ISREG(st->stx_mode) ||
+            !(st->stx_mask & STATX_NLINK) || !(st->stx_mask & STATX_INO))
+            return rc;
+        /* A pin is never removed, so a count read after it was seen has it. A
+         * count read before may not: another thread may pin the file now. */
+        if (known && known == st->stx_ino) {
+            st->stx_nlink--;
+            return 0;
+        }
+        if (!pinned(st)) return 0;
+        known = st->stx_ino;
+    }
 }
 
 /* A new directory may get the inode number of a removed one, whose recorded
