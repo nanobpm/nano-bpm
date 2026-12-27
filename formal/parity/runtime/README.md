@@ -159,9 +159,9 @@ live Camunda 8 step runs only when the `RUN_CAMUNDA_PARITY` repo variable is
 
 ## Live Camunda 8 differential (daily)
 
-The live differential runs **daily** (and on demand, and on PRs that touch its
-harness) in [`.github/workflows/parity-camunda-daily.yml`][wf] (#1408). It is a
-report on `main`, not a PR gate. Each run:
+The live differential runs **daily** (and on demand, on merge batches that
+touch its inputs, and on PRs labelled `ci:parity-camunda`) in [`.github/workflows/parity-camunda-daily.yml`][wf] (#1408). It is a
+report, not a merge gate. Each run:
 
 1. resolves the Camunda image **from the Zeebe pin**: `camunda-image.mjs` maps
    `zeebe.ref` in `formal/parity/zeebe-surface.json` (e.g. `stable/8.10`) to the

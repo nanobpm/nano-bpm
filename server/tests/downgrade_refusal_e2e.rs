@@ -22,7 +22,7 @@
 //! The previous release is the newest release that predates the record under
 //! test (`EnforcementPolicyFenced`, the only record this scenario writes),
 //! built from its tag by `scripts/upgrade-harness.sh downgrade-run`, which CI runs
-//! nightly (`.github/workflows/upgrade-harness-nightly.yml`). Both tests are
+//! nightly (`.github/workflows/upgrade-harness.yml`). Both tests are
 //! ignored unless `NANO_DOWNGRADE_OLD_BIN` names that binary.
 
 #![allow(

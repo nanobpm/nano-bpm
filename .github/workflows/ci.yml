@@ -15,16 +15,18 @@ name: CI
 on:
   push:
     branches: [main]
-  # Frugal PR triggers: run CI ONCE when a PR is opened (catch gross breakage
-  # early, before review cycles are spent), but NOT on every follow-up push
-  # (`synchronize`). Review-convergence loops push a commit per Copilot comment;
-  # re-running the full per-crate suite on each round is the dominant CI-minutes
-  # cost. Recommended flow: open the PR as a DRAFT (fires `opened` → one early CI
-  # run), converge Copilot review (review pushes are `synchronize` → no CI), then
-  # mark it READY at convergence (`gh pr ready <n>`) — `ready_for_review` fires a
-  # fresh `pull_request` run on the head, and THAT is what GitHub branch
-  # protection counts to allow the merge. (A close+reopen `reopened` run works
-  # equally.) `opened` runs even on draft PRs (no draft guard on the jobs).
+  # Frugal PR triggers: no run on follow-up pushes (`synchronize`), and two tiers
+  # of PR run (#4660), decided once by the `tier` step of the `changes` job:
+  #   * ordinary DRAFT: format, lint, a build and the always-on guards only.
+  #   * READY PR (`ready_for_review`, or `opened`/`reopened` when not a draft)
+  #     and Mergify batch draft (`mergify/merge-queue/*`): the full suite.
+  # Recommended flow: open the PR as a draft, converge review, then mark it
+  # ready (`gh pr ready <n>`); that full run is what allows the merge.
+  #
+  # The jobs a draft run leaves out report `skipped`, which branch protection
+  # accepts. What blocks the draft's head is the `merge-gates` job: only a full
+  # run posts it under its required name, so after a draft run that required
+  # check is missing ("Expected") until a full run has passed on that head.
   #
   # IMPORTANT: `workflow_dispatch` runs do NOT satisfy branch-protection required
   # status checks at merge time — GitHub only counts checks produced by the PR's
@@ -68,21 +70,39 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      console: ${{ steps.filter.outputs.console }}
-      specapp: ${{ steps.filter.outputs.specapp }}
-      docs: ${{ steps.filter.outputs.docs }}
-      dapadapter: ${{ steps.filter.outputs.dapadapter }}
-      formal: ${{ steps.filter.outputs.formal }}
-      parityruntime: ${{ steps.filter.outputs.parityruntime }}
-      paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
+      # `full` is 'false' only on an ordinary draft (see the `tier` step). Every
+      # filter output below is false there, except the quick_* ones, so a job
+      # is full-suite-only unless its `if` reads a quick_* output.
+      full: ${{ steps.tier.outputs.full }}
+      console: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.console }}
+      specapp: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.specapp }}
+      docs: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.docs }}
+      dapadapter: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.dapadapter }}
+      formal: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.formal }}
+      parityruntime: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.parityruntime }}
+      paritycoverage: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.paritycoverage }}
       # `code` also fires on docs/camunda-compatibility.md: `code` excludes
       # docs markdown, but engine-core's `compatibility_doc` test reads that file
       # (#3608), so an edit to it must run the engine-core job.
-      code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true' }}
-      consoletls: ${{ steps.filter.outputs.consoletls }}
-      rustworker: ${{ steps.filter.outputs.rustworker }}
-      site: ${{ steps.filter.outputs.site }}
+      code: ${{ steps.tier.outputs.full == 'true' && (steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true') }}
+      consoletls: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.consoletls }}
+      rustworker: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.rustworker }}
+      site: ${{ steps.tier.outputs.full == 'true' && steps.filter.outputs.site }}
+      # Quick checks: the same filters, on every tier.
+      quick_code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.enginedocs == 'true' }}
+      quick_consoletls: ${{ steps.filter.outputs.consoletls }}
+      # The upgrade harness runs on merge batches and on opted-in PRs only.
+      upgradeharness: ${{ steps.tier.outputs.harness == 'true' && steps.filter.outputs.upgradeharness }}
     steps:
+      # First, so the tier is known even when a later step fails.
+      - name: Decide the CI tier (#4660)
+        id: tier
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || startsWith(github.head_ref, 'mergify/merge-queue/') }}
+          HARNESS: ${{ github.event_name == 'merge_group' || startsWith(github.head_ref, 'mergify/merge-queue/') || contains(github.event.pull_request.labels.*.name, 'ci:upgrade-harness') }}
+        run: |
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+          echo "harness=$HARNESS" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -313,6 +333,30 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The mixed-binary upgrade harness (upgrade-harness.yml, #4660).
+            upgradeharness:
+              - '.github/workflows/upgrade-harness.yml'
+              - 'scripts/upgrade-harness.sh'
+              - 'server/tests/upgrade_e2e.rs'
+              - 'server/src/engine_enforcement.rs'
+              - 'server/crates/nano-falcon-protocol/src/cluster_join.rs'
+              - 'server/crates/nano-server-raft/src/**'
+              - 'server/src/main.rs'
+              - 'server/src/falcon.rs'
+              # Latch application, replay and recovery (broad on purpose: a gap
+              # would let a latch/recovery change skip the harness).
+              - 'engine-core/src/engine/**'
+              - 'engine-core/src/state/**'
+              - 'engine-core/src/event.rs'
+              - 'server/crates/nano-server-storage/src/**'
+              # /cluster TLS interop (#2742).
+              - 'server/tests/cluster_tls_interop_e2e.rs'
+              # Downgrade refusal with the previous release's binary (#4005).
+              - 'server/tests/downgrade_refusal_e2e.rs'
+              - 'server/tests/support/tls_cluster.rs'
+              - 'server/crates/nano-server-net/src/cluster_tls*.rs'
+              - 'server/crates/nano-server-net/src/cluster_ca.rs'
+              - 'server/crates/nano-server-net/src/cluster_link.rs'
             # The standalone load-testing worker workspace (#4460).
             rustworker:
               - 'load-testing/rust-worker/**'
@@ -369,13 +413,14 @@ jobs:
           ENFORCE: ${{ vars.INTERMITTENT_GATE_ENFORCE }}
         run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3 --enforce "$ENFORCE"
 
-  merge-gates:
-    # REQUIRED merge gate (#3307): every job of every pull_request workflow
+  workflow-guards:
+    # Merge-gate guard (#3307), enforced through the required `merge-gates`
+    # job below: every job of every pull_request workflow
     # must be in AGENTS.md's merge-protocol requiredChecks or optionalChecks,
     # and .mergify.yml must match requiredChecks (scripts/merge-gates.test.mjs).
     # Deliberately no `needs: changes` / `if:`: a guard behind a path filter
     # skips on exactly the PR that adds an unclassified job (#3281).
-    name: merge-gates (CI job classification)
+    name: workflow guards (merge gates + CI tiers)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -392,6 +437,9 @@ jobs:
       - name: Every PR workflow job is required or explicitly optional
         working-directory: scripts
         run: node --test merge-gates.test.mjs
+      - name: Drafts, ready PRs, merge batches and main run the right jobs (#4660)
+        working-directory: scripts
+        run: node --test ci-tiers.test.mjs
 
   fmt:
     name: rustfmt (pinned nightly)
@@ -401,7 +449,8 @@ jobs:
     # website or the console landing page (see the `code` filter above). Manual
     # dispatch and the merge queue always run the full suite.
     needs: changes
-    if: &code_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
+    # Quick check: also runs on ordinary drafts (#4660).
+    if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.quick_code == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Keep this version in lockstep with FMT_TOOLCHAIN in the Makefile. The
@@ -449,7 +498,7 @@ jobs:
     name: engine-core (clippy + test)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    if: &code_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
     # sccache gives a content-addressed rustc cache shared across CI runs (and
     # across the engine-core/server jobs that all compile this crate as
     # a path dep). Unlike Swatinem's all-or-nothing target restore, sccache still
@@ -1729,7 +1778,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
-    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
+    # Quick check: also runs on ordinary drafts (#4660).
+    if: &quick_server_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.quick_code == 'true' || needs.changes.outputs.quick_consoletls == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1841,7 +1891,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     # Also on the console login TLS e2e suite's own files (#2855): it runs the binary built here.
-    if: *console_tls_gate
+    if: *quick_server_gate
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1948,7 +1998,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
     # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
-    if: *console_tls_gate
+    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
     env:
       # Pinned MinIO module version for the S3 archive end-to-end tests.
       MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
@@ -2521,3 +2571,39 @@ jobs:
         run: |
           ../../../console/node_modules/.bin/tsc -p tsconfig.json
           node --experimental-strip-types --test "src/*_test.ts"
+
+  # The mixed-binary upgrade harness on merge batches (and on PRs labelled
+  # `ci:upgrade-harness`) whose changes match its path filter (#4660). It blocks
+  # through `merge-gates` below; elsewhere it is skipped, which does not block.
+  upgrade-harness:
+    needs: changes
+    if: ${{ needs.changes.outputs.upgradeharness == 'true' }}
+    uses: ./.github/workflows/upgrade-harness.yml
+
+  # REQUIRED, and last (#4660): passes only when no job it needs failed or was
+  # cancelled. This is the check that keeps a draft's skipped results from
+  # allowing a merge: on an ordinary draft the job takes another name, so the
+  # required name is absent from that head and GitHub and Mergify keep waiting
+  # for it. Marking the PR ready starts a full run on the same head, and only
+  # that run posts the required name. The draft run needs no cancelling (#2768).
+  #
+  # always(): a skipped required check counts as passed, so this must never
+  # skip. If `changes` died before deciding the tier, `full` is empty and the
+  # job fails under the required name.
+  merge-gates:
+    name: ${{ needs.changes.outputs.full == 'false' && 'merge-gates (draft, quick checks only)' || 'merge-gates (CI job classification)' }}
+    runs-on: ubuntu-24.04
+    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness]
+    if: ${{ always() }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: No needed job failed or was cancelled (fail closed, scripts/ci-needs-gate.mjs)
+        # `job?` also accepts `skipped`: the job did not apply to this run.
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness?
