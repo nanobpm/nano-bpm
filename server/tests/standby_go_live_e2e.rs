@@ -191,12 +191,15 @@ struct Node {
 
 impl Node {
     fn spawn(data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        Self::spawn_with(&common::server_bin(), data, env)
+        Self::spawn_command(common::server_command(), data, env)
     }
 
     /// [`Node::spawn`] with another server binary `bin`.
     fn spawn_with(bin: &Path, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
-        let mut command = common::server_command_for(bin);
+        Self::spawn_command(common::server_command_for(bin), data, env)
+    }
+
+    fn spawn_command(mut command: Command, data: &Path, env: &[(&str, &str)]) -> ServerGuard {
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
@@ -1647,7 +1650,22 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
     assert_eq!(pair.leaders(), (false, true));
     // The history both sides hold at the fence is the same, row for row.
     let history = |dir: &Path| rows(&dir.join("read-model.sqlite"));
-    let (old, new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+    let (mut old, mut new) = (history(&pair.source_dir()), history(&pair.standby_dir()));
+    // The capture epoch names each node's own history archive file, so it
+    // differs by design once instances have been archived: compare it as a
+    // name, wherever it is recorded.
+    for side in [&mut old, &mut new] {
+        let tag = "Text(\"terminal_capture_epoch\")|";
+        let epoch = side
+            .get("meta")
+            .and_then(|m| m.iter().find_map(|r| r.strip_prefix(tag)))
+            .map(str::to_string);
+        if let Some(epoch) = epoch {
+            for row in side.values_mut().flatten() {
+                *row = row.replace(&epoch, "EPOCH");
+            }
+        }
+    }
     for (table, rows) in &old {
         assert_eq!(Some(rows), new.get(table), "table {table}");
     }
@@ -1801,11 +1819,17 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     latency.sort();
 
     // Catch-up until the drain, then the paused handover.
-    let mut go = pair.command(
-        "go-live",
-        &["--new-leader", LEADER, "--ready-ms", "50"],
-        &[],
-    );
+    // A busy source can outrun the standby: the lag bound does not decide
+    // when the drain starts, it only sets how long the drain takes.
+    let args = [
+        "--new-leader",
+        LEADER,
+        "--ready-ms",
+        "50",
+        "--max-lag-events",
+        "100000000",
+    ];
+    let mut go = pair.command("go-live", &args, &[]);
     go.stdout(Stdio::piped());
     let began = Instant::now();
     let mut child = go.spawn().unwrap();
