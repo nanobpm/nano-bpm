@@ -167,11 +167,9 @@ impl ServerImpl {
             .ok_or("this node keeps no voter read models")?;
         if let Some(id) = request.id {
             let voter = Arc::clone(voter);
-            return tokio::task::spawn_blocking(move || {
-                voter.handouts().chunk(id, request.offset)
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            return tokio::task::spawn_blocking(move || voter.handouts().chunk(id, request.offset))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let p = request.partition;
         self.voter_read_is_current(p, SOURCE_CURRENT).await?;
@@ -221,7 +219,9 @@ impl ServerImpl {
             .map_err(|_| format!("node {node} did not answer the connection"))?
             .map_err(|e| format!("node {node} is unreachable: {e}"))?;
         if !link.supports(FEATURE_READ_MODEL_PEER) {
-            return Err(format!("node {node} runs a release without voter read models"));
+            return Err(format!(
+                "node {node} runs a release without voter read models"
+            ));
         }
         let answer = link
             .read_model_peer(request, timeout)
@@ -252,7 +252,9 @@ impl ServerImpl {
                     .map_err(|e| format!("node {node} sent a malformed copy: {e}")),
                 (status, body) => Err(format!(
                     "node {node} refused a copy ({status}): {}",
-                    body.as_ref().and_then(|b| b.as_str()).unwrap_or("no reason")
+                    body.as_ref()
+                        .and_then(|b| b.as_str())
+                        .unwrap_or("no reason")
                 )),
             }
         };

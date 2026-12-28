@@ -69,11 +69,8 @@ fn load_ports(nodes: &[u16], n: usize, e: &mut Expected, progress: &AtomicUsize)
     while e.created.len() < from + n {
         assert!(Instant::now() < deadline, "creates did not go through");
         let create = json!({"processDefinitionId": "demo"});
-        if let Some((200, made)) = post(
-            nodes[turn % nodes.len()],
-            "/v2/process-instances",
-            &create,
-        ) {
+        if let Some((200, made)) = post(nodes[turn % nodes.len()], "/v2/process-instances", &create)
+        {
             e.created.insert(key_of(&made["processInstanceKey"]));
             progress.fetch_add(1, Ordering::Relaxed);
         }
@@ -161,7 +158,13 @@ fn assert_all_found(c: &Cluster, step: &str, e: &Expected) {
     for id in c.running() {
         eprintln!("{step}: reading everything through node {id}");
         assert_finds(c, id, &json!({}), &e.created, deadline);
-        assert_finds(c, id, &json!({"processDefinitionId": "demo"}), &e.created, deadline);
+        assert_finds(
+            c,
+            id,
+            &json!({"processDefinitionId": "demo"}),
+            &e.created,
+            deadline,
+        );
         assert_finds(c, id, &json!({"state": "COMPLETED"}), &e.finished, deadline);
         assert_finds(c, id, &json!({"state": "ACTIVE"}), &running, deadline);
         for key in &e.created {
@@ -210,17 +213,21 @@ fn wait_complete(c: &Cluster, id: usize, what: &str) {
     });
 }
 
-/// Workers take `n` jobs on different nodes and hold them: the lease itself is
-/// searchable too.
+/// Workers take up to `n` jobs through each node and keep them. By default the
+/// lease is in the leader's memory only, so it must not show in one voter's
+/// store and be missing in another's.
 fn hold_jobs(c: &Cluster, n: usize) {
+    let mut held = 0;
     for (turn, port) in ports(c).into_iter().enumerate() {
         let ask = json!({
             "type": "demo-work", "worker": format!("holder-{turn}"),
             "timeout": 600_000, "maxJobsToActivate": n, "requestTimeout": -1,
         });
-        let (status, _) = post(port, "/v2/jobs/activation", &ask).unwrap();
+        let (status, got) = post(port, "/v2/jobs/activation", &ask).unwrap();
         assert_eq!(status, 200);
+        held += got["jobs"].as_array().map_or(0, Vec::len);
     }
+    assert!(held > 0, "no job was left to hold");
 }
 
 /// With no load, all nodes answer from their own stores, identically.
@@ -250,7 +257,10 @@ fn assert_identical(c: &Cluster, step: &str) {
         assert!(!answers[0].is_empty(), "{step}: {what} finds nothing");
         for other in &answers[1..] {
             let diff: Vec<_> = answers[0].symmetric_difference(other).take(4).collect();
-            assert!(diff.is_empty(), "{step}: {what} differ between voters: {diff:#?}");
+            assert!(
+                diff.is_empty(),
+                "{step}: {what} differ between voters: {diff:#?}"
+            );
         }
     }
 }

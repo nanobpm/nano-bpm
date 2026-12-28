@@ -245,7 +245,10 @@ impl ServerImpl {
         }});
         let mut reasons: Vec<String> = reason.into_iter().collect();
         for node in self.voter_peers() {
-            match self.ask_read_model_peer(node, request.clone(), FORWARD).await {
+            match self
+                .ask_read_model_peer(node, request.clone(), FORWARD)
+                .await
+            {
                 Ok((200, Some(answer))) => match read_answer(answer) {
                     // A peer that cannot answer truthfully says so with 503.
                     Ok(answer) if answer.status() != StatusCode::SERVICE_UNAVAILABLE => {
@@ -381,7 +384,9 @@ mod tests {
         assert_eq!(get(format!("/v2/variables/{key}")), one);
         assert_eq!(get(format!("/v2/decision-instances/{key}-1")), one);
         assert_eq!(
-            get(format!("/v2/process-instances/{key}/statistics/element-instances")),
+            get(format!(
+                "/v2/process-instances/{key}/statistics/element-instances"
+            )),
             one
         );
         assert_eq!(post(format!("/v2/user-tasks/{key}/variables/search")), one);
@@ -397,7 +402,10 @@ mod tests {
         );
         // Writes and data that is not projected per partition stay put.
         assert_eq!(post("/v2/process-instances".into()), None);
-        assert_eq!(post(format!("/v2/process-instances/{key}/cancellation")), None);
+        assert_eq!(
+            post(format!("/v2/process-instances/{key}/cancellation")),
+            None
+        );
         assert_eq!(post("/v2/users/search".into()), None);
         assert_eq!(get("/v2/topology".into()), None);
         assert_eq!(get("/v2/process-instances/abc".into()), None);

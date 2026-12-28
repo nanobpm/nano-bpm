@@ -506,7 +506,10 @@ impl VoterReads {
             if let (Some(store), Some(index)) = (&owned, applied)
                 && let Err(e) = store.cover_raft_index(index)
             {
-                tracing::error!(partition = p, "recording the read model's position failed: {e}");
+                tracing::error!(
+                    partition = p,
+                    "recording the read model's position failed: {e}"
+                );
             }
             let voter = Arc::downgrade(self);
             let on_gap = Box::new(move || {
@@ -539,16 +542,41 @@ impl VoterReads {
     fn metrics(&self) -> String {
         use std::fmt::Write as _;
         let mut lines: [(&str, &str, &str, String); 5] = [
-            ("complete", "gauge", "Whether this node's read model of the partition misses no \
-              committed entries.", String::new()),
-            ("current", "gauge", "Whether searches may use this node's read model of the \
-              partition.", String::new()),
-            ("raft_index", "gauge", "Last Raft entry in this node's read model of the \
-              partition.", String::new()),
-            ("queued_events", "gauge", "Applied events waiting for the partition's \
-              projection.", String::new()),
-            ("log_overruns_total", "counter", "Times log cleanup went ahead of the partition's \
-              slow projection. Alert on any increase.", String::new()),
+            (
+                "complete",
+                "gauge",
+                "Whether this node's read model of the partition misses no \
+              committed entries.",
+                String::new(),
+            ),
+            (
+                "current",
+                "gauge",
+                "Whether searches may use this node's read model of the \
+              partition.",
+                String::new(),
+            ),
+            (
+                "raft_index",
+                "gauge",
+                "Last Raft entry in this node's read model of the \
+              partition.",
+                String::new(),
+            ),
+            (
+                "queued_events",
+                "gauge",
+                "Applied events waiting for the partition's \
+              projection.",
+                String::new(),
+            ),
+            (
+                "log_overruns_total",
+                "counter",
+                "Times log cleanup went ahead of the partition's \
+              slow projection. Alert on any increase.",
+                String::new(),
+            ),
         ];
         for (p, shard) in self.shards().iter() {
             let progress = shard.current_progress();
@@ -649,7 +677,9 @@ impl ServerImpl {
                  {} ms",
                 timeout.as_millis()
             )),
-            Err(e) => Err(format!("waiting for partition {p}'s read model failed: {e}")),
+            Err(e) => Err(format!(
+                "waiting for partition {p}'s read model failed: {e}"
+            )),
         }
     }
 }
@@ -705,10 +735,22 @@ mod tests {
         };
         assert_eq!(met.check(), Ok(()));
         for unmet in [
-            Requirements { quorum: false, ..met },
-            Requirements { every_node_holds_every_partition: false, ..met },
-            Requirements { retention_off: false, ..met },
-            Requirements { local_exporter: false, ..met },
+            Requirements {
+                quorum: false,
+                ..met
+            },
+            Requirements {
+                every_node_holds_every_partition: false,
+                ..met
+            },
+            Requirements {
+                retention_off: false,
+                ..met
+            },
+            Requirements {
+                local_exporter: false,
+                ..met
+            },
         ] {
             assert!(unmet.check().is_err(), "{unmet:?}");
         }

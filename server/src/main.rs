@@ -43969,106 +43969,106 @@ async fn main() {
     let mcp_catalog_server = server.clone();
 
     let voter_server = server.clone();
-    let mut app =
-        nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(voter_route::ReadRouted::new(server))
-            .merge(cs_router)
-            .merge(default_tenant_public_alias_router(alias_server))
-            .route(
-                "/debug/raft",
-                axum::routing::get(move || {
-                    let reg = raft_reg_dbg.clone();
-                    async move { raft_debug_body(&reg) }
-                }),
-            )
-            .route(
-                "/debug/journal-snapshot",
-                axum::routing::post(journal_snapshot_trigger::route),
-            )
-            .route(
-                "/debug/base-copy",
-                axum::routing::post(base_copy_trigger::route),
-            )
-            .route(
-                "/debug/instances",
-                axum::routing::get(move || {
-                    let srv = dbg_server.clone();
-                    async move { instances_debug_body(&srv).await }
-                }),
-            )
-            .route(
-                "/debug/peers",
-                axum::routing::get(move || {
-                    let srv = peers_dbg.clone();
-                    async move { peers_debug_body(&srv) }
-                }),
-            )
-            .route(
-                "/debug/heap",
-                axum::routing::get(|| async { crate::memory::stats_print() }),
-            )
-            .route(
-                "/debug/heap/prof",
-                axum::routing::get(|| async {
-                    // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
-                    // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
-                    let base = std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(std::env::temp_dir);
-                    let path = base
-                        .join(format!("nano-heap-{}.prof", std::process::id()))
-                        .to_string_lossy()
-                        .into_owned();
-                    if crate::memory::prof_dump(&path) {
-                        format!("dumped {path}\n")
-                    } else {
-                        "prof unavailable: build with --features heapprof\n".to_string()
-                    }
-                }),
-            )
-            // Signed, time-limited document links (#2905).
-            .route(
-                &format!("{}{{token}}", documents::LINK_PREFIX),
-                axum::routing::get(documents::link_handler),
-            )
-            .route(
-                "/v2/system/memory",
-                axum::routing::get(system_memory_handler),
-            )
-            // #1386 snapshot-blockers admin tooling: list which instances block
-            // compaction / were quarantined as off-heap orphans, and cancel a
-            // quarantined orphan so snapshots can fold again. The operator runbook
-            // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
-            .route(
-                "/debug/snapshot-blockers",
-                axum::routing::get(move || {
-                    let srv = snapshot_blockers_srv.clone();
-                    async move { snapshot_blockers_handler(srv).await }
-                }),
-            )
-            .route(
-                "/debug/snapshot-blockers/{key}/cancel",
-                axum::routing::post(move |path: axum::extract::Path<Key>| {
-                    let srv = snapshot_blocker_cancel_srv.clone();
-                    async move { snapshot_blocker_cancel_handler(srv, path).await }
-                }),
-            )
-            // #3590 / ADR 0072: manual disaster-recovery promotion of an
-            // observer. Operator-only, never automatic.
-            .route(
-                "/debug/cluster/promote-observer",
-                axum::routing::post(
-                    move |axum::extract::Query(q): axum::extract::Query<
-                        std::collections::HashMap<String, String>,
-                    >| {
-                        let srv = promote_observer_srv.clone();
-                        async move {
-                            promote_observer_handler(srv, q.get("generation").map(String::as_str))
-                                .await
-                        }
-                    },
-                ),
-            );
+    let mut app = nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(
+        voter_route::ReadRouted::new(server),
+    )
+    .merge(cs_router)
+    .merge(default_tenant_public_alias_router(alias_server))
+    .route(
+        "/debug/raft",
+        axum::routing::get(move || {
+            let reg = raft_reg_dbg.clone();
+            async move { raft_debug_body(&reg) }
+        }),
+    )
+    .route(
+        "/debug/journal-snapshot",
+        axum::routing::post(journal_snapshot_trigger::route),
+    )
+    .route(
+        "/debug/base-copy",
+        axum::routing::post(base_copy_trigger::route),
+    )
+    .route(
+        "/debug/instances",
+        axum::routing::get(move || {
+            let srv = dbg_server.clone();
+            async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/peers",
+        axum::routing::get(move || {
+            let srv = peers_dbg.clone();
+            async move { peers_debug_body(&srv) }
+        }),
+    )
+    .route(
+        "/debug/heap",
+        axum::routing::get(|| async { crate::memory::stats_print() }),
+    )
+    .route(
+        "/debug/heap/prof",
+        axum::routing::get(|| async {
+            // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
+            // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
+            let base = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = base
+                .join(format!("nano-heap-{}.prof", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            if crate::memory::prof_dump(&path) {
+                format!("dumped {path}\n")
+            } else {
+                "prof unavailable: build with --features heapprof\n".to_string()
+            }
+        }),
+    )
+    // Signed, time-limited document links (#2905).
+    .route(
+        &format!("{}{{token}}", documents::LINK_PREFIX),
+        axum::routing::get(documents::link_handler),
+    )
+    .route(
+        "/v2/system/memory",
+        axum::routing::get(system_memory_handler),
+    )
+    // #1386 snapshot-blockers admin tooling: list which instances block
+    // compaction / were quarantined as off-heap orphans, and cancel a
+    // quarantined orphan so snapshots can fold again. The operator runbook
+    // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
+    .route(
+        "/debug/snapshot-blockers",
+        axum::routing::get(move || {
+            let srv = snapshot_blockers_srv.clone();
+            async move { snapshot_blockers_handler(srv).await }
+        }),
+    )
+    .route(
+        "/debug/snapshot-blockers/{key}/cancel",
+        axum::routing::post(move |path: axum::extract::Path<Key>| {
+            let srv = snapshot_blocker_cancel_srv.clone();
+            async move { snapshot_blocker_cancel_handler(srv, path).await }
+        }),
+    )
+    // #3590 / ADR 0072: manual disaster-recovery promotion of an
+    // observer. Operator-only, never automatic.
+    .route(
+        "/debug/cluster/promote-observer",
+        axum::routing::post(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let srv = promote_observer_srv.clone();
+                async move {
+                    promote_observer_handler(srv, q.get("generation").map(String::as_str)).await
+                }
+            },
+        ),
+    );
 
     // Spec-generated response-contract guard (issue #1011): validate every
     // implemented `/v2` operation's serialized response against the OpenAPI
