@@ -110,7 +110,7 @@ fn has_sealed(dir: &Path) -> bool {
 
 /// Those of `acked` that the journal in `dir` does not recover.
 fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
-    let (engine, _) = seglog::recover(dir).unwrap();
+    let (engine, _) = recover_copy(dir);
     let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
     acked.iter().filter(lost).cloned().collect()
 }
@@ -541,7 +541,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     if sealed.is_some() {
         acked.insert(create_large(source.port));
     }
-    let end = |dir: &Path| seglog::recover(dir).unwrap().1.total_events;
+    let end = |dir: &Path| recover_copy(dir).1.total_events;
     let copied = end(&hosts.standby_dir());
     if inherited {
         // Only the process dies here, so its unsynced records stay readable.

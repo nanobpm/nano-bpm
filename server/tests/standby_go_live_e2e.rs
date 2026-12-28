@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::{basecopy_transfer, seglog};
-use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::{Engine, Event};
 use server_guard::ServerGuard;
 
 const BUDGET: Duration = Duration::from_secs(60);
@@ -638,11 +638,24 @@ fn one_each(what: &str, found: &[(String, String)], acked: &BTreeSet<String>) {
     }
 }
 
-/// The engine state in `dir`, before a server starts on it, has a live instance
-/// and one job for each instance in `acked`. An activation leaves out a job
-/// that is still locked, so it would miss a second, locked one.
-fn took_over_one_job_each(dir: &Path, acked: &BTreeSet<String>) {
-    let (engine, _) = seglog::recover(dir).unwrap();
+/// What a server would recover from `dir`, read from a copy: a recovery may
+/// write (it replaces a snapshot it cannot read), and that would repair what
+/// the next server on `dir` must cope with by itself.
+fn recover_copy(dir: &Path) -> (Engine, seglog::SegRecovery) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Next to `dir`, so it is removed with its `Pair`.
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let copy = dir.with_extension(format!("audit-{n}"));
+    copy_dir(dir, &copy);
+    seglog::recover(&copy).unwrap()
+}
+
+/// The durable state in `dir`, on which no server runs, has a live instance
+/// and one job for each instance in `acked`. The API alone does not show that:
+/// a server may answer from memory what it never wrote, and an activation
+/// leaves out a job that is still locked, so it would miss a second, locked one.
+fn holds_one_job_each(dir: &Path, acked: &BTreeSet<String>) {
+    let (engine, _) = recover_copy(dir);
     let state = engine.state();
     let mut jobs = Vec::new();
     for job in state.jobs.values() {
@@ -657,12 +670,15 @@ fn took_over_one_job_each(dir: &Path, acked: &BTreeSet<String>) {
     one_each("job", &jobs, acked);
 }
 
-/// For a test whose every create was acknowledged (`create_n`): the node on
-/// `port` hands out one job for each instance in `acked`, and no other.
-fn hands_out_one_job_each(port: u16, acked: &BTreeSet<String>) {
-    let jobs = activate(port, 5000, 600_000);
+/// For a test whose every create was acknowledged (`create_n`): `node` hands
+/// out one job for each instance in `acked`, and no other. It is then stopped,
+/// and `dir`, which it served, holds the same.
+fn hands_out_one_job_each(node: Node, dir: &Path, acked: &BTreeSet<String>) {
+    let jobs = activate(node.port, 5000, 600_000);
     one_each("job", &jobs, acked);
     assert_eq!(jobs.len(), acked.len(), "a job of an unknown instance");
+    drop(node);
+    holds_one_job_each(dir, acked);
 }
 
 fn complete(port: u16, job: &str) -> u16 {
@@ -1073,7 +1089,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
         }
     }
 
-    took_over_one_job_each(&pair.standby_dir(), &acked);
+    holds_one_job_each(&pair.standby_dir(), &acked);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
     jobs.extend(activate(leader.port, 5000, 600_000));
@@ -1094,9 +1110,14 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     let source = pair.source(&[]);
     is_fenced(source.port);
 
-    // In the journals: one creation per instance, one completion per job.
+    // On disk: every instance but the completed ones, with one job.
     drop((source, leader));
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    for (_, instance) in jobs.iter().filter(|(job, _)| locked.contains(job)) {
+        acked.remove(instance);
+    }
+    holds_one_job_each(&pair.standby_dir(), &acked);
+    // In the journals: one creation per instance, one completion per job.
+    let (_, end) = recover_copy(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
     for e in &end.events {
         match e {
@@ -1206,7 +1227,7 @@ fn timers_around_a_go_live_fire_once() {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let (_, end) = recover_copy(&pair.standby_dir());
     assert_eq!(
         end.events.len() as u64,
         end.total_events,
@@ -1408,13 +1429,15 @@ fn finish_go_live(
     is_fenced(source.port);
     let mut env: Vec<_> = pair.shared_env().collect();
     env.extend_from_slice(theirs);
-    took_over_one_job_each(&pair.standby_dir(), &acked);
+    holds_one_job_each(&pair.standby_dir(), &acked);
     let leader = Node::boot(&pair.standby_dir(), &env);
     serves_documents(leader.port, known);
     holds_all_and_serves(leader.port, &mut acked);
     // Not `hands_out_one_job_each`: `holds_all_and_serves` retries a create
     // without a reply, and that one may have left an instance with a job.
     one_each("job", &activate(leader.port, 5000, 600_000), &acked);
+    drop(leader);
+    holds_one_job_each(&pair.standby_dir(), &acked);
 }
 
 #[test]
@@ -1472,7 +1495,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     is_fenced(source.port);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// Another source knows nothing of this standby's go-live: its answer must
@@ -1500,7 +1523,7 @@ fn a_go_live_asks_only_its_own_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// The fence reply is lost, and another data directory answers at the source's
@@ -1546,7 +1569,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     assert_eq!(pair.leaders(), (false, true));
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// An abort is proven also after the source restarted: the standby drops the
@@ -1619,7 +1642,7 @@ fn a_standby_with_the_proof_leads_without_the_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// `--source-unreachable` needs the confirmation and a source that is gone.
@@ -1644,7 +1667,7 @@ fn an_unreachable_source_needs_a_confirmed_stop() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
 }
 
 /// A standby that cannot make its recovered journal durable must not count on
@@ -1678,7 +1701,7 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
         assert_eq!(pair.leaders(), (unreachable, true));
         let leader = Node::boot(&pair.standby_dir(), &[]);
         holds_all(leader.port, &acked);
-        hands_out_one_job_each(leader.port, &acked);
+        hands_out_one_job_each(leader, &pair.standby_dir(), &acked);
     }
 }
 
@@ -1758,8 +1781,8 @@ fn a_go_live_with_another_store_layout_is_refused() {
     is_fenced(source.port);
     let leader = Node::boot(&standby, &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
-    drop((source, leader));
+    hands_out_one_job_each(leader, &standby, &acked);
+    drop(source);
 
     let pair = Pair::new("layout-gone");
     let mut source = pair.source(&[]);
@@ -1826,7 +1849,7 @@ fn a_new_leader_starts_only_on_the_stores_it_took_over() {
     refused();
     let leader = Node::boot(&dir, &[]);
     holds_all(leader.port, &acked);
-    hands_out_one_job_each(leader.port, &acked);
+    hands_out_one_job_each(leader, &dir, &acked);
 }
 
 /// A new leader that hands over again and gets the lead back still holds only
@@ -1868,7 +1891,7 @@ fn a_former_standby_keeps_its_stores_through_a_later_rollback() {
     }
     let b = Node::boot(&b_dir, &[]);
     holds_all(b.port, &acked);
-    hands_out_one_job_each(b.port, &acked);
+    hands_out_one_job_each(b, &b_dir, &acked);
 }
 
 /// #4548: a node that took over without a local document store keeps one
@@ -2014,7 +2037,7 @@ fn a_rollback_after_only_an_activation_is_refused() {
         Some(Record::Leading { ticket, .. }) => ticket.position,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let (_, end) = recover_copy(&pair.standby_dir());
     assert_eq!(end.total_events, fence, "the lock itself is not journaled");
     let (code, _, err) = pair.rollback("rollback-release", &pair.standby_dir(), &[]);
     assert_eq!(code, 1, "{err}");
@@ -2522,12 +2545,11 @@ fn cross_release_rollback_returns_the_lead_to_the_older_source() {
     // rewrites) it.
     let older_record = std::fs::read(pair.source_dir().join(handover::HANDOVER_NAME)).unwrap();
     let older = record_json(&pair.source_dir());
-    let mut source = pair.source(&[]);
+    let source = pair.source(&[]);
     holds_all(source.port, &acked);
     add_new(&mut acked, create_n(source.port, 1));
     holds_all(source.port, &acked);
-    hands_out_one_job_each(source.port, &acked);
-    source.kill();
+    hands_out_one_job_each(source, &pair.source_dir(), &acked);
 
     // This build reads the older one's `resumed` record, also without the
     // field that says whether the directory took over. Booting settles the
