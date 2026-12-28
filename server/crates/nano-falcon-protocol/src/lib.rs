@@ -225,6 +225,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4714: the layout-group request round-trips on the wire.
+    #[test]
+    fn layout_group_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "layoutGroup", "corr": 7, "rpc": {"hello": {"member": 1}}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::LayoutGroup { corr: 7, .. }));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3529: the follower read-index request round-trips on the wire in its
     /// camelCase spelling.
     #[test]
@@ -1861,6 +1873,14 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** A request of the layout group (#4714, ADR 0076),
+    /// in the format of `nano-server-raft::layout_group`. Answered by a
+    /// `CommandResult`: 200 with the answer, 503 with the reason otherwise. Sent
+    /// only to peers advertising [`cluster_join::FEATURE_LAYOUT_GROUP`].
+    LayoutGroup {
+        corr: u64,
+        rpc: Value,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -2483,6 +2503,7 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::LayoutGroup { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
@@ -2612,6 +2633,7 @@ impl ClientFrame {
             | F::GetByKey { .. }
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
+            | F::LayoutGroup { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.
             | F::Raft { .. }

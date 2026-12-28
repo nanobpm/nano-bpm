@@ -1926,6 +1926,23 @@ impl PeerLink {
         .await
     }
 
+    /// Sends a layout-group request (ADR 0076) on the Raft lane, like
+    /// [`raft_read_index`](Self::raft_read_index).
+    pub async fn layout_group(
+        &self,
+        rpc: Value,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            timeout,
+            |corr| ClientFrame::LayoutGroup { corr, rpc },
+        )
+        .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,

@@ -1824,6 +1824,7 @@ async fn handle_client_frame_body(
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::RaftReadIndex { .. } => "raft_read_index",
+        ClientFrame::LayoutGroup { .. } => "layout_group",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -3231,6 +3232,19 @@ async fn handle_client_frame_body(
                     corr,
                     status: if confirmed { 200 } else { 503 },
                     body: None,
+                });
+            });
+        }
+        ClientFrame::LayoutGroup { corr, rpc } => {
+            // Spawned like `Raft` below: it may wait for a disk write.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let (status, body) = server.answer_layout_group(rpc).await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(body),
                 });
             });
         }
