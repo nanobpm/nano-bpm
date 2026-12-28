@@ -503,6 +503,8 @@ impl Engine {
             .chain(instance.scopes.keys())
             .copied()
             .collect();
+        #[cfg(test)]
+        super::flow_scope::count_scope_entries(all.len());
         all.sort_unstable();
         all.dedup();
         all

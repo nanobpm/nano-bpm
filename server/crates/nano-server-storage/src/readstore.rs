@@ -162,17 +162,20 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
-    /// Caps retained terminal instances at `max_keep`, deleting up to
-    /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
-    /// evicted batch's summary (count, key range, start-time span — #1781). A
-    /// no-op for append-only sinks that don't retain state.
-    fn prune_terminal(
+    /// Advances a sweep that caps retained terminal instances at `max_keep`
+    /// (the oldest beyond the cap are deleted) by ONE small bounded step, and
+    /// returns what the step evicted (count, key range, start-time span;
+    /// #1781). The exporter thread calls it between batches until
+    /// [`RetentionSweep::is_done`](nanobpmn_read_model::RetentionSweep::is_done),
+    /// so a step must never run the whole sweep (#4618). `None` for sinks that
+    /// retain nothing to prune.
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
-        let _ = (max_keep, max_delete);
-        Ok(nanobpmn_read_model::EvictionSummary::default())
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        let _ = (max_keep, sweep);
+        Ok(None)
     }
 
     /// Permanently disables this shard's archived-correlation GC (#2291
@@ -301,14 +304,12 @@ impl ProjectionSink for ReadStore {
         Some(ReadStore::wal_bytes(self))
     }
 
-    fn prune_terminal(
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
-        Ok(ReadStore::prune_terminal_instances(
-            self, max_keep, max_delete,
-        )?)
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        Ok(Some(ReadStore::prune_terminal_step(self, max_keep, sweep)?))
     }
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
