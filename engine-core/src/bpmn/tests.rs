@@ -8197,13 +8197,11 @@ fn should_accept_an_event_subprocess_throw_referencing_its_enclosing_scope() {
     assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
 }
 
-/// An ad-hoc sub-process lowers to a job-backed task whose completion paths
-/// register no container (scope) subscription, so a boundaryless ad-hoc
-/// container can never reach its nested handlers: a targeted throw at it
-/// would silently compensate nothing. Reject it at deploy (#2720 review)
-/// until container subscriptions are supported for ad-hoc containers.
+/// An ad-hoc container records a compensation scope subscription like any other
+/// sub-process (#633), so a targeted throw may reference one without a boundary
+/// event of its own (Zeebe: `AdHocSubProcess extends SubProcess`).
 #[test]
-fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
+fn should_accept_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
     let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
   <bpmn:process id="comp" isExecutable="true">
@@ -8220,14 +8218,9 @@ fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
     <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="End" />
   </bpmn:process>
 </bpmn:definitions>"#;
-    match parse_bpmn(xml) {
-        Err(ParseError::InvalidProcess { reason, .. }) => assert_eq!(
-            reason,
-            "The referenced compensation activity 'Agent' must have either a compensation \
-             boundary event or be a subprocess"
-        ),
-        other => panic!("expected InvalidProcess, got {other:?}"),
-    }
+    let defs = parse_bpmn(xml).unwrap();
+    let throw = defs[0].element("Throw").unwrap();
+    assert_eq!(throw.kind.compensation_activity_ref(), Some("Agent"));
 }
 
 /// A prefixed foreign attribute with the same local name as a BPMN attribute

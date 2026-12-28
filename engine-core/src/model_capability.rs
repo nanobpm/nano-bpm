@@ -29,7 +29,11 @@ use crate::model::{AdHocToolKind, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY, JOB_PRIORITY_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[
+    RECEIVE_TASK_CAPABILITY,
+    JOB_PRIORITY_CAPABILITY,
+    ADHOC_COMPENSATION_CAPABILITY,
+];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -43,6 +47,11 @@ pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
 /// member of a partition does, the generic activation latch turns on Camunda's
 /// resolution (an undeclared priority is 0, an out-of-range one an incident).
 pub const JOB_PRIORITY_CAPABILITY: &str = "job-priority-v1";
+
+/// An ad-hoc sub-process that takes part in compensation (#633,
+/// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
+/// neither decode its compensation-throw tool nor replay its execution paths.
+pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -148,6 +157,9 @@ pub fn collect_definition_capabilities(
     });
     if tool_priority {
         push_unique(out, JOB_PRIORITY_CAPABILITY);
+    }
+    if def.adhoc.iter().any(|d| d.compensation) {
+        push_unique(out, ADHOC_COMPENSATION_CAPABILITY);
     }
 }
 
@@ -378,7 +390,11 @@ mod tests {
     fn every_released_shape_needs_no_capability() {
         assert_eq!(
             MODEL_CAPABILITIES,
-            &[RECEIVE_TASK_CAPABILITY, JOB_PRIORITY_CAPABILITY]
+            &[
+                RECEIVE_TASK_CAPABILITY,
+                JOB_PRIORITY_CAPABILITY,
+                ADHOC_COMPENSATION_CAPABILITY
+            ]
         );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());

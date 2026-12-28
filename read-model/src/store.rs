@@ -14627,6 +14627,10 @@ fn definition_element_rows(
                 nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
+                // An end event cannot be a tool, so the throw is intermediate.
+                nanobpmn_engine_core::AdHocToolKind::CompensationThrow { .. } => {
+                    "INTERMEDIATE_THROW_EVENT"
+                }
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
             };
             let name = (!tool.name.is_empty()).then(|| tool.name.clone());
@@ -33721,6 +33725,29 @@ mod element_instance_tests {
             store.element_instance(3002).unwrap().element_type,
             "END_EVENT"
         );
+    }
+
+    /// #633: a compensation throw run as an ad-hoc tool is pruned from the
+    /// executable graph, so its type comes from the container's catalog.
+    #[test]
+    fn an_adhoc_compensation_throw_tool_is_an_intermediate_throw_event() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+              <bpmn:process id="p">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:userTask id="A" />
+                  <bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+                </bpmn:adHocSubProcess>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let throw = rows.iter().find(|(id, ..)| id == "T").unwrap();
+        assert_eq!(throw.1, "INTERMEDIATE_THROW_EVENT");
     }
 
     /// #1173: `ElementKind::EscalationThrowEvent` likewise covers both the

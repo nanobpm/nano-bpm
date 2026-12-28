@@ -313,6 +313,7 @@ impl Check {
             cancel_remaining_instances: _,
             tools,
             inner_flows,
+            compensation: _,
         } = def;
         self.opt(container_id, completion_condition, Feel::Always);
         self.opt(container_id, active_elements_collection, Feel::Always);
@@ -340,7 +341,9 @@ impl Check {
                     propagate_all_parent_variables: _,
                     propagate_all_child_variables: _,
                 } => self.opt(element_id, process_id, Feel::Marked),
-                AdHocToolKind::SubProcess { start_event: _ } | AdHocToolKind::Other => {}
+                AdHocToolKind::SubProcess { start_event: _ }
+                | AdHocToolKind::CompensationThrow { activity_ref: _ }
+                | AdHocToolKind::Other => {}
             }
             self.io(element_id, io);
         }
