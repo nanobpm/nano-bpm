@@ -266,8 +266,9 @@ time with the same settings. Ask a node for it with:
 curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout
 ```
 
-`layout` is `null` until the nodes have agreed. `leader` is `null` while fewer than
-half of the `voters` can be reached. **The partitions do not wait for the layout**:
+`layout` is `null` until the nodes have agreed. `leader` is `null` on
+a node that sees no leader. A leader that lost the majority of the `voters` still
+names itself, but its `millisSinceQuorumAck` keeps growing. **The partitions do not wait for the layout**:
 they start and keep serving without it.
 
 The answer is `null` on a single node, and on a node whose data directory is older

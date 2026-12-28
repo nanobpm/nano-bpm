@@ -173,6 +173,7 @@ impl LayoutStore {
         .map_err(std::io::Error::other)?
     }
 
+    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
     async fn write<F>(&self, subject: ErrorSubject<NodeId>, change: F) -> StoreResult<()>
     where
         F: FnOnce(&mut Doc) -> bool + Send + 'static,
@@ -205,6 +206,7 @@ impl LayoutStore {
     }
 }
 
+#[allow(clippy::result_large_err, reason = "openraft's own error type")]
 fn snapshot_of(doc: &Doc) -> StoreResult<Snapshot<LayoutConfig>> {
     let data = serde_json::to_vec(&doc.layout).map_err(|e| {
         StorageError::from_io_error(

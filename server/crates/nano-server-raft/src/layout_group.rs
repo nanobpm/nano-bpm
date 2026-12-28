@@ -310,6 +310,7 @@ impl RaftNetworkFactory<LayoutConfig> for Network {
 }
 
 impl Connection {
+    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
     async fn send<T, E>(
         &self,
         message: RaftMessage,

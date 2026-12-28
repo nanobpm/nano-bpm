@@ -107,14 +107,13 @@ impl Cluster {
         self.wire.0.lock().unwrap()[&member].clone()
     }
 
-    /// Whether `member` leads and a quorum confirms it.
-    async fn has_quorum(&self, member: u32) -> bool {
-        let group = self.group(member);
-        let Some(raft) = group.raft.get() else {
-            return false;
-        };
-        let confirmed = tokio::time::timeout(Duration::from_secs(3), raft.ensure_linearizable());
-        matches!(confirmed.await, Ok(Ok(_)))
+    /// Whether `member` leads and a quorum confirmed it a moment ago.
+    fn has_quorum(&self, member: u32) -> bool {
+        let status = self.group(member).status();
+        status["leader"] == member
+            && status["millisSinceQuorumAck"]
+                .as_u64()
+                .is_some_and(|ms| ms < 3000)
     }
 
     async fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -232,13 +231,13 @@ async fn the_group_survives_restarts_and_an_emptied_member_stays_out() {
     // Two of three voters are up, but one of them may not vote. (A restarted
     // leader still calls itself the leader, so ask for a quorum.)
     tokio::time::sleep(Duration::from_secs(8)).await;
-    assert!(!c.has_quorum(1).await);
+    assert!(!c.has_quorum(1));
     assert!(c.group(0).raft.get().is_none());
     assert!(c.group(0).store.record().is_none());
 
     c.start(2);
     for attempt in 0.. {
-        if c.has_quorum(1).await || c.has_quorum(2).await {
+        if c.has_quorum(1) || c.has_quorum(2) {
             break;
         }
         assert!(attempt < 100, "1 and 2 have no leader");
