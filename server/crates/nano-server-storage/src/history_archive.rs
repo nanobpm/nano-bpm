@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+use crate::durable_fs::sync_dir;
+
 /// Default segment rotation size (compressed bytes).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1298,16 +1300,7 @@ fn persist_epoch(path: &Path, epoch: u64) -> io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    crate::snapstream::sync_rename_dir(path)
 }
 
 /// An archive target that ships each eviction batch to `nano-exporter`'s
@@ -2497,18 +2490,6 @@ pub fn read_segment_until(
         }
     }
     Ok(report)
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    // Directory handles cannot be fsynced portably on Windows; the file data
-    // itself is already synced.
-    Ok(())
 }
 
 /// `YYYYMMDD` (UTC) for a Unix-epoch milliseconds timestamp (civil-from-days,
