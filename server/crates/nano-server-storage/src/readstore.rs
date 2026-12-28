@@ -3022,7 +3022,7 @@ impl ReadModel {
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
     /// it is a valid change cursor for the console's instance stream. NOTE: this
     /// is NOT the compaction watermark — segment deletion uses the per-partition
-    /// vector from [`ReadModel::exported_watermarks`] (a global sum could pass
+    /// vector from [`ReadModel::sync_compaction_watermarks`] (a global sum could pass
     /// while a lagging shard still needs the segment).
     pub fn exported_position(&self) -> usize {
         self.topo()
@@ -3032,39 +3032,25 @@ impl ReadModel {
             .sum()
     }
 
-    /// Per-partition exported watermarks indexed by global partition id (length
-    /// `num_partitions`; non-owned partitions stay 0), each capped by its
-    /// exporting-pause hold (#3276) so neither a hard nor a soft pause lets the
-    /// journal compact past the position acknowledged when it took effect.
+    /// Per-partition compaction watermarks indexed by global partition id
+    /// (length `num_partitions`; non-owned partitions stay 0), each capped by
+    /// its exporting-pause hold (#3276) so neither a hard nor a soft pause lets
+    /// the journal compact past the position acknowledged when it took effect.
     /// Feeds [`crate::seglog::compact_multi`]'s per-partition export gate.
-    pub fn exported_watermarks(&self, num_partitions: usize) -> Vec<u64> {
+    ///
+    /// They are durable: every shard is synced first, because a power loss that
+    /// rewound a shard below the compacted journal would lose the events in
+    /// between (#4694). On an error the caller must not compact. Blocking file
+    /// I/O: call it on the blocking pool.
+    pub fn sync_compaction_watermarks(&self, num_partitions: usize) -> std::io::Result<Vec<u64>> {
+        let topo = self.topo();
         let mut v = vec![0u64; num_partitions];
-        for (&pid, &idx) in &self.topo().slot_by_partition {
-            if (pid as usize) < num_partitions {
-                let shard = &self.topo().shards[idx];
-                v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
-                    shard.exported_position() as u64,
-                    shard.exporting_state().1,
-                );
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let Some(watermark) = v.get_mut(pid as usize) {
+                *watermark = topo.shards[idx].sync_compaction_watermark()?;
             }
         }
-        v
-    }
-
-    /// Sum of every shard's compaction watermark (#3276): each shard's
-    /// `exported_position` capped by its exporting-pause hold. The single
-    /// value the single-partition compaction tick gates on.
-    pub fn compaction_watermark(&self) -> u64 {
-        self.topo()
-            .shards
-            .iter()
-            .map(|s| {
-                nanobpmn_engine_core::exporting_compaction_watermark(
-                    s.exported_position() as u64,
-                    s.exporting_state().1,
-                )
-            })
-            .sum()
+        Ok(v)
     }
 }
 
