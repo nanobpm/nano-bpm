@@ -132,7 +132,7 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     col(53, "decision_instances", "decision_instance_key"),
     col(54, "process_definitions", "is_latest"),
     // Flags an engine-state backfill of the live jobs' priorities.
-    col(58, "jobs", "priority"),
+    col(59, "jobs", "priority"),
 ];
 
 /// Every change in what the *projection* stores, by the first schema version

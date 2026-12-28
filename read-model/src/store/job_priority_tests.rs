@@ -174,7 +174,7 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
         .execute_batch(&format!(
             "UPDATE jobs SET priority = NULL; \
              UPDATE meta SET v = {} WHERE k = 'schema_version';",
-            JOB_PRIORITY_SCHEMA_VERSION - 1
+            super::JOB_PRIORITY_SCHEMA_VERSION - 1
         ))
         .unwrap();
     drop(store);
