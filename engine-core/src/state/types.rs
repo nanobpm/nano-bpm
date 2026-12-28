@@ -1476,9 +1476,10 @@ impl ProcessInstance {
 }
 
 /// An instance's compensable subscriptions, in completion order (oldest
-/// first), plus a per-scope count index DERIVED from them.
+/// first), plus a per-scope index DERIVED from them.
 ///
-/// The index answers "does scope `S` hold any subscription?" in O(1). Every
+/// The index answers "does scope `S` hold any subscription?" and "which
+/// completed element instances recorded one in `S`?" without a scan. Every
 /// completing sub-process and multi-instance child asks that question, so a
 /// linear scan would make a large sequential multi-instance run quadratic on
 /// the serialized engine path (#901 review). The index cannot drift from the
@@ -1498,13 +1499,20 @@ impl ProcessInstance {
 )]
 pub struct CompensationSubscriptions {
     items: Vec<CompensationSubscription>,
-    by_scope: BTreeMap<Key, usize>,
+    /// Scope -> element instances that recorded a subscription in it -> how
+    /// many each recorded. Never holds an empty map or a zero.
+    by_scope: BTreeMap<Key, BTreeMap<Key, usize>>,
 }
 
 impl CompensationSubscriptions {
     /// Appends a subscription (completion order is significant).
     pub fn push(&mut self, subscription: CompensationSubscription) {
-        *self.by_scope.entry(subscription.scope).or_default() += 1;
+        *self
+            .by_scope
+            .entry(subscription.scope)
+            .or_default()
+            .entry(subscription.element_instance_key)
+            .or_default() += 1;
         self.items.push(subscription);
     }
 
@@ -1514,9 +1522,14 @@ impl CompensationSubscriptions {
         self.items.retain(|c| {
             let kept = keep(c);
             if !kept {
-                if let Some(n) = by_scope.get_mut(&c.scope) {
-                    *n -= 1;
-                    if *n == 0 {
+                if let Some(recorded) = by_scope.get_mut(&c.scope) {
+                    if let Some(n) = recorded.get_mut(&c.element_instance_key) {
+                        *n -= 1;
+                        if *n == 0 {
+                            recorded.remove(&c.element_instance_key);
+                        }
+                    }
+                    if recorded.is_empty() {
                         by_scope.remove(&c.scope);
                     }
                 }
@@ -1531,9 +1544,24 @@ impl CompensationSubscriptions {
         self.by_scope.clear();
     }
 
-    /// Whether any subscription was recorded in `scope` (O(1)).
+    /// Whether any subscription was recorded in `scope` (no scan).
     pub fn has_scope(&self, scope: Key) -> bool {
         self.by_scope.contains_key(&scope)
+    }
+
+    /// Extends `scopes` with every scope nested in them that already completed:
+    /// a completed element instance with a subscription in a scope may itself
+    /// be the scope of further subscriptions, although it has left the live
+    /// scope tree. Cost: the subscriptions reached, not the whole history.
+    pub fn close_scopes(&self, scopes: &mut std::collections::BTreeSet<Key>) {
+        let mut pending: Vec<Key> = scopes.iter().copied().collect();
+        while let Some(scope) = pending.pop() {
+            for nested in self.by_scope.get(&scope).into_iter().flat_map(|r| r.keys()) {
+                if self.by_scope.contains_key(nested) && scopes.insert(*nested) {
+                    pending.push(*nested);
+                }
+            }
+        }
     }
 }
 
@@ -1601,9 +1629,13 @@ mod compensation_subscriptions_tests {
     /// The derived index must agree with a brute-force scan of the list after
     /// every kind of mutation.
     fn assert_index_consistent(subs: &CompensationSubscriptions) {
-        let mut expected: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut expected: BTreeMap<Key, BTreeMap<Key, usize>> = BTreeMap::new();
         for c in subs.iter() {
-            *expected.entry(c.scope).or_default() += 1;
+            *expected
+                .entry(c.scope)
+                .or_default()
+                .entry(c.element_instance_key)
+                .or_default() += 1;
         }
         assert_eq!(subs.by_scope, expected);
     }
@@ -1630,6 +1662,27 @@ mod compensation_subscriptions_tests {
         subs.clear();
         assert_index_consistent(&subs);
         assert!(subs.is_empty() && !subs.has_scope(2));
+    }
+
+    /// Two subscriptions of one element instance: removing one keeps the scope
+    /// reachable.
+    #[test]
+    fn close_scopes_reaches_every_completed_nested_scope() {
+        let mut subs: CompensationSubscriptions =
+            vec![sub(3, 2), sub(2, 1), sub(2, 1), sub(9, 8)].into();
+        let close = |subs: &CompensationSubscriptions| {
+            let mut scopes = std::collections::BTreeSet::from([1]);
+            subs.close_scopes(&mut scopes);
+            scopes.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(close(&subs), vec![1, 2]);
+        let mut first = true;
+        subs.retain(|c| c.scope != 1 || !std::mem::take(&mut first));
+        assert_index_consistent(&subs);
+        assert_eq!(close(&subs), vec![1, 2]);
+        subs.retain(|c| c.scope != 1);
+        assert_index_consistent(&subs);
+        assert_eq!(close(&subs), vec![1]);
     }
 
     #[test]
@@ -1838,6 +1891,14 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub path_roots: BTreeMap<Key, Key>,
+    /// The path (`path_roots` value) of each inner instance that ended, in the
+    /// order they ended (#633). A path finished at its LAST entry, whether or
+    /// not its last tool is compensable: that is its compensation order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub path_ends: Vec<Key>,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

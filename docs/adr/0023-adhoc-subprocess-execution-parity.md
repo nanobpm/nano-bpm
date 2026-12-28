@@ -158,7 +158,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
 - **Compensation inside ad-hoc** (#633): each `#innerInstance` path and the
   container are compensation scopes. Tool subscriptions are recorded in the inner
   instance that started the path (`AdHocToolActivated.path_root`), and the paths'
-  scope subscriptions when the container completes. A compensation throw is a tool
+  scope subscriptions when the container completes, in the order the paths
+  finished (`AdHocState::path_ends`). A path whose next tool failed to activate is
+  unfinished, so cancelling the container drops its subscriptions. A compensation throw is a tool
   kind (`AdHocToolKind::CompensationThrow`) whose handlers run in its own inner
   instance. Gated per definition by `AdHocSubProcessDef::compensation` and the
   `adhoc-compensation-v1` model capability.

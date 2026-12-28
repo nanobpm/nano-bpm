@@ -3732,24 +3732,46 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// The paths of `container_key` that still run: `(inner instance, root)`.
-    fn adhoc_live_paths<'a>(
-        instance: &'a state::ProcessInstance,
-        adhoc: &'a state::AdHocState,
-    ) -> impl Iterator<Item = (Key, Key)> + 'a {
-        adhoc
+    /// The unfinished execution paths of an ad-hoc container (#633), as the
+    /// scopes they span: each path's root and its running inner instances. A
+    /// path is also unfinished while the activation of its next tool is parked
+    /// on a container incident: that tool has no inner instance yet.
+    fn adhoc_unfinished_paths(
+        &self,
+        instance: &state::ProcessInstance,
+        adhoc: &state::AdHocState,
+        container_key: Key,
+    ) -> BTreeSet<Key> {
+        let running = adhoc
             .path_roots
             .iter()
             .filter(|(inner, _)| instance.active.contains_key(inner))
-            .map(|(inner, root)| (*inner, *root))
+            .flat_map(|(inner, root)| [*inner, *root]);
+        let parked = instance
+            .incidents
+            .iter()
+            .filter_map(|k| self.state.incidents.get(k))
+            .filter(|i| {
+                i.state == state::IncidentState::Active && i.element_instance_key == container_key
+            })
+            .filter_map(|i| match &i.redrive {
+                Some(
+                    state::IoMappingRedrive::AdHocToolActivation { path_root, .. }
+                    | state::IoMappingRedrive::AdHocToolJobType { path_root, .. },
+                ) => *path_root,
+                _ => None,
+            });
+        running.chain(parked).collect()
     }
 
     /// The scope subscriptions of a completing container's finished execution
     /// paths (#633, Zeebe `AdHocSubProcessInnerInstanceProcessor`
     /// `createCompensationSubscription`): one per path that completed a
-    /// compensable activity, oldest completion first. Nothing can trigger them
-    /// before the container completes, so they are recorded only then. A path
-    /// still running is being cancelled and records none.
+    /// compensable activity, in the order the paths finished. Nothing can
+    /// trigger them before the container completes, so they are recorded only
+    /// then, all at once. An unfinished path is being cancelled and records
+    /// none. The cost is the container's own paths, not the instance's
+    /// compensation history.
     pub(super) fn adhoc_path_seal_events(
         &self,
         instance_key: Key,
@@ -3761,34 +3783,29 @@ impl Engine {
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return Vec::new();
         };
-        if adhoc.path_roots.is_empty() {
+        // Only these events record in the container's own scope: once there,
+        // they are done (the container then waited on its `end` listeners).
+        if adhoc.path_ends.is_empty() || instance.compensable.has_scope(container_key) {
             return Vec::new();
         }
-        let live: BTreeSet<Key> = Self::adhoc_live_paths(instance, adhoc)
-            .map(|(_, root)| root)
+        let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
+        // Newest first, so a path is met at its last end.
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        let mut finished: Vec<Key> = adhoc
+            .path_ends
+            .iter()
+            .rev()
+            .copied()
+            .filter(|root| {
+                seen.insert(*root)
+                    && !unfinished.contains(root)
+                    && instance.compensable.has_scope(*root)
+            })
             .collect();
-        let roots: BTreeSet<Key> = adhoc.path_roots.values().copied().collect();
-        // Path -> position of its newest subscription (a path completes with
-        // its last activity).
-        let mut newest: BTreeMap<Key, usize> = BTreeMap::new();
-        let mut sealed: BTreeSet<Key> = BTreeSet::new();
-        for (i, sub) in instance.compensable.iter().enumerate() {
-            if roots.contains(&sub.scope) && !live.contains(&sub.scope) {
-                newest.insert(sub.scope, i);
-            }
-            if sub.scope_subscription {
-                sealed.insert(sub.element_instance_key);
-            }
-        }
-        let mut order: Vec<(usize, Key)> = newest
+        finished.reverse();
+        finished
             .into_iter()
-            .filter(|(root, _)| !sealed.contains(root))
-            .map(|(root, i)| (i, root))
-            .collect();
-        order.sort_unstable();
-        order
-            .into_iter()
-            .map(|(_, root)| Event::CompensationSubscriptionCreated {
+            .map(|root| Event::CompensationSubscriptionCreated {
                 instance_key,
                 element_instance_key: root,
                 element_id: adhoc_inner_instance_id(&adhoc.element_id),
@@ -3801,27 +3818,6 @@ impl Engine {
             .collect()
     }
 
-    /// Extends `scopes` with every compensation scope that dies with them
-    /// (#633): the execution paths of the ad-hoc containers among them, and the
-    /// scopes nested in their scope subscriptions.
-    pub(super) fn close_compensation_scopes(
-        instance: &state::ProcessInstance,
-        scopes: &mut BTreeSet<Key>,
-    ) {
-        for (container, adhoc) in &instance.adhoc_instances {
-            if scopes.contains(container) {
-                scopes.extend(adhoc.path_roots.values().copied());
-            }
-        }
-        // A scope subscription is recorded after everything nested in it, so
-        // one newest-first pass reaches the closure.
-        for sub in instance.compensable.iter().rev() {
-            if sub.scope_subscription && scopes.contains(&sub.scope) {
-                scopes.insert(sub.element_instance_key);
-            }
-        }
-    }
-
     /// Drops the compensation state of the paths a cancelling container cuts
     /// short (#633, Zeebe `deleteSubscriptionsOfSubprocess` on the terminated
     /// inner instances). Finished paths keep theirs.
@@ -3832,22 +3828,11 @@ impl Engine {
     ) -> Option<Event> {
         let instance = self.state.instances.get(&instance_key)?;
         let adhoc = instance.adhoc_instances.get(&container_key)?;
-        let mut scopes: BTreeSet<Key> = BTreeSet::new();
-        for (inner, root) in Self::adhoc_live_paths(instance, adhoc) {
-            scopes.insert(inner);
-            scopes.insert(root);
-            scopes.extend(self.scope_descendants(instance_key, inner));
+        let mut scopes = self.adhoc_unfinished_paths(instance, adhoc, container_key);
+        for path in scopes.clone() {
+            scopes.extend(self.scope_descendants(instance_key, path));
         }
-        Self::close_compensation_scopes(instance, &mut scopes);
-        let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
-            || instance
-                .compensation_waits
-                .values()
-                .any(|w| scopes.contains(&w.scope));
-        clears_any.then(|| Event::ScopedCompensationCleared {
-            instance_key,
-            scopes: scopes.into_iter().collect(),
-        })
+        Self::compensation_cleared_event(instance, scopes)
     }
 
     /// Deferred completion of an ad-hoc sub-process container whose `end`

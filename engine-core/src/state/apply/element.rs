@@ -100,6 +100,9 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     parent_scope.and_then(|parent| instance.adhoc_instances.get_mut(&parent))
                 {
                     adhoc.path_seeds.remove(element_instance_key);
+                    if let Some(root) = adhoc.path_roots.get(element_instance_key) {
+                        adhoc.path_ends.push(*root);
+                    }
                 }
                 // Zeebe drops a scope's local variables (an activity's input
                 // mappings, a sub-process's or multi-instance child's locals) when
@@ -657,6 +660,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         completion_condition_fulfilled: false,
                         path_seeds: std::collections::BTreeMap::new(),
                         path_roots: std::collections::BTreeMap::new(),
+                        path_ends: Vec::new(),
                     },
                 );
             }

@@ -416,3 +416,116 @@ fn only_a_compensating_container_requires_the_capability() {
         }
     )));
 }
+
+/// A path whose next tool failed to activate waits on a container incident with
+/// no inner instance of its own. It is unfinished, so cancelling the container
+/// drops its subscriptions too.
+#[test]
+fn cancelling_drops_a_path_waiting_on_a_failed_tool_activation() {
+    let failing_input = r#"<bpmn:serviceTask id="C"><bpmn:extensionElements><zeebe:taskDefinition type="C" /><zeebe:ioMapping><zeebe:input source="=assert(missing, missing != null)" target="x" /></zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#;
+    let failing_type = r#"<bpmn:serviceTask id="C"><bpmn:extensionElements><zeebe:taskDefinition type="=missing" /></bpmn:extensionElements></bpmn:serviceTask>"#;
+    for failing in [failing_input, failing_type] {
+        let inner = format!(
+            r#"{}{}{failing}<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />
+               <bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#,
+            compensable_task("A"),
+            compensable_task("B"),
+        );
+        let mut run = Run::start(model("p", &activating(r#"["A","B"]"#), &inner, ""));
+        run.complete("A");
+        assert_eq!(
+            run.engine.instance(run.inst).unwrap().incidents.len(),
+            1,
+            "C's activation failed"
+        );
+        run.apply(Command::SetVariables {
+            scope_key: run.inst,
+            variables: vars(&[("stop", Value::Bool(true))]),
+            local: false,
+        });
+        run.complete("B");
+        run.complete("next");
+        assert!(run.open("undo-A").is_empty(), "A's path never finished");
+        run.complete("undo-B");
+        assert!(run.done());
+    }
+}
+
+/// A path completes with its LAST tool, compensable or not: paths are
+/// compensated in that order, not in the order of their last compensable tool.
+#[test]
+fn paths_are_compensated_in_the_order_they_finished() {
+    let inner = format!(
+        r#"{}{}{}<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />"#,
+        compensable_task("A"),
+        compensable_task("B"),
+        task("C", ""),
+    );
+    let mut run = Run::start(model("p", &activating(r#"["A","B"]"#), &inner, ""));
+    run.complete("A");
+    run.complete("B");
+    run.complete("C");
+    let events = run.complete("next");
+    let handlers = events.iter().find_map(|e| match e {
+        Event::CompensationTriggered { handlers, .. } => Some(handlers.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        handlers,
+        Some(vec!["undo-B".to_string(), "undo-A".to_string()]),
+        "B's path finished before A -> C did"
+    );
+}
+
+/// Interrupting an enclosing sub-process drops the subscriptions of every scope
+/// that already completed inside it, whether an ad-hoc container (whose runtime
+/// record is gone by then) or an embedded sub-process.
+#[test]
+fn interrupting_an_enclosing_scope_drops_completed_nested_scopes() {
+    let adhoc = format!(
+        r#"<bpmn:adHocSubProcess id="nested">{}{}</bpmn:adHocSubProcess>"#,
+        activating(r#"["A"]"#),
+        compensable_task("A"),
+    );
+    let embedded = format!(
+        r#"<bpmn:subProcess id="nested"><bpmn:startEvent id="ns" />{}<bpmn:endEvent id="ne" />
+             <bpmn:sequenceFlow id="n1" sourceRef="ns" targetRef="A" />
+             <bpmn:sequenceFlow id="n2" sourceRef="A" targetRef="ne" /></bpmn:subProcess>"#,
+        compensable_task("A"),
+    );
+    for nested in [adhoc, embedded] {
+        let xml = format!(
+            r#"
+          <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                            xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:subProcess id="outer">
+                <bpmn:startEvent id="os" />
+                {nested}
+                {wait}
+                <bpmn:endEvent id="oe" />
+                <bpmn:sequenceFlow id="o1" sourceRef="os" targetRef="nested" />
+                <bpmn:sequenceFlow id="o2" sourceRef="nested" targetRef="wait" />
+                <bpmn:sequenceFlow id="o3" sourceRef="wait" targetRef="oe" />
+              </bpmn:subProcess>
+              <bpmn:boundaryEvent id="stop" attachedToRef="outer"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+              {after}
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="outer" />
+              <bpmn:sequenceFlow id="f2" sourceRef="outer" targetRef="e" />
+              <bpmn:sequenceFlow id="f3" sourceRef="stop" targetRef="after" />
+              <bpmn:sequenceFlow id="f4" sourceRef="after" targetRef="e" />
+            </bpmn:process>
+          </bpmn:definitions>"#,
+            wait = task("wait", ""),
+            after = task("after", ""),
+        );
+        let mut run = Run::start(crate::bpmn::parse_bpmn(&xml).unwrap().remove(0));
+        run.complete("A");
+        assert!(run.compensable() > 0 && run.open("wait").len() == 1);
+        run.apply(Command::TriggerTimers { now: 60_000 });
+        assert_eq!(run.open("after").len(), 1, "outer was interrupted");
+        assert_eq!(run.compensable(), 0, "nothing is left to compensate");
+    }
+}
