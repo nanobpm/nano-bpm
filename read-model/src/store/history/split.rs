@@ -49,7 +49,8 @@ pub struct SplitConfig {
     pub batch_units: usize,
     /// What retention may do.
     pub retention: RetentionMode,
-    /// Byte budget of the history for `Drop` and `Archive`.
+    /// Byte budget of the hot store and the history together, for `Drop` and
+    /// `Archive`.
     pub max_bytes: u64,
     /// Fixed cap on process instances in the history; `0` for none. Applies in
     /// every mode; in `Archive` only to archived segments.
@@ -559,7 +560,8 @@ impl ReadStore {
             let since = split.confirmed.load(Ordering::Acquire);
             // A synced commit makes every commit before it durable too.
             hot::durably(&mut conn, |tx| {
-                hot::set(tx, "confirmed_at", hot::exported(tx)? as i64)?;
+                let count = hot::control(tx, "confirmations")?;
+                hot::set(tx, "confirmations", count + 1)?;
                 Ok(hot::ownership(tx, Some(since))?)
             })?
         };

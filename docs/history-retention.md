@@ -128,6 +128,11 @@ leaves the search results once it has moved.
 
 - The modes above keep their meaning, but retention is less precise: it drops
   one whole sealed file at a time.
+- The byte budget covers the read model and its history files together, and the
+  default budget credits both as the current read-model size. Free pages in the
+  read model's file are not credited. The old terminal archive
+  (`<read model>.incomplete.sqlite`) is credited in `drop` mode, which can
+  delete it, and otherwise deducted like the terminal archive.
 - A fixed cap counts process instances. On a partition that only holds messages
   it counts the instances its message correlations belong to.
 - In `archive` mode a file that holds message correlations of instances on
@@ -144,7 +149,11 @@ leaves the search results once it has moved.
   only the old terminal archive held can be deleted by instance, not by single
   decision evaluation.
 - A missing or unreadable history file is an error, never an expiry. The node
-  does not replace it with an empty one.
+  does not replace it with an empty one. A history file of another shard or node
+  is refused too, and never deleted.
+- Back up and restore the read model, its history files and its ownership record
+  (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
+  a read model that is older than its ownership record.
 - There is no way back in place. A build or a configuration without the split
   refuses a read model that has been split, and also refuses to start when only
   its history files are left. Remove those files only to give that history up.
@@ -413,7 +422,7 @@ deletes nothing if no floor was recorded.
 | Metric | Meaning |
 |---|---|
 | `nanobpm_history_retention_mode{mode}` | `1` on the active mode (`off`, `archive`, `drop` or `fixed`) |
-| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `terminal_archive` (at startup; the never-pruned #831 terminal-audit archive, #2274), `budget`, `disk_free`, `reserve` |
+| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup; with its separate history files), `terminal_archive` (at startup; the never-pruned #831 terminal-audit archive, #2274), `budget`, `disk_free`, `reserve` |
 | `nanobpm_history_evicted_instances_total{mode}` | Evicted instances: `archive` (archived first) or `drop` (deleted without an archive) |
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |

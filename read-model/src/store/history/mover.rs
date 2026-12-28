@@ -292,11 +292,7 @@ impl ReadStore {
                 ..Segment::default()
             })
         })?;
-        let store_id = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::control(&conn, "store_id")?
-        };
-        split.store.create_segment(segment.id, store_id, now)?;
+        split.store.create_segment(segment.id, now)?;
         split.step("segment created, not listed")?;
         let sizes = segment_sizes(split)?;
         let segment = write(&|tx| {

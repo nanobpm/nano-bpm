@@ -317,6 +317,7 @@ pub(super) fn ownership_in_batch(
         store_id: control(conn, "store_id")?,
         epoch: n("epoch")?,
         version: n("version")?,
+        confirmations: n("confirmations")?,
         committed_seq: n("committed_seq")?,
         next_seq: n("next_seq")?,
         next_segment: n("next_segment")?,

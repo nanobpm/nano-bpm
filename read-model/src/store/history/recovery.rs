@@ -90,6 +90,10 @@ impl ReadStore {
         let ledger = split.store.confirmed()?;
         let files = split.store.existing_segments()?;
         let accept = split.config.accept_loss;
+        // From here on a segment of another pair cannot be opened.
+        split
+            .store
+            .bind(ledger.as_ref().map_or(known, |own| own.store_id));
         let recovered = match (known, ledger) {
             (0, None) if !files.is_empty() => {
                 if !accept {
@@ -109,18 +113,24 @@ impl ReadStore {
                 return Err(unproven("the history belongs to another hot store"));
             }
             (_, Some(own)) => {
-                let (committed, version) = {
+                let (committed, version, confirmations) = {
                     let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         hot::control(&conn, "committed_seq")? as u64,
                         hot::control(&conn, "version")? as u64,
+                        hot::control(&conn, "confirmations")? as u64,
                     )
                 };
                 // An older copy of the hot store was put back: it would hide,
-                // and rebuild, what the history already owns, or show what was
-                // deleted since. The mirror never runs ahead of a durable hot
-                // record, so a crash cannot look like this.
-                if committed < own.committed_seq || version < own.version {
+                // and rebuild, what the history already owns, show what was
+                // deleted since, or replace what only the mirror still has (an
+                // unsent answer). The mirror never runs ahead of a durable hot
+                // record, so neither a crash nor an interrupted rebuild can
+                // look like this.
+                if committed < own.committed_seq
+                    || version < own.version
+                    || confirmations < own.confirmations
+                {
                     return Err(unproven("the hot store is older than the ownership record"));
                 }
                 split.confirmed.store(own.version, Ordering::Release);
@@ -137,6 +147,7 @@ impl ReadStore {
                 if known == 0 {
                     install(tx, split, recovered.as_ref())?;
                     hot::adopt_instances(tx)?;
+                    split.store.bind(hot::control(tx, "store_id")?);
                 }
                 let partition = hot::control(tx, "partition")?;
                 if partition as u64 != split.config.partition {
@@ -147,16 +158,24 @@ impl ReadStore {
             })?;
         }
         // Finish a creation or removal of a file that a crash interrupted.
-        let listed: Vec<u64> = {
+        let (own_id, listed): (i64, Vec<u64>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::segments(&conn)?.into_iter().map(|s| s.id).collect()
+            (
+                hot::control(&conn, "store_id")?,
+                hot::segments(&conn)?.into_iter().map(|s| s.id).collect(),
+            )
         };
         for id in split.store.existing_segments()? {
             if listed.contains(&id) {
                 // Brings its schema up to this build's.
                 split.store.describe_segment(id)?;
-            } else {
+            } else if split.store.segment_owner(id)? == own_id {
                 split.store.drop_segment(id)?;
+            } else {
+                // Not a leftover of this pair, so not this pair's to delete.
+                return Err(unproven(format!(
+                    "history file {id} belongs to another read model"
+                )));
             }
         }
         self.confirm_split(split)?;
@@ -179,10 +198,25 @@ impl ReadStore {
     /// An ownership record derived from the files alone. It cannot know which
     /// copies were released, deleted or expired.
     fn adopt_files(&self, split: &Split, files: &[u64]) -> Result<Ownership, HistoryError> {
+        // They must be of one pair: nothing else says whose they are.
+        let mut owners = BTreeSet::new();
+        for id in files {
+            owners.insert(split.store.segment_owner(*id)?);
+        }
+        let mut owners = owners.into_iter();
+        let (Some(store_id), None) = (owners.next(), owners.next()) else {
+            return Err(unproven(
+                "the history files belong to different read models",
+            ));
+        };
+        split.store.bind(store_id);
         let mut own = Ownership {
-            store_id: new_store_id(),
+            store_id,
             epoch: 1,
             version: 1,
+            // The pair keeps its name. Above any count it can have reached, so
+            // that a copy of the lost hot store is still an older one.
+            confirmations: now_ms(),
             ..Ownership::default()
         };
         for id in files {
@@ -504,6 +538,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         ("store_id", own.store_id),
         ("epoch", own.epoch as i64),
         ("version", version as i64),
+        ("confirmations", own.confirmations as i64),
         ("committed_seq", own.committed_seq as i64),
         ("next_seq", next_seq as i64),
         ("next_segment", next_segment as i64),

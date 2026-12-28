@@ -9,7 +9,7 @@ use nanobpmn_engine_core::Key;
 use super::split::is_visible;
 use super::split::{RetentionMode, Split, SplitView};
 use super::{Expired, HistoryError, Scope, Segment, UnitId, hot};
-use crate::store::{ReadStore, archive_line};
+use crate::store::{ReadStore, archive_line, page_stats};
 
 /// Takes archive records. What it returned `Ok` for is archived durably.
 pub type ArchiveSink<'a> = &'a mut dyn FnMut(&[String]) -> std::io::Result<()>;
@@ -89,6 +89,23 @@ impl Split {
 }
 
 impl ReadStore {
+    /// The bytes the history files take, `0` without the split. A file whose
+    /// size cannot be read counts as nothing: retention stops with an error on
+    /// it, so a budget that is too small then deletes nothing.
+    pub fn split_history_bytes(&self) -> u64 {
+        let Some(split) = &self.split else {
+            return 0;
+        };
+        let segments = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::segments(&conn).unwrap_or_default()
+        };
+        segments
+            .iter()
+            .map(|s| split.store.segment_bytes(s.id).unwrap_or(0))
+            .fold(0, u64::saturating_add)
+    }
+
     /// Archives what the mode asks for, then drops the oldest segments while
     /// the history exceeds its limits. In `Archive` mode a segment is dropped
     /// only once every unit in it was acknowledged; without a `sink` nothing
@@ -107,15 +124,18 @@ impl ReadStore {
             }
             // Void copies must not count as history.
             self.apply_pending_removals(split)?;
-            let (segments, committed, busy) = {
+            let (segments, committed, busy, hot_bytes) = {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     hot::segments(&conn)?,
                     hot::control(&conn, "committed_seq")? as u64,
                     hot::removals_pending(&conn)?,
+                    // Free pages are no history, and the hot store reuses them.
+                    page_stats(&conn).1,
                 )
             };
-            let mut bytes = 0;
+            // One budget covers both stores.
+            let mut bytes = hot_bytes;
             for s in &segments {
                 // A missing file is an error to repair, not space that is free.
                 bytes += split.store.segment_bytes(s.id)?;

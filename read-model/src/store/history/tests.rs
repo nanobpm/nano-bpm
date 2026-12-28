@@ -187,6 +187,20 @@ impl Rig {
         }
     }
 
+    /// A copy of the hot store as a backup takes it.
+    fn back_up_hot(&self) -> PathBuf {
+        let copy = self.dir.join("backup");
+        let src = rusqlite::Connection::open(self.path()).unwrap();
+        src.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        copy
+    }
+
+    fn restore_hot(&mut self, copy: &std::path::Path) {
+        self.lose_hot();
+        std::fs::rename(copy, self.path()).unwrap();
+    }
+
     fn files(&self, part: &str) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = std::fs::read_dir(&self.dir)
             .unwrap()
@@ -651,15 +665,10 @@ fn an_older_hot_store_is_refused() {
     run(&mut rig, 1..=1);
     rig.crash();
     rig.store = None;
-    let copy = rig.dir.join("backup");
-    let src = rusqlite::Connection::open(rig.path()).unwrap();
-    src.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
-        .unwrap();
-    drop(src);
+    let copy = rig.back_up_hot();
     rig.open().unwrap();
     rig.drain();
-    rig.lose_hot();
-    std::fs::rename(&copy, rig.path()).unwrap();
+    rig.restore_hot(&copy);
     let err = rig.open().unwrap_err();
     assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
 }
@@ -1598,17 +1607,12 @@ fn a_hot_store_from_before_a_deletion_is_refused() {
     rig.drain();
     rig.crash();
     rig.store = None;
-    let copy = rig.dir.join("backup");
-    let src = rusqlite::Connection::open(rig.path()).unwrap();
-    src.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
-        .unwrap();
-    drop(src);
+    let copy = rig.back_up_hot();
     rig.open().unwrap();
     // Nothing is handed off after it.
     rig.push([deleted(1)]);
     rig.drain();
-    rig.lose_hot();
-    std::fs::rename(&copy, rig.path()).unwrap();
+    rig.restore_hot(&copy);
     let err = rig.open().unwrap_err();
     assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
 }
@@ -2136,4 +2140,172 @@ fn a_late_change_brings_no_parked_tokens_back() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(parked, [2]);
+}
+
+/// An older hot store is refused although nothing was handed off or deleted
+/// since: only the mirror still has the answer, and the log is compacted.
+#[test]
+fn a_hot_store_from_before_an_unsent_answer_is_refused() {
+    let mut rig = Rig::with(SplitConfig {
+        partition: 1,
+        ..SplitConfig::default()
+    });
+    let key = compose_key(1, 10);
+    let (_, consumed) = remote(key, compose_key(0, 500));
+    rig.push([created(key, None)]);
+    let copy = rig.back_up_hot();
+    rig.push([consumed]);
+    rig.store().refresh_split_log_bound().unwrap();
+    rig.floor = rig.store().split_log_bound().unwrap().unwrap();
+    assert_eq!(rig.floor, 2, "nothing holds the log");
+    rig.restore_hot(&copy);
+    let err = rig.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+    // The mirror was not overwritten: without the old copy it recovers.
+    rig.lose_hot();
+    rig.open().unwrap();
+    let update = rig.store().split_update_for(0, 10).unwrap().unwrap();
+    assert_eq!(update.answers.len(), 1);
+}
+
+/// A crash at any step of a rebuild leaves a hot store that is not older than
+/// the mirror.
+#[test]
+fn a_rebuild_interrupted_anywhere_is_not_taken_for_an_older_hot_store() {
+    for n in 0.. {
+        let mut rig = Rig::new();
+        run(&mut rig, 1..=2);
+        rig.drain();
+        let seen = rig.crash_at(n);
+        let done = rig.rebuild().is_ok();
+        rig.crash();
+        rig.check("rebuilt after the crash");
+        if done {
+            assert!(seen.load(Ordering::Relaxed) >= 2);
+            break;
+        }
+    }
+}
+
+/// Two shards number their files alike, so only the owner in a file tells them
+/// apart. A swapped one is refused before it is read, migrated or deleted.
+#[test]
+fn a_history_file_of_another_shard_is_refused() {
+    let shard = |instances: std::ops::RangeInclusive<Key>| {
+        let mut rig = Rig::new();
+        run(&mut rig, instances);
+        rig.drain();
+        rig
+    };
+    let (mut ours, mut theirs) = (shard(1..=2), shard(3..=4));
+    ours.crash();
+    theirs.store = None;
+    let own = ours.files("segment")[0].clone();
+    let foreign = theirs.files("segment")[0].clone();
+    assert_eq!(own.file_name(), foreign.file_name());
+
+    // While the shard is open.
+    let kept = ours.dir.join("kept");
+    std::fs::rename(&own, &kept).unwrap();
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", own.display()));
+    }
+    std::fs::copy(&foreign, &own).unwrap();
+    let view = ours.store().split_view(Scope::All);
+    assert!(matches!(view, Err(HistoryError::Unreadable { .. })));
+
+    // At startup, with or without the hot store.
+    ours.store = None;
+    let content = std::fs::read(&own).unwrap();
+    let err = ours.open().unwrap_err();
+    assert!(matches!(err, HistoryError::Unreadable { .. }), "{err}");
+    let hot = ours.back_up_hot();
+    ours.lose_hot();
+    let err = ours.open().unwrap_err();
+    assert!(matches!(err, HistoryError::Unreadable { .. }), "{err}");
+    ours.restore_hot(&hot);
+    assert_eq!(std::fs::read(&own).unwrap(), content, "it was changed");
+
+    // Under a number the shard does not list, it is not a leftover to delete.
+    std::fs::rename(&kept, &own).unwrap();
+    let extra = ours.dir.join("shard.history.9.sqlite");
+    let conn = rusqlite::Connection::open(&foreign).unwrap();
+    conn.execute("UPDATE split_meta SET v = 9 WHERE k = 'segment'", [])
+        .unwrap();
+    drop(conn);
+    std::fs::copy(&foreign, &extra).unwrap();
+    let err = ours.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+    assert!(extra.exists());
+
+    // Nor may the operator's acceptance merge the two.
+    let hot = ours.back_up_hot();
+    ours.lose_hot();
+    for f in ours.files("ledger") {
+        std::fs::remove_file(f).unwrap();
+    }
+    ours.config.accept_loss = true;
+    let err = ours.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+    std::fs::remove_file(&extra).unwrap();
+    ours.open().unwrap();
+    ours.check("adopted");
+    // What was lost cannot come back over what was adopted.
+    ours.config.accept_loss = false;
+    ours.restore_hot(&hot);
+    let err = ours.open().unwrap_err();
+    assert!(matches!(err, HistoryError::OwnershipUnproven(_)), "{err}");
+}
+
+/// A recalled instance needs the log from the change that took it back, not
+/// from where its copy in the history ends.
+#[test]
+fn a_recall_after_compaction_survives_the_loss_of_the_hot_store() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    run(&mut rig, 2..=5);
+    rig.drain();
+    rig.store().refresh_split_log_bound().unwrap();
+    rig.floor = rig.store().split_log_bound().unwrap().unwrap();
+    assert_eq!(rig.floor, rig.log.len() as u64);
+    let before = rig.floor;
+    rig.push([updated(1, 7)]);
+    assert_eq!(rig.places()[&1], Place::Hot);
+    rig.store().refresh_split_log_bound().unwrap();
+    assert_eq!(rig.store().split_log_bound().unwrap(), Some(before));
+    rig.lose_hot();
+    rig.open().unwrap();
+    rig.check("recalled again");
+    rig.drain();
+    rig.check("handed off again");
+}
+
+/// The budget is one for both stores, and what is there fits a budget of the
+/// same size.
+#[test]
+fn the_byte_budget_covers_the_hot_store_and_the_history() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=3);
+    rig.drain();
+    let store = rig.store();
+    let history = store.split_history_bytes();
+    let files = rig.files("segment").len();
+    assert_eq!(files, 3);
+    let used = store.db_page_stats().1 + history;
+    let limit = |max_bytes| {
+        store.set_split_limits(super::split::RetentionLimits {
+            mode: RetentionMode::Drop,
+            max_bytes,
+            max_instances: 0,
+        });
+        store.enforce_retention(None).unwrap().segments
+    };
+    assert_eq!(limit(used), 0);
+    // The history alone is far below this.
+    assert_eq!(limit(used - 1), 1);
 }

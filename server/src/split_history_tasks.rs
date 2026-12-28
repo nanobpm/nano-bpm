@@ -277,11 +277,10 @@ mod tests {
 
     use super::*;
 
-    /// A backlog larger than the budget leaves the pass, so retention, the
-    /// mirror and the shutdown check get their turn under sustained load.
-    #[test]
-    fn a_backlog_does_not_keep_a_pass_from_ending() {
-        let dir = std::env::temp_dir().join(format!("split-move-budget-{}", std::process::id()));
+    /// A split store in a directory of its own with three completed instances,
+    /// none of them moved.
+    fn completed(name: &str) -> (std::path::PathBuf, ReadStore) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let events: Vec<Event> = (1..=3)
@@ -318,6 +317,54 @@ mod tests {
             store.finish_split_rebuild().unwrap();
         }
         store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        (dir, store)
+    }
+
+    /// A restart on a full disk credits the history it already has: the budget
+    /// is not smaller than what is there, and nothing is dropped for it.
+    #[test]
+    fn the_budget_credits_the_history_files() {
+        const GB: u64 = 1_000_000_000;
+        let (dir, store) = completed("split-budget-credit");
+        while move_backlog(&store, Duration::ZERO).unwrap() {}
+        let history = store.split_history_bytes();
+        assert!(history > 0);
+        let (reusable, kept) = crate::history_footprint([&store].into_iter(), true);
+        assert_eq!((reusable, kept), (store.db_page_stats().1 + history, 0));
+
+        // Free space is at the reserve: what is there is all there may be.
+        let budget = crate::history_budget_bytes(100 * GB, 10 * GB, reusable, kept, 10 * GB);
+        store.set_split_limits(limits(
+            crate::ShardRetention::Adaptive { high_bytes: budget },
+            false,
+        ));
+        assert_eq!(store.enforce_retention(None).unwrap().segments, 0);
+
+        // The incomplete records count as reusable only where they may go.
+        let conn = rusqlite::Connection::open(dir.join("read-model.incomplete.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE process_instances (key INTEGER)")
+            .unwrap();
+        drop(conn);
+        let (_, records) = store.incomplete_records().unwrap();
+        assert!(records > 0);
+        let shards = || [&store].into_iter();
+        assert_eq!(
+            crate::history_footprint(shards(), true),
+            (reusable + records, 0)
+        );
+        assert_eq!(
+            crate::history_footprint(shards(), false),
+            (reusable, records)
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backlog larger than the budget leaves the pass, so retention, the
+    /// mirror and the shutdown check get their turn under sustained load.
+    #[test]
+    fn a_backlog_does_not_keep_a_pass_from_ending() {
+        let (dir, store) = completed("split-move-budget");
         // Each call moves one batch of one instance.
         for backlog in [true, true, true, false] {
             assert_eq!(move_backlog(&store, Duration::ZERO).unwrap(), backlog);

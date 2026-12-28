@@ -167,7 +167,7 @@ impl<'a> SplitBatch<'a> {
                 Ok(Route::Skip)
             }
             Held::Yes(h) => {
-                self.recall(conn, &h)?;
+                self.recall(conn, &h, position)?;
                 self.track(key, position, false);
                 Ok(Route::Project)
             }
@@ -188,8 +188,14 @@ impl<'a> SplitBatch<'a> {
 
     /// Takes an instance back to the hot store. The copy stays in the history,
     /// hidden, until the instance is handed off again: until then it is what a
-    /// rebuild after the loss of the hot store starts from.
-    fn recall(&mut self, conn: &Connection, h: &HeldUnit) -> Result<(), HistoryError> {
+    /// rebuild after the loss of the hot store starts from, so the log is needed
+    /// only from the change at `position` that takes the instance back.
+    fn recall(
+        &mut self,
+        conn: &Connection,
+        h: &HeldUnit,
+        position: u64,
+    ) -> Result<(), HistoryError> {
         let unit = match &self.view {
             Some((_, v)) => v.read(h.id, h.seq)?,
             None => {
@@ -215,11 +221,12 @@ impl<'a> SplitBatch<'a> {
             conn.prepare_cached("INSERT OR IGNORE INTO split_ancestors VALUES (?1, ?2)")?
                 .execute(params![h.instance_key as i64, *a as i64])?;
         }
-        conn.prepare_cached("INSERT OR REPLACE INTO split_instances VALUES (?1, ?2, ?3, ?3, 1)")?
+        conn.prepare_cached("INSERT OR REPLACE INTO split_instances VALUES (?1, ?2, ?3, ?4, 1)")?
             .execute(params![
                 h.instance_key as i64,
                 h.created as i64,
-                h.revision as i64
+                h.revision as i64,
+                position.saturating_sub(1) as i64
             ])?;
         Ok(())
     }

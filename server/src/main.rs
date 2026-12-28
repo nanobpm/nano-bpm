@@ -5612,19 +5612,16 @@ fn build_server(
     // Read-model retention (#1781): measure the disk, derive the reserve and the
     // budget from FREE space (not capacity alone), resolve the mode, and split
     // the budget across shards so the TOTAL retained history stays bounded.
-    let read_model_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.db_page_stats().0)
-        .sum();
-    // #2274: the terminal-audit archive is never pruned, so it is accounted
-    // separately — in the budget (deducted from the share) and the gauges.
-    let terminal_archive_bytes: u64 = pending
-        .iter()
-        .map(|(_, shard, _, _)| shard.terminal_archive_bytes())
-        .sum();
+    // The mode decides what retention can reclaim, and does not depend on the
+    // budget, which is set below.
+    let retention = retention_from_env(0);
+    let (read_model_bytes, terminal_archive_bytes) = history_footprint(
+        pending.iter().map(|(_, shard, _, _)| shard.as_ref()),
+        matches!(retention, RetentionCfg::Drop { .. }),
+    );
     let disk_inputs = history_disk_inputs(read_model_bytes, terminal_archive_bytes);
     let history_reserve = history_reserve_bytes(&disk_inputs);
-    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+    let retention = retention.with_budget(adaptive_history_high_bytes_from_env(
         &disk_inputs,
         history_reserve,
     ));
@@ -9156,11 +9153,44 @@ struct HistoryDiskInputs {
     capacity: Option<u64>,
     /// Free bytes an unprivileged writer can use, if measurable.
     free: Option<u64>,
-    /// On-disk size of the read model already (reusable by eviction).
+    /// On-disk size of the read model already (reusable by eviction), with its
+    /// history files: see [`history_footprint`].
     read_model_bytes: u64,
     /// On-disk size of the co-located terminal-audit archives (#831/#2274):
     /// history that eviction never reclaims.
     terminal_archive_bytes: u64,
+}
+
+/// What `shards` take on disk, as [`HistoryDiskInputs`] counts it: the bytes
+/// retention can reuse, and those it never reclaims (#2274).
+///
+/// With separate history files (#4593) one budget covers the hot store and the
+/// files, so both are credited. The free pages of the hot store are not: only
+/// the hot store can fill them, not the history. The incomplete records are the
+/// old terminal archive; retention removes them only when it `drops`.
+fn history_footprint<'a>(shards: impl Iterator<Item = &'a ReadStore>, drops: bool) -> (u64, u64) {
+    let (mut reusable, mut kept) = (0u64, 0u64);
+    for shard in shards {
+        let (file, live) = shard.db_page_stats();
+        kept = kept.saturating_add(shard.terminal_archive_bytes());
+        if !shard.is_split() {
+            reusable = reusable.saturating_add(file);
+            continue;
+        }
+        reusable = reusable
+            .saturating_add(live)
+            .saturating_add(shard.split_history_bytes());
+        let incomplete = shard.incomplete_records().map_or_else(
+            |e| {
+                tracing::warn!("the incomplete records are missing from the budget: {e}");
+                0
+            },
+            |(_, bytes)| bytes,
+        );
+        let side = if drops { &mut reusable } else { &mut kept };
+        *side = side.saturating_add(incomplete);
+    }
+    (reusable, kept)
 }
 
 /// Measures [`HistoryDiskInputs`] for the read-model data dir.
@@ -9239,6 +9269,18 @@ enum RetentionCfg {
 }
 
 impl RetentionCfg {
+    /// The same policy with `high_bytes` as its byte budget, if it has one.
+    fn with_budget(mut self, high_bytes: u64) -> Self {
+        match &mut self {
+            RetentionCfg::Off | RetentionCfg::Fixed(_) => {}
+            RetentionCfg::Drop { total_high_bytes }
+            | RetentionCfg::Archive {
+                total_high_bytes, ..
+            } => *total_high_bytes = high_bytes,
+        }
+        self
+    }
+
     /// The mode label used in logs and the `nanobpm_history_retention_mode`
     /// metric.
     fn mode_label(&self) -> &'static str {

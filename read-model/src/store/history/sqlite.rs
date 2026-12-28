@@ -12,6 +12,7 @@
 //! leaves an unused copy and never a gap.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use nanobpmn_engine_core::Key;
@@ -86,6 +87,8 @@ pub struct SqliteHistory {
     free_space: FreeSpace,
     /// Serializes the writers of the segment files and the ledger.
     writer: Mutex<()>,
+    /// See [`HistoryStore::bind`]; `0` before.
+    owner: AtomicI64,
 }
 
 /// `PRAGMA synchronous` for every commit that ownership depends on. The unit
@@ -173,6 +176,7 @@ impl SqliteHistory {
             reserve,
             free_space,
             writer: Mutex::new(()),
+            owner: AtomicI64::new(0),
         }
     }
 
@@ -213,19 +217,32 @@ impl SqliteHistory {
         }
     }
 
+    /// Opens segment `id`, and proves by what it says about itself that it is
+    /// that segment of this pair, and not a file of another shard.
     fn open_segment(&self, id: u64) -> Result<Connection, HistoryError> {
+        let (conn, owner) = self.open_any_segment(id)?;
+        let own = self.owner.load(Ordering::Acquire);
+        if own == 0 || owner != own {
+            return Err(self.unreadable(id, "it belongs to another read model"));
+        }
+        Ok(conn)
+    }
+
+    /// [`Self::open_segment`] whoever owns it, and the owner.
+    fn open_any_segment(&self, id: u64) -> Result<(Connection, i64), HistoryError> {
         let path = self.segment_path(id);
         if !path.is_file() {
             return Err(self.unreadable(id, "the file does not exist"));
         }
-        let check = || -> rusqlite::Result<(Connection, i64)> {
+        let check = || -> rusqlite::Result<(Connection, i64, i64)> {
             let conn = open_existing(&path)?;
             let found = get(&conn, "split_meta", "segment")?;
-            Ok((conn, found))
+            let owner = get(&conn, "split_meta", "store_id")?;
+            Ok((conn, found, owner))
         };
         match check() {
-            Ok((conn, found)) if found == id as i64 => Ok(conn),
-            Ok((_, found)) => Err(self.unreadable(id, format!("it is segment {found}"))),
+            Ok((conn, found, owner)) if found == id as i64 => Ok((conn, owner)),
+            Ok((_, found, _)) => Err(self.unreadable(id, format!("it is segment {found}"))),
             Err(e) => Err(self.unreadable(id, e)),
         }
     }
@@ -361,6 +378,14 @@ fn create_segment_schema(conn: &Connection) -> Result<(), HistoryError> {
 }
 
 impl HistoryStore for SqliteHistory {
+    fn bind(&self, store_id: i64) {
+        self.owner.store(store_id, Ordering::Release);
+    }
+
+    fn segment_owner(&self, id: u64) -> Result<i64, HistoryError> {
+        Ok(self.open_any_segment(id)?.1)
+    }
+
     fn hand_off(
         &self,
         batch: &Batch,
@@ -388,8 +413,9 @@ impl HistoryStore for SqliteHistory {
         Ok(())
     }
 
-    fn create_segment(&self, id: u64, store_id: i64, now_ms: i64) -> Result<(), HistoryError> {
+    fn create_segment(&self, id: u64, now_ms: i64) -> Result<(), HistoryError> {
         let _w = self.lock();
+        let store_id = self.owner.load(Ordering::Acquire);
         let path = self.segment_path(id);
         // Built under another name, so a file with a segment's name is whole.
         let tmp = path.with_extension("new");
@@ -484,6 +510,7 @@ impl HistoryStore for SqliteHistory {
             ("store_id", own.store_id),
             ("epoch", own.epoch as i64),
             ("version", own.version as i64),
+            ("confirmations", own.confirmations as i64),
             ("committed_seq", own.committed_seq as i64),
             ("next_seq", own.next_seq as i64),
             ("next_segment", own.next_segment as i64),
@@ -570,6 +597,7 @@ impl HistoryStore for SqliteHistory {
             store_id: num("store_id")?,
             epoch: num("epoch")? as u64,
             version: num("version")? as u64,
+            confirmations: num("confirmations")? as u64,
             committed_seq: num("committed_seq")? as u64,
             next_seq: num("next_seq")? as u64,
             next_segment: num("next_segment")? as u64,

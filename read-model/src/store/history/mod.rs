@@ -216,6 +216,9 @@ pub struct Ownership {
     /// Rises with every removal. A read whose snapshot is older than a
     /// removal it runs into starts over.
     pub version: u64,
+    /// Counts the confirmations: the hot store commits the next number before
+    /// the mirror gets it, so a hot store with a lower one is an older copy.
+    pub confirmations: u64,
     /// Batches up to this number belong to the history.
     pub committed_seq: u64,
     /// No sequence number at or above this one was ever used.
@@ -325,6 +328,13 @@ pub trait HistoryView: Send {
 
 /// The history side of the split. Every method is idempotent.
 pub trait HistoryStore: Send + Sync {
+    /// Names the pair this history belongs to. Before that, and for a segment
+    /// of another pair, everything that opens a segment fails.
+    fn bind(&self, store_id: i64);
+
+    /// The [`Ownership::store_id`] segment `id` was created with.
+    fn segment_owner(&self, id: u64) -> Result<i64, HistoryError>;
+
     /// Makes `batch` durable without making it visible, then calls `release`,
     /// which moves ownership in one atomic, durable step of the hot store, or
     /// declines. The batch is visible only if `release` returned `true`.
@@ -340,7 +350,7 @@ pub trait HistoryStore: Send + Sync {
     fn discard_unreleased(&self, id: u64, committed_seq: u64) -> Result<(), HistoryError>;
 
     /// Creates segment `id`. The caller lists it before it hands off to it.
-    fn create_segment(&self, id: u64, store_id: i64, now_ms: i64) -> Result<(), HistoryError>;
+    fn create_segment(&self, id: u64, now_ms: i64) -> Result<(), HistoryError>;
 
     /// The bytes [`Self::create_segment`] takes before anything is in the segment.
     fn new_segment_bytes(&self) -> Result<u64, HistoryError>;

@@ -742,9 +742,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let history_storage_bytes = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "nanobpm_history_storage_bytes",
-            "Read-model history storage figures (#1781): `read_model` (live bytes \
-             across shards), `budget` (retention budget), `disk_free` (free bytes on \
-             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
+            "Read-model history storage figures (#1781): `read_model` (bytes \
+             across shards, with their history files), `budget` (retention budget), \
+             `disk_free` (free bytes on the data volume), `reserve` (free-space floor kept for journal/snapshots/OS), \
              `terminal_archive` (never-pruned terminal-audit archive bytes, #2274).",
         ),
         &["kind"],
