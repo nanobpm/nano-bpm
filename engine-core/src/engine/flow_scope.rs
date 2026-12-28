@@ -472,15 +472,17 @@ impl Engine {
 
 #[cfg(test)]
 thread_local! {
-    /// Scope-tree entries read by [`Engine::scope_of`] (one each) and
-    /// [`Engine::scope_descendants`] (the whole map), so a test can bound
-    /// how often one command walks a wide scope (#4058).
+    /// Scope entries read by [`Engine::scope_of`] (one each),
+    /// [`Engine::scope_descendants`] (the whole map) and the process-root
+    /// case of [`Engine::event_subprocess_scope_members`] (every key it
+    /// collects, before duplicates are dropped), so a test can bound how
+    /// often one command walks a wide scope (#4058).
     pub(crate) static SCOPE_ENTRIES_READ: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
-fn count_scope_entries(n: usize) {
+pub(crate) fn count_scope_entries(n: usize) {
     SCOPE_ENTRIES_READ.with(|c| c.set(c.get().saturating_add(n)));
 }
 

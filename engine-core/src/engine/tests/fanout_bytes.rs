@@ -3693,13 +3693,38 @@ fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
                 .apply_command(Command::SuspendInstance { instance_key })
                 .unwrap();
             SCOPE_ENTRIES_READ.with(|c| c.set(0));
-            assert!(engine.signal_recipient_scope(key).is_some());
+            let members = engine.signal_recipient_scope(key).unwrap().2.len();
             let resolve = SCOPE_ENTRIES_READ.with(std::cell::Cell::get);
+            assert!(
+                resolve > 0,
+                "boundary {boundary}: the scope read is counted"
+            );
             let (out, read) = reads(&mut engine, Command::ContinueFanout { key });
             assert!(out.is_empty(), "a suspended teardown waits");
             assert_eq!(
                 read, resolve,
                 "boundary {boundary}, cleanup {cleanup}: the retry only resolves the scope"
+            );
+
+            // The broadcast waiting on that teardown resolves the scope once
+            // and lists its leaves (one `scope_of` per member) to see that
+            // chunks are left. It does not enumerate the scope again for the
+            // called instances.
+            let waiting: Vec<Key> = engine
+                .pending_fanout_keys()
+                .into_iter()
+                .filter(|k| *k != key)
+                .collect();
+            let [broadcast_key] = waiting[..] else {
+                panic!("one waiting broadcast, got {waiting:?}");
+            };
+            let (out, read) = reads(&mut engine, Command::ContinueFanout { key: broadcast_key });
+            assert!(out.is_empty(), "the broadcast waits for the teardown");
+            assert_eq!(
+                read,
+                resolve + members,
+                "boundary {boundary}, cleanup {cleanup}: the waiting broadcast \
+                 enumerates the scope once"
             );
         }
 
