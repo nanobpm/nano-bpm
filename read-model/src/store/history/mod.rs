@@ -24,6 +24,7 @@ pub mod copy;
 pub mod exchange;
 pub(super) mod hot;
 mod incomplete;
+mod lookup;
 mod mover;
 pub(super) mod projection;
 pub(super) mod recovery;
@@ -293,6 +294,9 @@ pub struct HeldUnit {
     pub definition: Option<String>,
 }
 
+/// An indexed column, and the values looked for in it.
+pub type Narrow = (&'static str, Vec<rusqlite::types::Value>);
+
 /// A consistent, read-only state of the history.
 pub trait HistoryView: Send {
     /// Every copy held, including void ones: the caller applies the ownership
@@ -306,6 +310,15 @@ pub trait HistoryView: Send {
     fn find(&self, id: UnitId) -> Result<Vec<HeldUnit>, HistoryError>;
     /// The instances with a copy here that descend from `ancestor`.
     fn descendants(&self, ancestor: Key) -> Result<Vec<Key>, HistoryError>;
+    /// Visits the instance copies that may have rows in `table` with one of
+    /// `values` in `column`, or any row there without `narrow`, each with all
+    /// its rows of that table. The caller applies the condition again.
+    fn rows(
+        &self,
+        table: &str,
+        narrow: Option<&Narrow>,
+        visit: &mut dyn FnMut(HeldUnit, TableRows) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError>;
     /// The full unit of batch `seq`.
     fn read(&self, id: UnitId, seq: u64) -> Result<Option<Unit>, HistoryError>;
 }
@@ -328,6 +341,9 @@ pub trait HistoryStore: Send + Sync {
 
     /// Creates segment `id`. The caller lists it before it hands off to it.
     fn create_segment(&self, id: u64, store_id: i64, now_ms: i64) -> Result<(), HistoryError>;
+
+    /// The bytes [`Self::create_segment`] takes before anything is in the segment.
+    fn new_segment_bytes(&self) -> Result<u64, HistoryError>;
 
     /// Announces durably that segment `id` is about to be dropped, so that a
     /// drop interrupted by the loss of the hot store is not undone. `expired`

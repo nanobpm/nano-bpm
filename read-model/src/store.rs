@@ -6223,7 +6223,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
 
 // --- denormalized read rows (carry everything a result projection needs) ---
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ProcessInstanceRow {
     pub key: Key,
     pub process_id: String,
@@ -6740,6 +6740,7 @@ pub struct VariableRow {
 /// A projected decision-instance record (one per evaluated decision in a
 /// `businessRuleTask`'s decision evaluation), materialized from
 /// [`Event::DecisionEvaluated`] for the DecisionInstance query API.
+#[derive(Debug)]
 pub struct DecisionInstanceRow {
     /// `<decisionEvaluationKey>-<index>`, the decision instance's unique id.
     pub eval_instance_key: String,
@@ -8739,6 +8740,19 @@ impl ReadStore {
         )?;
         ensure_export_clock_meta(conn)?;
         Ok(())
+    }
+
+    /// Brings the schema of the file at `path` up to date before anything opens
+    /// it as a store. `may_wipe` can refuse the destructive fallback.
+    fn migrate_schema(
+        path: &Path,
+        archive: Option<&Path>,
+        may_wipe: &dyn Fn(&Connection) -> Result<(), history::HistoryError>,
+    ) -> Result<(), history::HistoryError> {
+        let conn = backend::open_connection(Some(path))?;
+        Ok(Self::ensure_schema_guarded(&conn, archive, &|conn| {
+            Ok(may_wipe(conn)?)
+        })?)
     }
 
     #[cfg(test)]
@@ -11272,6 +11286,10 @@ impl ReadStore {
         if let Some(parent) = live {
             return Ok(parent.map(|p| p as Key));
         }
+        if self.is_split() {
+            let row = self.split_process_instance(key)?;
+            return Ok(row.and_then(|r| r.parent_process_instance_key));
+        }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
         };
@@ -11294,6 +11312,9 @@ impl ReadStore {
     ) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         if let Some(row) = self.try_process_instance(key)? {
             return Ok(Some(row));
+        }
+        if self.is_split() {
+            return Ok(self.split_process_instance(key)?);
         }
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(None);
@@ -11325,6 +11346,9 @@ impl ReadStore {
         &self,
         pushdown: &RowPushdown,
     ) -> rusqlite::Result<Vec<ProcessInstanceRow>> {
+        if self.is_split() {
+            return Ok(self.split_process_instances(pushdown)?);
+        }
         let mut rows = self.process_instances_matching(pushdown);
         if pushdown.is_empty_result() {
             return Ok(rows);
@@ -12501,6 +12525,13 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
+        if self.is_split() {
+            let mut rows = Vec::new();
+            let of = ("decision_evaluation_key", decision_evaluation_key);
+            self.split_decision_instances(Some(of), &mut |r| rows.push(r))?;
+            rows.sort_by_key(|r| r.idx);
+            return Ok(rows);
+        }
         let mut live =
             self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
@@ -12570,6 +12601,9 @@ impl ReadStore {
         &self,
         visit: &mut dyn FnMut(DecisionInstanceRow),
     ) -> rusqlite::Result<()> {
+        if self.is_split() {
+            return Ok(self.split_decision_instances(None, visit)?);
+        }
         let mut live_pairs: std::collections::HashSet<(Key, Key)> =
             std::collections::HashSet::new();
         {
@@ -12628,6 +12662,14 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
+        if self.is_split() {
+            let mut keys = std::collections::BTreeSet::new();
+            let of = ("decision_requirements_key", decision_requirements_key);
+            self.split_decision_instances(Some(of), &mut |r| {
+                keys.insert(r.decision_evaluation_key);
+            })?;
+            return Ok(keys.into_iter().collect());
+        }
         let mut keys: std::collections::BTreeSet<Key> = self
             .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()

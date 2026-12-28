@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, params};
 
-use super::split::{Split, is_movable, read_hot};
+use super::split::{Split, audit_settled, is_movable, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
     codec, hot,
@@ -30,8 +30,10 @@ pub(super) fn completed_sql() -> String {
          AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = process_instances.key) \
          AND NOT EXISTS (SELECT 1 FROM split_answers_out o \
                          WHERE o.instance_key = process_instances.key) \
+         AND {} \
          ORDER BY end_date_ms, key LIMIT ?1",
-        evictable_terminal_predicate("state")
+        evictable_terminal_predicate("state"),
+        audit_settled("process_instances.key")
     )
 }
 
@@ -71,6 +73,24 @@ fn bytes_of(units: &[Unit]) -> u64 {
         .sum()
 }
 
+/// The segments that exist, with their sizes.
+fn segment_sizes(split: &Split) -> Result<Vec<(u64, u64)>, HistoryError> {
+    let ids = split.store.existing_segments()?;
+    ids.into_iter()
+        .map(|id| Ok((id, split.store.segment_bytes(id)?)))
+        .collect()
+}
+
+/// Marks every listed segment as full.
+fn seal(tx: &Connection, sizes: &[(u64, u64)]) -> Result<(), HistoryError> {
+    for mut s in hot::segments(tx)?.into_iter().filter(|s| !s.sealed) {
+        s.sealed = true;
+        s.bytes = sizes.iter().find(|(id, _)| *id == s.id).map_or(0, |b| b.1);
+        hot::put_segment(tx, &s)?;
+    }
+    Ok(())
+}
+
 impl ReadStore {
     /// Hands one batch to the history, then carries out pending removals.
     /// Call it until it moves nothing. Safe to stop or crash at any point.
@@ -97,9 +117,14 @@ impl ReadStore {
             return Ok(MoveSummary::default());
         }
         split.step("units read from hot")?;
+        let open = self.open_segment(split)?;
         // Deleting hot rows frees nothing for the history files, so the copy
         // needs room of its own; indexes roughly double it.
-        if !split.store.has_room(bytes_of(&units).saturating_mul(3))? {
+        let mut needed = bytes_of(&units).saturating_mul(3);
+        if open.is_none() {
+            needed = needed.saturating_add(split.store.new_segment_bytes()?);
+        }
+        if !split.store.has_room(needed)? {
             return Err(HistoryError::NoRoom);
         }
         // What a refused batch or a crash left must go first: the commit of a
@@ -117,7 +142,10 @@ impl ReadStore {
             split.store.discard_unreleased(id, committed)?;
         }
         split.step("leftovers discarded")?;
-        let segment = self.open_segment_for(split)?;
+        let segment = match open {
+            Some(s) => s,
+            None => self.start_segment(split)?,
+        };
         // Taken for good before anything is staged under it (H2).
         let (seq, version) = {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,8 +241,8 @@ impl ReadStore {
         })
     }
 
-    /// The newest segment, or a new one when that is full or there is none.
-    fn open_segment_for(&self, split: &Split) -> Result<Segment, HistoryError> {
+    /// The segment that takes the next batch; `None` when it must be created.
+    fn open_segment(&self, split: &Split) -> Result<Option<Segment>, HistoryError> {
         let newest = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::segments(&conn)?.pop()
@@ -223,14 +251,28 @@ impl ReadStore {
             // Fails when the file is missing: it is never recreated empty.
             let bytes = split.store.segment_bytes(s.id)?;
             if bytes < split.config.segment_bytes && s.units < split.config.segment_instances {
-                return Ok(s);
+                return Ok(Some(s));
             }
         }
-        self.start_segment(split)
+        Ok(None)
+    }
+
+    /// Seals every segment. Takes no disk space for a new one, so retention can
+    /// free some when there is none left.
+    pub(super) fn seal_segments(&self, split: &Split) -> Result<(), HistoryError> {
+        let sizes = segment_sizes(split)?;
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::durably(&mut conn, |tx| seal(tx, &sizes))?;
+        }
+        split.step("segment sealed, ledger behind")?;
+        self.confirm_split(split)?;
+        Ok(())
     }
 
     /// Creates and lists a segment, and seals the others.
-    pub(super) fn start_segment(&self, split: &Split) -> Result<Segment, HistoryError> {
+    fn start_segment(&self, split: &Split) -> Result<Segment, HistoryError> {
         let write = |body: &dyn Fn(&Connection) -> Result<Segment, HistoryError>| {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,16 +298,9 @@ impl ReadStore {
         };
         split.store.create_segment(segment.id, store_id, now)?;
         split.step("segment created, not listed")?;
-        let mut sizes = Vec::new();
-        for id in split.store.existing_segments()? {
-            sizes.push((id, split.store.segment_bytes(id)?));
-        }
+        let sizes = segment_sizes(split)?;
         let segment = write(&|tx| {
-            for mut s in hot::segments(tx)?.into_iter().filter(|s| !s.sealed) {
-                s.sealed = true;
-                s.bytes = sizes.iter().find(|(id, _)| *id == s.id).map_or(0, |b| b.1);
-                hot::put_segment(tx, &s)?;
-            }
+            seal(tx, &sizes)?;
             let fresh = Segment {
                 applied: hot::control(tx, "version")? as u64,
                 ..segment.clone()

@@ -12,16 +12,16 @@
 //! leaves an unused copy and never a gap.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
     Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
-    Ownership, Purge, PurgeReason, Scope, Segment, Unit, UnitId, codec,
+    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, codec,
 };
-use crate::store::{create_fresh_schema, reconcile_to_schema};
+use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
 
 /// Free bytes on the volume that holds the files; `None` when unknown.
 pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS split_units (
 );
 CREATE INDEX IF NOT EXISTS idx_split_units_instance ON split_units(instance_key, seq);
 CREATE INDEX IF NOT EXISTS idx_split_units_seq ON split_units(seq);
+CREATE INDEX IF NOT EXISTS idx_split_units_replaced ON split_units(kind) WHERE body IS NOT NULL;
 CREATE TABLE IF NOT EXISTS split_unit_ancestors (
     instance_key INTEGER NOT NULL, ancestor INTEGER NOT NULL,
     PRIMARY KEY (instance_key, ancestor)
@@ -353,6 +354,12 @@ fn units_where(
     .collect()
 }
 
+fn create_segment_schema(conn: &Connection) -> Result<(), HistoryError> {
+    create_fresh_schema(conn)?;
+    conn.execute_batch(UNITS_DDL)?;
+    Ok(())
+}
+
 impl HistoryStore for SqliteHistory {
     fn hand_off(
         &self,
@@ -391,8 +398,7 @@ impl HistoryStore for SqliteHistory {
         // Each of the hundreds of schema statements commits. The finished file
         // is synced as a whole below, before it gets its name.
         conn.pragma_update(None, "synchronous", "OFF")?;
-        create_fresh_schema(&conn)?;
-        conn.execute_batch(UNITS_DDL)?;
+        create_segment_schema(&conn)?;
         put(&conn, "split_meta", "segment", id as i64)?;
         put(&conn, "split_meta", "store_id", store_id)?;
         put(&conn, "split_meta", "opened_ms", now_ms)?;
@@ -404,6 +410,19 @@ impl HistoryStore for SqliteHistory {
         self.sync_dir()?;
         open_existing(&path)?.pragma_update(None, "journal_mode", "WAL")?;
         Ok(())
+    }
+
+    fn new_segment_bytes(&self) -> Result<u64, HistoryError> {
+        static EMPTY: OnceLock<u64> = OnceLock::new();
+        if let Some(bytes) = EMPTY.get() {
+            return Ok(*bytes);
+        }
+        let conn = Connection::open_in_memory()?;
+        create_segment_schema(&conn)?;
+        let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        let file = (pragma("page_count")? * pragma("page_size")?) as u64;
+        // Its journal, and the log and the shared memory beside it.
+        Ok(*EMPTY.get_or_init(|| file + (128 << 10)))
     }
 
     fn announce_drop(&self, id: u64, expired: &[Expired]) -> Result<(), HistoryError> {
@@ -872,6 +891,50 @@ impl HistoryView for SqliteView {
             out.extend(keys);
         }
         Ok(out)
+    }
+
+    fn rows(
+        &self,
+        table: &str,
+        narrow: Option<&Narrow>,
+        visit: &mut dyn FnMut(HeldUnit, TableRows) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
+        let Some((_, owner)) = PROCESS_INSTANCE_HISTORY_TABLES
+            .iter()
+            .find(|(t, _)| *t == table)
+        else {
+            return Ok(());
+        };
+        let (filter, values) = match narrow {
+            Some((column, values)) => (
+                format!("WHERE {column} IN ({})", vec!["?"; values.len()].join(",")),
+                values.as_slice(),
+            ),
+            None => (String::new(), Default::default()),
+        };
+        for conn in &self.segments {
+            let keys: Vec<i64> = conn
+                .prepare_cached(&format!("SELECT DISTINCT {owner} FROM {table} {filter}"))?
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for key in keys {
+                let current = "WHERE kind = 0 AND key = ?1 AND body IS NULL";
+                for h in held(conn, current, &[key])? {
+                    if let Some(rows) = codec::read_table(conn, h.id, table)? {
+                        visit(h, rows)?;
+                    }
+                }
+            }
+            // The few copies a newer batch replaced are not in the tables.
+            for h in held(conn, "WHERE kind = 0 AND body IS NOT NULL", &[])? {
+                let unit = self.read(h.id, h.seq)?;
+                let rows = unit.into_iter().flat_map(|u| u.rows);
+                for rows in rows.filter(|t| t.table == table) {
+                    visit(h.clone(), rows)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn read(&self, id: UnitId, seq: u64) -> Result<Option<Unit>, HistoryError> {

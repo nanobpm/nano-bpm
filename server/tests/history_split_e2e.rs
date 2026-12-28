@@ -282,6 +282,33 @@ fn without_the_switch_there_are_no_history_files() {
     );
 }
 
+/// A user can still delete what search does not find any more.
+#[test]
+fn a_moved_instance_can_be_deleted_by_key_and_by_filter() {
+    let scratch = Scratch::new();
+    let [port] = ports::reserve_node_ports::<1>();
+    let server = Server::boot(&scratch.0, port, &[SPLIT]);
+    let mut left = server.complete_demo(4);
+    let settled = |left: &BTreeSet<u64>| {
+        wait("the history holds the instances that are left", || {
+            in_hot(&scratch.0).is_empty()
+                && moved(&scratch.0) == left.iter().copied().collect::<Vec<_>>()
+        });
+    };
+    settled(&left);
+    let key = left.pop_first().unwrap();
+    let path = format!("/v2/process-instances/{key}/deletion");
+    server.post(&path, "{}");
+    settled(&left);
+    let again = request(port, "POST", &path, "application/json", "{}").unwrap();
+    assert_eq!(again.0, 404, "{}", again.1);
+    server.post(
+        "/v2/process-instances/deletion",
+        r#"{"filter":{"processDefinitionId":"demo"}}"#,
+    );
+    settled(&BTreeSet::new());
+}
+
 const CATCH: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" targetNamespace="t">
   <message id="m" name="paid"><extensionElements><zeebe:subscription correlationKey="=order"/></extensionElements></message>

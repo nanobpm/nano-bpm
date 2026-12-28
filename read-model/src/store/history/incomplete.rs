@@ -14,7 +14,7 @@ use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, OpenFlags};
 
 use super::split::Split;
-use super::{HistoryError, hot, sqlite};
+use super::{HistoryError, hot, recovery, sqlite};
 use crate::store::{
     ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive,
 };
@@ -46,8 +46,23 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
             target.display()
         )));
     }
+    // That format wipes a schema it cannot migrate. Here the archive is the only
+    // copy of what it holds, and the log may no longer rebuild the hot store.
+    ReadStore::migrate_schema(&archive, None, &|_| {
+        if split.config.accept_loss {
+            return Ok(());
+        }
+        Err(HistoryError::Blocked(format!(
+            "the schema of {} cannot be migrated, and it is not wiped: it is the only copy of \
+             the instances in it. Start the version that wrote it, or accept the loss",
+            archive.display()
+        )))
+    })?;
+    ReadStore::migrate_schema(base, Some(&archive), &|conn| {
+        recovery::check_schema_wipe(split, conn)
+    })?;
     // The previous format's own opening finishes what that format had pending:
-    // schema changes, queued captures and queued retractions.
+    // queued captures and queued retractions.
     drop(ReadStore::open(Some(base))?);
     split.step("archive settled")?;
     {
@@ -100,7 +115,7 @@ pub(super) fn take_over_archive(base: &Path, split: &Split) -> Result<(), Histor
     Ok(())
 }
 
-fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
+pub(super) fn open(path: &Path) -> Result<Option<Connection>, HistoryError> {
     if !archive_present(path)? {
         return Ok(None);
     }

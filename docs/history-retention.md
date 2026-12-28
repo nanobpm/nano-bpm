@@ -138,6 +138,11 @@ leaves the search results once it has moved.
 - Existing completed instances move in the background. This needs disk space
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
+- A deletion also finds the instances and decision evaluations that moved, by
+  key and by filter. A filter on variables, incidents, jobs or element instances
+  only matches instances that did not move yet; delete the others by key. What
+  only the old terminal archive held can be deleted by instance, not by single
+  decision evaluation.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one.
 - There is no way back in place. A build or a configuration without the split

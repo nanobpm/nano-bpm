@@ -27,35 +27,52 @@ pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
 /// Every row of `id` in `conn`; tables without one are left out.
 pub(super) fn read_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<Vec<TableRows>> {
     let mut out = Vec::new();
-    for (table, filter, params) in parts_of(id) {
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT * FROM main.{table} WHERE {filter} ORDER BY rowid"
-        ))?;
-        let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
-        let mut rows = stmt.query(params_from_iter(params))?;
-        let mut found = Vec::new();
-        while let Some(r) = rows.next()? {
-            let mut cells = Vec::with_capacity(columns.len());
-            for i in 0..columns.len() {
-                cells.push(match r.get_ref(i)? {
-                    ValueRef::Null => Cell::Null,
-                    ValueRef::Integer(v) => Cell::Int(v),
-                    ValueRef::Real(v) => Cell::Real(v),
-                    ValueRef::Text(v) => Cell::Text(String::from_utf8_lossy(v).into_owned()),
-                    ValueRef::Blob(v) => Cell::Blob(v.to_vec()),
-                });
-            }
-            found.push(cells);
-        }
-        if !found.is_empty() {
-            out.push(TableRows {
-                table: table.to_string(),
-                columns,
-                rows: found,
-            });
-        }
+    for part in parts_of(id) {
+        out.extend(read_part(conn, part)?);
     }
     Ok(out)
+}
+
+/// The rows of `id` in `table`, if it has any there.
+pub(super) fn read_table(
+    conn: &Connection,
+    id: UnitId,
+    table: &str,
+) -> rusqlite::Result<Option<TableRows>> {
+    match parts_of(id).into_iter().find(|(t, ..)| *t == table) {
+        Some(part) => read_part(conn, part),
+        None => Ok(None),
+    }
+}
+
+fn read_part(
+    conn: &Connection,
+    (table, filter, params): (&'static str, String, Vec<i64>),
+) -> rusqlite::Result<Option<TableRows>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT * FROM main.{table} WHERE {filter} ORDER BY rowid"
+    ))?;
+    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let mut found = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut cells = Vec::with_capacity(columns.len());
+        for i in 0..columns.len() {
+            cells.push(match r.get_ref(i)? {
+                ValueRef::Null => Cell::Null,
+                ValueRef::Integer(v) => Cell::Int(v),
+                ValueRef::Real(v) => Cell::Real(v),
+                ValueRef::Text(v) => Cell::Text(String::from_utf8_lossy(v).into_owned()),
+                ValueRef::Blob(v) => Cell::Blob(v.to_vec()),
+            });
+        }
+        found.push(cells);
+    }
+    Ok((!found.is_empty()).then(|| TableRows {
+        table: table.to_string(),
+        columns,
+        rows: found,
+    }))
 }
 
 /// Deletes every row of `id` from `conn`.
@@ -69,6 +86,17 @@ pub(super) fn delete_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<usi
     Ok(n)
 }
 
+/// `c` as a parameter.
+pub(super) fn value(c: &Cell) -> rusqlite::types::Value {
+    match c {
+        Cell::Null => rusqlite::types::Value::Null,
+        Cell::Int(v) => rusqlite::types::Value::Integer(*v),
+        Cell::Real(v) => rusqlite::types::Value::Real(*v),
+        Cell::Text(v) => rusqlite::types::Value::Text(v.clone()),
+        Cell::Blob(v) => rusqlite::types::Value::Blob(v.clone()),
+    }
+}
+
 /// Inserts `rows` into `conn`, which must not hold them.
 pub(super) fn write_rows(conn: &Connection, rows: &[TableRows]) -> rusqlite::Result<()> {
     for t in rows {
@@ -80,13 +108,7 @@ pub(super) fn write_rows(conn: &Connection, rows: &[TableRows]) -> rusqlite::Res
             marks.join(", ")
         ))?;
         for row in &t.rows {
-            stmt.execute(params_from_iter(row.iter().map(|c| match c {
-                Cell::Null => rusqlite::types::Value::Null,
-                Cell::Int(v) => rusqlite::types::Value::Integer(*v),
-                Cell::Real(v) => rusqlite::types::Value::Real(*v),
-                Cell::Text(v) => rusqlite::types::Value::Text(v.clone()),
-                Cell::Blob(v) => rusqlite::types::Value::Blob(v.clone()),
-            })))?;
+            stmt.execute(params_from_iter(row.iter().map(value)))?;
         }
     }
     Ok(())

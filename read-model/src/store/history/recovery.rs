@@ -253,34 +253,9 @@ impl ReadStore {
         &self,
         conn: &Connection,
     ) -> Result<(), HistoryError> {
-        let Some(split) = &self.split else {
-            return Ok(());
-        };
-        let floor = split.log_range().floor;
-        if floor == 0 || split.config.accept_loss {
-            return Ok(());
-        }
-        let safe = if !hot::is_split(conn)? {
-            // From before the split: nothing says where its instances start.
-            !conn
-                .prepare(&format!(
-                    "SELECT 1 FROM process_instances WHERE {}",
-                    crate::store::terminal_state_predicate("state")
-                ))?
-                .exists([])?
-        } else {
-            hot::control(conn, "rebuilding")? != 0
-                || hot::ownership(conn, None)?.safe_position >= floor
-        };
-        if safe {
-            return Ok(());
-        }
-        Err(HistoryError::Blocked(
-            "the schema of the read model cannot be migrated, and it is not wiped: the log \
-             cannot rebuild completed instances that are not in the history yet. Start the \
-             version that wrote it until they moved, or accept the loss"
-                .to_string(),
-        ))
+        self.split
+            .as_ref()
+            .map_or(Ok(()), |split| check_schema_wipe(split, conn))
     }
 
     /// Starts a rebuild of the read model from the log. Until
@@ -454,7 +429,8 @@ impl ReadStore {
             batch.ignore_queue();
             // Queues it again, unchanged, while the file is still missing.
             if batch.route(&tx, &event, position as u64, at as u64)? == Route::Project {
-                crate::store::project(&tx, &event, position as u64, at as u64)?;
+                // Not the audit trail: that took the record when it was queued.
+                crate::store::project_state(&tx, &event, position as u64, at as u64)?;
                 batch.projected(&tx, &event)?;
             }
             let end = hot::exported(&tx)?;
@@ -468,6 +444,35 @@ impl ReadStore {
             tx.commit()?;
         }
     }
+}
+
+/// Whether a schema that cannot be migrated may be wiped at `conn`, in a store
+/// the split owns or is about to take over.
+pub(super) fn check_schema_wipe(split: &Split, conn: &Connection) -> Result<(), HistoryError> {
+    let floor = split.log_range().floor;
+    if floor == 0 || split.config.accept_loss {
+        return Ok(());
+    }
+    let safe = if !hot::is_split(conn)? {
+        // From before the split: nothing says where its instances start.
+        !conn
+            .prepare(&format!(
+                "SELECT 1 FROM process_instances WHERE {}",
+                crate::store::terminal_state_predicate("state")
+            ))?
+            .exists([])?
+    } else {
+        hot::control(conn, "rebuilding")? != 0 || hot::ownership(conn, None)?.safe_position >= floor
+    };
+    if safe {
+        return Ok(());
+    }
+    Err(HistoryError::Blocked(
+        "the schema of the read model cannot be migrated, and it is not wiped: the log \
+         cannot rebuild completed instances that are not in the history yet. Start the \
+         version that wrote it until they moved, or accept the loss"
+            .to_string(),
+    ))
 }
 
 /// Writes the first ownership record of a hot store: a fresh one, or the one

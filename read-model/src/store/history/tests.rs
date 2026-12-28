@@ -746,6 +746,78 @@ fn a_full_disk_stops_the_move_and_loses_nothing() {
     rig.check("not moved");
 }
 
+fn open_with_space(rig: &mut Rig, space: Arc<AtomicU64>) {
+    rig.store = None;
+    let store = ReadStore::open_split(
+        &rig.path(),
+        rig.config.clone(),
+        rig.range(),
+        1 << 20,
+        Box::new(move || Some(space.load(Ordering::Relaxed))),
+    )
+    .unwrap();
+    rig.store = Some(Arc::new(store));
+}
+
+#[test]
+fn a_new_file_counts_against_the_reserve() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=1);
+    // Room for the rows, not for the empty file they go into.
+    let space = Arc::new(AtomicU64::new((1 << 20) + (64 << 10)));
+    open_with_space(&mut rig, space.clone());
+    for (n, files) in [(1, 0), (2, 1)] {
+        assert!(matches!(
+            rig.store().move_completed(),
+            Err(HistoryError::NoRoom)
+        ));
+        assert_eq!(rig.files("segment").len(), files, "no file was begun");
+        space.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(rig.store().move_completed().unwrap().moved, 1);
+        space.store((1 << 20) + (64 << 10), Ordering::Relaxed);
+        run(&mut rig, n + 1..=n + 1);
+    }
+    // What was announced covers what an empty file takes.
+    let split = rig.store().split_on().unwrap().0;
+    let announced = split.store.new_segment_bytes().unwrap();
+    let taken: u64 = std::fs::read_dir(&rig.dir)
+        .unwrap()
+        .map(|f| f.unwrap())
+        .filter(|f| f.file_name().to_string_lossy().contains("history.1."))
+        .map(|f| f.metadata().unwrap().len())
+        .sum();
+    assert!(taken > 0 && announced >= taken, "{announced} < {taken}");
+}
+
+/// Retention frees space, so it must not need any for a new file.
+#[test]
+fn retention_drops_the_only_file_of_a_full_disk() {
+    let mut rig = Rig::with(SplitConfig {
+        retention: RetentionMode::Drop,
+        max_bytes: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let space = Arc::new(AtomicU64::new(0));
+    open_with_space(&mut rig, space.clone());
+    let done = rig.store().enforce_retention(None).unwrap();
+    assert_eq!((done.segments, done.instances), (1, 2));
+    assert!(rig.files("segment").is_empty());
+    space.store(u64::MAX, Ordering::Relaxed);
+    run(&mut rig, 3..=3);
+    rig.drain();
+    assert_eq!(rig.places(), BTreeMap::from([(3, Place::History)]));
+    // Also without the hot store, whose log is still whole.
+    rig.lose_hot();
+    rig.open().unwrap();
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+}
+
 #[test]
 fn a_split_store_is_refused_without_the_split() {
     let mut rig = Rig::new();
@@ -1474,6 +1546,53 @@ fn an_instance_that_moved_twice_counts_once() {
     rig.check("both are held");
 }
 
+/// Makes a store that no additive migration can bring up to date.
+fn break_schema(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "UPDATE meta SET v = v - 1 WHERE k = 'schema_version';
+         DROP TABLE jobs;
+         CREATE TABLE jobs (key INTEGER PRIMARY KEY, job_type TEXT NOT NULL);
+         INSERT INTO jobs VALUES (1, 'stale');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_takeover_wipes_nothing_the_log_cannot_bring_back() {
+    let count = |path: &std::path::Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap()
+    };
+    // The hot store, or the archive, is the one that cannot be migrated.
+    for of_archive in [false, true] {
+        for (compacted, accept_loss) in [(false, false), (true, false), (true, true)] {
+            let context = format!("{of_archive} {compacted} {accept_loss}");
+            let mut rig = with_archive(SplitConfig {
+                accept_loss,
+                ..SplitConfig::default()
+            });
+            let archive = ReadStore::terminal_archive_path(&rig.path());
+            let broken = if of_archive { &archive } else { &rig.path() };
+            break_schema(&rusqlite::Connection::open(broken).unwrap());
+            if compacted {
+                rig.floor = rig.log.len() as u64;
+            }
+            // The archive is the only copy whatever the log still has.
+            if accept_loss || !(compacted || of_archive) {
+                rig.open().unwrap();
+                assert!(!archive.exists(), "{context}");
+                continue;
+            }
+            let err = rig.open().unwrap_err().to_string();
+            assert!(err.contains("not wiped"), "{context}: {err}");
+            assert_eq!(count(&rig.path()), 1, "{context}");
+            assert_eq!(count(&archive), 3, "{context}");
+        }
+    }
+}
+
 #[test]
 fn a_schema_that_cannot_be_migrated_wipes_only_what_the_log_has() {
     // The log still has everything, or lost the start of what is only in hot,
@@ -1486,13 +1605,7 @@ fn a_schema_that_cannot_be_migrated_wipes_only_what_the_log_has() {
         }
         rig.store = None;
         let conn = rusqlite::Connection::open(rig.path()).unwrap();
-        conn.execute_batch(
-            "UPDATE meta SET v = v - 1 WHERE k = 'schema_version';
-             DROP TABLE jobs;
-             CREATE TABLE jobs (key INTEGER PRIMARY KEY, job_type TEXT NOT NULL);
-             INSERT INTO jobs VALUES (1, 'stale');",
-        )
-        .unwrap();
+        break_schema(&conn);
         if compacted {
             rig.floor = 4;
         }
@@ -1633,13 +1746,78 @@ fn a_moved_correlation_the_log_lost_is_withdrawn() {
 
 /// A replay writes an attributed command's audit entry again. The instance that
 /// moved with it can still change, and the entry is there once.
-#[test]
-fn a_replayed_audit_entry_is_not_there_twice() {
-    let attributed = |records| Event::CallerAttributed {
+fn attributed(records: u64) -> Event {
+    Event::CallerAttributed {
         command: "create_instance".to_string(),
         caller: Default::default(),
         records,
-    };
+    }
+}
+
+/// The audit entries in the hot store: instance and records still expected.
+fn audit(rig: &Rig) -> Vec<(Option<i64>, i64)> {
+    let conn = rig.store().conn.lock().unwrap();
+    conn.prepare("SELECT process_instance_key, remaining FROM audit_logs ORDER BY key")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn an_instance_stays_while_its_audit_entry_waits_for_records() {
+    let mut rig = Rig::new();
+    // The command completes 2, then changes its parent in a later batch.
+    rig.push([
+        created(1, None),
+        attributed(3),
+        created(2, Some(1)),
+        completed(2),
+    ]);
+    rig.drain();
+    assert_eq!(audit(&rig), [(Some(2), 1)]);
+    assert_eq!(rig.places()[&2], Place::Hot);
+    rig.push([updated(1, 7)]);
+    assert_eq!(audit(&rig), [(Some(2), 0)]);
+    rig.drain();
+    assert_eq!(rig.places()[&2], Place::History);
+    assert_eq!(audit(&rig), []);
+    rig.check("the entry moved complete");
+    // A command that was cut short holds its instance only until the next one.
+    rig.push([attributed(3), created(3, None), completed(3)]);
+    rig.drain();
+    assert_eq!(rig.places()[&3], Place::Hot);
+    rig.push([attributed(1), created(4, None)]);
+    rig.drain();
+    assert_eq!(rig.places()[&3], Place::History);
+}
+
+#[test]
+fn a_change_that_waited_for_a_file_is_audited_once() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    let file = rig.files("segment").pop().unwrap();
+    let aside = file.with_extension("aside");
+    rig.store = None;
+    std::fs::rename(&file, &aside).unwrap();
+    rig.open().unwrap();
+    rig.push([updated(1, 7), attributed(2)]);
+    rig.store = None;
+    std::fs::rename(&aside, &file).unwrap();
+    rig.open().unwrap();
+    // The queue is applied in the middle of the later command.
+    rig.store().move_completed().unwrap();
+    assert!(rig.var(1).contains('7'));
+    assert_eq!(audit(&rig), [(None, 2)]);
+    rig.push([created(2, None), updated(2, 3)]);
+    assert_eq!(audit(&rig), [(Some(2), 0)]);
+    rig.check("applied");
+}
+
+#[test]
+fn a_replayed_audit_entry_is_not_there_twice() {
     // The rebuild ends before the change, or the change is replayed as well.
     for late in [false, true] {
         let mut rig = Rig::new();
@@ -1700,4 +1878,143 @@ fn a_takeover_finds_ancestors_in_the_old_archive() {
     assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
     rig.push([deleted(1)]);
     assert!(rig.places().is_empty());
+}
+
+fn evaluated(instance: Key, evaluation: Key) -> Event {
+    serde_json::from_value(serde_json::json!({"DecisionEvaluated": {
+        "instance_key": instance,
+        "element_instance_key": 0,
+        "element_id": "rule",
+        "decision_key": 70,
+        "decision_id": "d",
+        "decision_output": {"Int": 1},
+        "evaluated_decisions": [{
+            "decision_key": 70,
+            "decision_id": "d",
+            "decision_name": "D",
+            "decision_version": 1,
+            "decision_type": "DecisionTable",
+            "decision_output": {"Int": 1},
+            "evaluated_inputs": [],
+            "matched_rules": []
+        }],
+        "evaluated_at": 5,
+        "decision_evaluation_key": evaluation,
+        "decision_requirements_key": 60,
+        "decision_requirements_id": "g"
+    }}))
+    .unwrap()
+}
+
+/// The answers of every lookup a deletion makes before it deletes.
+fn deletable(store: &ReadStore) -> String {
+    use crate::store::{ProcessInstanceState, RowPushdown};
+    let ended = |definition: &str| RowPushdown {
+        definition_keys: Some(vec![definition.to_string()]),
+        states: Some(vec![ProcessInstanceState::Completed]),
+        ..RowPushdown::default()
+    };
+    let mut all = store.try_decision_instances_with_archive().unwrap();
+    all.sort_by_key(|r| r.decision_evaluation_key);
+    let of = |key| {
+        (
+            store.try_process_instance_any(key).unwrap(),
+            store.try_parent_process_instance_key_any(key).unwrap(),
+            store
+                .try_decision_instances_by_evaluation_key(100 + key)
+                .unwrap(),
+        )
+    };
+    let requirements = |key| {
+        store
+            .try_decision_evaluation_keys_by_requirements(key)
+            .unwrap()
+    };
+    format!(
+        "{:#?}",
+        (
+            (1..=5).map(of).collect::<Vec<_>>(),
+            store.try_process_instances_any().unwrap(),
+            store
+                .try_process_instances_any_matching(&ended("42"))
+                .unwrap(),
+            store
+                .try_process_instances_any_matching(&ended("43"))
+                .unwrap(),
+            all,
+            (requirements(60), requirements(61)),
+        )
+    )
+}
+
+#[test]
+fn a_deletion_finds_what_moved() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    let same = |rig: &Rig, context: &str| {
+        assert_eq!(
+            deletable(rig.store()),
+            deletable(&plain(&rig.log)),
+            "{context}"
+        );
+    };
+    for (key, parent) in [(1, None), (2, Some(1)), (3, None), (4, None)] {
+        rig.push([created(key, parent), evaluated(key, 100 + key)]);
+    }
+    rig.push([evaluated(3, 113)]);
+    for key in [2, 1, 3] {
+        rig.push([completed(key)]);
+    }
+    same(&rig, "before");
+    rig.drain();
+    assert_eq!(rig.places()[&3], Place::History);
+    assert!(rig.store().try_process_instance(3).unwrap().is_none());
+    same(&rig, "moved");
+    // Deleting one evaluation takes its instance back; it moves again.
+    rig.push([Event::DecisionInstanceDeleted {
+        decision_evaluation_key: 103,
+        instance_key: 3,
+    }]);
+    same(&rig, "one evaluation deleted");
+    rig.drain();
+    same(&rig, "moved again");
+    // Hidden from the commit on, not only once the files are rewritten.
+    rig.push([deleted(1)]);
+    same(&rig, "tree deleted");
+    rig.drain();
+    rig.crash();
+    same(&rig, "restarted");
+    let file = rig.files("segment").pop().unwrap();
+    rig.store = None;
+    std::fs::remove_file(file).unwrap();
+    rig.open().unwrap();
+    // No answer is not "not found".
+    assert!(rig.store().try_process_instances_any().is_err());
+    assert!(
+        rig.store()
+            .try_decision_instances_by_evaluation_key(113)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_deletion_finds_the_incomplete_records() {
+    let mut rig = with_archive(SplitConfig::default());
+    rig.open().unwrap();
+    rig.drain();
+    let keys = |rig: &Rig| -> Vec<Key> {
+        let rows = rig.store().try_process_instances_any().unwrap();
+        rows.iter().map(|r| r.key).collect()
+    };
+    let all = keys(&rig);
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert!(all.contains(&1) && all.contains(&8));
+    assert!(rig.store().try_process_instance_any(8).unwrap().is_some());
+    rig.push([deleted(8)]);
+    // The file still has them.
+    assert_eq!(incomplete(&rig), 2);
+    assert_eq!(keys(&rig), [1]);
+    assert!(rig.store().try_process_instance_any(8).unwrap().is_none());
 }

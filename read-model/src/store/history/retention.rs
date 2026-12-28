@@ -162,7 +162,7 @@ impl ReadStore {
                 return Ok(out);
             }
             if !oldest.sealed {
-                self.start_segment(split)?;
+                self.seal_segments(split)?;
             }
             if config.mode == RetentionMode::Archive {
                 let Some(sink) = sink.as_mut() else {

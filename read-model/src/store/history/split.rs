@@ -1,14 +1,17 @@
 //! The split of one shard: its settings, and reads across the two stores.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nanobpmn_engine_core::Key;
+use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
-    HeldUnit, HistoryError, HistoryStore, HistoryView, Ownership, Scope, Unit, UnitId, codec, hot,
+    HeldUnit, HistoryError, HistoryStore, HistoryView, Narrow, Ownership, Scope, Unit, UnitId,
+    codec, hot,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate};
 
@@ -296,6 +299,56 @@ impl SplitView {
         Ok(None)
     }
 
+    /// Visits what `sql` with `args` finds in the instances of both stores. It
+    /// must read only `table`, with unnumbered parameters; `narrow` is a
+    /// condition of it that an index serves.
+    pub(super) fn select<T>(
+        &self,
+        table: &str,
+        narrow: Option<&Narrow>,
+        sql: &str,
+        args: &[Value],
+        map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+        visit: &mut dyn FnMut(T),
+    ) -> Result<(), HistoryError> {
+        for row in self
+            .hot
+            .prepare(sql)?
+            .query_map(rusqlite::params_from_iter(args), map)?
+        {
+            visit(row?);
+        }
+        self.history.rows(table, narrow, &mut |h, found| {
+            if !is_visible(&self.hot, &self.own, &h)? {
+                return Ok(());
+            }
+            // The statement itself decides, on a table of that one row.
+            let marks = vec!["?"; found.columns.len()].join(",");
+            let mut stmt = self.hot.prepare_cached(&format!(
+                "WITH {table}({}) AS (SELECT {marks}) {sql}",
+                found.columns.join(",")
+            ))?;
+            for row in &found.rows {
+                let all = row.iter().map(codec::value).chain(args.iter().cloned());
+                for row in stmt.query_map(rusqlite::params_from_iter(all), map)? {
+                    visit(row?);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The deletions the incomplete records may still show.
+    pub(super) fn incomplete_deletions(&self) -> Result<BTreeSet<Key>, HistoryError> {
+        let done = hot::control(&self.hot, "incomplete_applied")?;
+        let keys = self
+            .hot
+            .prepare("SELECT key FROM split_tombstones WHERE version > ?1")?
+            .query_map([done], |r| r.get::<_, i64>(0).map(|k| k as Key))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
     /// Every unit the history owns, for the digest and the archive.
     pub(super) fn history_units(&self) -> Result<Vec<HeldUnit>, HistoryError> {
         let mut out = Vec::new();
@@ -415,6 +468,16 @@ pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, Hi
     }
 }
 
+/// The condition that no audit entry of the instance `key` still waits for
+/// records of its command. Those may be of other instances and arrive in a later
+/// batch, and only an entry in the hot store can take them.
+pub(super) fn audit_settled(key: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM audit_logs l INDEXED BY idx_audit_logs_open \
+         WHERE l.remaining > 0 AND l.process_instance_key = {key})"
+    )
+}
+
 /// Whether `id` is complete and settled, so that it may leave the hot store.
 pub(super) fn is_movable(conn: &Connection, id: UnitId) -> rusqlite::Result<bool> {
     match id {
@@ -422,8 +485,10 @@ pub(super) fn is_movable(conn: &Connection, id: UnitId) -> rusqlite::Result<bool
             .prepare_cached(&format!(
                 "SELECT 1 FROM process_instances WHERE key = ?1 AND {} \
                  AND NOT EXISTS (SELECT 1 FROM split_answers_out WHERE instance_key = ?1) \
-                 AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = ?1)",
-                evictable_terminal_predicate("state")
+                 AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = ?1) \
+                 AND {}",
+                evictable_terminal_predicate("state"),
+                audit_settled("?1")
             ))?
             .exists([k as i64]),
         UnitId::Correlation(m, s) => conn
