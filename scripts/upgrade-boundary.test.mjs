@@ -476,7 +476,9 @@ test("no scenario accepts an explicit REF that is HEAD itself (#4568)", () => {
     const out = resolve(f.dir, "out");
     for (const cmd of ["go-live-run", "downgrade-run", "tls-run", "run", "build-old"]) {
       for (const ref of ["HEAD", git("rev-parse", "HEAD").trim(), "v0.2.1", "v0.2.2"]) {
-        const r = f.run([cmd, out, ref], "0.2.5");
+        // The adoption release of `downgrade-run`: the fixture has no source to derive it from.
+        const more = cmd === "downgrade-run" ? ["v0.1.0"] : [];
+        const r = f.run([cmd, out, ref, ...more], "0.2.5");
         assert.notEqual(r.status, 0, `${cmd} ${ref}`);
         assert.match(r.stderr, /is HEAD itself/, `${cmd} ${ref}`);
         assert.ok(!existsSync(out), `${cmd} ${ref} started a build`);
