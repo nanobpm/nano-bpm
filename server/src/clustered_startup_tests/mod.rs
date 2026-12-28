@@ -19678,6 +19678,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
             nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
             nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
         ])
     );
     assert!(

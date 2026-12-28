@@ -1368,6 +1368,9 @@ fn writer_loop(
         let idle_start = Instant::now();
         enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        // A base copy may hold the writer between two cycles (#4343).
+        let shared = Arc::clone(seg.shared());
+        let _cycle = shared.write_gate.enter(|| {});
         enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
@@ -1615,6 +1618,16 @@ fn writer_loop_async(
                 Err(_) => break,
             }
         };
+        // A base copy may hold the writer between two cycles (#4343).
+        let shared = Arc::clone(seg.shared());
+        let _cycle = shared.write_gate.enter(|| {
+            do_fsync(
+                &mut seg,
+                &mut unsynced_bytes,
+                &mut unsynced_writes,
+                &mut last_fsync,
+            );
+        });
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -5604,7 +5617,7 @@ impl Journal {
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
-        self.arm_local_start_admission(&command);
+        self.arm_apply_semantics(&command);
         let usage_armed = self.arm_local_usage_metrics_activation();
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
@@ -6050,7 +6063,7 @@ impl Journal {
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
-        self.arm_local_start_admission(&command);
+        self.arm_apply_semantics(&command);
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
         let audited = self.audited_rejection(&command, caller.as_ref());
@@ -6855,7 +6868,7 @@ impl Journal {
         {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
-        self.arm_local_start_admission(&Command::TriggerTimers { now });
+        self.arm_apply_semantics(&Command::TriggerTimers { now });
         let usage_armed = self.arm_local_usage_metrics_activation();
         let events = Arc::new(self.engine.trigger_timers(now));
         self.disarm_local_usage_metrics_activation(usage_armed);
@@ -7356,6 +7369,19 @@ impl Journal {
     /// `pressure` instead of the process-wide rail (tests).
     pub fn set_disk_pressure(&mut self, pressure: &'static crate::disk_pressure::DiskPressure) {
         self.disk_pressure = pressure;
+    }
+
+    /// Arms the engine settings that depend on whether this apply is
+    /// replicated, before every apply, so a restored or replaced engine and a
+    /// journal turned replicated never keep a stale one.
+    fn arm_apply_semantics(&mut self, command: &Command) {
+        // #4055: a local journal has no leader to activate the incremental
+        // stage cleanup through the log and no peer to agree with, so it
+        // always runs it; a replicated one only once the latch is applied.
+        self.engine.set_scope_teardown_stage_cleanup(
+            !(self.replicated_apply || self.raft_entry.is_some()),
+        );
+        self.arm_local_start_admission(command);
     }
 
     /// The start-admission decision of a NON-replicated journal (#2277),
@@ -9054,6 +9080,145 @@ mod tests {
         );
         assert!(journal.scope_teardown_stages(), "#3698: reset alike");
         assert!(journal.signal_output_staging(), "#4052: reset alike");
+    }
+
+    /// Tears down a scope of 40 sibling sub-processes under a signal boundary
+    /// on `journal`, a [`Journal::continue_fanout`] per pending key and round
+    /// as the standalone tick does, bounded to 4 records and 1 KiB per
+    /// command. `reopen` swaps the journal once, mid-teardown. Returns the
+    /// journal, the stage-clear count of every command and all its events.
+    fn drive_staged_teardown(
+        mut journal: Journal,
+        reopen: impl Fn(Journal, &[Event]) -> Journal,
+    ) -> (Journal, Vec<usize>, Vec<Event>) {
+        fn bound(journal: &mut Journal) {
+            journal.set_fanout_cap(4);
+            journal.set_fanout_byte_budget(1024);
+        }
+        let mut b = ProcessBuilder::new("p")
+            .start_event("start")
+            .end_event("end")
+            .end_event("after")
+            .sub_process("outer", "outer_start")
+            .start_event("outer_start")
+            .parallel_gateway("fork")
+            .parallel_gateway("join")
+            .end_event("outer_end")
+            .connect("start", "outer")
+            .connect("outer", "end")
+            .connect("outer_start", "fork")
+            .connect("join", "outer_end")
+            .contained_in("outer_start", "outer")
+            .contained_in("fork", "outer")
+            .contained_in("join", "outer")
+            .contained_in("outer_end", "outer")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+        for i in 0..40 {
+            let s = format!("s{i}");
+            let (ss, t, se) = (
+                format!("{s}_start"),
+                format!("{s}_task"),
+                format!("{s}_end"),
+            );
+            b = b
+                .sub_process(s.clone(), ss.clone())
+                .start_event(ss.clone())
+                .user_task(t.clone())
+                .end_event(se.clone())
+                .connect(ss.clone(), t.clone())
+                .connect(t.clone(), se.clone())
+                .connect("fork", s.clone())
+                .connect(s.clone(), "join")
+                .contained_in(s.clone(), "outer")
+                .contained_in(ss, s.clone())
+                .contained_in(t, s.clone())
+                .contained_in(se, s);
+        }
+        bound(&mut journal);
+        let mut log = Vec::new();
+        for command in [
+            Command::DeployProcess(b.build().expect("valid model")),
+            Command::create_instance("p"),
+            Command::BroadcastSignal {
+                signal_name: "all-clear".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            },
+        ] {
+            let (events, commit) = journal.apply_command_at(command, 1).expect("applies");
+            commit.detach();
+            log.extend(events.iter().cloned());
+        }
+        let mut clears = Vec::new();
+        for round in 0..1_000 {
+            let keys = journal.pending_fanout_keys();
+            if keys.is_empty() {
+                return (journal, clears, log);
+            }
+            for key in keys {
+                let (events, _) = journal.continue_fanout(key, 2);
+                clears.push(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, Event::FanoutContinuationCleared { .. }))
+                        .count(),
+                );
+                log.extend(events);
+            }
+            if round == 5 {
+                journal = reopen(journal, &log);
+                bound(&mut journal);
+            }
+        }
+        panic!(
+            "the teardown never ends: {:?}",
+            journal.pending_fanout_keys()
+        );
+    }
+
+    /// #4055: a local (non-Raft) journal has no leader to activate the
+    /// stage-cleanup capability, so it runs the incremental cleanup itself,
+    /// fresh, rebuilt from its events and with a replaced engine. A
+    /// replicated journal keeps the previous release's bulk clear until the
+    /// partition activated it, or a mixed-version group would diverge.
+    #[test]
+    fn local_journals_clear_teardown_stages_incrementally() {
+        type Reopen = fn(Journal, &[Event]) -> Journal;
+        let reopens: [Reopen; 3] = [
+            |journal, _| journal,
+            |_, log| Journal::in_memory_from_events(0, log.to_vec()),
+            |mut journal, log| {
+                journal.replace_engine(Engine::replay_partition(0, log.to_vec()));
+                journal
+            },
+        ];
+        for (i, reopen) in reopens.into_iter().enumerate() {
+            let (journal, clears, _) = drive_staged_teardown(Journal::in_memory(), reopen);
+            assert!(clears.iter().sum::<usize>() > 10, "{i}: many stages");
+            assert!(
+                clears.iter().all(|n| *n <= 8),
+                "{i}: a command cleared past the 1 KiB budget: {clears:?}"
+            );
+            assert!(
+                journal
+                    .engine()
+                    .state()
+                    .instances
+                    .values()
+                    .all(|i| i.state == nanobpmn_engine_core::ProcessInstanceState::Completed),
+                "{i}: the instance completes"
+            );
+            assert!(journal.activated_capabilities().is_empty());
+        }
+
+        let mut replicated = Journal::in_memory();
+        replicated.set_replicated_apply(true);
+        let (_, clears, _) = drive_staged_teardown(replicated, |journal, _| journal);
+        assert!(
+            clears.iter().any(|n| *n > 10),
+            "unactivated, a replicated journal clears in bulk: {clears:?}"
+        );
     }
 
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------
