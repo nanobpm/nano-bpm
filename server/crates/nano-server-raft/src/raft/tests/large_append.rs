@@ -196,3 +196,60 @@ async fn a_leader_whose_append_hangs_is_replaced() {
     let _ = proposal.await.expect("join");
     group.stop().await;
 }
+
+/// The replication of one entry reads it from the log, and that read can queue
+/// behind the append of the next entry. The replication tasks used to send no
+/// heartbeat while they waited for it, whatever the leader's core asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_keeps_its_leadership_while_replication_reads_wait_for_an_append() {
+    let group = boot_group("4711-reads").await;
+    let before = last_index(&group.parts[1]);
+    // Written directly: the batcher sends one entry at a time.
+    let write = || {
+        let raft = group.parts[0].raft.clone();
+        let item = ReplicatedCommand::new(deploy_command(), 2_000);
+        tokio::spawn(async move { raft.client_write(ReplicatedBatch::new(vec![item])).await })
+    };
+    // The reads of the first entry queue once the second append holds the log.
+    let reads = append_gate::hold_reads(&group.dirs[0]);
+    let first = write();
+    let appended = || last_index(&group.parts[0]) > before;
+    assert!(wait_until(5_000, appended).await, "first entry appended");
+    let gate = append_gate::close(&group.dirs[0]);
+    let second = write();
+    assert!(wait_until(5_000, || gate.reached()).await, "append started");
+    drop(reads);
+
+    tokio::time::sleep(HELD).await;
+    group.assert_leader_kept("while the replication reads wait");
+    for follower in &group.parts[1..] {
+        assert_eq!(last_index(follower), before, "the reads did not wait");
+    }
+
+    drop(gate);
+    first.await.expect("join").expect("the first commits");
+    second.await.expect("join").expect("the second commits");
+    let index = last_index(&group.parts[0]);
+    group.assert_converges(index).await;
+}
+
+/// A slow replication read costs no leadership while the leader's core is idle
+/// either (it asks for no heartbeat then), but these heartbeats are bounded too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_whose_replication_reads_hang_is_replaced() {
+    let group = boot_group("4711-hung-reads").await;
+    let reads = append_gate::hold_reads(&group.dirs[0]);
+    let leader = Arc::clone(&group.parts[0]);
+    let proposal = tokio::spawn(async move { leader.propose(deploy_command(), 2_000).await });
+    tokio::time::sleep(HELD).await;
+    group.assert_leader_kept("while the replication reads are merely slow");
+    let replaced = || {
+        let m = group.parts[1].raft.metrics().borrow().clone();
+        m.current_term > group.term && m.current_leader.is_some_and(|id| id != 0)
+    };
+    assert!(wait_until(40_000, replaced).await, "another member leads");
+    drop(reads);
+    // Its fate is the new leader's business: only that it resolves matters.
+    let _ = proposal.await.expect("join");
+    group.stop().await;
+}

@@ -158,6 +158,11 @@ impl<C: RaftTypeConfig> LeaderData<C> {
 /// `election_timeout_max`. A leader whose disk hangs must lose its leadership in the end.
 const MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS: u64 = 20;
 
+/// See [`MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS`].
+pub(crate) fn io_heartbeat_limit(config: &Config) -> Duration {
+    Duration::from_millis(config.election_timeout_max.saturating_mul(MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS))
+}
+
 /// nanobpmn patch (#4711): await a log I/O of `RaftCore`, and send the heartbeats that fall due
 /// meanwhile if this node is the leader (`leader_data` is `Some`).
 ///
@@ -182,7 +187,7 @@ where
     };
 
     let interval = Duration::from_millis(config.heartbeat_interval);
-    let limit = Duration::from_millis(config.election_timeout_max.saturating_mul(MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS));
+    let limit = io_heartbeat_limit(config);
     let give_up_at = C::now() + limit;
 
     loop {
@@ -927,10 +932,11 @@ where
 
         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
 
-        ReplicationCore::<C, N, LS>::spawn(
+        ReplicationCore::<C, N>::spawn(
             target.clone(),
             session_id,
             self.config.clone(),
+            self.runtime_config.clone(),
             self.engine.state.committed().cloned(),
             progress_entry.matching,
             network,

@@ -1709,6 +1709,8 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // It holds `io_order`, so a concurrent vote or committed write awaits it
         // instead of blocking its worker on the store mutex.
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        #[cfg(test)]
+        append_gate::wait_to_read(self).await;
         self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
             .await
             .map_err(io_err)
@@ -3204,6 +3206,39 @@ pub(crate) mod append_gate {
         fn drop(&mut self) {
             closed().retain(|(dir, _)| *dir != self.0);
             OPENED.notify_all();
+        }
+    }
+
+    /// The log directories whose reads are held before they queue for `io_order`.
+    static READS_HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn reads_held() -> MutexGuard<'static, Vec<PathBuf>> {
+        READS_HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the reads go on when dropped.
+    pub(crate) struct HeldReads(PathBuf);
+
+    pub(crate) fn hold_reads(dir: &Path) -> HeldReads {
+        reads_held().push(dir.to_path_buf());
+        HeldReads(dir.to_path_buf())
+    }
+
+    impl Drop for HeldReads {
+        fn drop(&mut self) {
+            reads_held().retain(|dir| *dir != self.0);
+        }
+    }
+
+    pub(super) async fn wait_to_read(store: &super::RaftLogStore) {
+        // Usually nothing is held: do not touch the store mutex then.
+        while !reads_held().is_empty() {
+            // Never block an async worker on the store mutex; ask again if it is taken.
+            let dir = store.inner.try_lock().ok().map(|inner| inner.dir.clone());
+            if dir.is_some_and(|dir| !reads_held().contains(&dir)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 
