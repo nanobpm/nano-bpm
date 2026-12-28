@@ -12,7 +12,7 @@ use super::*;
 use crate::journal::Journal;
 use crate::seglog::{compact, write_snapshot};
 
-fn demo() -> ProcessDefinition {
+pub(crate) fn demo() -> ProcessDefinition {
     ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -1050,6 +1050,7 @@ fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
     let binding = |dest: &Path| copied_binding(dest);
     let marker = serde_json::to_vec(&Adopting {
         source_history_archive_id: SOURCE_ARCHIVE,
+        partitions: 0,
     })
     .unwrap();
 
@@ -1511,6 +1512,82 @@ fn every_persisted_step_of_the_copy_and_adoption_survives_a_crash() {
         assert_serves_copied_archive(&dest);
     }
     assert_eq!(adopt_steps, 5, "every persisted step of the adoption");
+}
+
+/// #4438: removing a stale copy stops after every step in turn. What is left
+/// is always known as a base copy (its manifest or its marker), or is empty,
+/// so the source may remove it again and take a new copy.
+#[test]
+fn a_removal_cut_off_anywhere_leaves_a_removable_copy() {
+    let (node, sources) = archived_node("crash-remove");
+    let mut steps = 0;
+    loop {
+        let dir = temp_dir(&format!("crash-remove-{steps}"));
+        node.copy_with(&dir, &sources, &|_| {}).unwrap();
+        crash_at(Some(steps));
+        let out = remove_base_copy(&dir);
+        crash_at(None);
+        match out {
+            Err(e) if injected(&e) => {
+                let left: Vec<_> = fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                let known = dir.join(IN_PROGRESS_NAME).exists() || dir.join(MANIFEST_NAME).exists();
+                assert!(known || left.is_empty(), "step {steps}: {left:?}");
+                if dir.join(IN_PROGRESS_NAME).exists() {
+                    assert!(verify_base_copy(&dir).is_err(), "step {steps}");
+                }
+                remove_base_copy(&dir).unwrap();
+                assert!(!dir.exists(), "step {steps}");
+                steps += 1;
+            }
+            Err(e) => panic!("step {steps}: {e}"),
+            Ok(()) => break,
+        }
+        node.copy_with(&dir, &sources, &|_| {}).unwrap();
+    }
+    assert!(steps > 5, "the removal has {steps} steps");
+}
+
+/// A removal never writes or deletes through a link: a linked directory (its
+/// path with or without a trailing slash) loses its link only, and a file
+/// that shares its inode with the marker keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_removal_never_reaches_through_a_link() {
+    let root = temp_dir("remove-link");
+    for (name, files) in [
+        ("empty", &[][..]),
+        ("stale", &[MANIFEST_NAME, "journal.jsonl"]),
+        ("cut-off", &[IN_PROGRESS_NAME, "journal.jsonl"]),
+    ] {
+        let target = root.join(name);
+        fs::create_dir_all(&target).unwrap();
+        for file in files {
+            fs::write(target.join(file), b"kept").unwrap();
+        }
+        let link = root.join(format!("{name}-link"));
+        for path in [link.clone(), link.join("")] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove_base_copy(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(fs::symlink_metadata(&link).is_err(), "{name}: still linked");
+            assert_eq!(fs::read_dir(&target).unwrap().count(), files.len());
+            for file in files {
+                assert_eq!(fs::read(target.join(file)).unwrap(), b"kept", "{name}");
+            }
+        }
+    }
+
+    let foreign = root.join("foreign");
+    fs::write(&foreign, b"kept").unwrap();
+    let dir = root.join("copy");
+    fs::create_dir(&dir).unwrap();
+    fs::hard_link(&foreign, dir.join(IN_PROGRESS_NAME)).unwrap();
+    remove_base_copy(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"kept");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 /// #4424: the persisted steps of a pull ([`crate::basecopy_transfer`]'s
