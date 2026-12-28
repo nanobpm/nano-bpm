@@ -20,8 +20,8 @@
 //! explicit Tier-1 backpressure (disabled here, see `start`), and every
 //! instance must be readable from every member at the end.
 //!
-//! A second harness covers reads by key while a member is down (#4616): a
-//! survivor answers for an instance only the other survivor still holds.
+//! A second harness covers reads by key while a member is down (#4616): every
+//! survivor answers for an instance that ended while its owner was down.
 
 #![allow(
     clippy::unwrap_used,
@@ -173,10 +173,10 @@ fn rf3_rest_creates_cover_every_partition_after_failover_and_restart() {
     assert_visible_everywhere(&c, "restart", &keys);
 }
 
-/// #4616: while a partition's projecting owner is down, a survivor that does
-/// not lead the partition evicts an instance's terminal shell as it applies
-/// the completion; only the leader keeps it. Both survivors must still answer
-/// `GET /v2/process-instances/{key}`, the evicting one by asking the other.
+/// #4616: while a partition's projecting owner is down, both survivors must
+/// answer `GET /v2/process-instances/{key}` for an instance that ended
+/// meanwhile, from their own replica (kept until projected, #4517) or by
+/// asking the other. A key neither holds is a retryable 503, never a 404.
 #[test]
 fn rf3_completed_instances_are_readable_on_every_survivor_while_the_owner_is_down() {
     const OWNER: usize = 0;

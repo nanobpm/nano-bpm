@@ -203,16 +203,10 @@ async fn owner_awaiting_its_leader_serves_no_active_row() {
     let (server, running, done) = owner_mid_backlog().await;
     let engine = server.engine_handle_for(0).expect("partition 0 engine");
     // Never formed: no leader has told it the commit index.
-    let part = crate::raft::RaftPartition::bootstrap_member(
-        0,
-        0,
-        engine,
-        server.raft_transport(),
-        None,
-        false,
-    )
-    .await
-    .expect("host an unformed member");
+    let part =
+        crate::raft::RaftPartition::bootstrap_member(0, 0, engine, server.raft_transport(), None)
+            .await
+            .expect("host an unformed member");
     assert!(part.awaiting_leader_state());
     server.raft_registry().insert(Arc::new(part));
     for key in [done, running] {
@@ -305,16 +299,10 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
 
     // Replaced: another member over the same engine is installed while the
     // fenced one is still live.
-    let successor = crate::raft::RaftPartition::bootstrap_member(
-        0,
-        0,
-        engine,
-        server.raft_transport(),
-        None,
-        false,
-    )
-    .await
-    .expect("host the replacement receiver");
+    let successor =
+        crate::raft::RaftPartition::bootstrap_member(0, 0, engine, server.raft_transport(), None)
+            .await
+            .expect("host the replacement receiver");
     server.raft_registry().insert(Arc::new(successor));
     assert!(!fenced.awaiting_leader_state());
     assert!(
@@ -397,16 +385,10 @@ async fn successor_installed_after_the_fence_serves_no_replica_row() {
             "an undisturbed member serves its row"
         );
     }
-    let successor = crate::raft::RaftPartition::bootstrap_member(
-        0,
-        0,
-        engine,
-        server.raft_transport(),
-        None,
-        false,
-    )
-    .await
-    .expect("host the replacement receiver");
+    let successor =
+        crate::raft::RaftPartition::bootstrap_member(0, 0, engine, server.raft_transport(), None)
+            .await
+            .expect("host the replacement receiver");
     server.raft_registry().insert(Arc::new(successor));
     for chain in [active, terminal] {
         assert!(

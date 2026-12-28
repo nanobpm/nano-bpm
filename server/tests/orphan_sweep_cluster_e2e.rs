@@ -430,10 +430,11 @@ fn busiest_leader(view: &[i64]) -> usize {
 /// it. Only the follower's own partition is read, the one its read model
 /// projects (a read of another partition would wait for a frozen owner).
 ///
-/// The missed instances are parked ones only: thawing can move leadership to a
-/// survivor that already evicted the shells of instances finished while their
-/// projecting owner was down, and that history is then lost
-/// (https://github.com/nanobpm/nano-bpm/issues/4517).
+/// The missed instances include finished ones: their owner, the only member
+/// that projects them, is down, and thawing can move leadership to either
+/// survivor. Whichever leads must still hold them for the owner's snapshot
+/// (https://github.com/nanobpm/nano-bpm/issues/4517), which the caller's
+/// true-state check verifies once the follower is back.
 #[cfg(unix)]
 fn stop_while_install_is_held(c: &mut Cluster, w: &mut Watch, follower: usize) {
     let step = "snapshot install held";
@@ -458,7 +459,13 @@ fn stop_while_install_is_held(c: &mut Cluster, w: &mut Watch, follower: usize) {
         .max()
         .unwrap();
     assert!(stopped_at >= 0, "{step}: no survivor reports its log");
-    let mut missed = Vec::new();
+    let already_done = w.done.len();
+    batch(c, w, step, 3);
+    let mut missed = own(&w.done[already_done..]);
+    assert!(
+        !missed.is_empty(),
+        "{step}: nothing was completed on partition {follower}"
+    );
     wait_for(
         &format!("{step}: the survivors to compact past node {follower}"),
         Duration::from_secs(60),

@@ -181,10 +181,11 @@ pub(crate) fn owner_down_after(reached: bool) -> bool {
 
 /// The members a by-key instance read asks once neither the projecting
 /// `owner` nor this node (`me`) answered (#4616): every other member of the
-/// partition, its current `leader` first. The leader keeps the terminal
-/// shells a follower evicts as it applies a completion; after a leadership
-/// change the previous leader may be the only member that still holds one, so
-/// the others are asked too.
+/// partition, its current `leader` first. Every member keeps an ended
+/// instance until the projecting member has projected it (#4517), but each
+/// reaps on its own schedule, a member of an older release evicts as it
+/// applies the completion, and one may be rebuilding or behind. So any single
+/// member may be the only one able to answer, and all are asked.
 pub(crate) fn instance_read_fallbacks(
     members: &[u32],
     me: u32,
