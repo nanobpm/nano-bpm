@@ -292,7 +292,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -837334390143975152;
+const SCHEMA_FINGERPRINT: i64 = 2454639364597498189;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -490,9 +490,6 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
--- Backs the processDefinitionKey search pushdown (#1890), alone or with a
--- `state` in page order (#4182: the ACTIVE instances of one version).
-CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key, state, (key < 0), key);
 -- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
 -- live rows instead of scanning every historical instance.
 CREATE INDEX idx_process_instances_state ON process_instances(state);
@@ -6310,7 +6307,7 @@ fn drain_terminal_captures_with(
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
 
-const fn instance_state_code(s: ProcessInstanceState) -> i64 {
+pub(crate) const fn instance_state_code(s: ProcessInstanceState) -> i64 {
     match s {
         ProcessInstanceState::Active => 0,
         ProcessInstanceState::Completed => 1,
@@ -13714,7 +13711,7 @@ impl ReadStore {
 
     /// The process-instance rows admitted by the indexed predicates of
     /// `pushdown` (#1890): `keys` → primary key, `definition_keys` →
-    /// `idx_process_instances_definition`. A superset-safe candidate set — the
+    /// an index leading with it. A superset-safe candidate set — the
     /// caller still applies the full filter. Unconstrained = every row.
     pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
         self.rows_matching(PushdownTable::ProcessInstances, pushdown, map_instance)
@@ -13935,10 +13932,14 @@ pub struct RowPushdown {
     /// the table indexes it.
     pub definition_keys: Option<Vec<String>>,
     /// Process-instance states (#3103). Only pushed for
-    /// [`PushdownTable::ProcessInstances`] (its `state` column); `Suspended`
-    /// maps to its stored `Active` base code, so the candidate set is a
+    /// [`PushdownTable::ProcessInstances`] (its `state` column). `Active`
+    /// and `Suspended` share a stored code: alone, either also pushes the
+    /// suspension flag (#4182); among several states the candidate set is a
     /// superset the matcher still narrows.
     pub states: Option<Vec<ProcessInstanceState>>,
+    /// Element ids within `instance_keys` (#4182). Only pushed for
+    /// [`PushdownTable::ElementInstances`].
+    pub element_ids: Option<Vec<String>>,
     /// Element-instance states (#4485). Only pushed for
     /// [`PushdownTable::ElementInstances`].
     pub element_states: Option<Vec<ElementInstanceState>>,
@@ -13965,6 +13966,7 @@ impl RowPushdown {
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
             || self.states.as_ref().is_some_and(Vec::is_empty)
+            || self.element_ids.as_ref().is_some_and(Vec::is_empty)
             || self.element_states.as_ref().is_some_and(Vec::is_empty)
     }
 
@@ -13992,8 +13994,28 @@ impl RowPushdown {
                 codes
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
+            // The literal term that makes the partial indexes usable (#4182).
+            let codes: Vec<crate::query::Value> = codes
+                .into_iter()
+                .flatten()
+                .map(|c| crate::query::Value::Int(c as i64))
+                .collect();
+            for guard in crate::query::resources::process::PROCESS_INSTANCES.guards {
+                if guard.field == "state" && guard.implied_by(&codes) {
+                    clauses.push(guard.sql("state"));
+                }
+            }
+            // `ACTIVE` and `SUSPENDED` share a stored code; the flag is the
+            // third column of the live index.
+            use nanobpmn_engine_core::ProcessInstanceState as S;
+            match self.states.as_deref() {
+                Some([S::Active]) => clauses.push("(suspended_date_ms IS NOT NULL) = 0".into()),
+                Some([S::Suspended]) => clauses.push("(suspended_date_ms IS NOT NULL) = 1".into()),
+                _ => {}
+            }
         }
         if table == PushdownTable::ElementInstances {
+            push_text_predicate(&mut clauses, &mut args, "element_id", &self.element_ids);
             let codes: Option<Vec<Key>> = self.element_states.as_ref().map(|states| {
                 states
                     .iter()
@@ -14002,7 +14024,14 @@ impl RowPushdown {
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
-        finish_pushdown_sql(&mut sql, &clauses, key_col);
+        // Every admitted row is read, so take the most selective index and
+        // sort: a plain `ORDER BY key` makes the planner prefer the state
+        // index, whose entries are in key order, over definition and state.
+        let order_by = match (&self.definition_keys, &self.states) {
+            (Some(_), Some(_)) => format!("+{key_col}"),
+            _ => key_col.to_string(),
+        };
+        finish_pushdown_sql(&mut sql, &clauses, &order_by);
         (sql, args)
     }
 }
@@ -22168,7 +22197,7 @@ pub(crate) mod writability_tests {
             conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
                 .unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_process_instances_definition;
+                "DROP INDEX idx_process_instances_parent;
                  DELETE FROM meta WHERE k = 'schema_version';",
             )
             .unwrap();
@@ -42414,6 +42443,56 @@ mod row_pushdown_tests {
         }
     }
 
+    /// #4182: one version's instances in one state read that state's partial
+    /// index, and one instance's elements their `elementId` or `state` index.
+    #[test]
+    fn two_field_searches_seek_both_fields() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+        let store = fixture();
+        for (states, index) in [
+            (vec![S::Active], "qx_process_instances_definition_key_live"),
+            (
+                vec![S::Suspended],
+                "qx_process_instances_definition_key_live",
+            ),
+            (
+                vec![S::Completed],
+                "qx_process_instances_definition_key_completed",
+            ),
+            (
+                vec![S::Terminated, S::Terminating],
+                "qx_process_instances_definition_key_terminated",
+            ),
+        ] {
+            let p = RowPushdown {
+                definition_keys: Some(vec!["103".to_string()]),
+                states: Some(states.clone()),
+                ..Default::default()
+            };
+            let plan = plan(&store, PushdownTable::ProcessInstances, &p);
+            assert!(plan.contains(index), "{states:?}: {plan}");
+        }
+        let instance = RowPushdown {
+            instance_keys: Some(vec![7]),
+            ..Default::default()
+        };
+        let by_id = RowPushdown {
+            element_ids: Some(vec!["e".to_string()]),
+            ..instance.clone()
+        };
+        let by_state = RowPushdown {
+            element_states: Some(vec![super::ElementInstanceState::Active]),
+            ..instance
+        };
+        for (p, seek) in [
+            (by_id, "(instance_key=? AND element_id=?"),
+            (by_state, "(instance_key=? AND state=?"),
+        ] {
+            let plan = plan(&store, PushdownTable::ElementInstances, &p);
+            assert!(plan.contains(seek), "{plan}");
+        }
+    }
+
     #[test]
     fn pushdown_returns_exactly_the_admitted_rows() {
         let store = fixture();
@@ -45535,8 +45614,17 @@ mod instance_state_pushdown_tests {
         let store = store();
         assert_eq!(keys(&store, Some(vec![S::Completed])), vec![2, 5]);
         assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 3, 4, 6]);
-        // Suspended shares the Active base code: a superset the matcher narrows.
-        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![1, 3, 4, 6]);
+        // Suspended shares the Active base code; alone, the flag tells them
+        // apart (#4182), together the matcher does.
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), Vec::<Key>::new());
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 3,
+                at: 1,
+            }])
+            .unwrap();
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![3]);
+        assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 4, 6]);
         assert_eq!(
             keys(&store, Some(vec![S::Completed, S::Active])),
             vec![1, 2, 3, 4, 5, 6]

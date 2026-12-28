@@ -13,7 +13,9 @@
 //!   definition, so the per-shard value is the global one.
 
 use crate::query::testing::QueryShape;
-use crate::query::{ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, Op, ResourceDecl};
+use crate::query::{
+    ColumnType, ExprSeed, FieldDecl, FieldSeed, IndexDecl, LiteralGuard, Op, ResourceDecl,
+};
 
 /// Equality and membership: the operators the process searches push down.
 const EQ_IN: &[Op] = &[Op::Eq, Op::In];
@@ -33,6 +35,34 @@ const fn field(
         sortable,
     }
 }
+
+/// The live instances: stored state 0, which REST splits into `ACTIVE` and
+/// `SUSPENDED`. A filter on it reads [`LIVE_WHERE`]'s partial index (#4182).
+pub const LIVE_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: &[0],
+};
+
+/// REST `COMPLETED`: the filter reads [`COMPLETED_WHERE`]'s index.
+pub const COMPLETED_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: &[1],
+};
+
+/// REST `TERMINATED` (terminated and terminating): [`TERMINATED_WHERE`].
+pub const TERMINATED_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: &[2, 3],
+};
+
+/// Exactly `LIVE_GUARD.sql("state")` (pinned by a test).
+pub const LIVE_WHERE: &str = "state IN (0)";
+
+/// Exactly `COMPLETED_GUARD.sql("state")` (pinned by a test).
+pub const COMPLETED_WHERE: &str = "state IN (1)";
+
+/// Exactly `TERMINATED_GUARD.sql("state")` (pinned by a test).
+pub const TERMINATED_WHERE: &str = "state IN (2, 3)";
 
 /// The process-instance search resource.
 pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
@@ -90,7 +120,7 @@ pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
             column: "suspended_date_ms",
         },
     }],
-    guards: &[],
+    guards: &[LIVE_GUARD, COMPLETED_GUARD, TERMINATED_GUARD],
 };
 
 /// The process-definition search resource.
@@ -216,8 +246,7 @@ pub const RESOURCES: &[ResourceDecl] = &[PROCESS_INSTANCES, PROCESS_DEFINITIONS]
 /// Each pushed-down equality filter has an index leading with its column
 /// and ending in the `(key < 0), key` default order, so a filtered default
 /// page also reads `LIMIT` rows instead of sorting every match (the schema's
-/// single-column `idx_process_instances_definition` /
-/// `idx_process_instances_state` cannot order the page).
+/// single-column `idx_process_instances_state` cannot order the page).
 ///
 /// Every sort the layer can compile is served end to end by an index, so a
 /// page reads `LIMIT` rows instead of sorting a whole equal-value group: the
@@ -304,6 +333,34 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "process_instances",
         columns: &["process_definition_key", "(key < 0)", "key"],
         where_clause: None,
+    },
+    // `processDefinitionKey` with a REST state (#4182), as disjoint partial
+    // indexes, so a row costs one entry. `ACTIVE` / `SUSPENDED` is
+    // `state = 0 AND suspended = ?`; `TERMINATED` is two codes, so its index
+    // leaves `state` after the key to keep the page in key order.
+    IndexDecl {
+        name: "qx_process_instances_definition_key_live",
+        table: "process_instances",
+        columns: &[
+            "process_definition_key",
+            "state",
+            "(suspended_date_ms IS NOT NULL)",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: Some(LIVE_WHERE),
+    },
+    IndexDecl {
+        name: "qx_process_instances_definition_key_completed",
+        table: "process_instances",
+        columns: &["process_definition_key", "state", "(key < 0)", "key"],
+        where_clause: Some(COMPLETED_WHERE),
+    },
+    IndexDecl {
+        name: "qx_process_instances_definition_key_terminated",
+        table: "process_instances",
+        columns: &["process_definition_key", "(key < 0)", "key", "state"],
+        where_clause: Some(TERMINATED_WHERE),
     },
     IndexDecl {
         name: "qx_process_instances_start_date",
@@ -614,14 +671,17 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
 ///
-/// #4182 serves `processDefinitionKey` with `state` (8 to 7);
+/// #4182 serves `processDefinitionKey` with every REST `state`. The pair
+/// still counts here, because a bare `state = 0` (active or suspended) grows:
+/// no REST filter compiles to it without `suspended`, which the server test
+/// `definition_and_state_searches_do_not_scale_with_other_states` measures.
 /// `processDefinitionId` with `state` was flat. Accepted as residual cost:
 /// `processDefinitionKey` with `suspended` or `hasIncident` and either flag
 /// with `state` or the other (the live or incident-carrying rows), and a
 /// definition's id, key and version with each other (one implies the rest).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "process_instances",
-    7,
+    8,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
@@ -857,5 +917,28 @@ mod definition_reads_tests {
         }
         let got = store.with_read_conn(process_definition_groups).unwrap();
         assert_eq!(got, want.into_values().collect::<Vec<_>>());
+    }
+
+    /// The partial indexes carry their guard's literal term (else SQLite never
+    /// uses them), and the guards partition the stored states.
+    #[test]
+    fn state_guards_partition_the_states() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+        let column = PROCESS_INSTANCES.field("state").unwrap().column;
+        assert_eq!(LIVE_WHERE, LIVE_GUARD.sql(column));
+        assert_eq!(COMPLETED_WHERE, COMPLETED_GUARD.sql(column));
+        assert_eq!(TERMINATED_WHERE, TERMINATED_GUARD.sql(column));
+        for state in [
+            S::Active,
+            S::Suspended,
+            S::Completed,
+            S::Terminated,
+            S::Terminating,
+        ] {
+            let code = crate::store::instance_state_code(state);
+            let guards = PROCESS_INSTANCES.guards.iter();
+            let holding = guards.filter(|g| g.values.contains(&code)).count();
+            assert_eq!(holding, 1, "{state:?}");
+        }
     }
 }

@@ -726,14 +726,16 @@ fn served_eq_range_pairs_do_not_scale_with_history() {
 /// proportional to the matches, whatever the history carrying only one side.
 /// The job searches filter `state` by a set of stored codes (REST `CREATED`
 /// is two), so `open_job_searches_do_not_scale_with_completed_history` and
-/// its closed-state sibling measure them instead.
+/// its closed-state sibling measure them instead. Likewise REST `ACTIVE` is
+/// `state` with `suspended`, so the server's
+/// `definition_and_state_searches_do_not_scale_with_other_states` measures
+/// `processDefinitionKey` with `state`.
 #[test]
 fn served_eq_pairs_do_not_scale_with_history() {
     use crate::query::cost_scaling::{CostShape, HISTORY, measure};
     const SERVED: &[(&str, &str, &str)] = &[
         ("element_instances", "processInstanceKey", "elementId"),
         ("element_instances", "processInstanceKey", "state"),
-        ("process_instances", "processDefinitionKey", "state"),
         ("process_instances", "processDefinitionId", "state"),
         ("messageSubscriptions", "processInstanceKey", "messageName"),
         ("incidents", "processInstanceKey", "state"),

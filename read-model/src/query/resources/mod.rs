@@ -155,11 +155,14 @@ pub const FAMILIES: &[Family] = &[
 /// Indexes an older release created that nothing declares any more, dropped at
 /// open: an undeclared index would survive every upgrade and tax each write.
 /// `idx_jobs_instance` and its cold twin are prefixes of `qx_jobs_instance`
-/// and `qx_jobs_cold_instance` (#4182).
+/// and `qx_jobs_cold_instance` (#4182), and
+/// `idx_process_instances_definition` of
+/// `qx_process_instances_definition_key_unsigned_key`.
 const RETIRED_INDEXES: &[&str] = &[
     "idx_jobs_instance",
     "idx_jobs_open",
     "idx_jobs_cold_instance",
+    "idx_process_instances_definition",
 ];
 
 /// Creates every family's declared indexes that do not exist yet.
