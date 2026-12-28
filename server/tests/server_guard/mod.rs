@@ -44,6 +44,10 @@ impl ServerGuard {
 
     /// The exit status if the server has exited, WITHOUT reaping it, so its pid
     /// (and process-group id) cannot be recycled before `Drop` signals it.
+    #[allow(
+        dead_code,
+        reason = "used by only some of the harnesses including this module"
+    )]
     pub fn exited(&mut self) -> Option<ExitStatus> {
         #[cfg(unix)]
         {
