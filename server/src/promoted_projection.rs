@@ -287,19 +287,75 @@ impl ServerImpl {
             if !visible.admits(&chain[0].process_definition_id) {
                 return Some(forbidden());
             }
-            return Some(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                process_instance_result(
-                    &chain[0],
-                    &readstore::RootResolver::new(|k| {
-                        chain
-                            .iter()
-                            .find(|r| r.key == k)
-                            .cloned()
-                            .or_else(|| self.store.process_instance(k))
-                    }),
-                ),
-            ));
+            Some(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
+                self.replica_instance_result(&chain),
+            ))
         }
+    }
+
+    /// Ended instance `key` from this node's promoted projection, for a peer
+    /// that cannot reach the static owner (#4706 review): the promoted engine
+    /// evicts an ended instance once its shard has projected it, so the
+    /// shard's history is then the only copy here. `None` unless the shard is
+    /// proven to have projected through a leader-confirmed position taken
+    /// after the call and is still the current one. The caller bounds the
+    /// whole answer ([`REPLICA_READ_BOUND`](crate::replica_read::REPLICA_READ_BOUND)).
+    pub(crate) async fn promoted_history_body(&self, key: u64) -> Option<serde_json::Value> {
+        let p = partition_of(key);
+        if !self.projects_promoted_partition(p) {
+            return None;
+        }
+        let part = self.raft.get(p)?;
+        Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND))
+            .await
+            .ok()?;
+        // Under the projection lock the captured shard is the one the
+        // engine's exporter feeds: a rebind swaps both while holding it.
+        let (shard, fence) = {
+            let _guard = self.promoted.projecting().lock().await;
+            let shard = self.store.shard_for_partition(p)?;
+            let fence = crate::replica_read::bounded_engine_turn(part.sm_engine(), |j| {
+                (!j.is_fenced()).then(|| j.projection_fence()).flatten()
+            })
+            .await
+            .ok()??;
+            (shard, fence)
+        };
+        // A dropped fence means the exporter is gone or hard-paused: not
+        // projected.
+        fence.await.ok()?;
+        self.projected_history_row(p, &part, &shard, key)
+    }
+
+    /// The second half of [`promoted_history_body`](Self::promoted_history_body):
+    /// `key`'s row in `shard`, which projected through the fence `part`
+    /// passed. Both are judged AFTER the row is read, so a shard retired or
+    /// replaced, or leadership lost, in between serves nothing. Only an ended
+    /// row is history; the engine answers for every other state.
+    pub(crate) fn projected_history_row(
+        &self,
+        p: u64,
+        part: &Arc<crate::raft::RaftPartition>,
+        shard: &Arc<ReadStore>,
+        key: u64,
+    ) -> Option<serde_json::Value> {
+        let row = shard.try_process_instance(key).ok()??;
+        if !matches!(
+            row.state,
+            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+        ) {
+            return None;
+        }
+        let result = self.replica_instance_result(std::slice::from_ref(&row));
+        let current = self.projects_promoted_partition(p)
+            && !self.promotion_adoption_pending(p)
+            && !part.awaiting_leader_state()
+            && self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, part))
+            && self
+                .store
+                .shard_for_partition(p)
+                .is_some_and(|now| Arc::ptr_eq(&now, shard));
+        current.then(|| serde_json::to_value(result).ok()).flatten()
     }
 
     /// Retires the orphaned candidates of the collected partitions. The

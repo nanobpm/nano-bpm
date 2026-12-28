@@ -769,6 +769,14 @@ pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 /// it, and every replica keeps the committed entry byte-identical.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
 
+/// Fenced survivor instance reads (#4706 review): asked for a process instance
+/// of a partition it does not own, this binary answers only from state it
+/// proved current (its fenced replica engine, or proven promoted history). An
+/// older promoted observer answers from its projection as it stands, which may
+/// lag a committed resume, so a peer that does not advertise this is never
+/// asked in the owner's place. Forwards to the owner itself do not need it.
+pub const FEATURE_FENCED_INSTANCE_READ: &str = "fenced-instance-read-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -849,6 +857,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_FENCED_INSTANCE_READ,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_NESTED_ADHOC_SUBPROCESS,
 ];
