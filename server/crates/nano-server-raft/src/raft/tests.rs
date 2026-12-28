@@ -8,6 +8,8 @@ mod gate_term_race;
 mod identity_replication;
 /// #4531: power loss at each step of a snapshot install.
 mod install_power_loss;
+/// #4711: leadership survives a large command's own log append.
+mod large_append;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
 
