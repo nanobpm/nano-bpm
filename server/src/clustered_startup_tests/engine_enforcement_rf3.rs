@@ -280,7 +280,7 @@ async fn rf3_strict_mode_holds_writes_until_enforcement_is_in_force() {
 /// Sends one console operator action through `gateway`'s generated console
 /// router, behind the strict-mode middleware as in production.
 #[cfg(feature = "console")]
-async fn console_action(
+pub(super) async fn console_action(
     gateway: &ServerImpl,
     method: &str,
     path: &str,
@@ -313,7 +313,7 @@ async fn console_action(
 /// partition, and returns the instance, job and incident keys. Only the owner
 /// projects the partition, so the incident is read there.
 #[cfg(feature = "console")]
-async fn instance_with_incident(leader: &ServerImpl) -> (u64, u64, u64) {
+pub(super) async fn instance_with_incident(leader: &ServerImpl) -> (u64, u64, u64) {
     let (instance, _) = leader
         .create_for_stream(Some("intake".into()), None, Default::default())
         .await

@@ -48,7 +48,7 @@ pub(super) fn engine() -> DeepthiHandle {
 
 pub(super) async fn boot_member(dir: &Path) -> anyhow::Result<RaftPartition> {
     let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
-    RaftPartition::bootstrap_member(0, 0, engine(), transport, Some(dir.into()), false).await
+    RaftPartition::bootstrap_member(0, 0, engine(), transport, Some(dir.into())).await
 }
 
 /// Waits until the member's core reports the state it booted with.
@@ -64,16 +64,8 @@ pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purg
 /// Builds a real snapshot covering `applied` in `snap_dir` and publishes it.
 pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId<NodeId>) -> StoredSnapshot {
     let mut sm = Arc::new(
-        PartitionStateMachine::new(
-            engine(),
-            0,
-            snap_dir.to_path_buf(),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("state machine"),
+        PartitionStateMachine::new(engine(), 0, snap_dir.to_path_buf(), None, 0)
+            .expect("state machine"),
     );
     sm.meta()
         .lock()
@@ -174,16 +166,8 @@ async fn openraft_rejects_a_gap_in_the_middle_of_a_range() {
 
     // The boot-time re-apply.
     let mut sm = Arc::new(
-        PartitionStateMachine::new(
-            engine(),
-            0,
-            snapshot_dir_of(&dir),
-            None,
-            0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
-        )
-        .expect("state machine"),
+        PartitionStateMachine::new(engine(), 0, snapshot_dir_of(&dir), None, 0)
+            .expect("state machine"),
     );
     let booted = openraft::storage::StorageHelper::new(&mut store, &mut sm)
         .get_initial_state()
