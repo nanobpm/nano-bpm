@@ -1652,6 +1652,122 @@ pub fn paginate<T, K: CursorKey>(
     })
 }
 
+/// [`paginate`] over a list sorted by [`sort_items`] with `keys` and the
+/// `u64` entity key as tiebreaker, whose cursors pin the boundary row's sort
+/// value (#4638, see [`PinnedCursor`]).
+///
+/// A key cursor resumes at the cursor row's *current* position: when the
+/// request sorts on a mutable field (a process instance's `state`, its
+/// `hasIncident`) and the boundary row's value changed between pages, the
+/// next page starts from its new position and skips or repeats the rows in
+/// between. With a single sort key other than `key_field`, this issues
+/// [`PinnedCursor`]s and seeks a cursor pinned for that field from the pinned
+/// `(value, key)` position, so the walk continues where the previous page
+/// ended even when the boundary row moved or disappeared. A legacy key-only
+/// cursor (or a cursor pinned for another field) and any other sort keep
+/// [`paginate`]'s key lookup. `totalItems` is the full count.
+pub fn paginate_pinned<T>(
+    sorted: Vec<(u64, T)>,
+    page: Option<&models::SearchQueryPageRequest>,
+    keys: &[SortKey],
+    key_field: &str,
+    project: impl Fn(&T, &str) -> SortVal,
+) -> Result<Page<T>, InvalidCursor> {
+    let [sk] = keys else {
+        return paginate(sorted, page);
+    };
+    if sk.field == key_field {
+        return paginate(sorted, page);
+    }
+    let field = sk.field.as_str();
+    let total = sorted.len() as i64;
+    let (window, limit) = page_window::<u64>(page)?;
+    // The pinned `(value, key)` position of the request's cursor, if any.
+    let pinned = pinned_sort_value(page, field).map(|v| sort_val_of(&v));
+    // Orders a row against the pinned position as `sort_items` orders rows.
+    let cmp_to = |(k, t): &(u64, T), (pv, pk): (&SortVal, u64)| {
+        let ord = project(t, field).cmp(pv);
+        let ord = if sk.descending { ord.reverse() } else { ord };
+        ord.then(k.cmp(&pk))
+    };
+    let position = |k: u64, field: &'static str| {
+        sorted
+            .iter()
+            .position(|(key, _)| *key == k)
+            .ok_or(InvalidCursor { field })
+    };
+    let (begin, end) = match (window, &pinned) {
+        (PageWindow::After(Some(k)), Some(pv)) => {
+            let start = sorted.partition_point(|r| cmp_to(r, (pv, k)).is_le());
+            (start, start.saturating_add(limit))
+        }
+        (PageWindow::Before(k), Some(pv)) => {
+            let end = sorted.partition_point(|r| cmp_to(r, (pv, k)).is_lt());
+            (end.saturating_sub(limit), end)
+        }
+        // A key cursor without a value pinned for this field: resume at
+        // the row, as `paginate` does (a row that is gone is rejected).
+        (PageWindow::After(Some(k)), None) => {
+            let start = position(k, "after")?.saturating_add(1);
+            (start, start.saturating_add(limit))
+        }
+        (PageWindow::Before(k), None) => {
+            let end = position(k, "before")?;
+            (end.saturating_sub(limit), end)
+        }
+        (PageWindow::After(None), _) => (0, limit),
+        (PageWindow::Offset(start), _) => (start, start.saturating_add(limit)),
+    };
+    let end = end.min(sorted.len());
+    let window: Vec<(u64, T)> = sorted.into_iter().take(end).skip(begin).collect();
+    let pin = |r: Option<&(u64, T)>| {
+        r.and_then(|(k, t)| value_of_sort_val(&project(t, field)).map(|v| (*k, v)))
+    };
+    let (first, last) = (pin(window.first()), pin(window.last()));
+    let mut response = pinned_page_response(
+        total,
+        field,
+        first.as_ref().map(|(k, v)| (*k, v)),
+        last.as_ref().map(|(k, v)| (*k, v)),
+    );
+    // A value with no pinned encoding (a number beyond `i64`) keeps a key
+    // cursor, resumed by key lookup.
+    let key_cursor = |r: Option<&(u64, T)>| match r {
+        Some((k, _)) => types::Nullable::Present(encode_cursor(*k)),
+        None => types::Nullable::Null,
+    };
+    if first.is_none() {
+        response.start_cursor = key_cursor(window.first());
+    }
+    if last.is_none() {
+        response.end_cursor = key_cursor(window.last());
+    }
+    Ok(Page {
+        items: window.into_iter().map(|(_, item)| item).collect(),
+        response,
+    })
+}
+
+/// The [`SortVal`] a pinned read-model value orders as.
+fn sort_val_of(v: &nanobpmn_read_model::query::field::Value) -> SortVal {
+    use nanobpmn_read_model::query::field::Value;
+    match v {
+        Value::Null => SortVal::Null,
+        Value::Int(n) => SortVal::Num(i128::from(*n)),
+        Value::Text(s) => SortVal::Str(s.clone()),
+    }
+}
+
+/// The pinnable value of a [`SortVal`]; `None` for a number beyond `i64`.
+fn value_of_sort_val(v: &SortVal) -> Option<nanobpmn_read_model::query::field::Value> {
+    use nanobpmn_read_model::query::field::Value;
+    Some(match v {
+        SortVal::Null => Value::Null,
+        SortVal::Num(n) => Value::Int(i64::try_from(*n).ok()?),
+        SortVal::Str(s) => Value::Text(s.clone()),
+    })
+}
+
 /// A seek cursor over a list sorted by `(sort values…, string id)` — the order
 /// [`sort_items`] produces when its tiebreaker key is a unique string id.
 /// Unlike an ordinal (row-position) cursor, it carries the row's sort values
@@ -2903,5 +3019,115 @@ mod paginate_key_ordered_tests {
             paginate(rows(), Some(&fwd(&key_cursor))).unwrap().items,
             vec![3, 4]
         );
+    }
+}
+
+#[cfg(test)]
+mod pinned_reference_walk_tests {
+    use super::*;
+
+    /// Rows `(key, hasIncident)` sorted as the reference sorts them.
+    fn sorted(rows: &[(u64, i64)], keys: &[SortKey]) -> Vec<(u64, (u64, i64))> {
+        let mut v: Vec<(u64, i64)> = rows.to_vec();
+        sort_items(&mut v, keys, |r, _| SortVal::Num(i128::from(r.1)), |r| r.0);
+        v.into_iter().map(|r| (r.0, r)).collect()
+    }
+
+    fn fwd(after: Option<String>, limit: u16) -> models::SearchQueryPageRequest {
+        models::SearchQueryPageRequest::CursorForwardPagination(models::CursorForwardPagination {
+            after,
+            limit: Some(limit),
+        })
+    }
+
+    fn page(
+        rows: &[(u64, i64)],
+        keys: &[SortKey],
+        req: &models::SearchQueryPageRequest,
+    ) -> (Vec<u64>, models::SearchQueryPageResponse) {
+        let p = paginate_pinned(sorted(rows, keys), Some(req), keys, "key", |r, _| {
+            SortVal::Num(i128::from(r.1))
+        })
+        .expect("valid cursor");
+        (p.items.iter().map(|r| r.0).collect(), p.response)
+    }
+
+    fn cursor(c: &types::Nullable<String>) -> String {
+        match c {
+            types::Nullable::Present(s) => s.clone(),
+            types::Nullable::Null => panic!("no cursor"),
+        }
+    }
+
+    /// A walk whose boundary row toggles its sort value between pages
+    /// neither skips nor repeats the unchanged rows (#4638).
+    #[test]
+    fn a_boundary_row_toggling_between_pages_does_not_move_the_walk() {
+        for descending in [false, true] {
+            let keys = [SortKey {
+                field: "hasIncident".into(),
+                descending,
+            }];
+            let flag = i64::from(descending);
+            let mut rows: Vec<(u64, i64)> = (1..=6)
+                .map(|k| (k, if k <= 3 { flag } else { 1 - flag }))
+                .collect();
+            let (p1, r1) = page(&rows, &keys, &fwd(None, 2));
+            assert_eq!(p1, vec![1, 2]);
+            // The boundary row moves to the other end of the order.
+            rows[1].1 = 1 - flag;
+            let (p2, r2) = page(&rows, &keys, &fwd(Some(cursor(&r1.end_cursor)), 2));
+            assert_eq!(
+                p2,
+                vec![3, 2],
+                "row 3 is not skipped (descending={descending})"
+            );
+            // The key-only cursor would have resumed at row 2's new position
+            // and skipped row 3: the defect this guards.
+            let legacy = page(&rows, &keys, &fwd(Some(encode_cursor(2)), 2)).0;
+            assert_eq!(legacy, vec![4, 5]);
+            // Back again: a backward cursor naming row 2 seeks from its
+            // pinned (moved) value, so rows 1..=3 all precede it.
+            rows[1].1 = flag;
+            let back = models::SearchQueryPageRequest::CursorBackwardPagination(
+                models::CursorBackwardPagination {
+                    before: Some(cursor(&r2.end_cursor)),
+                    limit: Some(5),
+                },
+            );
+            assert_eq!(page(&rows, &keys, &back).0, vec![1, 2, 3]);
+            // A boundary row that is gone still resumes (no rejection).
+            let (_, r3) = page(&rows, &keys, &fwd(Some(cursor(&r2.end_cursor)), 2));
+            rows.retain(|r| r.0 != 4);
+            // r3 starts at row 4: resume from the deleted row's cursor.
+            let next = page(&rows, &keys, &fwd(Some(cursor(&r3.start_cursor)), 10)).0;
+            assert_eq!(next, vec![5, 6]);
+        }
+    }
+
+    /// A key sort and a multi-key sort keep plain key cursors.
+    #[test]
+    fn key_and_multi_key_sorts_keep_key_cursors() {
+        let rows: Vec<(u64, i64)> = (1..=3).map(|k| (k, 0)).collect();
+        for keys in [
+            vec![],
+            vec![SortKey {
+                field: "key".into(),
+                descending: false,
+            }],
+            vec![
+                SortKey {
+                    field: "a".into(),
+                    descending: false,
+                },
+                SortKey {
+                    field: "b".into(),
+                    descending: false,
+                },
+            ],
+        ] {
+            let (_, r) = page(&rows, &keys, &fwd(None, 2));
+            assert_eq!(cursor(&r.end_cursor), encode_cursor(2));
+        }
     }
 }
