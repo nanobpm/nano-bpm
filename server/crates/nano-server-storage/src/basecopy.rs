@@ -107,6 +107,26 @@ pub fn documents_dir(dir: &Path) -> PathBuf {
     dir.join("external").join(DOCUMENTS_LABEL)
 }
 
+/// The document directory of the standby at `dir` (or the node that took over
+/// there), which must exist. Only an attach creates it, also for an empty
+/// store: anything else that finds it missing has lost the documents, and an
+/// empty one in its place would hide that (#4548).
+pub fn existing_documents_dir(dir: &Path) -> io::Result<PathBuf> {
+    let own = documents_dir(dir);
+    if own.try_exists()? {
+        return Ok(own);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} keeps its source's local document store, but {} is missing; restore it, or \
+             attach a standby again",
+            dir.display(),
+            own.display()
+        ),
+    ))
+}
+
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -1020,9 +1040,7 @@ fn write(
     // publishes the copy: each directory under `external/`, then `dest`'s
     // own parent (a newly created destination).
     sync_dirs_under(&dest.join("external"))?;
-    if let Some(parent) = dest.parent() {
-        seglog::fsync_dir(parent);
-    }
+    seglog::fsync_dir(parent_dir_of(dest))?;
 
     let manifest = Manifest {
         version: MANIFEST_VERSION,
@@ -1038,18 +1056,17 @@ fn write(
     write_manifest(dest, &manifest)?;
     persisted("manifest")?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     persisted("in-progress marker removed")?;
     Ok(manifest)
 }
 
 /// Fsyncs every directory under `root` (children before parents), then
 /// `root` and its parent, so the entries the copy created survive a power
-/// loss. A missing `root` is nothing to sync. Unlike the best-effort
-/// [`seglog::fsync_dir`], every open/fsync failure propagates, and
-/// a bare relative `root` syncs `.` as its parent rather than an empty path.
+/// loss. A missing `root` is nothing to sync. Every failure propagates, and a
+/// bare relative `root` syncs `.` as its parent rather than an empty path.
 pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
-    sync_dirs_under_with(root, &crate::durable_fs::sync_dir)
+    sync_dirs_under_with(root, &seglog::fsync_dir)
 }
 
 /// The directory holding `path`'s entry: `.` for a bare relative name.
@@ -1271,7 +1288,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     };
     f.sync_all()?;
     drop(f);
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     let mut others = false;
     for entry in fs::read_dir(dest)? {
         if entry?.file_name() != IN_PROGRESS_NAME {
@@ -1282,7 +1299,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     if others {
         // Ours alone: no other copy can hold the marker while we do.
         let _ = fs::remove_file(&marker);
-        seglog::fsync_dir(dest);
+        let _ = seglog::fsync_dir(dest);
         return Err(not_empty());
     }
     restrict_dest(dest)
@@ -1342,7 +1359,7 @@ fn manifest_entry(root: &Path, rel: &str) -> io::Result<ManifestFile> {
 }
 
 fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     let json = serde_json::to_vec_pretty(manifest).map_err(|e| invalid(e.to_string()))?;
     let tmp = dest.join(format!("{MANIFEST_NAME}.tmp"));
     {
@@ -1351,8 +1368,7 @@ fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
     fs::rename(&tmp, dest.join(MANIFEST_NAME))?;
-    seglog::fsync_dir(dest);
-    Ok(())
+    seglog::fsync_dir(dest)
 }
 
 /// Why a base copy was refused.
@@ -1638,7 +1654,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
                 write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
                 persisted("adoption marker staged").map_err(BaseCopyError::Io)?;
                 fs::rename(&tmp, &marker).map_err(BaseCopyError::Io)?;
-                seglog::fsync_dir(dir);
+                seglog::fsync_dir(dir).map_err(BaseCopyError::Io)?;
                 persisted("adoption marker").map_err(BaseCopyError::Io)?;
             }
             manifest.source_history_archive_id
@@ -1653,7 +1669,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
         adopt_history_archive(dir, source_id, archive)?;
         persisted("archive provenance translated").map_err(BaseCopyError::Io)?;
         fs::remove_file(&marker).map_err(BaseCopyError::Io)?;
-        seglog::fsync_dir(dir);
+        seglog::fsync_dir(dir).map_err(BaseCopyError::Io)?;
         persisted("adoption marker removed").map_err(BaseCopyError::Io)?;
     }
     Ok(())
@@ -1692,13 +1708,42 @@ pub fn check_store_paths(
     {
         return Ok(());
     }
-    check_layout(dir, journal, read_model, layout)
+    check_stores(dir, journal, read_model, layout)
 }
 
-/// The checks of [`check_store_paths`], whether or not the copy in `dir` was
-/// adopted already. An attach adopts its copy, so a directory that takes over
-/// from its source (#4333) has no manifest left.
+/// The checks of [`check_store_paths`] for a directory that takes over from
+/// its source (#4333), whether or not its copy was adopted already: an attach
+/// adopts it, so there is no manifest left. When the source handed over a
+/// local document store, the node must also serve that one (#4548), so
+/// `documents` is its configured document directory.
 pub fn check_layout(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+    documents: Option<&Path>,
+) -> Result<(), BaseCopyError> {
+    check_stores(dir, journal, read_model, layout)?;
+    let own = documents_dir(dir);
+    // The handover record, not the directory alone, says a store was handed
+    // over: one moved away must not let the node serve without it.
+    let record = crate::handover::load(dir).map_err(BaseCopyError::Io)?;
+    if record.is_some_and(|r| r.took_documents()) {
+        existing_documents_dir(dir).map_err(|e| BaseCopyError::Adoption(e.to_string()))?;
+    }
+    let present = own.try_exists().map_err(BaseCopyError::Io)?;
+    if present && !documents.is_some_and(|d| same_dir(d, &own)) {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured document store is {}; it must be the handed-over one: set \
+             NANOBPM_DOCUMENT_STORE=local and NANOBPM_DOCUMENT_STORE_PATH={}",
+            documents.map_or_else(|| "in memory".to_string(), |p| p.display().to_string()),
+            own.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_stores(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
@@ -1792,10 +1837,7 @@ fn adopt_history_archive(
 /// change, so the manifest no longer describes them.
 fn retire_startup_check(dir: &Path) -> io::Result<()> {
     match fs::remove_file(dir.join(MANIFEST_NAME)) {
-        Ok(()) => {
-            seglog::fsync_dir(dir);
-            Ok(())
-        }
+        Ok(()) => seglog::fsync_dir(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }

@@ -438,7 +438,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
 pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
-    crate::durable_fs::sync_dir(sync_dir_of(path))
+    crate::seglog::fsync_dir(sync_dir_of(path))
 }
 
 /// [`promote_snapshot`] with an injectable directory barrier (for tests).
@@ -474,7 +474,7 @@ fn promote_snapshot_with(
 ) -> std::io::Result<File> {
     let identity = FileIdentity::of(&f)?;
     let staged = (|| {
-        f.sync_all()?;
+        crate::seglog::sync_file(&f)?;
         ensure_path_names_handle(tmp, identity)?;
         let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
         std::fs::rename(tmp, path)?;
@@ -591,7 +591,7 @@ fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
 /// yields `Some("")` for a bare filename (and `None` for a root), neither of
 /// which `File::open` accepts, so both map to the current directory (#3925
 /// review).
-fn sync_dir_of(path: &Path) -> &Path {
+pub(crate) fn sync_dir_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

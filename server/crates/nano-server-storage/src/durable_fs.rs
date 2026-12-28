@@ -16,7 +16,7 @@ use std::path::Path;
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     sync_fault::check(dir)?;
-    open_dir_for_sync(dir)?.sync_all()
+    crate::seglog::sync_file(&open_dir_for_sync(dir)?)
 }
 
 /// [`sync_dir`], refusing a Windows filesystem not known to persist directory

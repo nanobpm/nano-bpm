@@ -23,6 +23,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/standby_attach.rs"]
+mod standby_attach;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
+use standby_attach::{LAST_POINT, RECOVERY_POINTS, ZERO_TRANSFER};
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "standby-e2e-secret-0123456789abcdef";
@@ -473,27 +476,6 @@ const BACKFILL_KEYS: [&str; 3] = [
     "message_start_subscriptions_backfill_pending",
 ];
 
-/// The crash points of `standby attach` once the pull has every byte, in
-/// the order it passes them: the end of the pull, the adoption of the copy
-/// (with its history archive), the recovery (snapshot format migration
-/// included), opening the read model (its migrations), each backfill, and
-/// removing the recovery record.
-const RECOVERY_POINTS: [&str; 13] = [
-    "recovery record",
-    "pull state removed",
-    "pull marker removed",
-    "adoption marker staged",
-    "adoption marker",
-    "manifest retired",
-    "archive provenance translated",
-    "adoption marker removed",
-    "copy recovered",
-    "read model opened",
-    "definition versions backfilled",
-    "event waits backfilled",
-    "recovery record removed",
-];
-
 /// The `meta` key of the history archive a read model's rows were archived
 /// to; adopting a copy translates it to the standby's own archive (#4329).
 const ARCHIVE_ID_KEY: &str = "instance_history_tombstone_archive_id";
@@ -750,7 +732,7 @@ fn an_attach_killed_during_its_recovery_resumes() {
             stderr.contains(&format!("NANOBPMN_DEBUG_HANDOVER_CRASH={point}")),
             "{point}: killed at the point: {stderr}"
         );
-        if point == "recovery record removed" {
+        if point == LAST_POINT {
             // The last durable step: the attach is done, nothing resumes.
             assert!(!dest.join(basecopy::RECOVERING_NAME).exists(), "{point}");
         } else {
@@ -761,7 +743,7 @@ fn an_attach_killed_during_its_recovery_resumes() {
             let (code, stdout, stderr) = attach(&dest, "");
             assert_eq!(code, 0, "{point}: the attach again: {stderr}");
             assert!(
-                stderr.contains("pulled (0 bytes this run"),
+                stderr.contains(ZERO_TRANSFER),
                 "{point}: no byte moves again: {stderr}"
             );
             assert_eq!(base_position(&stdout), b, "{point}");
