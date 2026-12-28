@@ -27094,7 +27094,7 @@ impl ServerImpl {
             reserved: Vec::new(),
         };
         // #3703: stage the durable lineage before any lineage changes.
-        let root = self.stage_promoted_lineage(n)?;
+        let root = self.stage_promoted_lineage(&undo.priors)?;
         // Phase 1, LOCAL only: promote every partition without telling any
         // peer. If one fails, roll back every partition touched so far, so no
         // partition is left promoted and writable next to an unpromoted one.
