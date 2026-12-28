@@ -14,6 +14,7 @@ mod server_state;
 pub(crate) mod sm;
 mod tick;
 
+pub(crate) use raft_core::io_heartbeat_limit;
 pub(crate) use raft_core::ApplyResult;
 pub(crate) use raft_core::ApplyingEntry;
 pub use raft_core::RaftCore;
