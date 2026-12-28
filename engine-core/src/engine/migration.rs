@@ -1663,6 +1663,37 @@ pub(crate) fn compensation_boundary_type_change(
     }
 }
 
+/// The flow scopes a compensation subscription of `activity_id` is nested in,
+/// **innermost first**. Unlike the element parents it covers a pruned ad-hoc
+/// tool (known only to its container's catalog) and the `#innerInstance` level
+/// between a container and its activities, which records a scope subscription
+/// of its own (#633).
+fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<ElementId> {
+    let container_of = |id: &str| {
+        def.adhoc
+            .iter()
+            .find(|d| d.tools.iter().any(|t| t.element_id == id))
+            .map(|d| d.container_id.clone())
+    };
+    let mut chain: Vec<ElementId> = Vec::new();
+    let mut current = activity_id.to_string();
+    while let Some(parent) = def
+        .element(&current)
+        .and_then(|e| e.parent.clone())
+        .or_else(|| container_of(&current))
+    {
+        if chain.contains(&parent) {
+            break;
+        }
+        if def.adhoc.iter().any(|d| d.container_id == parent) {
+            chain.push(super::adhoc::adhoc_inner_instance_id(&parent));
+        }
+        chain.push(parent.clone());
+        current = parent;
+    }
+    chain
+}
+
 /// The compensation boundary events attached to `activity_id` (sorted by id).
 fn compensation_boundaries_of<'a>(
     def: &'a ProcessDefinition,
@@ -1793,8 +1824,8 @@ pub(crate) fn plan_compensation_migration(
                     .is_some_and(|e| e.multi_instance.is_some())
             })),
         });
-        let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
-        let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
+        let source_chain = compensation_scope_chain(source_def, &sub.element_id);
+        let target_chain = compensation_scope_chain(target_def, target_activity);
         for level in 0..source_chain.len().max(target_chain.len()) {
             match (source_chain.get(level), target_chain.get(level)) {
                 (Some(s), Some(t)) => {
