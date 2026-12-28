@@ -29,7 +29,7 @@ use crate::model::{ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -37,6 +37,11 @@ pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
 /// name: install fragments are stamped with it like any model shape, and the
 /// sticky fragment latch keeps it required after a fragment-only recovery.
 pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
+
+/// An ad-hoc sub-process that takes part in compensation (#633,
+/// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
+/// neither decode its compensation-throw tool nor replay its execution paths.
+pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -127,6 +132,9 @@ pub fn collect_definition_capabilities(
         if let Some(cap) = capability_of(&element.kind) {
             push_unique(out, cap);
         }
+    }
+    if def.adhoc.iter().any(|d| d.compensation) {
+        push_unique(out, ADHOC_COMPENSATION_CAPABILITY);
     }
 }
 
@@ -355,7 +363,10 @@ mod tests {
 
     #[test]
     fn every_released_shape_needs_no_capability() {
-        assert_eq!(MODEL_CAPABILITIES, &[RECEIVE_TASK_CAPABILITY]);
+        assert_eq!(
+            MODEL_CAPABILITIES,
+            &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY]
+        );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());
     }
