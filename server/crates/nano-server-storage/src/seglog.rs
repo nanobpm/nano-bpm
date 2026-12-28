@@ -749,7 +749,9 @@ pub struct SealedSeg {
     /// Per-partition cumulative event count at this segment's END, indexed by
     /// global partition id. Empty for the single-partition (legacy) path. Used
     /// by multi-partition compaction: a segment is deletable only once every
-    /// partition `p`'s snapshot covers `per_partition_end[p]`.
+    /// partition `p`'s snapshot covers `per_partition_end[p]`. Also empty for a
+    /// segment below a hole in the journal, whose counts nobody can tell:
+    /// recovery did not use it, so compaction archives and removes it at once.
     pub per_partition_end: Vec<u64>,
 }
 
@@ -1127,7 +1129,10 @@ impl ActiveSegment {
         // by demuxing on recovery) BEFORE the rename is made durable, so a
         // surviving segment always has its sidecar for `base_p` recovery.
         if !per_partition_start.is_empty() {
-            write_pp_meta(&self.shared.pp_meta_path(start), &per_partition_start);
+            warn_unsaved(write_pp_meta(
+                &self.shared.pp_meta_path(start),
+                &per_partition_start,
+            ));
         }
         fs::rename(&self.shared.active_path, &sealed_path)?;
 
@@ -1140,7 +1145,7 @@ impl ActiveSegment {
         fsync_dir(&self.shared.dir)?;
 
         self.shared.active_start.store(end, Ordering::Release);
-        write_head(&self.shared.head_path(), end);
+        warn_unsaved(write_head(&self.shared.head_path(), end));
         // Advance the per-partition active start to this seal's end and persist
         // it, so `base_p` survives even once every sealed segment is compacted.
         if !per_partition_end.is_empty() {
@@ -1152,7 +1157,7 @@ impl ActiveSegment {
             {
                 slot.store(*v, Ordering::Release);
             }
-            write_pphead(&self.shared.pphead_path(), &per_partition_end);
+            warn_unsaved(write_pphead(&self.shared.pphead_path(), &per_partition_end));
         }
 
         self.shared
@@ -1190,13 +1195,38 @@ pub(crate) fn sync_file(file: &File) -> io::Result<()> {
 /// power loss may still drop.
 pub(crate) use crate::durable_fs::sync_dir as fsync_dir;
 
-/// Atomically (tmp + rename) writes the active-segment start index to the head
-/// file, so it is recoverable even when every sealed segment has been compacted.
-fn write_head(path: &Path, active_start: u64) {
-    let tmp = path.with_extension("head.tmp");
-    if fs::write(&tmp, active_start.to_string().as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
+/// Atomically replaces a boundary file, contents synced before the rename, so a
+/// power loss leaves the old or the new contents, never an empty file. The new
+/// NAME is durable only after the caller's [`fsync_dir`]. The staging name is
+/// unique: a seal and a compaction may write the same file at once.
+fn write_boundary(path: &Path, contents: &str) -> io::Result<()> {
+    let tmp = unique_tmp_path(path);
+    let written = File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(contents.as_bytes())?;
+            sync_file(&f)
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    written
+}
+
+/// A seal's boundary files are best-effort: the segments still hold what they
+/// say, and compaction saves them again before it removes one
+/// ([`save_boundary_after`]).
+fn warn_unsaved(written: io::Result<()>) {
+    if let Err(e) = written {
+        tracing::warn!("saving a journal segment boundary failed: {e}");
+    }
+}
+
+/// Writes the active-segment start index to the head file
+/// ([`write_boundary`]), so it is recoverable even when every sealed segment has
+/// been compacted.
+fn write_head(path: &Path, active_start: u64) -> io::Result<()> {
+    write_boundary(path, &active_start.to_string())
 }
 
 fn read_head(path: &Path) -> Option<u64> {
@@ -1220,25 +1250,20 @@ fn decode_counts(s: &str) -> Option<Vec<u64>> {
     s.split(',').map(|p| p.trim().parse::<u64>().ok()).collect()
 }
 
-/// Atomically writes a sealed segment's per-partition START counts sidecar.
-fn write_pp_meta(path: &Path, per_partition_start: &[u64]) {
-    let tmp = path.with_extension("ppmeta.tmp");
-    if fs::write(&tmp, encode_counts(per_partition_start).as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+/// Writes a sealed segment's per-partition START counts sidecar
+/// ([`write_boundary`]).
+fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
+    write_boundary(path, &encode_counts(per_partition_start))
 }
 
 fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
     decode_counts(&fs::read_to_string(path).ok()?)
 }
 
-/// Atomically writes the active segment's per-partition start counts, so
-/// `base_p` is recoverable when every sealed segment has been compacted.
-fn write_pphead(path: &Path, per_partition_active_start: &[u64]) {
-    let tmp = path.with_extension("pphead.tmp");
-    if fs::write(&tmp, encode_counts(per_partition_active_start).as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+/// Writes the active segment's per-partition start counts ([`write_boundary`]),
+/// so `base_p` is recoverable when every sealed segment has been compacted.
+fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
+    write_boundary(path, &encode_counts(per_partition_active_start))
 }
 
 fn read_pphead(path: &Path) -> Option<Vec<u64>> {
@@ -3087,51 +3112,44 @@ pub fn compact(shared: &SegShared, watermark: u64) -> usize {
         shared,
         |seg| seg.end <= watermark,
         |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
-        |_| {},
     )
 }
 
-/// Makes sure the event counts at the end of `seg` are saved where recovery
-/// looks for them once `seg` is gone (#4610): with the next sealed segment, or in
-/// the head files when the active segment comes next. A seal writes them
-/// best-effort and in several steps, so a crash or a failed write can leave them
-/// stale. That is harmless only while `seg` is there to count from. Returns
-/// whether they are saved.
-fn save_boundary_after(shared: &SegShared, seg: &SealedSeg) -> bool {
+/// Makes the event counts at the end of `seg` durable where recovery looks for
+/// them once `seg` is gone (#4610): with the next sealed segment, or in the head
+/// files when the active segment comes next. A seal writes them best-effort and
+/// in several steps, so a crash or a failed write can leave them stale. That is
+/// harmless only while `seg` is there to count from, so on an error the caller
+/// keeps it.
+///
+/// They are written again even when they read back right: whoever wrote them may
+/// not have synced them. The directory sync also makes the removals so far
+/// durable, so a power loss brings back only the last segment removed.
+fn save_boundary_after(shared: &SegShared, seg: &SealedSeg) -> io::Result<()> {
     let counts = &seg.per_partition_end;
-    if shared.sealed_name(seg.end).exists() {
-        let meta = shared.pp_meta_path(seg.end);
-        let saved = || counts.is_empty() || read_pp_meta(&meta).as_ref() == Some(counts);
-        if !saved() {
-            write_pp_meta(&meta, counts);
-        }
-        return saved();
-    }
-    if shared.active_start.load(Ordering::Acquire) != seg.end {
-        // A hole follows, and recovery checked the counts after it; or the
-        // writer is sealing the next segment right now and saves its own.
-        return true;
-    }
-    let (head, pphead) = (shared.head_path(), shared.pphead_path());
-    let saved = || {
-        read_head(&head) == Some(seg.end)
-            && (counts.is_empty() || read_pphead(&pphead).as_ref() == Some(counts))
-    };
-    if !saved() {
-        write_head(&head, seg.end);
+    let successor_sealed = || shared.sealed_name(seg.end).try_exists();
+    // Otherwise a hole follows, and recovery took the counts after it from the
+    // saved ones already.
+    if !successor_sealed()? && shared.active_start.load(Ordering::Acquire) == seg.end {
+        write_head(&shared.head_path(), seg.end)?;
         if !counts.is_empty() {
-            write_pphead(&pphead, counts);
+            write_pphead(&shared.pphead_path(), counts)?;
         }
     }
-    saved()
+    // Asked again: the writer may have sealed the active segment meanwhile.
+    if !counts.is_empty() && successor_sealed()? {
+        write_pp_meta(&shared.pp_meta_path(seg.end), counts)?;
+    }
+    fsync_dir(&shared.dir)
 }
 
 /// The one compaction loop behind [`compact`] and [`compact_multi`] (#3270).
 ///
 /// Removes the longest ascending prefix of sealed segments for which `covered`
 /// holds, archiving each one with `archive` BEFORE deleting it (if archiving
-/// fails the segment and everything after it are kept), and calling
-/// `remove_extra` after each deletion for per-path sidecars.
+/// fails the segment and everything after it are kept). The per-partition
+/// sidecars go last, once the removals are durable: a segment that a power loss
+/// brings back must still have its own.
 ///
 /// The [`SegShared::sealed`] registry lock is held only to READ the candidate
 /// prefix and to DROP the removed entries — never across the archive, which
@@ -3146,7 +3164,6 @@ fn compact_prefix_with(
     shared: &SegShared,
     covered: impl Fn(&SealedSeg) -> bool,
     archive: impl Fn(&SealedSeg) -> io::Result<()>,
-    remove_extra: impl Fn(&SealedSeg),
 ) -> usize {
     let started = std::time::Instant::now();
     let candidates: Vec<SealedSeg> = {
@@ -3174,15 +3191,14 @@ fn compact_prefix_with(
             );
             break;
         }
-        if !save_boundary_after(shared, seg) {
+        if let Err(e) = save_boundary_after(shared, seg) {
             tracing::warn!(
-                "the event counts after sealed segment {} cannot be saved; keeping it",
+                "saving the event counts after sealed segment {} failed: {e}; keeping it",
                 seg.path.display()
             );
             break;
         }
         let _ = fs::remove_file(&seg.path);
-        remove_extra(seg);
         tracing::trace!(
             start = seg.start,
             end = seg.end,
@@ -3196,10 +3212,17 @@ fn compact_prefix_with(
         let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
         sealed.retain(|seg| !done.contains(&seg.start));
         drop(sealed);
-        // An undone removal only brings back a segment the next compaction
-        // removes again.
-        if let Err(e) = fsync_dir(&shared.dir) {
-            tracing::warn!("journal compaction: directory sync failed: {e}");
+        match fsync_dir(&shared.dir) {
+            Ok(()) => {
+                for seg in candidates.iter().take(removed) {
+                    if !seg.path.exists() {
+                        let _ = fs::remove_file(shared.pp_meta_path(seg.start));
+                    }
+                }
+            }
+            // An undone removal only brings back a segment the next compaction
+            // removes again.
+            Err(e) => tracing::warn!("journal compaction: directory sync failed: {e}"),
         }
     }
     tracing::debug!(
@@ -4767,89 +4790,82 @@ fn recover_multi_scoped_unchecked(
     let active_path = dir.join(ACTIVE_NAME);
     let sealed_files = list_sealed(dir)?;
 
-    // `base_p`: per-partition cumulative counts BEFORE the first surviving event
-    // (i.e. the count compacted away). For the first surviving sealed segment it
-    // is its sidecar; with no sealed segments it is the per-partition head; with
-    // nothing compacted it is zero.
-    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
-    let counts_at_segment = |start: u64| {
-        let meta = dir.join(format!(
-            "{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}"
-        ));
-        partition_counts_at(read_pp_meta(&meta), num_partitions, start)
-    };
-    let counts_at_head =
-        || partition_counts_at(read_pphead(&dir.join(PPHEAD_NAME)), num_partitions, head);
-    let mut pp_base: Vec<u64> = match sealed_files.first() {
-        Some((start, _)) => counts_at_segment(*start)?,
-        None => counts_at_head()?,
-    };
-
-    // Read every surviving sealed segment in order, tracking global indices and
-    // per-partition cumulative counts (keyed by each write's GLOBAL partition
-    // TAG, from `pp_base`). Demultiplexing by the persisted write tag — not the
-    // event's key partition — is what lets a clustered node route its durable
-    // replicated `ProcessDeployed` (written under its first-owned partition but
-    // keyed to the deployment partition) back to the partition that produced it.
-    let mut first_index_opt = sealed_files.first().map(|(s, _)| *s);
+    // Read every surviving sealed segment in order, tracking global indices.
+    // Only the contiguous run up to the active segment counts
+    // ([`warn_journal_gap`]); `run` is its first segment. Older segments stay
+    // registered, without counts, so compaction removes them.
+    let mut run = 0;
     let mut sealed: Vec<SealedSeg> = Vec::with_capacity(sealed_files.len());
-    // Surviving events with their write-partition tag, in global log order.
+    // The run's events with their write-partition tag, in global log order.
     let mut tagged: Vec<(u64, Event)> = Vec::new();
-    let mut cursor = first_index_opt.unwrap_or(0);
-    let mut pp_running = pp_base.clone();
+    let mut cursor = sealed_files.first().map_or(0, |(s, _)| *s);
     for (start, path) in &sealed_files {
         let seg_events = read_segment_events_tagged_with(path, num_partitions, TailPolicy::Strict)?;
-        let end = start + seg_events.len() as u64;
         if *start != cursor {
             warn_journal_gap(cursor, *start);
-            // The counts restart from the saved ones ([`warn_journal_gap`]).
-            pp_base = counts_at_segment(*start)?;
-            pp_running.clone_from(&pp_base);
             tagged.clear();
-            first_index_opt = Some(*start);
+            run = sealed.len();
         }
-        for (tag, _) in &seg_events {
-            let p = (*tag as usize).min(num_partitions.saturating_sub(1));
-            if p < pp_running.len() {
-                pp_running[p] += 1;
-            }
-        }
+        cursor = start + seg_events.len() as u64;
         sealed.push(SealedSeg {
             start: *start,
-            end,
+            end: cursor,
             path: path.clone(),
-            per_partition_end: pp_running.clone(),
+            per_partition_end: Vec::new(),
         });
         tagged.extend(seg_events);
-        cursor = end;
     }
 
     // The active segment begins where the last sealed segment ended; with none,
     // fall back to the persisted head (every sealed segment compacted), else 0.
+    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
     let active_start = if sealed.is_empty() {
         head
     } else if head > cursor {
         // The segments just before the active one are gone.
         warn_journal_gap(cursor, head);
-        pp_base = counts_at_head()?;
-        pp_running.clone_from(&pp_base);
         tagged.clear();
-        first_index_opt = None;
+        run = sealed.len();
         head
     } else {
         cursor
     };
-    // Per-partition active start == last sealed end (== pp_running), or the
-    // per-partition head when no sealed segments survive.
-    let per_partition_active_start: Vec<u64> = if sealed.is_empty() {
-        pp_base.clone()
+
+    // `base_p`: per-partition cumulative counts BEFORE the first event of the
+    // run (i.e. the count compacted away): the sidecar of its first sealed
+    // segment, or the per-partition head when it has none. Only these saved
+    // counts are needed, so only they are checked: an older segment may have
+    // lost its own to an interrupted compaction.
+    let first_index = sealed.get(run).map_or(active_start, |seg| seg.start);
+    let saved = if run < sealed.len() {
+        read_pp_meta(&dir.join(format!(
+            "{SEG_PREFIX}{first_index:020}{SEG_SUFFIX}{PP_META_SUFFIX}"
+        )))
     } else {
-        pp_running.clone()
+        read_pphead(&dir.join(PPHEAD_NAME))
     };
+    let pp_base = partition_counts_at(saved, num_partitions, first_index)?;
+
+    // Count on from there through the run's segments, keyed by each write's
+    // GLOBAL partition TAG. Demultiplexing by the persisted write tag — not the
+    // event's key partition — is what lets a clustered node route its durable
+    // replicated `ProcessDeployed` (written under its first-owned partition but
+    // keyed to the deployment partition) back to the partition that produced it.
+    let mut pp_running = pp_base.clone();
+    let mut run_events = tagged.iter();
+    for seg in sealed.iter_mut().skip(run) {
+        for (tag, _) in run_events.by_ref().take((seg.end - seg.start) as usize) {
+            let p = (*tag as usize).min(num_partitions.saturating_sub(1));
+            if p < pp_running.len() {
+                pp_running[p] += 1;
+            }
+        }
+        seg.per_partition_end.clone_from(&pp_running);
+    }
+    let per_partition_active_start = pp_running;
 
     let active_events = read_segment_events_tagged(&active_path, num_partitions)?;
     let total_events = active_start + active_events.len() as u64;
-    let first_index = first_index_opt.unwrap_or(active_start);
     // Per-partition totals = active start + active-segment per-partition counts.
     let mut per_partition_total = per_partition_active_start.clone();
     for (tag, _) in &active_events {
@@ -5361,9 +5377,6 @@ pub fn compact_multi(shared: &SegShared, covered: &[u64], exported: &[u64]) -> u
             export_ok && snap_ok
         },
         |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
-        |seg| {
-            let _ = fs::remove_file(shared.pp_meta_path(seg.start));
-        },
     )
 }
 
@@ -8220,7 +8233,6 @@ pub(crate) mod tests {
                 archived.set(archived.get() + 1);
                 archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
             },
-            |_| {},
         );
         assert_eq!((removed, archived.get()), (1, 1));
         assert!(shared.sealed.lock().unwrap().is_empty());
@@ -8243,7 +8255,6 @@ pub(crate) mod tests {
             &shared,
             |seg| seg.end <= covered,
             |_| Err(io::Error::other("injected")),
-            |_| {},
         );
         assert_eq!(removed, 0);
         let sealed = shared.sealed.lock().unwrap();
@@ -8303,7 +8314,6 @@ pub(crate) mod tests {
                         }
                         archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
                     },
-                    |_| {},
                 )
             })
         };
@@ -16620,14 +16630,10 @@ pub(crate) mod tests {
 
             // The counts cannot be written: the segment stays.
             stale();
-            let tmp = counts.with_extension(if successor_sealed {
-                "ppmeta.tmp"
-            } else {
-                "pphead.tmp"
-            });
-            fs::create_dir(&tmp).unwrap();
+            fs::remove_file(&counts).unwrap();
+            fs::create_dir(&counts).unwrap();
             assert_eq!(compact_multi(&seg, &covered, &[u64::MAX; 2]), 0);
-            fs::remove_dir(&tmp).unwrap();
+            fs::remove_dir(&counts).unwrap();
 
             stale();
             assert_eq!(compact_multi(&seg, &covered, &[u64::MAX; 2]), 1);
@@ -16655,6 +16661,167 @@ pub(crate) mod tests {
             assert!(err.to_string().contains("missing or wrong"), "{err}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A shared journal in `dir` of `rounds` sealed segments, each with an
+    /// instance per partition, a checkpoint covering them, and one more round in
+    /// the active segment. Returns the instances and the checkpoint's coverage.
+    fn sealed_rounds(dir: &Path, rounds: usize) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let (writer, recovery) =
+            crate::journal::SharedWriter::open_segmented(dir, &[0, 1], 2, None)
+                .expect("open multi");
+        let mut journals: Vec<_> = recovery
+            .engines
+            .into_iter()
+            .map(|(p, e)| crate::journal::Journal::from_engine_shared(p, e, true, &writer))
+            .collect();
+        let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        for j in &mut journals {
+            j.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+        }
+        let deploy = journals[0]
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        journals[1].install_deployment(&deploy).unwrap();
+        let (mut keys, mut covered) = (Vec::new(), Vec::new());
+        for round in 0..=rounds {
+            for (p, j) in journals.iter_mut().enumerate() {
+                let ev = j.apply_synced(Command::create_instance("demo")).unwrap();
+                keys.push((p as u64, ev.iter().find_map(|e| e.instance_key()).unwrap()));
+            }
+            if round < rounds {
+                let mut entries = Vec::new();
+                for (p, j) in journals.iter_mut().enumerate() {
+                    let (snap, c) = j.snapshot_and_rotate().unwrap();
+                    entries.push((p as u64, c, snap));
+                }
+                covered = entries.iter().map(|(_, c, _)| *c).collect();
+                write_multi_snapshot(dir, entries).unwrap();
+            }
+        }
+        assert_eq!(list_sealed(dir).unwrap().len(), rounds);
+        (keys, covered)
+    }
+
+    /// Recovers the shared journal in `dir`, which must hold every key.
+    fn recover_all(dir: &Path, keys: &[(u64, u64)], case: &str) -> MultiSegRecovery {
+        let recovery =
+            recover_multi(dir, &[0, 1], 2, None).unwrap_or_else(|e| panic!("{case}: {e}"));
+        for (p, key) in keys {
+            let engine = recovery.engines.iter().find(|(q, _)| q == p);
+            assert!(
+                engine.is_some_and(|(_, e)| e.instance(*key).is_some()),
+                "{case}: lost {key} of partition {p}"
+            );
+        }
+        recovery
+    }
+
+    /// #4610: a power loss undid some of a compaction's removals. The segment
+    /// that came back has no counts, and a hole follows it. Recovery needs only
+    /// the counts after the hole; the old segment serves no reads and goes with
+    /// the next compaction.
+    #[test]
+    fn a_segment_below_a_hole_needs_no_saved_counts() {
+        for lost_after in [2..3, 2..4] {
+            let dir = temp_dir(&format!("hole-uncounted-{}", lost_after.end));
+            let (keys, covered) = sealed_rounds(&dir, 4);
+            let sealed = list_sealed(&dir).unwrap();
+            let meta = |i: usize| {
+                let mut path = sealed[i].1.clone().into_os_string();
+                path.push(PP_META_SUFFIX);
+                PathBuf::from(path)
+            };
+            for i in [0].into_iter().chain(lost_after.clone()) {
+                fs::remove_file(&sealed[i].1).unwrap();
+                fs::remove_file(meta(i)).unwrap();
+            }
+            fs::remove_file(meta(1)).unwrap();
+
+            let case = format!("{lost_after:?}");
+            let recovery = recover_all(&dir, &keys, &case);
+            let expected = sealed
+                .get(lost_after.end)
+                .map_or_else(|| read_head(&dir.join(HEAD_NAME)).unwrap(), |s| s.0);
+            assert_eq!(recovery.first_index, expected, "{case}");
+            assert_eq!(recovery.pp_base.iter().sum::<u64>(), expected, "{case}");
+            for from in 0..recovery.pp_base[0] {
+                assert!(
+                    read_partition_chunk(&recovery.shared, 0, from, from + 1).is_err(),
+                    "{case}: served position {from} from below the hole"
+                );
+            }
+            let left = sealed.len() - lost_after.end;
+            assert_eq!(
+                compact_multi(&recovery.shared, &covered, &[u64::MAX; 2]),
+                1 + left
+            );
+            drop(recovery);
+            assert!(list_sealed(&dir).unwrap().is_empty(), "{case}");
+            recover_all(&dir, &keys, &case);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: compaction removes a segment only when the counts after it are
+    /// durable, contents and name, whether they were stale or right but never
+    /// synced. A power loss at any point, after any failed directory sync, leaves
+    /// a journal that recovers everything.
+    #[cfg(unix)]
+    #[test]
+    fn a_power_loss_during_compaction_never_loses_the_saved_counts() {
+        let origin = temp_dir("power-compact-origin");
+        let (keys, covered) = sealed_rounds(&origin, 3);
+        let after = temp_dir("power-compact-after");
+        let mut kept_by_a_failed_sync = false;
+        for successor_sealed in [false, true] {
+            for stale in [false, true] {
+                // The counts read right or stale, and nobody synced them.
+                for passes in 0..12 {
+                    let case = format!("sealed={successor_sealed} stale={stale} {passes}");
+                    let dir = temp_dir("power-compact");
+                    fs::create_dir_all(&dir).unwrap();
+                    for entry in fs::read_dir(&origin).unwrap().flatten() {
+                        fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+                    }
+                    let shared = recover_all(&dir, &keys, &case).shared;
+                    let mut upto = covered.clone();
+                    let mut counts = vec![shared.pphead_path(), shared.head_path()];
+                    let sealed = shared.sealed.lock().unwrap().clone();
+                    if successor_sealed {
+                        upto.clone_from(&sealed[1].per_partition_end);
+                    }
+                    counts.extend(sealed[1..].iter().map(|s| shared.pp_meta_path(s.start)));
+                    let recorder = crate::powerloss::Recorder::start(&dir);
+                    for path in &counts {
+                        let right = fs::read(path).unwrap();
+                        fs::remove_file(path).unwrap();
+                        let zero = if *path == shared.head_path() {
+                            "0"
+                        } else {
+                            "0,0"
+                        };
+                        let bytes = if stale { zero.as_bytes() } else { &right };
+                        fs::write(path, bytes).unwrap();
+                    }
+                    let fault = crate::durable_fs::sync_fault::arm_after(&dir, passes);
+                    let removed = compact_multi(&shared, &upto, &[u64::MAX; 2]);
+                    drop(fault);
+                    kept_by_a_failed_sync |= removed == 0 && passes > 0;
+                    let whole = if successor_sealed { 2 } else { 3 };
+                    assert!(passes < 11 || removed == whole, "{case}: {removed}");
+                    for image in recorder.take_images() {
+                        image.restore(&after);
+                        recover_all(&after, &keys, &format!("{case} {:?}", image.loss));
+                    }
+                    drop(recorder);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        assert!(kept_by_a_failed_sync);
+        let _ = fs::remove_dir_all(&origin);
+        let _ = fs::remove_dir_all(&after);
     }
 
     /// #4610: a failed recovery directory sync stops the boot even when a staged
