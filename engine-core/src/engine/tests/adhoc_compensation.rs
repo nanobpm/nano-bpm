@@ -852,7 +852,7 @@ fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
     }
 }
 
-fn adhoc_key(run: &Run, container: &str) -> Key {
+pub(super) fn adhoc_key(run: &Run, container: &str) -> Key {
     run.engine
         .instance(run.inst)
         .unwrap()
@@ -863,7 +863,7 @@ fn adhoc_key(run: &Run, container: &str) -> Key {
         .unwrap()
 }
 
-fn activate_tool(run: &mut Run, container: &str, tool: &str) {
+pub(super) fn activate_tool(run: &mut Run, container: &str, tool: &str) {
     let ad_hoc_instance_key = adhoc_key(run, container);
     run.apply(Command::ActivateAdHocActivities {
         ad_hoc_instance_key,
@@ -1095,6 +1095,12 @@ fn deployed_record(compensating: bool) -> serde_json::Value {
     };
     let def = model("p", &activating(r#"["a"]"#), &inner, "");
     assert_eq!(def.adhoc[0].compensation, compensating);
+    record_of(def)
+}
+
+/// The `ProcessDeployed` record of `def`.
+#[cfg(feature = "serde")]
+pub(super) fn record_of(def: ProcessDefinition) -> serde_json::Value {
     let events = Engine::new()
         .apply_command(Command::DeployProcess(def))
         .unwrap();

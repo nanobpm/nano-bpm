@@ -27,6 +27,21 @@ fn owner_active_row_servable_is_exhaustively_correct() {
     }
 }
 
+/// #4616: every other member is asked once, the leader first, and never this
+/// node or the owner that just failed to answer.
+#[test]
+fn instance_read_fallbacks_ask_the_leader_first_then_every_other_member() {
+    let f = instance_read_fallbacks;
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(2)), [2]);
+    // Leadership moved here: the previous leader may still hold the shell.
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(1)), [2]);
+    assert_eq!(f(&[0, 1, 2], 1, 0, None), [2]);
+    // A stale view that still names the lost owner does not ask it again.
+    assert_eq!(f(&[0, 1, 2], 1, 0, Some(0)), [2]);
+    assert_eq!(f(&[0, 1, 2, 3, 4], 1, 0, Some(4)), [4, 2, 3]);
+    assert!(f(&[0], 1, 0, None).is_empty());
+}
+
 fn one_partition_server() -> ServerImpl {
     let topology = cluster::Topology {
         node_id: 0,
@@ -307,4 +322,81 @@ async fn member_rebuilt_after_the_read_barrier_serves_no_active_row() {
             .await,
         "a retired member confirms nothing"
     );
+}
+
+/// #4706 review: a non-ACTIVE replica answer is served only by the member
+/// that took the leader-confirmed fence, still installed and caught up, and
+/// only when the fence produced a read index (a legacy leader's excuse does
+/// not prove a committed resume was applied).
+#[test]
+fn replica_answer_servable_requires_the_fenced_member_and_a_read_index() {
+    for replaced in [false, true] {
+        for awaiting in [false, true] {
+            for excused in [false, true] {
+                assert_eq!(
+                    replica_answer_servable(replaced, awaiting, excused),
+                    !replaced && !awaiting && !excused
+                );
+            }
+        }
+    }
+}
+
+/// #4706 review: only a transport failure marks an owner down for the rest
+/// of a multi-read request; a status it answered for one key does not.
+#[test]
+fn owner_is_down_only_after_a_transport_failure() {
+    assert!(owner_down_after(false));
+    assert!(!owner_down_after(true));
+}
+
+/// #4706 review: the member is captured before the fence; a successor
+/// installed after it confirms nothing for the captured member, for a
+/// non-ACTIVE row as for an ACTIVE one.
+#[tokio::test]
+async fn successor_installed_after_the_fence_serves_no_replica_row() {
+    let (server, running, _done) = owner_mid_backlog().await;
+    let engine = server.engine_handle_for(0).expect("partition 0 engine");
+    let part = crate::raft::RaftPartition::bootstrap_single(0, 0, "n0".into(), engine.clone())
+        .await
+        .expect("single-voter group");
+    server.raft_registry().insert(Arc::new(part));
+    let fenced = server.raft_registry().get(0).expect("registered");
+    eventually("the member catches up", || !fenced.awaiting_leader_state()).await;
+    server
+        .partition_raft_fence(0, true, ENGINE_HEALTH_PROBE_BOUND)
+        .await
+        .expect("the barrier passes");
+    // A terminal row is evicted from the engine, so the non-ACTIVE variant
+    // is the ACTIVE chain relabelled: only `chain[0].state` steers the check.
+    let active = server
+        .process_instance_lookup_from_replica(running)
+        .await
+        .expect("lookup")
+        .expect("held");
+    let mut terminal = active.clone();
+    terminal[0].state = S::Completed;
+    for chain in [active.clone(), terminal.clone()] {
+        assert!(
+            server
+                .fenced_replica_chain(0, &fenced, running, None, chain)
+                .await
+                .is_some(),
+            "an undisturbed member serves its row"
+        );
+    }
+    let successor =
+        crate::raft::RaftPartition::bootstrap_member(0, 0, engine, server.raft_transport(), None)
+            .await
+            .expect("host the replacement receiver");
+    server.raft_registry().insert(Arc::new(successor));
+    for chain in [active, terminal] {
+        assert!(
+            server
+                .fenced_replica_chain(0, &fenced, running, None, chain)
+                .await
+                .is_none(),
+            "a successor's row is never served on the predecessor's fence"
+        );
+    }
 }

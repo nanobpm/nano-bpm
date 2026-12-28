@@ -24,6 +24,10 @@ serde_yaml = "0.9"
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
+[dev-dependencies]
+# Paused-clock tests of bounded engine lookups (`deepthi.rs`).
+tokio = { version = "1", features = ["macros", "test-util"] }
+
 [features]
 # Cfg marker only: `runtime_config.rs` gates a few config fields' dead-code
 # allowance on `not(feature = "console")` (they are only read by the gateway
