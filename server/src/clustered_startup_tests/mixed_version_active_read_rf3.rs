@@ -12,6 +12,7 @@ use nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX;
 
 use super::*;
 use crate::falcon::ReadKind;
+use crate::replica_read::LegacyLeader;
 
 fn waiting() -> ProcessDefinition {
     ProcessBuilder::new("waiting")
@@ -48,7 +49,9 @@ async fn create(leader: &ServerImpl, p: u64) -> u64 {
 /// and the owner check behind `GetByKey`.
 async fn served(node: &ServerImpl, key: u64) -> (bool, bool) {
     (
-        node.process_instance_from_replica(key).await.is_some(),
+        node.process_instance_from_replica(key, LegacyLeader::Excused)
+            .await
+            .is_some(),
         node.owner_active_row_current(key).await,
     )
 }
@@ -106,6 +109,16 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(owner.0, 200, "the owner serves its projected ACTIVE row");
+    // #4706 review: a survivor asked in the owner's place advertises a fenced
+    // answer, so the exception never reaches a peer. It answers 503 although
+    // its own engine runs the instance.
+    applied(&n1, old_led).await;
+    assert_eq!(
+        n1.read_by_key_owner(ReadKind::ProcessInstance, old_led)
+            .await,
+        (503, None),
+        "no peer answer without a leader-confirmed position"
+    );
     // Other callers of the fence still fail closed on the old leader.
     assert_eq!(
         n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
@@ -137,6 +150,13 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     let new_led = create(&n1, 0).await;
     applied(&n0, new_led).await;
     assert_eq!(served(&n0, new_led).await, (true, true));
+    for key in [old_led, new_led] {
+        assert_eq!(
+            n1.read_by_key_owner(ReadKind::ProcessInstance, key).await.0,
+            200,
+            "a confirmed position lets the survivor answer a peer"
+        );
+    }
     // Its apply is held behind the leader's confirmed index.
     n0.owned_partitions_raft_fence_read_index_lead
         .store(1_000_000, SeqCst);

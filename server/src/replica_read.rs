@@ -27,6 +27,18 @@ async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -
         .flatten()
 }
 
+/// Whether a replica answer may do without a leader-confirmed position when
+/// the partition's live leader predates `raft-read-index-v1` and can never
+/// give one (a rolling upgrade).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLeader {
+    /// An ACTIVE row of this node's own replica, for its own caller.
+    Excused,
+    /// An answer to a peer (#4706 review): `fenced-instance-read-v1` promises
+    /// it is leader-confirmed, so an unconfirmed ACTIVE row is refused.
+    Refused,
+}
+
 impl ServerImpl {
     /// Instance `key` read straight from the engine of the Raft member this
     /// node hosts for its partition (owned or replica), for a by-key read whose
@@ -43,6 +55,7 @@ impl ServerImpl {
     pub(crate) async fn process_instance_from_replica(
         &self,
         key: u64,
+        legacy_leader: LegacyLeader,
     ) -> Option<Vec<readstore::ProcessInstanceRow>> {
         // #4706 review: EVERY replica answer, not only an ACTIVE one, must
         // be at least as new as a leader-confirmed position: a lagging member
@@ -61,8 +74,12 @@ impl ServerImpl {
             match Box::pin(self.partition_raft_fence(p, true, ENGINE_HEALTH_PROBE_BOUND)).await {
                 Ok(()) => None,
                 // Rolling upgrade: see `owner_active_row_current`.
-                Err(ReadFenceError::LeaderPredatesReadIndex { led, .. }) => Some(led),
-                Err(ReadFenceError::Unconfirmed(_)) => return None,
+                Err(ReadFenceError::LeaderPredatesReadIndex { led, .. })
+                    if legacy_leader == LegacyLeader::Excused =>
+                {
+                    Some(led)
+                }
+                Err(_) => return None,
             }
         } else {
             None
@@ -271,7 +288,7 @@ impl ServerImpl {
         use futures_util::future::Either;
         use nano_falcon_protocol::cluster_join::FEATURE_FENCED_INSTANCE_READ;
         let mut probes: futures_util::stream::FuturesUnordered<_> = std::iter::once(Either::Left(
-            within_replica_read_bound(self.replica_instance_body(key)),
+            within_replica_read_bound(self.replica_instance_body(key, LegacyLeader::Excused)),
         ))
         .chain(nodes.into_iter().map(|node| {
             Either::Right(async move {
@@ -323,8 +340,14 @@ impl ServerImpl {
 
     /// `key`'s instance from this node's replica engine, as the wire entity a
     /// `GetByKey { ProcessInstance }` answer carries.
-    async fn replica_instance_body(&self, key: u64) -> Option<serde_json::Value> {
-        let chain = self.process_instance_from_replica(key).await?;
+    async fn replica_instance_body(
+        &self,
+        key: u64,
+        legacy_leader: LegacyLeader,
+    ) -> Option<serde_json::Value> {
+        let chain = self
+            .process_instance_from_replica(key, legacy_leader)
+            .await?;
         serde_json::to_value(self.replica_instance_result(&chain)).ok()
     }
 
@@ -471,7 +494,7 @@ impl ServerImpl {
         // answers, then proven promoted history for an evicted instance.
         if kind == ReadKind::ProcessInstance && self.remote_owner_of(key).is_some() {
             let found = within_replica_read_bound(async {
-                match self.replica_instance_body(key).await {
+                match self.replica_instance_body(key, LegacyLeader::Refused).await {
                     Some(found) => Some(found),
                     None => self.promoted_history_body(key).await,
                 }
@@ -766,7 +789,9 @@ impl ServerImpl {
 /// One engine-actor turn on `handle`, bounded by
 /// [`ENGINE_HEALTH_PROBE_BOUND`] for BOTH lifecycle acquisition and dispatch,
 /// cancel-before-start (#3732 review): a job that times out never runs later.
-/// `Err` when the lifecycle is busy, or the actor is gone or stalled.
+/// `Err` when the lifecycle is busy, or the actor is gone, stalled or already
+/// has [`MAX_QUEUED_BOUNDED_JOBS`](crate::deepthi::MAX_QUEUED_BOUNDED_JOBS)
+/// such turns queued.
 pub(crate) async fn bounded_engine_turn<R, F>(handle: &DeepthiHandle, f: F) -> Result<R, String>
 where
     F: FnOnce(&mut Journal) -> R + Send + 'static,

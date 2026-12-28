@@ -139,6 +139,12 @@ pub enum Admitted<R> {
     Dead,
 }
 
+/// How many [`DeepthiHandle::try_with_within`] jobs one engine mailbox may hold
+/// (#4706 review). A job whose caller gave up stays queued until the engine
+/// reaches it, so retries against a stalled actor would otherwise grow the
+/// unbounded queue for as long as the stall lasts.
+pub const MAX_QUEUED_BOUNDED_JOBS: usize = 1024;
+
 /// Scheduling priority for a queued [`Job`].
 ///
 /// The engine actor is a single writer shared by *creation* and *completion*:
@@ -175,6 +181,9 @@ struct Mailbox {
     /// mailbox owns it so both the producers (depth updates on push/pop) and the
     /// consumer loop (job count, in-progress-job stamp, alive flag) can reach it.
     stats: Arc<ActorStats>,
+    /// The [`MAX_QUEUED_BOUNDED_JOBS`] permits. A job owns its permit, so it is
+    /// released when the job leaves the queue, not when its caller gives up.
+    bounded_jobs: Arc<tokio::sync::Semaphore>,
 }
 
 struct MailboxInner {
@@ -205,6 +214,7 @@ impl Mailbox {
             }),
             signal: Condvar::new(),
             stats: ActorStats::new(partition),
+            bounded_jobs: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BOUNDED_JOBS)),
         })
     }
 
@@ -635,6 +645,9 @@ impl DeepthiHandle {
     /// upgrades it to a strong handle before the PENDING→RUNNING transition and
     /// holds it until the closure returns, so running work keeps its lifecycle
     /// fence even if the caller is aborted and drops its own handle.
+    ///
+    /// Also `None`, without queueing, while [`MAX_QUEUED_BOUNDED_JOBS`] such
+    /// jobs are still queued, cancelled ones included (#4706 review).
     pub async fn try_with_within<R, F, L>(
         &self,
         bound: std::time::Duration,
@@ -664,11 +677,13 @@ impl DeepthiHandle {
                 let _ = self.cancel();
             }
         }
+        let permit = Arc::clone(&self.mb.bounded_jobs).try_acquire_owned().ok()?;
         let state = Arc::new(AtomicU8::new(PENDING));
         let job_state = Arc::clone(&state);
         let job_lease = Arc::downgrade(lease);
         let cancel = CancelOnDrop(state);
         let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            let _permit = permit;
             // Upgrade BEFORE claiming RUNNING: if the caller is gone the lease
             // may be gone too, and the job must not run unfenced.
             let job_lease = job_lease.upgrade()?;
@@ -1200,6 +1215,41 @@ mod tests {
             h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
                 .await,
             Some(7)
+        );
+    }
+
+    /// #4706 review: jobs whose callers gave up still count towards the cap
+    /// until a stalled actor drains them, so retries never grow the queue.
+    #[tokio::test]
+    async fn try_with_within_bounds_the_queue_of_a_stalled_actor() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+            assert!(
+                h.try_with_within(Duration::ZERO, &Arc::new(()), |_j| ())
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            stats.hi_depth.load(Ordering::Relaxed),
+            MAX_QUEUED_BOUNDED_JOBS
+        );
+        gate_tx.send(()).expect("release gate");
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 0);
+        h.with(|_j| ()).await;
+        assert_eq!(
+            h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
+                .await,
+            Some(7),
+            "a drained queue admits again"
         );
     }
 
