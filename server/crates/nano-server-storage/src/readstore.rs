@@ -16,12 +16,33 @@
 //!   feature (which this crate always enables).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nanobpmn_engine_core::{AgentHistoryCommitStatus, Event, Key, ReadQuery, partition_of};
 // Re-export the shared read-model surface so `crate::readstore::ProcessInstanceRow`
 // (and friends) resolve exactly as before the extraction.
 pub use nanobpmn_read_model::*;
+
+/// Sibling shard db path for partition `pid`: `read-model.sqlite` becomes
+/// `read-model.p<pid>.sqlite`. For the single-partition path (`single`) the base
+/// path is used unchanged to preserve the existing on-disk file and its warm
+/// restart. `None` (in-memory) stays `None`.
+pub fn shard_db_path(db_path: Option<&Path>, pid: u64, single: bool) -> Option<PathBuf> {
+    let base = db_path?;
+    if single {
+        return Some(base.to_path_buf());
+    }
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "read-model".into());
+    let name = match base.extension() {
+        Some(ext) => format!("{stem}.p{pid}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.p{pid}"),
+    };
+    Some(base.with_file_name(name))
+}
 
 /// Names the [`ReadStore`] query method each gateway REST read routes through.
 ///
@@ -3019,7 +3040,7 @@ impl ReadModel {
         let mut v = vec![None; num_partitions];
         for (&pid, &idx) in &topo.slot_by_partition {
             if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
-                *slot = shard.exported_position_nonblocking().map(|n| n as u64);
+                *slot = shard.try_exported_position().map(|n| n as u64);
             }
         }
         v

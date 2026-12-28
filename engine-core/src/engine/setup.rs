@@ -127,6 +127,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
@@ -406,6 +407,16 @@ impl Engine {
     /// call registrations re-record the teardown, as the previous release.
     pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
         self.scope_teardown_stages = enabled;
+    }
+
+    /// Sets whether a scope teardown clears its spent announcement stages
+    /// incrementally (#4055) without the partition having activated
+    /// [`super::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`]. On by default: a
+    /// host no other binary replicates has nobody to agree with, and its
+    /// journal holds only records the previous release replays. A replicated
+    /// host turns it off, so every replica switches on the activation latch.
+    pub fn set_scope_teardown_stage_cleanup(&mut self, enabled: bool) {
+        self.scope_teardown_stage_cleanup = enabled;
     }
 
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
@@ -1387,6 +1398,7 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,

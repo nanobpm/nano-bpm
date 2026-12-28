@@ -66,6 +66,26 @@ pub const LEGACY_FANOUT_BYTE_BUDGET: u64 = u64::MAX;
 /// (#2584 review r4907687236).
 pub const UNBOUNDED_FANOUT_BYTE_BUDGET: u64 = u64::MAX - 1;
 
+/// The capability (#4055) under which a scope teardown clears its spent
+/// announcement stages incrementally, a byte-admitted batch per
+/// `ContinueFanout` chunk, before its trigger is delivered and its own record
+/// cleared, instead of all of them in the command that clears the teardown.
+/// A replicated partition activates it only through the generic one-way latch
+/// (#4237): every replica then runs the new semantics from the same applied
+/// entry on, and a release that does not know the name fails closed on the
+/// `CapabilitiesActivated` record (the replay fence). A host no other binary
+/// replicates runs them without the latch
+/// ([`Engine::set_scope_teardown_stage_cleanup`]).
+pub const SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY: &str = "scope-teardown-stage-cleanup-v1";
+
+#[cfg(test)]
+thread_local! {
+    /// Announcement-stage clears sized by this thread (#4055): pins that a
+    /// cleanup chunk stops sizing at the first one that does not fit.
+    pub(crate) static STAGE_CLEARS_SIZED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
         && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
@@ -585,6 +605,20 @@ impl Engine {
         let element_instance_key = subscription.element_instance_key;
         let element_id: ElementId = subscription.element_id.clone();
         let kind = subscription.kind.clone();
+        // #4055 review: the trigger tears down what is left, so the
+        // recipient's own pending teardown (with its stages) is cleared
+        // first on EVERY delivery path. The byte-bounded path does it when
+        // it plans `Deliver`; a gate closed after activation (an unavailable
+        // voter) routes delivery here through the legacy path instead, and an
+        // uncleared teardown would then halt a scope the trigger finishes.
+        if self.incremental_stage_cleanup()
+            && matches!(
+                self.state.pending_fanouts.get(&subscription_key),
+                Some(state::FanoutContinuation::ScopeTeardown { .. })
+            )
+        {
+            self.clear_fanout(log, subscription_key);
+        }
         if self.subscription_frozen(instance_key, element_instance_key) {
             return;
         }
@@ -728,14 +762,17 @@ impl Engine {
                 // a nearly full remainder. Checked before sizing, so a
                 // waiting retry does not rebuild the whole remaining
                 // teardown just to defer (#3559 review).
-                let chunking = scope.as_ref().is_some_and(|(instance_key, _, members, _)| {
-                    matches!(
-                        self.state.pending_fanouts.get(&subscription_key),
-                        Some(state::FanoutContinuation::ScopeTeardown { .. })
-                    ) && !self
-                        .chunkable_scope_members(*instance_key, members)
-                        .is_empty()
-                });
+                // It also clears its spent announcement stages first (#4055).
+                let teardown_pending = matches!(
+                    self.state.pending_fanouts.get(&subscription_key),
+                    Some(state::FanoutContinuation::ScopeTeardown { .. })
+                );
+                let chunking = teardown_pending
+                    && (scope.as_ref().is_some_and(|(instance_key, _, members, _)| {
+                        !self
+                            .chunkable_scope_members(*instance_key, members)
+                            .is_empty()
+                    }) || self.has_spent_stages(subscription_key));
                 let plan = if chunking {
                     fanout_budget::RecipientTeardown::Defer
                 } else {
@@ -1606,8 +1643,23 @@ impl Engine {
         let Some((instance_key, scope_eik, members, clears_compensation)) =
             self.signal_recipient_scope(subscription_key)
         else {
-            return self.clear_fanout(log, key);
+            // Nothing left to tear down: the stages go first, a batch per
+            // chunk, and the teardown's own record last (#4055).
+            if !self.clear_teardown_stages(log, subscription_key, false) {
+                self.clear_fanout(log, key);
+            }
+            return;
         };
+        // #4055: bookkeeping only, so a halted instance does not hold it
+        // back (its trigger waits for it).
+        if self.has_spent_stages(subscription_key)
+            && self
+                .chunkable_scope_members(instance_key, &members)
+                .is_empty()
+        {
+            self.clear_teardown_stages(log, subscription_key, true);
+            return;
+        }
         if self.instance_is_halted(instance_key) {
             // Suspended or cancelling: the instance makes no progress, and
             // a cancel tears the scope down itself.
@@ -1783,6 +1835,9 @@ impl Engine {
         if let Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) =
             self.state.pending_fanouts.get(&key)
         {
+            // Under incremental cleanup (#4055) the teardown's own chunks
+            // cleared the spent stages already: only the few announcing an
+            // element the trigger itself terminates are left.
             if !Self::is_announcement_stage(key, c) {
                 keys.extend(self.state.pending_fanouts.iter().filter_map(
                     |(k, other)| match other {
@@ -2263,6 +2318,109 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Whether this partition clears a finished scope teardown's
+    /// announcement stages incrementally (#4055): the host setting
+    /// ([`Self::set_scope_teardown_stage_cleanup`]) or the durable
+    /// activation of [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`].
+    fn incremental_stage_cleanup(&self) -> bool {
+        self.scope_teardown_stage_cleanup
+            || self
+                .state
+                .activated_capabilities
+                .contains(SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY)
+    }
+
+    /// The announcement stages of the scope teardown keyed
+    /// `subscription_key`, in key order, evaluated lazily (#4055). With
+    /// `spent_only`, those still announcing a live element are left out:
+    /// they suppress the duplicate `ElementTerminating` of whatever
+    /// terminates it.
+    fn teardown_stages(
+        &self,
+        subscription_key: Key,
+        spent_only: bool,
+    ) -> impl Iterator<Item = Key> + '_ {
+        self.state
+            .pending_fanouts
+            .iter()
+            .filter(move |(key, c)| match c {
+                state::FanoutContinuation::ScopeTeardown {
+                    instance_key,
+                    subscription_key: sub,
+                    announced,
+                    ..
+                } if *sub == subscription_key && **key != subscription_key => {
+                    !spent_only
+                        || self.state.instances.get(instance_key).is_none_or(|i| {
+                            !announced
+                                .iter()
+                                .any(|e| i.active.contains_key(e) || i.scopes.contains_key(e))
+                        })
+                }
+                _ => false,
+            })
+            .map(|(key, _)| *key)
+    }
+
+    /// Whether the scope teardown keyed `subscription_key` still has spent
+    /// announcement stages its chunks clear before the trigger is delivered
+    /// (#4055). Delivering first would leave them to the delivering command
+    /// (past its byte budget) or behind it (halting the scope while nothing
+    /// revisits it once they are gone).
+    pub(super) fn has_spent_stages(&self, subscription_key: Key) -> bool {
+        self.incremental_stage_cleanup()
+            && self
+                .teardown_stages(subscription_key, true)
+                .next()
+                .is_some()
+    }
+
+    /// One chunk of incremental stage cleanup (#4055): clears, in key
+    /// order, the leading [`Self::teardown_stages`] whose
+    /// `FanoutContinuationCleared` records fit the byte budget (at least
+    /// one, so the chain ends), sizing none past the first that does not
+    /// fit. Returns whether it cleared any.
+    fn clear_teardown_stages(
+        &mut self,
+        log: &mut Vec<Event>,
+        subscription_key: Key,
+        spent_only: bool,
+    ) -> bool {
+        if !self.incremental_stage_cleanup() {
+            return false;
+        }
+        let mut batch: Vec<Key> = Vec::new();
+        let mut spent = 0u64;
+        for key in self.teardown_stages(subscription_key, spent_only) {
+            let bytes = self.stage_clear_bytes(key);
+            if !fanout_budget::scope_teardown_member_fits(
+                spent,
+                bytes,
+                self.fanout_byte_budget,
+                batch.len(),
+            ) {
+                break;
+            }
+            spent = spent.saturating_add(bytes);
+            batch.push(key);
+        }
+        let cleared = !batch.is_empty();
+        for key in batch {
+            self.clear_fanout(log, key);
+        }
+        cleared
+    }
+
+    /// The journal bytes clearing the announcement stage at `key` emits.
+    fn stage_clear_bytes(&self, key: Key) -> u64 {
+        #[cfg(test)]
+        STAGE_CLEARS_SIZED.with(|c| c.set(c.get().saturating_add(1)));
+        self.emission_bytes(&Event::FanoutContinuationCleared {
+            partition: self.partition_id,
+            key,
+        })
     }
 
     /// Records a [`state::FanoutContinuation::DeferredStartDrain`] (#3645)

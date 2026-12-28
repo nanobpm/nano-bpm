@@ -1,6 +1,6 @@
 //! `POST /debug/base-copy?dest=<dir>` (#4329, ADR 0074 step I2): writes a
-//! consistent offline base copy of this single node into the local directory
-//! `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
+//! consistent offline base copy of this single node, with every partition, into
+//! the local directory `dest`, without stopping the node. Opt-in (`NANOBPMN_DEBUG_BASE_COPY=1`):
 //! it is an operator/test hook until the standby protocol of ADR 0074 drives
 //! it. The copy holds the journal's checkpoint permit, so no checkpoint and
 //! no compaction runs while it reads; see
@@ -13,7 +13,8 @@ use nano_server_storage::basecopy::{self, BaseCopySources, CopyStage};
 use nano_server_storage::seglog::SegShared;
 
 pub(crate) const ENABLE_ENV: &str = nano_server_storage::handover::DEBUG_ENV;
-/// Test hook: the read model as it stood at the barrier is written here.
+/// Test hook: the read model as it stood at the barrier is written here (with
+/// several partitions, each shard at the name a node derives for it from this).
 const REFERENCE_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY_REFERENCE";
 /// Test hook: once the copy has started writing, this file is created and
 /// the copy waits (at most [`HOLD_MAX`]) until it is removed.
@@ -26,6 +27,11 @@ const WAL_BUDGET_ENV: &str = "NANOBPMN_BASE_COPY_WAL_BUDGET_BYTES";
 /// snapshot's coverage before it gives up.
 const EXPORT_WAIT: Duration = Duration::from_secs(60);
 
+/// A partition and its read-model shard.
+type Shard = (u64, Arc<nanobpmn_read_model::ReadStore>);
+type Shards = Vec<Shard>;
+
+/// The node's own journal and stores, which a copy is taken of.
 pub(crate) struct Source {
     pub(crate) shared: Arc<SegShared>,
     pub(crate) store: Arc<crate::ReadModel>,
@@ -80,32 +86,48 @@ pub(crate) fn register(
     }
 }
 
+/// Registers the segmented journal of a single node with several partitions
+/// (#4343). Only the debug route copies it: the standby protocol follows one
+/// partition, so [`registered`] refuses such a source.
+pub(crate) fn register_partitions(
+    shared: Arc<SegShared>,
+    store: Arc<crate::ReadModel>,
+    engine: crate::deepthi::DeepthiHandle,
+) {
+    if enabled() {
+        let _ = SOURCE.set(Source {
+            shared,
+            store,
+            engine,
+        });
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct Query {
     dest: String,
 }
 
-/// Whether this node keeps documents in a local directory, which go-live
-/// does not hand over yet.
-pub(crate) fn local_document_store() -> bool {
-    crate::documents::store().local_dir().is_some()
-}
-
 /// The copy's sources: the paths the running node uses (#4329 review), but
 /// for the documents, which [`take`] pins (#4454).
-fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, String> {
-    let Some(read_model) = shard.path() else {
-        return Err("base copy refused: the read model is in memory\n".into());
-    };
-    let mut sources = BaseCopySources {
-        read_model: read_model.to_path_buf(),
-        ..BaseCopySources::default()
-    };
-    if let Some(archive) = shard.terminal_archive() {
-        sources.sqlite.push((
-            "read-model.terminal-archive.sqlite".into(),
-            archive.to_path_buf(),
-        ));
+fn sources(shards: &[Shard]) -> Result<BaseCopySources, String> {
+    let mut sources = BaseCopySources::default();
+    for (partition, shard) in shards {
+        let Some(read_model) = shard.path() else {
+            return Err("base copy refused: the read model is in memory\n".into());
+        };
+        let name = if shards.len() == 1 {
+            sources.read_model = read_model.to_path_buf();
+            "read-model.sqlite".to_string()
+        } else {
+            basecopy::shard_file(*partition)
+        };
+        if let Some(archive) = shard.terminal_archive() {
+            sources.sqlite.push((
+                basecopy::terminal_archive_file(&name),
+                archive.to_path_buf(),
+            ));
+        }
     }
     for (name, path) in STORES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if path.exists() {
@@ -132,7 +154,7 @@ fn sources(shard: &nanobpmn_read_model::ReadStore) -> Result<BaseCopySources, St
 /// refuses (e.g. an in-memory read model): the caller must not clear.
 pub(crate) fn cleanup_preflight() -> Result<Vec<PathBuf>, (axum::http::StatusCode, String)> {
     let (source, shard) = registered()?;
-    let sources = sources(&shard).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
+    let sources = sources(&[(0, shard)]).map_err(|msg| (axum::http::StatusCode::CONFLICT, msg))?;
     let mut paths = protected_paths(&source.shared.dir, &sources);
     paths.extend(crate::documents::store().local_dir().map(Path::to_path_buf));
     paths.extend(live_roots());
@@ -168,18 +190,31 @@ fn protected_paths(journal: &Path, sources: &BaseCopySources) -> Vec<PathBuf> {
     paths
 }
 
+/// The source and every read-model shard of it, in partition order.
+fn copy_source() -> Result<(&'static Source, Shards), (axum::http::StatusCode, String)> {
+    let source = SOURCE.get().ok_or_else(|| {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "base copy unavailable (needs the segmented journal of a single node and \
+             NANOBPMN_DEBUG_BASE_COPY=1 or, with one partition, NANOBPMN_STANDBY_SOURCE=1)\n"
+                .to_string(),
+        )
+    })?;
+    Ok((source, source.store.shards()))
+}
+
+/// The source of a standby, which has one partition, and its shard.
 pub(crate) fn registered()
 -> Result<(&'static Source, Arc<nanobpmn_read_model::ReadStore>), (axum::http::StatusCode, String)>
 {
     use axum::http::StatusCode;
-    let Some(source) = SOURCE.get() else {
+    let (source, _) = copy_source()?;
+    if source.shared.partitions() > 0 {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "base copy unavailable (needs the segmented single-partition journal and \
-             NANOBPMN_DEBUG_BASE_COPY=1 or NANOBPMN_STANDBY_SOURCE=1)\n"
-                .into(),
+            "a standby source needs a single partition (NANOBPMN_PARTITIONS=1)\n".into(),
         ));
-    };
+    }
     let Some(shard) = source.store.shard_for_partition(0) else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -190,13 +225,20 @@ pub(crate) fn registered()
 }
 
 /// The test hooks (see [`REFERENCE_ENV`], [`HOLD_ENV`]).
-fn stage(read_model: &Path, stage: CopyStage) {
+fn stage(shards: &[Shard], stage: CopyStage) {
     match stage {
         CopyStage::Pinned => {
-            if let Some(path) = std::env::var_os(REFERENCE_ENV)
-                && let Err(e) = basecopy::reference_copy(read_model, Path::new(&path))
-            {
-                tracing::warn!("base copy reference: {e}");
+            let Some(path) = std::env::var_os(REFERENCE_ENV) else {
+                return;
+            };
+            for (partition, shard) in shards {
+                let to =
+                    crate::shard_db_path(Some(Path::new(&path)), *partition, shards.len() == 1);
+                if let (Some(from), Some(to)) = (shard.path(), to)
+                    && let Err(e) = basecopy::reference_copy(from, &to)
+                {
+                    tracing::warn!("base copy reference: {e}");
+                }
             }
         }
         CopyStage::Copying => {
@@ -277,8 +319,8 @@ pub(crate) async fn take(
     dest: PathBuf,
 ) -> Result<basecopy::Manifest, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
-    let (source, shard) = registered()?;
-    let mut sources = sources(&shard).map_err(|msg| (StatusCode::CONFLICT, msg))?;
+    let (source, shards) = copy_source()?;
+    let mut sources = sources(&shards).map_err(|msg| (StatusCode::CONFLICT, msg))?;
     let started = Instant::now();
     let internal = |e: &dyn std::fmt::Display| {
         (
@@ -324,7 +366,14 @@ pub(crate) async fn take(
     let covered = basecopy::latest_snapshot_covered(&source.shared.dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")))?
         .max(documents_at);
-    while (shard.exported_position() as u64) < covered {
+    // With several partitions the copy itself waits for every shard to reach
+    // the end of the journal, which is past both.
+    let partitioned = source.shared.partitions() > 0;
+    while !partitioned
+        && shards
+            .iter()
+            .any(|(_, s)| (s.exported_position() as u64) < covered)
+    {
         if started.elapsed() > EXPORT_WAIT {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -337,10 +386,15 @@ pub(crate) async fn take(
     let shared = Arc::clone(&source.shared);
     let result = tokio::task::spawn_blocking(move || {
         let _held = held;
-        let read_model = sources.read_model.clone();
-        basecopy::create_base_copy(&shared, permit, &shard, &dest, &sources, &|s| {
-            stage(&read_model, s)
-        })
+        let stage = |s| stage(&shards, s);
+        match shards.first() {
+            Some((_, shard)) if !partitioned => {
+                basecopy::create_base_copy(&shared, permit, shard, &dest, &sources, &stage)
+            }
+            _ => {
+                basecopy::create_multi_base_copy(&shared, permit, &shards, &dest, &sources, &stage)
+            }
+        }
     })
     .await;
     match result {
@@ -453,9 +507,12 @@ pub(crate) fn lock_for_serving(
     journal: Option<&Path>,
     db: Option<&Path>,
 ) -> std::io::Result<std::fs::File> {
-    nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir, || {
-        basecopy::check_layout(dir, journal, db, configured_layout())
-    })
+    let documents = crate::documents::store();
+    let lock = nano_server_storage::basecopy_transfer::lock_data_dir_for_serving(dir, || {
+        basecopy::check_layout(dir, journal, db, configured_layout(), documents.local_dir())
+    })?;
+    documents.note_changes_in(dir);
+    Ok(lock)
 }
 
 /// Checks every directory a base copy may have been restored into, before any

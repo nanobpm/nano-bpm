@@ -137,8 +137,6 @@ async fn boot(
         PartitionStateMachine::temp_snapshot_dir(0),
         None,
         id,
-        false,
-        Arc::new(AtomicU64::new(u64::MAX)),
     )
     .expect("state machine");
     let network = PartitionNetwork::with_outbound_gate(

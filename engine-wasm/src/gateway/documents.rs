@@ -40,22 +40,22 @@ const LINK_KEY: &[u8] = b"nanobpm-engine-wasm-document-links";
 /// The problem for an endpoint that only knows 400 (create/link): the same
 /// mapping as the native gateway's.
 fn bad_request(e: &DocumentError) -> Problem {
-    match e {
-        DocumentError::Io(_) => Problem {
-            status: 500,
-            title: "Internal Server Error".to_string(),
+    match e.server_failure() {
+        Some((status, title)) => Problem {
+            status,
+            title: title.to_string(),
             detail: e.detail(),
             untagged_mismatch: false,
         },
-        _ => Problem::of(ProblemKind::InvalidArgument, e.detail()),
+        None => Problem::of(ProblemKind::InvalidArgument, e.detail()),
     }
 }
 
 /// The problem for a lookup endpoint (get/delete): 404 unless the store failed.
 fn not_found(e: &DocumentError) -> Problem {
-    match e {
-        DocumentError::Io(_) => bad_request(e),
-        _ => Problem::of(ProblemKind::NotFound, e.detail()),
+    match e.server_failure() {
+        Some(_) => bad_request(e),
+        None => Problem::of(ProblemKind::NotFound, e.detail()),
     }
 }
 

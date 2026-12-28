@@ -566,6 +566,32 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   started on the standby's directory needs
   `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
+- **Documents at go-live.** (https://github.com/nanobpm/nano-bpm/issues/4548)
+  The drain also stops uploads, deletions and the expiry sweep (503;
+  downloads go on). It waits for the change under way before it reads `F`,
+  so no document change is later than `F`, and the ticket names the last one
+  (`documents`). The standby applies every change up to it, syncs the
+  directory, and sends an inventory digest (each document's id, metadata,
+  which holds the content hash, and content size) with its engine digest;
+  the source fences only when both match its own. Content is hashed before
+  the drain, not during the pause: the standby checks every document once
+  while it tails, and each later change as it applies it. An aborted drain
+  lifts the pause. `go-live`, and every start of a node that took over,
+  refuse a document store other than `<data-dir>/external/documents` when
+  that directory exists. An attach creates it, also for an empty store.
+  From then on `follow`, `go-live` (also with `--source-unreachable`) and
+  a server start fail when it is missing, and never create it again. The new leader notes its first stored, deleted or
+  expired document in `handover.json` (`documents_changed`) before it makes
+  the change, and a rollback is then refused. It sets `activated` with it,
+  which a release from before `documents_changed` honours, so that release
+  refuses too. The source counts the document changes the standby lacks,
+  with the events, before it pauses anything. An upload or deletion is
+  answered only once it is durable, and the attach syncs the documents
+  stored before it, so a rollback after a power loss finds them all. The
+  standby applies only the last change of a batch to each document and
+  keeps the old content until the new one is on disk: a follower cut off
+  there leaves the document whole, or visibly incomplete, which
+  `--source-unreachable` refuses.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's
@@ -603,3 +629,27 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   with their deadlines (https://github.com/nanobpm/nano-bpm/issues/4339). It
   leaves out locks that ended before the source's drain, whose expiry is not
   journaled.
+
+## Implementation notes: base copy of several partitions (#4343)
+
+- **Scope.** `POST /debug/base-copy` also copies a single node with several
+  partitions on the segmented journal. The standby protocol still follows one
+  partition and refuses such a source. A cluster node is not a source.
+- **One journal position.** The partitions share one journal, but each
+  read-model shard has its own cursor, and under load the cursors never
+  describe the same journal position. The copy pauses the journal writer
+  between two write cycles, waits until every shard has projected all its
+  events, and pins every store there. `B` is the end of the journal; the
+  manifest records a base position, a snapshot coverage and a read-model
+  digest per partition. Writes wait during the pause. It lasts at most
+  500 ms for the shards to catch up, plus the time to pin the stores; if
+  they do not catch up, or a store stays busy, the copy releases the writer
+  and tries again, for 30 s in all.
+- **One layout.** A directory that holds files of the other layout (one
+  partition beside several, or the reverse) is refused: its copy would leave
+  data behind.
+- **Format.** Such a manifest has version 2, which an older release refuses.
+  The manifest of a single-partition copy is unchanged (version 1).
+- **Opening it.** The node must run with the source's `NANOBPMN_PARTITIONS`.
+  `recover_multi_base_copy` checks that every partition ends at its base
+  position.
