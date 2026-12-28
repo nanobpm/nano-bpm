@@ -1664,32 +1664,16 @@ pub(crate) fn compensation_boundary_type_change(
 }
 
 /// The flow scopes a compensation subscription of `activity_id` is nested in,
-/// **innermost first**. Unlike the element parents it covers a pruned ad-hoc
-/// tool (known only to its container's catalog) and the `#innerInstance` level
-/// between a container and its activities, which records a scope subscription
-/// of its own (#633).
+/// **innermost first**: its model flow-scope chain plus the `#innerInstance`
+/// level between an ad-hoc container and its activities, which records a scope
+/// subscription of its own (#633).
 fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<ElementId> {
-    let container_of = |id: &str| {
-        def.adhoc
-            .iter()
-            .find(|d| d.tools.iter().any(|t| t.element_id == id))
-            .map(|d| d.container_id.clone())
-    };
     let mut chain: Vec<ElementId> = Vec::new();
-    let mut current = activity_id.to_string();
-    while let Some(parent) = def
-        .element(&current)
-        .and_then(|e| e.parent.clone())
-        .or_else(|| container_of(&current))
-    {
-        if chain.contains(&parent) {
-            break;
+    for scope in super::flow_scope::element_flow_scope_chain(def, activity_id) {
+        if is_adhoc_container(def, &scope) {
+            chain.push(super::adhoc::adhoc_inner_instance_id(&scope));
         }
-        if def.adhoc.iter().any(|d| d.container_id == parent) {
-            chain.push(super::adhoc::adhoc_inner_instance_id(&parent));
-        }
-        chain.push(parent.clone());
-        current = parent;
+        chain.push(scope);
     }
     chain
 }
