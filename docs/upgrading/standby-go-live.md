@@ -54,6 +54,11 @@ rest, and the source compares five things with its own: the engine state, what t
 the source fences itself durably and the standby leads. Without `--serve`, start the server on `<dir>`
 yourself. Then move the client address.
 
+On 15.9 GB of data the pause was 2.6 s, without the change of the client address
+([measurement](../adr/0074-standby-catch-up-and-planned-go-live.md#implementation-notes-measured-write-pause-4537)).
+The attach before it took 45 minutes, while the source kept serving. Go live at a quiet time: the source
+refuses to stop writes while its own read model is more than `--max-lag-events` behind.
+
 The old source answers every request with 503 and an `x-nano-new-leader` header, also after a restart.
 Reading the history takes longer on a large data directory, but the source serves meanwhile. It
 deletes no old history until the go-live ends, so leave some free disk space. If anything
