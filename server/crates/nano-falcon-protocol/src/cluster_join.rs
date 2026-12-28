@@ -298,6 +298,15 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// semantics until then; a non-replicated journal always runs the cleanup.
 pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
     nanobpmn_engine_core::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY;
+/// Ad-hoc completion wait (#4779): an ad-hoc container that takes no part in
+/// compensation waits for a tool activated while its completion was pending,
+/// where a previous release completes around it, so replicas would journal
+/// different commands. Activated only through the generic one-way latch
+/// ([`FEATURE_CAPABILITY_ACTIVATION_LATCH`]), like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]; a non-replicated journal always
+/// waits.
+pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
+    nanobpmn_engine_core::ADHOC_COMPLETION_WAIT_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -810,6 +819,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
+    FEATURE_ADHOC_COMPLETION_WAIT,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,

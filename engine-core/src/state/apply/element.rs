@@ -7,31 +7,20 @@ use crate::state::types::*;
 pub(super) fn apply_element(state: &mut State, event: &Event) {
     match event {
         // COMPLETING / TERMINATING are transient transitions with no state
-        // change, except that a compensating ad-hoc container can stay
-        // COMPLETING while it takes new tools (#633).
+        // change, except that an ad-hoc container can stay COMPLETING while it
+        // takes new tools (#633, #4779).
         Event::ElementTerminating { .. } => {}
         Event::ElementCompleting {
             instance_key,
             element_instance_key,
-            element_id,
+            ..
         } => {
-            let compensates = state.instances.get(instance_key).is_some_and(|i| {
-                i.adhoc_instances.contains_key(element_instance_key)
-                    && state.definition_for(i).is_some_and(|p| {
-                        p.definition
-                            .adhoc
-                            .iter()
-                            .any(|d| d.container_id == *element_id && d.compensation)
-                    })
-            });
-            if compensates {
-                if let Some(adhoc) = state
-                    .instances
-                    .get_mut(instance_key)
-                    .and_then(|i| i.adhoc_instances.get_mut(element_instance_key))
-                {
-                    adhoc.completing = true;
-                }
+            if let Some(adhoc) = state
+                .instances
+                .get_mut(instance_key)
+                .and_then(|i| i.adhoc_instances.get_mut(element_instance_key))
+            {
+                adhoc.completing = true;
             }
         }
 

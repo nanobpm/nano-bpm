@@ -2701,13 +2701,14 @@ impl Engine {
             .unwrap_or(false);
         // A container already completing (its `end` listeners are open, or
         // finished while a late tool ran) asks its agent for no further turn:
-        // the drain completes it again (#633).
+        // the drain completes it again (#633, #4779).
         let completing = self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
-            .is_some_and(|a| a.completing);
+            .is_some_and(|a| a.completing)
+            && self.adhoc_tracks_completion(instance_key, container_key);
         if declarative || completing {
             return (
                 events,
@@ -3202,21 +3203,21 @@ impl Engine {
     /// place that mints a container job or completes the container calls this
     /// first (#633). A job whose completion led here is already terminal.
     ///
-    /// Containers that take no part in compensation keep their behaviour
-    /// (#4779): only a `Failed` job is cancelled, and only by a
-    /// cancel-remaining teardown (`cancel`). In both cases this must precede
-    /// [`Self::resolve_incidents_on`], which would resurrect the failed job.
+    /// While [`Self::adhoc_tracks_completion`] is off, only a `Failed` job is
+    /// cancelled, and only by a cancel-remaining teardown (`cancel`). In both
+    /// cases this must precede [`Self::resolve_incidents_on`], which would
+    /// resurrect the failed job.
     fn cancel_container_jobs(
         &self,
         instance_key: Key,
         container_key: Key,
         cancel: bool,
     ) -> Vec<Event> {
-        let compensates = self.adhoc_compensates(instance_key, container_key);
+        let tracked = self.adhoc_tracks_completion(instance_key, container_key);
         self.state
             .jobs_on(container_key)
             .filter(|j| {
-                if compensates {
+                if tracked {
                     j.state.is_live()
                 } else {
                     cancel && j.state == state::JobState::Failed
@@ -3231,9 +3232,21 @@ impl Engine {
             .collect()
     }
 
-    /// Whether the live container `container_key` takes part in compensation
-    /// ([`crate::model::AdHocSubProcessDef::compensation`]).
-    fn adhoc_compensates(&self, instance_key: Key, container_key: Key) -> bool {
+    /// Whether the live container `container_key` completes only once nothing
+    /// it started is outstanding, and leaves no job of its own behind. Always
+    /// for a container that takes part in compensation (#633); for any other
+    /// (#4779), once the host setting
+    /// ([`Self::set_adhoc_completion_waits`]) or the partition's activation of
+    /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`] says so.
+    fn adhoc_tracks_completion(&self, instance_key: Key, container_key: Key) -> bool {
+        if self.adhoc_completion_waits
+            || self
+                .state
+                .activated_capabilities
+                .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
+        {
+            return true;
+        }
         self.state
             .instances
             .get(&instance_key)
@@ -3311,8 +3324,8 @@ impl Engine {
         if !cancel && self.adhoc_container_blocked_by_incident(instance_key, container_key) {
             return (Vec::new(), Vec::new());
         }
-        // Nor around a running execution path (#633).
-        if !cancel && self.adhoc_waits_for_paths(instance_key, container_key) {
+        // Nor around a running tool or execution path (#633, #4779).
+        if !cancel && self.adhoc_waits_for_tools(instance_key, container_key) {
             return (Vec::new(), Vec::new());
         }
 
@@ -3754,14 +3767,14 @@ impl Engine {
             .copied()
     }
 
-    /// Whether a container that takes part in compensation still has an
-    /// unfinished execution path (#633), by the same per-path record its
-    /// compensation is sealed from. Every natural completion checks this, however
-    /// it was reached (a drained turn, a resolved incident, finished `end`
-    /// listeners): completing around such a path would orphan its tool and skip
-    /// its compensation. The path re-drives the completion when it finishes.
-    /// Always `false` for other containers, which keep no path record.
-    fn adhoc_waits_for_paths(&self, instance_key: Key, container_key: Key) -> bool {
+    /// Whether a container still has a running tool or an unfinished execution
+    /// path (#633, #4779). Every natural completion checks this, however it was
+    /// reached (a drained turn, a resolved incident, finished `end` listeners):
+    /// a tool can be activated from outside while the completion is pending, and
+    /// completing around it would orphan the tool and skip its compensation. The
+    /// tool re-drives the completion when it finishes. Always `false` while
+    /// [`Self::adhoc_tracks_completion`] is off.
+    fn adhoc_waits_for_tools(&self, instance_key: Key, container_key: Key) -> bool {
         let Some(adhoc) = self
             .state
             .instances
@@ -3770,13 +3783,12 @@ impl Engine {
         else {
             return false;
         };
-        // A path whose FIRST tool failed to activate has no record yet, only
-        // the container's incident.
-        !adhoc.path_roots.is_empty()
-            || (self
-                .adhoc_def_ref(instance_key, &adhoc.element_id)
-                .is_some_and(|d| d.compensation)
-                && self.adhoc_container_blocked_by_incident(instance_key, container_key))
+        // A tool that failed to activate is in neither record, only on the
+        // container's incident.
+        self.adhoc_tracks_completion(instance_key, container_key)
+            && (!adhoc.active.is_empty()
+                || !adhoc.path_roots.is_empty()
+                || self.adhoc_container_blocked_by_incident(instance_key, container_key))
     }
 
     /// The compensation subscriptions a completing tool records (#633), in the
@@ -3990,8 +4002,8 @@ impl Engine {
             None => return (Vec::new(), Vec::new()),
         };
         // A tool activated while the listeners ran keeps the container open; the
-        // last path to finish completes it again (#633).
-        if !cancelled && self.adhoc_waits_for_paths(instance_key, container_key) {
+        // last tool to finish completes it again (#633, #4779).
+        if !cancelled && self.adhoc_waits_for_tools(instance_key, container_key) {
             return (Vec::new(), Vec::new());
         }
         let scope = self.scope_of(instance_key, container_key);
@@ -4355,6 +4367,15 @@ pub(super) enum AdHocPostTool {
     /// The completion condition did not trigger — continue normally.
     Continue,
 }
+
+/// The capability (#4779) under which every ad-hoc container, not only one
+/// that takes part in compensation (#633), waits for its running tools before
+/// it completes and cancels the jobs it would leave behind. A replicated
+/// partition activates it only through the generic one-way latch (#4237), so
+/// every replica switches at the same applied entry. A host no other binary
+/// replicates runs it without the latch
+/// ([`Engine::set_adhoc_completion_waits`]).
+pub const ADHOC_COMPLETION_WAIT_CAPABILITY: &str = "adhoc-completion-wait-v1";
 
 /// The postfix Zeebe appends to an ad-hoc sub-process id to form its
 /// `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element id

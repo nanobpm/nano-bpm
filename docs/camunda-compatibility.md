@@ -126,6 +126,13 @@ upgrade, a definition using any of this is refused with a retryable `503` until
 every member advertises `adhoc-compensation-v1`. Pinned by
 `engine/tests/adhoc_compensation.rs`.
 
+**Deviation:** Camunda rejects an activation (`INVALID_STATE`) once the ad-hoc
+sub-process is no longer active, for example while its `end` listeners run. Nano
+accepts it: the container waits for the new tool, then runs its `end` listeners
+again before it completes (#4779). In a replicated group this holds once
+every member advertises `adhoc-completion-wait-v1`. Pinned by
+`engine/tests/adhoc_completion_wait.rs`.
+
 | Element | Status | Evidence |
 |---|---|---|
 | `transaction` sub-process | **unsupported** (rejected at deploy) | No parser arm; `reject_unmodelled`. |
