@@ -14,7 +14,8 @@
 //! `NANOBPMN_WRITE_PAUSE_DIR` uses an existing single-node data directory as
 //! the source. Give it a copy: the go-live fences it. Both together fill that
 //! directory up to the size first. In both cases the pause must meet the
-//! ADR's target.
+//! ADR's target, and the base copy may take four hours, or
+//! `NANOBPMN_MANUAL_ATTACH_SECS`.
 
 use super::*;
 
@@ -150,7 +151,11 @@ fn write_pause_of_a_go_live() {
     projected(source.port, &last);
     let size = dir_bytes(&dir);
     let attaching = Instant::now();
-    pair.attach();
+    pair.attach_within(if measured {
+        MANUAL_ATTACH.get()
+    } else {
+        COMMAND_BUDGET
+    });
     let attached = attaching.elapsed();
     let copied =
         nano_server_storage::basecopy::latest_snapshot_covered(&pair.standby_dir()).unwrap();

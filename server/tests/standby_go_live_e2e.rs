@@ -199,7 +199,12 @@ impl Pair {
     }
 
     fn attach(&self) {
-        let (code, _, err) = run(self.command("attach", &[], &[]));
+        self.attach_within(COMMAND_BUDGET);
+    }
+
+    /// [`Pair::attach`] that may take `budget`: it copies the whole source.
+    fn attach_within(&self, budget: Duration) {
+        let (code, _, err) = run_within(self.command("attach", &[], &[]), budget);
         assert_eq!(code, 0, "attach: {err}");
     }
 
@@ -263,7 +268,12 @@ impl Drop for Pair {
 
 /// Runs `command` to its end. One that does not end in time (it hangs, or it
 /// serves although it had to refuse) is killed and fails the test.
-fn run(mut command: Command) -> (i32, String, String) {
+fn run(command: Command) -> (i32, String, String) {
+    run_within(command, COMMAND_BUDGET)
+}
+
+/// [`run`] for a command that may take `budget`.
+fn run_within(mut command: Command, budget: Duration) -> (i32, String, String) {
     // Its own group, so the guard takes any descendants down with it. The
     // test runner's timeout does not reach that group, so the wait is bounded.
     command
@@ -271,7 +281,7 @@ fn run(mut command: Command) -> (i32, String, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = ServerGuard::new(command.spawn().expect("run a standby command"));
-    finish(child, COMMAND_BUDGET)
+    finish(child, budget)
 }
 
 /// Waits up to `budget` for `child`, whose output is piped, and ends its group.
@@ -3767,23 +3777,44 @@ fn a_loaded_node_upgrades_through_a_standby() {
     move_a_loaded_node("upgrade", Some(PathBuf::from(bin)));
 }
 
-/// How long one start of a node may take in the rehearsal, in seconds.
-const REHEARSAL_START_SECS: &str = "NANOBPMN_REHEARSAL_START_SECS";
+/// A budget of the manual large-data modes: the variable that sets it, in
+/// seconds, and its default.
+struct ManualBudget(&'static str, u64);
 
-/// The start budget `value` names, or an hour: a large directory can recover
-/// for many minutes (ADR 0074 measured 562 s for one first start).
-fn rehearsal_budget(value: Option<&str>) -> Duration {
-    Duration::from_secs(value.map_or(3600, |v| {
-        v.trim()
-            .parse()
-            .expect("NANOBPMN_REHEARSAL_START_SECS must be a number of seconds")
-    }))
+/// One start of a node in the rehearsal. A large directory can recover for
+/// many minutes (ADR 0074 measured 562 s for one first start).
+const REHEARSAL_START: ManualBudget = ManualBudget("NANOBPMN_REHEARSAL_START_SECS", 3600);
+/// The base copy, in the rehearsal and in the write-pause measurement. ADR
+/// 0074 measured 45 minutes for 15.9 GB.
+const MANUAL_ATTACH: ManualBudget = ManualBudget("NANOBPMN_MANUAL_ATTACH_SECS", 4 * 3600);
+
+impl ManualBudget {
+    fn get(&self) -> Duration {
+        self.of(std::env::var(self.0).ok().as_deref())
+    }
+
+    /// The budget `value` names, or the default.
+    fn of(&self, value: Option<&str>) -> Duration {
+        Duration::from_secs(value.map_or(self.1, |v| {
+            v.trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{} must be a number of seconds: {e}", self.0))
+        }))
+    }
 }
 
 #[test]
-fn a_rehearsal_may_start_for_longer_than_a_test() {
-    assert!(rehearsal_budget(None) > Duration::from_secs(562));
-    assert_eq!(rehearsal_budget(Some("7200")), Duration::from_secs(7200));
+fn a_rehearsal_may_take_longer_than_a_test() {
+    assert!(REHEARSAL_START.of(None) > Duration::from_secs(562));
+    assert!(MANUAL_ATTACH.of(None) > Duration::from_secs(45 * 60));
+    assert_eq!(MANUAL_ATTACH.of(Some("7200")), Duration::from_secs(7200));
+
+    // The attach runs under the budget it is given, not the one of a test.
+    let pair = Pair::new("attach-budget");
+    let attach = std::panic::AssertUnwindSafe(|| pair.attach_within(Duration::ZERO));
+    let why = std::panic::catch_unwind(attach).unwrap_err();
+    let why = why.downcast_ref::<String>().unwrap();
+    assert!(why.contains("did not end within 0ns"), "{why}");
 }
 
 /// Manual large-data mode: rehearses a move on a copy of a real data
@@ -3792,7 +3823,8 @@ fn a_rehearsal_may_start_for_longer_than_a_test() {
 /// rehearse_a_move -- --ignored --nocapture`. The directory itself is never
 /// written: the source serves a copy. Reports the copy time, the catch-up
 /// time, the source's latency during the copy, and the write pause. Each start
-/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`.
+/// may take an hour, or `NANOBPMN_REHEARSAL_START_SECS`; the copy may take four,
+/// or `NANOBPMN_MANUAL_ATTACH_SECS`.
 #[test]
 #[ignore = "manual: needs NANOBPMN_REHEARSAL_DATA_DIR"]
 fn rehearse_a_move_on_a_copy_of_real_data() {
@@ -3800,7 +3832,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         std::env::var_os("NANOBPMN_REHEARSAL_DATA_DIR")
             .expect("set NANOBPMN_REHEARSAL_DATA_DIR to the data directory to rehearse on"),
     );
-    let budget = rehearsal_budget(std::env::var(REHEARSAL_START_SECS).ok().as_deref());
+    let budget = REHEARSAL_START.get();
     let pair = Pair::under_load("rehearsal", None);
     copy_dir(&from, &pair.source_dir());
     let mut source = pair
@@ -3833,7 +3865,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         })
     };
     let began = Instant::now();
-    pair.attach();
+    pair.attach_within(MANUAL_ATTACH.get());
     let copy_time = began.elapsed();
     let mut latency = probe.finish();
     latency.sort();
