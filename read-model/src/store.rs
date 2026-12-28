@@ -42,6 +42,8 @@ mod cold_jobs_tests;
 mod export_window;
 mod open_waits;
 #[cfg(test)]
+mod projection_work_tests;
+#[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(test)]
@@ -336,7 +338,7 @@ fn fnv1a_64(bytes: &[u8]) -> i64 {
 /// descendant walk reads it. `history_deletion_covers_every_instance_scoped_table`
 /// pins this list to [`SCHEMA`] so a new instance-scoped table cannot be left
 /// behind.
-const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
+pub(crate) const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("element_instances", "instance_key"),
     ("variables", "instance_key"),
     ("jobs", "instance_key"),
@@ -2030,7 +2032,9 @@ impl CaptureConnection {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as NO_CKPT;
         let conn = backend::open_connection(Some(path))?;
         conn.set_db_config(NO_CKPT, true)?;
+        backend::keep_temp_in_memory(&conn)?;
         attach_archive(&conn, archive)?;
+        backend::size_archive_cache(&conn, "terminal_archive")?;
         Ok(Self {
             conn,
             archive: file_identity(archive),
@@ -2042,6 +2046,27 @@ impl CaptureConnection {
     /// be lost.
     fn is_current(&self, archive: &Path) -> bool {
         self.archive.is_some() && self.archive == file_identity(archive)
+    }
+}
+
+/// Turns `wal_autocheckpoint` off on a connection until dropped, so a small
+/// commit under the projection locks never copies the WAL back inline.
+struct AutoCheckpointOff<'a>(&'a Connection);
+
+impl<'a> AutoCheckpointOff<'a> {
+    fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for AutoCheckpointOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            backend::wal_autocheckpoint_pages(),
+        );
     }
 }
 
@@ -5224,6 +5249,12 @@ const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 /// prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
+/// Most instances one eviction hold deletes (#4571). The projection waits for
+/// a whole hold, so this bounds what a prune pass adds to a new row's time to
+/// become searchable, however large the pass's batch is.
+#[cfg(feature = "native")]
+const EVICT_HOLD_INSTANCES: usize = 128;
+
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
@@ -5510,7 +5541,7 @@ fn capture_terminal_hold(
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, max_rows);
+    let held = capture_attached_hold(conn, None, max_rows);
     detach_archive(conn);
     held
 }
@@ -5518,7 +5549,17 @@ fn capture_terminal_hold(
 /// [`capture_terminal_hold`] on a connection that already has the archive
 /// attached ([`attach_archive`], which also turned auto-checkpointing off, so
 /// neither commit below copies a WAL back under the projection locks).
-fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result<CaptureHold> {
+///
+/// `shared` is the projection's connection when `conn` is not it. The hold's
+/// progress is then committed there: a commit by any OTHER connection makes
+/// SQLite drop a connection's whole page cache, so committing it on `conn`
+/// made the projection re-read its working set after every hold (#4571). It is
+/// locked only for that commit, so the copy itself blocks none of its readers.
+fn capture_attached_hold(
+    conn: &Connection,
+    shared: Option<&HeldMutex<Connection>>,
+    max_rows: usize,
+) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
@@ -5790,15 +5831,22 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
         // it must not copy back the main WAL inline (auto-checkpointing is off
-        // while the archive is attached); the projection's next commit does.
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // while the archive is attached, and turned off here on the shared
+        // connection); the projection's next commit does.
+        let guard = shared.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+        let progress_conn: &Connection = guard.as_deref().unwrap_or(conn);
+        let _no_checkpoint = match &guard {
+            Some(shared) => Some(AutoCheckpointOff::new(shared)?),
+            None => None,
+        };
+        progress_conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            let mut update = conn.prepare_cached(
+            let mut update = progress_conn.prepare_cached(
                 "UPDATE main.terminal_capture SET stage = ?2, cursor = ?3, epoch = ?4 \
                  WHERE key = ?1",
             )?;
             let mut forget =
-                conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
+                progress_conn.prepare_cached("DELETE FROM main.terminal_capture WHERE key = ?1")?;
             for &(key, stage, cursor) in &progress {
                 match stage {
                     Some(stage) => update.execute(params![key, stage, cursor, epoch])?,
@@ -5806,16 +5854,18 @@ fn capture_attached_hold(conn: &Connection, max_rows: usize) -> rusqlite::Result
                 };
             }
             for &key in &retracted {
-                conn.prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
+                progress_conn
+                    .prepare_cached("DELETE FROM main.meta WHERE k = ?1")?
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, _, _)) = progress.last() {
-                conn.prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
+                progress_conn
+                    .prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
                     .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
             }
             Ok(())
         })();
-        commit_or_rollback(conn, body)?;
+        commit_or_rollback(progress_conn, body)?;
     }
     Ok(CaptureHold {
         rows: rows.saturating_add(cleared),
@@ -6172,7 +6222,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -6292,7 +6342,7 @@ const TERMINAL_INSTANCE_STATE_CODES: [i64; 2] = [
 /// Builds a `<column> IN (<terminal codes>)` SQL predicate from
 /// [`TERMINAL_INSTANCE_STATE_CODES`]. Use this instead of writing a literal
 /// `state IN (1, 2)`, so the terminal-state code set has one source of truth.
-fn terminal_state_predicate(column: &str) -> String {
+pub(crate) fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
@@ -8100,7 +8150,9 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 }
 
 /// Evicts up to `batch` of the **oldest** terminal instances (and their child
-/// rows) in a single small transaction, returning a summary of what was evicted.
+/// rows), returning a summary of what was evicted. The deletes run in
+/// transactions of at most [`EVICT_HOLD_INSTANCES`], each under its own hold of
+/// the write lock (#4571).
 ///
 /// Unlike [`ReadStore::prune_terminal_instances`] this takes no keep-count and
 /// does **no `OFFSET` scan**: `ORDER BY key ASC LIMIT batch` walks the primary
@@ -8112,7 +8164,7 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 /// connection (the pruner's second connection to the shard) so it never blocks
 /// the exporter's mutex; the two serialize only at SQLite's write lock, briefly,
 /// per small batch. With `archive`, the batch is archived before it is deleted
-/// and an archive failure rolls the whole batch back (#1781).
+/// and an archive failure deletes none of it (#1781).
 ///
 /// With `terminal_archive`, only instances the durable terminal archive holds
 /// are evicted (#2291, see [`retain_archived_evictions`]).
@@ -8125,9 +8177,15 @@ fn prune_oldest_terminal_gated(
     archive_max_bytes: usize,
     terminal_archive: Option<&Path>,
     counter_conn: Option<&HeldMutex<Connection>>,
-) -> Result<EvictionSummary, PruneError> {
+) -> Result<EvictionSummary, PrunePassError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
+    }
+    fn nothing_committed(error: impl Into<PruneError>) -> PrunePassError {
+        PrunePassError {
+            committed: EvictionSummary::default(),
+            error: error.into(),
+        }
     }
     // #4467: advance queued terminal captures in bounded holds (the write lock
     // is taken per hold and released between them) before choosing what to
@@ -8135,7 +8193,9 @@ fn prune_oldest_terminal_gated(
     if let Some(archive) = terminal_archive {
         let conn: &Connection = conn;
         if let Err(e) = drain_terminal_captures_with(archive, capture_pass_holds(), || {
-            let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _write = write_lock
+                .lock_yielding()
+                .unwrap_or_else(|e| e.into_inner());
             capture_terminal_hold(conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
         }) {
             tracing::warn!(
@@ -8149,63 +8209,95 @@ fn prune_oldest_terminal_gated(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
         evictable_terminal_predicate("state")
     );
-    // #2291 / #4467: the capture-state gate runs under the SAME write-lock
-    // critical section as the eviction that relies on it, so no exporter write
-    // (e.g. `VariablesUpdated` on a terminal instance, which resets the
-    // capture) can land between the check and the delete.
-    let Some(hook) = archive else {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
-        // Lock order write lock → `conn` → SQLite write lock: take the main
-        // connection BEFORE opening the write transaction (#2921 review).
-        let counter = lock_counter_conn(counter_conn);
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
-             DELETE FROM _evict;",
-        )?;
-        tx.execute(
-            &format!("INSERT INTO _evict(key) {select}"),
-            params![batch as i64],
-        )?;
-        retain_archived_evictions(&tx, terminal_archive, recaptured)?;
-        let summary = evict_marked_instances(&tx)?;
-        commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
-        return Ok(summary);
+    let keys: Vec<i64> = {
+        let mut stmt = conn.prepare(&select).map_err(nothing_committed)?;
+        let rows = stmt
+            .query_map(params![batch as i64], |r| r.get::<_, i64>(0))
+            .map_err(nothing_committed)?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()
+            .map_err(nothing_committed)?
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
     // fsync I/O must never stall the projection, and each capture's read
     // transaction closes before archive I/O so it never pins the WAL. Terminal instances are NOT immutable
     // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
     // digest of each archived record for phase 2 to revalidate.
-    let keys: Vec<i64> = {
-        let mut stmt = conn.prepare(&select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    let (keys, digests) = match archive {
+        None => (keys, None),
+        Some(hook) => {
+            // #4467: only a candidate whose terminal capture is complete can pass the
+            // phase-2 gate, so never serialize and append the history of one that
+            // cannot (it is queued here, and archived by a later pass once captured).
+            // It writes the queue, so it takes the write lock (an unlocked write would
+            // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
+            // releases it before the history is serialized and handed to the hook.
+            let mut complete = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(EVICT_HOLD_INSTANCES) {
+                let _write = write_lock
+                    .lock_yielding()
+                    .unwrap_or_else(|e| e.into_inner());
+                complete.extend(
+                    complete_capture_candidates(conn, terminal_archive, chunk.to_vec())
+                        .map_err(nothing_committed)?,
+                );
+            }
+            if complete.is_empty() {
+                return Ok(EvictionSummary::default());
+            }
+            let digests = stream_archive_records(conn, &complete, archive_max_bytes, hook)
+                .map_err(nothing_committed)?;
+            (complete, Some(digests))
+        }
     };
-    // #4467: only a candidate whose terminal capture is complete can pass the
-    // phase-2 gate, so never serialize and append the history of one that
-    // cannot (it is queued here, and archived by a later pass once captured).
-    // It writes the queue, so it takes the write lock (an unlocked write would
-    // fail the exporter's open transaction with `SQLITE_BUSY_SNAPSHOT`), and
-    // releases it before the history is serialized and handed to the hook.
-    let keys = {
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        complete_capture_candidates(conn, terminal_archive, keys)?
-    };
-    if keys.is_empty() {
-        return Ok(EvictionSummary::default());
+    // Phase 2 — delete, one bounded hold at a time (#4571): the projection
+    // waits for at most one of them.
+    let mut committed = EvictionSummary::default();
+    for (i, chunk) in keys.chunks(EVICT_HOLD_INSTANCES).enumerate() {
+        let digests = digests
+            .as_deref()
+            .and_then(|d| d.chunks(EVICT_HOLD_INSTANCES).nth(i));
+        match evict_hold(
+            conn,
+            chunk,
+            digests,
+            write_lock,
+            terminal_archive,
+            counter_conn,
+        ) {
+            Ok(evicted) => committed.merge(evicted),
+            Err(error) => return Err(PrunePassError { committed, error }),
+        }
     }
-    let digests = stream_archive_records(conn, &keys, archive_max_bytes, hook)?;
-    // Phase 2 — delete under the write lock, only keys still present, terminal
-    // AND whose current record is byte-identical to what phase 1 archived. A key
-    // evicted meanwhile is skipped (the archive may then hold a duplicate, which
-    // consumers dedupe); a key updated during archive I/O is kept for the next
-    // sweep, which archives its new state — never a delete of unarchived data.
-    let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
-    let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
-    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
+    Ok(committed)
+}
+
+/// One write-lock hold of [`prune_oldest_terminal_gated`]: deletes, in one
+/// transaction, those of `keys` that are still present and evictable and, with
+/// `digests`, whose current record is byte-identical to what phase 1 archived.
+/// A key evicted meanwhile is skipped (the archive may then hold a duplicate,
+/// which consumers dedupe); a key updated during archive I/O is kept for the
+/// next sweep, which archives its new state — never a delete of unarchived data.
+///
+/// #2291 / #4467: the capture-state gate runs under the SAME write-lock
+/// critical section as the eviction that relies on it, so no exporter write
+/// (e.g. `VariablesUpdated` on a terminal instance, which resets the
+/// capture) can land between the check and the delete.
+#[cfg(feature = "native")]
+fn evict_hold(
+    conn: &mut Connection,
+    keys: &[i64],
+    digests: Option<&[u64]>,
+    write_lock: &HeldMutex<()>,
+    terminal_archive: Option<&Path>,
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Result<EvictionSummary, PruneError> {
+    let _write = write_lock
+        .lock_yielding()
+        .unwrap_or_else(|e| e.into_inner());
+    let candidates: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
+    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
+    // Lock order write lock → `conn` → SQLite write lock: take the main
+    // connection BEFORE opening the write transaction (#2921 review).
     let counter = lock_counter_conn(counter_conn);
     let tx = conn.transaction()?;
     tx.execute_batch(
@@ -8218,8 +8310,14 @@ fn prune_oldest_terminal_gated(
              WHERE key = ?1 AND {}",
             evictable_terminal_predicate("state")
         ))?;
-        for (k, digest) in keys.iter().zip(&digests) {
-            if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
+        for (i, k) in keys.iter().enumerate() {
+            let unchanged = match digests {
+                None => true,
+                Some(d) => {
+                    d.get(i) == Some(&archive_line_digest(&archive_line_for_instance(&tx, *k)?))
+                }
+            };
+            if unchanged {
                 ins.execute(params![k])?;
             }
         }
@@ -8277,33 +8375,6 @@ fn lock_counter_conn(
     counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Re-captures the current `select` eviction candidates into the terminal
-/// archive (#2291). The caller MUST hold the shard write lock and keep holding
-/// it through the gated eviction, so the archive copy is current at delete
-/// time. Returns `true` when no archive is configured.
-#[cfg(feature = "native")]
-fn recapture_candidates(
-    conn: &Connection,
-    terminal_archive: Option<&Path>,
-    select: &str,
-    batch: usize,
-) -> rusqlite::Result<bool> {
-    if terminal_archive.is_none() {
-        return Ok(true);
-    }
-    let candidates: Vec<Key> = {
-        let mut stmt = conn.prepare(select)?;
-        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-        rows.map(|r| r.map(|k| k as Key))
-            .collect::<rusqlite::Result<Vec<Key>>>()?
-    };
-    Ok(rearchive_eviction_candidates(
-        conn,
-        terminal_archive,
-        &candidates,
-    ))
-}
-
 /// The guard [`ReadStore::copy_barrier`] returns.
 pub struct CopyBarrier<'a> {
     _write: HeldGuard<'a, ()>,
@@ -8338,6 +8409,7 @@ fn prune_oldest_terminal(
         None,
         None,
     )
+    .map_err(|e| e.error)
 }
 
 /// Backs `POST /v2/process-definitions/search`: every deployed version with
@@ -8389,6 +8461,9 @@ pub struct ReadStore {
     /// [`TERMINAL_CAPTURE_PACE_BATCHES`] batches, so a deep backlog is not
     /// walked after every batch (#4534).
     captures_pending_estimate: std::sync::atomic::AtomicUsize,
+    /// Where the last projected batch spent its time (#4571), read by the
+    /// exporter after each batch ([`Self::last_export_stages`]).
+    last_export_stages: Mutex<ExportStages>,
     pub(crate) conn: HeldMutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -8408,6 +8483,10 @@ pub struct ReadStore {
     /// sees a chunk half done, with rows in the history archive that the read
     /// model still holds, or deleted from the read model and not archived yet.
     prune_gate: std::sync::RwLock<()>,
+    /// The history hold in place, 0 for none (#4542): while it is set,
+    /// nothing outside the projection deletes history. Changed only under
+    /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
+    pub(crate) history_hold: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -8500,6 +8579,35 @@ fn prune_export_clock(tx: &rusqlite::Transaction<'_>, inserted: i64) -> rusqlite
     Ok(())
 }
 
+/// Where one projected batch spent its time (#4571), so a partition whose
+/// projection lags names the stage that grew. Read with
+/// [`ReadStore::last_export_stages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStages {
+    /// Waiting for the write lock and the shared connection (a prune or
+    /// capture hold, or a reader of the shared connection, holds them).
+    pub lock_wait: std::time::Duration,
+    /// Projecting the events inside the transaction.
+    pub apply: std::time::Duration,
+    /// Committing, including any WAL auto-checkpoint the commit runs.
+    pub commit: std::time::Duration,
+    /// The work after the commit: archive retractions, correlation
+    /// write-through and the published counters.
+    pub after: std::time::Duration,
+    /// Events in the batch.
+    pub events: usize,
+}
+
+/// The sizes of a store's write-ahead logs in bytes (#4571): a WAL that keeps
+/// growing makes every page lookup and checkpoint dearer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalBytes {
+    /// The read model's WAL.
+    pub read_model: u64,
+    /// The terminal archive's WAL.
+    pub archive: u64,
+}
+
 /// Result of projecting a batch of events into the read model.
 pub struct ExportOutcome {
     /// Keys of instances that made a *genuine* Active->terminal transition in
@@ -8559,6 +8667,9 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        if path.is_some() {
+            backend::size_projection_cache(&conn)?;
+        }
         let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
@@ -8574,6 +8685,7 @@ impl ReadStore {
             conn: HeldMutex::new("shared connection", conn),
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
+            history_hold: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -8585,6 +8697,7 @@ impl ReadStore {
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
                 crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
             }),
@@ -8611,6 +8724,7 @@ impl ReadStore {
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
+            audit::adopt_journaled_at_open(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
@@ -8619,6 +8733,8 @@ impl ReadStore {
             store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            // Before the TEMP triggers below, which the change would drop.
+            backend::keep_temp_in_memory(&conn)?;
             // #4467: queue captures from the first write after open.
             if let Err(e) = ensure_terminal_capture(&conn) {
                 tracing::warn!(
@@ -9679,8 +9795,9 @@ impl ReadStore {
     /// Runs up to `max_holds` bounded terminal-capture holds (#4467), taking
     /// and releasing the write lock around each one, so a large instance
     /// history never holds it for longer than one hold. The holds run on their
-    /// own connection ([`CaptureConnection`], #4515), so they neither block
-    /// readers of `conn` nor expire the projection's prepared statements.
+    /// own connection ([`CaptureConnection`], #4515), so they do not expire the
+    /// projection's prepared statements, and they block readers of `conn` only
+    /// for the small commit of each hold's progress (#4571).
     /// Returns whether capture work is left. A no-op without an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
@@ -9704,7 +9821,9 @@ impl ReadStore {
                 Some(c) => c,
                 None => CaptureConnection::open(path, archive)?,
             };
-            let held = capture_attached_hold(&capture.conn, TERMINAL_CAPTURE_HOLD_ROWS);
+            // Lock order: write lock, capture connection, shared connection.
+            let held =
+                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -9714,10 +9833,33 @@ impl ReadStore {
         })
     }
 
+    /// Where the last projected batch spent its time (#4571).
+    pub fn last_export_stages(&self) -> ExportStages {
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current sizes of the store's write-ahead logs (#4571): one `stat`
+    /// per file, `0` for a file that is absent or for an in-memory store.
+    pub fn wal_bytes(&self) -> WalBytes {
+        let wal = |db: Option<&Path>| {
+            db.map_or(0, |db| {
+                let mut wal = db.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::metadata(wal).map_or(0, |m| m.len())
+            })
+        };
+        WalBytes {
+            read_model: wal(self.path.as_deref()),
+            archive: wal(self.archive_path.as_deref()),
+        }
+    }
+
     /// Runs one capture hold if enough work waits to be worth its fixed cost
-    /// (#4534). Every hold costs an archive fsync and, because it commits on
-    /// its own connection, empties the projection connection's page cache;
-    /// paying that per exported batch halved export throughput. The exporter
+    /// (#4534). Every hold costs an archive fsync; paying that per exported
+    /// batch halved export throughput. The exporter
     /// calls this after each [`Self::export_at_deferring_capture`]:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
@@ -9865,8 +10007,12 @@ impl ReadStore {
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
         // common path (pruner idle) and a short wait when the pruner is active.
+        let started = crate::hold::Timer::start();
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait = started.elapsed();
+        let locked = crate::hold::Timer::start();
+        let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a
         // descendant projected earlier in this batch is reached through its
         // still-present parent) and queues the resolved tree in the
@@ -9894,8 +10040,18 @@ impl ReadStore {
         // would leave a `DONE` capture stale, and eviction would accept it.
         let result = match enqueue.then(|| ensure_terminal_capture(&conn)) {
             Some(Err(e)) => Err(e),
-            _ => Self::export_in(&mut conn, base, events, archived, enqueue, now_ms),
+            _ => Self::export_in(
+                &mut conn,
+                base,
+                events,
+                archived,
+                enqueue,
+                now_ms,
+                &mut commit,
+            ),
         };
+        let apply = locked.elapsed().saturating_sub(commit);
+        let projected = crate::hold::Timer::start();
         if archived {
             detach_archive(&conn);
         }
@@ -9943,6 +10099,17 @@ impl ReadStore {
                  (#2147); retried on the next export"
             );
         }
+        let stages = ExportStages {
+            lock_wait,
+            apply,
+            commit,
+            after: projected.elapsed(),
+            events: events.len(),
+        };
+        *self
+            .last_export_stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
         // queued durably by the projection. The caller copies it in bounded
@@ -9965,6 +10132,7 @@ impl ReadStore {
         archived: bool,
         enqueue: bool,
         now: u64,
+        commit_time: &mut std::time::Duration,
     ) -> rusqlite::Result<(Vec<Key>, i64)> {
         let tx = conn.transaction()?;
         let mut terminal_keys = Vec::new();
@@ -10086,7 +10254,9 @@ impl ReadStore {
                 prune_export_clock(&tx, inserted as i64)?;
             }
         }
+        let committing = crate::hold::Timer::start();
         tx.commit()?;
+        *commit_time = committing.elapsed();
         Ok((terminal_keys, inflight_delta))
     }
 
@@ -10971,6 +11141,9 @@ impl ReadStore {
         // Main-connection writers serialize through `write_lock` before
         // `conn` (#2921 review), so they never contend with the pruner.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retention_held() {
+            return Ok(EvictionSummary::default());
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let del_limit: i64 = if max_delete == 0 {
             -1
@@ -11065,6 +11238,11 @@ impl ReadStore {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Whether a history hold keeps retention from deleting (#4542).
+    fn retention_held(&self) -> bool {
+        self.history_hold.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// The shard's database file (`None` for an in-memory store).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -11143,6 +11321,9 @@ impl ReadStore {
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
                 let _gate = self.prune_gate.read().unwrap_or_else(|e| e.into_inner());
+                if self.retention_held() {
+                    break;
+                }
                 match prune_oldest_terminal_gated(
                     conn,
                     want,
@@ -11155,7 +11336,8 @@ impl ReadStore {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
-                    Err(error) => {
+                    Err(PrunePassError { committed, error }) => {
+                        total.merge(committed);
                         return Err(PrunePassError {
                             committed: total,
                             error,
@@ -11213,7 +11395,10 @@ impl ReadStore {
         if self.wal_len_bytes() < threshold {
             return false;
         }
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self
+            .write_lock
+            .lock_yielding()
+            .unwrap_or_else(|e| e.into_inner());
         truncate_wal_fail_fast(conn);
         true
     }
@@ -11975,6 +12160,11 @@ impl ReadStore {
             CorrelationGcStore::Archive => "terminal_archive",
         };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(store, CorrelationGcStore::Live) && self.retention_held() {
+            // Collected by a later cycle; the live copy vetoes the archived
+            // delete until then.
+            return Ok((0, 0, after));
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #4467 review: attaching the archive turns automatic checkpoints off
         // on the whole connection, so attach it only for the archive pass; the
@@ -12284,6 +12474,9 @@ impl ReadStore {
             // Lock order: write_lock -> conn -> SQLite, like every other
             // main-connection writer (#2921).
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.retention_held() {
+                break;
+            }
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             for key in chunk {
@@ -14397,6 +14590,10 @@ fn definition_element_rows(
                 nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
+                // An end event cannot be a tool, so the throw is intermediate.
+                nanobpmn_engine_core::AdHocToolKind::CompensationThrow { .. } => {
+                    "INTERMEDIATE_THROW_EVENT"
+                }
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
             };
             let name = (!tool.name.is_empty()).then(|| tool.name.clone());
@@ -14420,7 +14617,7 @@ fn definition_element_rows(
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
+    let started = crate::hold::Timer::start();
     tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
     let definitions = conn.execute(
@@ -29352,6 +29549,74 @@ mod definition_xml_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #4571: one batch deletes in several holds, each its own transaction. A
+    /// failure in a later hold must report the evictions of the earlier ones:
+    /// their rows are gone for good.
+    #[test]
+    fn a_failed_eviction_hold_reports_the_holds_already_committed() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        const INSTANCES: u64 = 2 * HOLD + 1;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-partial-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES {
+                seed_terminal_with_children(&store, k);
+            }
+            // Seeds the counter, so the prune has to reconcile it.
+            assert_eq!(store.instance_count(), INSTANCES as usize);
+            let mut conn = store.prune_connection().unwrap().expect("file-backed");
+            // Fails the DELETE of an instance in the middle of the second hold.
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_evict BEFORE DELETE ON main.process_instances \
+                 WHEN OLD.key = {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                HOLD + HOLD / 2
+            ))
+            .unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+            let hook: Option<super::ArchiveHook<'_, '_>> =
+                if archived { Some(&mut hook) } else { None };
+            let batch = INSTANCES as usize;
+            let err = store
+                .adaptive_prune_once(&mut conn, 1, 1, batch, batch, hook)
+                .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(err.committed.count, HOLD as usize, "archived: {archived}");
+            assert_eq!((err.committed.min_key, err.committed.max_key), (1, HOLD));
+
+            // The failed hold rolled back whole, and the third never ran.
+            let left: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), MIN(key), MAX(key) FROM process_instances",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let kept = (INSTANCES - HOLD) as i64;
+            assert_eq!(left, (kept, HOLD as i64 + 1, INSTANCES as i64));
+            assert!(rows_left_for(&store, HOLD).is_empty());
+            assert!(rows_left_for(&store, HOLD + 1).contains(&"variables"));
+            let counted: (i64, i64) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT n, t FROM temp.nano_active_count", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(counted, (0, kept), "archived: {archived}");
+            assert_eq!(store.instance_count(), kept as usize);
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn archive_records_stream_in_byte_capped_sub_batches() {
         // #1781: an eviction batch must not materialise all its records at
@@ -29390,6 +29655,127 @@ mod definition_xml_tests {
             assert!(calls.iter().all(|(_, b)| *b <= cap), "{calls:?}");
         }
         assert_eq!(calls.len(), 2);
+    }
+
+    /// #4571: the projection waits for at most one bounded eviction hold, not
+    /// for the pruner's whole batch. A deep batch held the write lock for over
+    /// a second, and one partition's new tasks were not searchable meanwhile.
+    #[test]
+    fn a_waiting_projection_goes_before_the_rest_of_a_prune_batch() {
+        const INSTANCES: usize = 3 * super::EVICT_HOLD_INSTANCES;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES as u64 {
+                seed_terminal_with_children(&store, k);
+            }
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let left = std::thread::scope(|s| {
+                let blocked_on = |n: usize, lock: &dyn Fn() -> usize| {
+                    while lock() < n {
+                        std::thread::yield_now();
+                    }
+                };
+                let conn_blocked = store.conn.blocked();
+                let write_blocked = store.write_lock.blocked();
+                // An eviction hold takes the write lock, then `conn`: holding
+                // `conn` stops the pruner inside its first hold.
+                let held = store.conn.lock().unwrap();
+                let (store, conn) = (&store, &mut conn);
+                let pruner = s.spawn(move || {
+                    let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+                    let hook: Option<super::ArchiveHook<'_, '_>> =
+                        if archived { Some(&mut hook) } else { None };
+                    super::prune_oldest_terminal_gated(
+                        conn,
+                        INSTANCES,
+                        hook,
+                        &store.write_lock,
+                        usize::MAX,
+                        None,
+                        Some(&store.conn),
+                    )
+                    .unwrap()
+                });
+                blocked_on(conn_blocked + 1, &|| store.conn.blocked());
+                let projection = s.spawn(move || {
+                    let _write = store.write_lock.lock().unwrap();
+                    store.instance_count()
+                });
+                blocked_on(write_blocked + 1, &|| store.write_lock.blocked());
+                drop(held);
+                let left = projection.join().unwrap();
+                assert_eq!(pruner.join().unwrap().count, INSTANCES);
+                left
+            });
+            assert!(
+                left >= INSTANCES - super::EVICT_HOLD_INSTANCES,
+                "the projection waited until only {left} of {INSTANCES} were left \
+                 (archived: {archived})"
+            );
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4571: each batch reports where its projection spent its time, so a
+    /// lagging partition names the stage: here a held write lock shows up as
+    /// lock wait, and the batch's events and WAL are reported.
+    #[test]
+    fn an_export_reports_its_stages_and_wal_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4571-stages-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        let held = std::time::Duration::from_millis(60);
+        let created = |instance_key| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 1,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let events = [created(1), created(2)];
+        let refs: Vec<&Event> = events.iter().collect();
+        std::thread::scope(|s| {
+            let write = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let export = s.spawn(|| store.export_at_deferring_capture(None, &refs).unwrap());
+            while store.write_lock.blocked() == before {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(held);
+            drop(write);
+            export.join().unwrap();
+        });
+        let stages = store.last_export_stages();
+        assert_eq!(stages.events, 2);
+        assert!(
+            stages.lock_wait >= held,
+            "the held write lock is lock wait: {stages:?}"
+        );
+        assert!(
+            store.wal_bytes().read_model > 0,
+            "the projection wrote the WAL"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -33276,6 +33662,29 @@ mod element_instance_tests {
             store.element_instance(3002).unwrap().element_type,
             "END_EVENT"
         );
+    }
+
+    /// #633: a compensation throw run as an ad-hoc tool is pruned from the
+    /// executable graph, so its type comes from the container's catalog.
+    #[test]
+    fn an_adhoc_compensation_throw_tool_is_an_intermediate_throw_event() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+              <bpmn:process id="p">
+                <bpmn:startEvent id="s" />
+                <bpmn:adHocSubProcess id="host">
+                  <bpmn:userTask id="A" />
+                  <bpmn:intermediateThrowEvent id="T"><bpmn:compensateEventDefinition /></bpmn:intermediateThrowEvent>
+                </bpmn:adHocSubProcess>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" />
+              </bpmn:process>
+            </bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let throw = rows.iter().find(|(id, ..)| id == "T").unwrap();
+        assert_eq!(throw.1, "INTERMEDIATE_THROW_EVENT");
     }
 
     /// #1173: `ElementKind::EscalationThrowEvent` likewise covers both the
@@ -49197,14 +49606,11 @@ mod terminal_capture_tests {
         wal.push("-wal");
         assert!(std::fs::metadata(&wal).unwrap().len() > 0, "no WAL frames");
         let before = std::fs::read(&archive).unwrap();
+        // The projection's connection commits the hold's progress (#4571).
         store
-            .capture_conn
-            .0
+            .conn
             .lock()
             .unwrap()
-            .as_ref()
-            .unwrap()
-            .conn
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_hold BEFORE UPDATE ON main.terminal_capture \
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -49224,7 +49630,15 @@ mod terminal_capture_tests {
             std::fs::read(&archive).unwrap() == before,
             "closing the failed connection checkpointed the archive"
         );
-        // Nothing is lost: the next holds finish the capture.
+        // The archive rows committed first, so the failed progress only makes
+        // the next hold copy them again.
+        assert_eq!(stage(&store, 30), Some(0));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.fail_hold")
+            .unwrap();
         while store.drain_terminal_captures(8).unwrap() {}
         assert_eq!(archived_vars(&store), VARS);
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
@@ -49404,14 +49818,14 @@ mod terminal_capture_tests {
     }
 
     /// #4534: the fixed cost of a capture hold (an archive commit with its
-    /// fsync, and a commit that empties the projection connection's page
-    /// cache) is paid once per full hold, not once per exported batch.
+    /// fsync) is paid once per full hold, not once per exported batch. #4571:
+    /// no hold empties the projection connection's page cache.
     #[test]
     fn paced_captures_commit_once_per_full_hold_not_per_batch() {
         let d = dir("paced-commits");
         let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as u64;
-        // The eager export pays both on every batch: the counters see them.
+        // The eager export pays the fsync on every batch: the counter sees it.
         // Its first batch also creates the archive.
         store
             .export(&completes(1).iter().collect::<Vec<_>>())
@@ -49419,11 +49833,12 @@ mod terminal_capture_tests {
         let eager = capture_commits(&store, 2..12, |s, e| {
             s.export(&e.iter().collect::<Vec<_>>()).unwrap();
         });
-        assert_eq!(eager, (10, 10));
+        // #4571: but none costs the projection its page cache.
+        assert_eq!(eager, (0, 10));
         let paced = capture_commits(&store, 100..100 + 2 * hold, |s, e| {
             export_paced(s, e, false);
         });
-        assert_eq!(paced, (2, 2), "holds in {} batches", 2 * hold);
+        assert_eq!(paced, (0, 2), "holds in {} batches", 2 * hold);
         assert_eq!(
             archived(&store, "SELECT COUNT(*) FROM process_instances"),
             11 + 2 * hold as i64
@@ -49448,7 +49863,7 @@ mod terminal_capture_tests {
         let captured = || archived(&store, "SELECT COUNT(*) FROM process_instances");
         let hold = super::TERMINAL_CAPTURE_HOLD_INSTANCES as i64;
         assert_eq!(captured(), 1 + hold);
-        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (2, 2));
+        assert_eq!(capture_commits(&store, 1_000..1_002, behind), (0, 2));
         assert_eq!(captured(), 1 + 3 * hold);
     }
 

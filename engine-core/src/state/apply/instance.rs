@@ -215,6 +215,13 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     for (k, v) in variables {
                         seed.insert(k.clone(), v.clone());
                     }
+                    // A compensation throw's inner instance is also a
+                    // registered variable scope its handlers read (#633).
+                    if let Some(map) = instance.scope_variables.get_mut(scope_key) {
+                        for (k, v) in variables {
+                            map.insert(k.clone(), v.clone());
+                        }
+                    }
                 } else {
                     let map = instance.scope_variables.entry(*scope_key).or_default();
                     for (k, v) in variables {
@@ -683,7 +690,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                         .unwrap_or_default();
                     instance.gateway_subscriptions.insert(eik, catches);
                 }
-                for adhoc in instance.adhoc_instances.values_mut() {
+                for (container_key, adhoc) in &mut instance.adhoc_instances {
                     remap_id(&mut adhoc.element_id);
                     if let Some(spec) = target_def
                         .as_ref()
@@ -691,6 +698,20 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     {
                         adhoc.output_collection = spec.output_collection.clone();
                         adhoc.output_element = spec.output_element.clone();
+                        // The target adds compensation to the container: each
+                        // running tool starts a path record of its own (#633).
+                        // An active member is a tool, or the inner instance
+                        // itself while only a boundary still runs in it.
+                        if spec.compensation {
+                            for child in &adhoc.active {
+                                let inner = match instance.scopes.get(child) {
+                                    Some(scope) if scope != container_key => *scope,
+                                    Some(_) => *child,
+                                    None => continue,
+                                };
+                                adhoc.path_roots.entry(inner).or_insert(inner);
+                            }
+                        }
                     }
                 }
             }
