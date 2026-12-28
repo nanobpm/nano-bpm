@@ -980,16 +980,23 @@ fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
             fenced,
             "{point}"
         );
-        // The documented recovery: start the source again.
-        source = pair.source(&[]);
+        // The standby has applied everything and only lacks the proof. The
+        // source stays down until the go-live gave up, so that no answer can
+        // hide a standby that leads once its wait is over. The other points
+        // cover a source that is back while the go-live still asks.
+        let gives_up = matches!(point, "source-before-fence" | "source-fenced");
+        if !gives_up {
+            source = pair.source(&[]);
+        }
         until("the go-live ends", || go_live.exited().is_some());
         let code = go_live.exited().unwrap().code();
-        if point == "source-before-fence" {
-            // The standby has applied everything and only lacks the fence, so
-            // below it must refuse to serve, never lead by now.
+        if gives_up {
             assert_eq!(code, Some(5), "{point}");
             let record = pair.record(&pair.standby_dir());
             assert!(matches!(record, Some(Record::Applied { .. })), "{record:?}");
+            refuses_to_serve(&pair.standby_dir(), &[]);
+            // The documented recovery: start the source again.
+            source = pair.source(&[]);
         }
         code
     } else {
@@ -1014,8 +1021,8 @@ fn crash_on(pair: &Pair, point: &str, on_source: bool, fenced: bool) {
 
 /// The documented recovery of an interrupted go-live, with the source running:
 /// run the command again until exactly one node leads, with every write in
-/// `acked`. `may_reattach` is whether the source restarted without a fence, so
-/// that the answer may also be a new copy.
+/// `acked` and one job for each. `may_reattach` is whether the source restarted
+/// without a fence, so that the answer may also be a new copy.
 fn finish_go_live(
     pair: &Pair,
     source: &mut Node,
@@ -1058,6 +1065,7 @@ fn finish_go_live(
     let env: Vec<_> = pair.shared_env().collect();
     let leader = Node::boot(&pair.standby_dir(), &env);
     holds_all_and_serves(leader.port, &mut acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 #[test]
@@ -1115,6 +1123,7 @@ fn a_fence_that_cannot_be_synced_is_not_proven() {
     is_fenced(source.port);
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// Another source knows nothing of this standby's go-live: its answer must
@@ -1142,6 +1151,7 @@ fn a_go_live_asks_only_its_own_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// The fence reply is lost, and another data directory answers at the source's
@@ -1187,6 +1197,7 @@ fn another_directory_at_the_sources_address_ends_no_go_live() {
     assert_eq!(pair.leaders(), (false, true));
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// An abort is proven also after the source restarted: the standby drops the
@@ -1259,6 +1270,7 @@ fn a_standby_with_the_proof_leads_without_the_source() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// `--source-unreachable` needs the confirmation and a source that is gone.
@@ -1283,6 +1295,7 @@ fn an_unreachable_source_needs_a_confirmed_stop() {
     assert_eq!(code, 0, "{err}");
     let leader = Node::boot(&pair.standby_dir(), &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
 }
 
 /// A standby that cannot make its recovered journal durable must not count on
@@ -1293,7 +1306,7 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
     for unreachable in [false, true] {
         let pair = Pair::new("journal-unsynced");
         let mut source = pair.source(&[]);
-        let acked = create_n(source.port, 5);
+        let mut acked = create_n(source.port, 5);
         pair.attach();
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         if unreachable {
@@ -1308,13 +1321,15 @@ fn a_journal_that_cannot_be_synced_stops_the_go_live() {
         assert_eq!(pair.record(&pair.standby_dir()), None);
         assert_eq!(pair.leaders(), (true, false));
         if !unreachable {
-            assert!(create(source.port).is_some(), "the source serves on");
+            // The source serves on.
+            add_new(&mut acked, create_n(source.port, 1));
         }
         let (code, _, err) = go(&[]);
         assert_eq!(code, 0, "{err}");
         assert_eq!(pair.leaders(), (unreachable, true));
         let leader = Node::boot(&pair.standby_dir(), &[]);
         holds_all(leader.port, &acked);
+        hands_out_one_job_each(leader.port, &acked);
     }
 }
 
@@ -1394,6 +1409,7 @@ fn a_go_live_with_another_store_layout_is_refused() {
     is_fenced(source.port);
     let leader = Node::boot(&standby, &[]);
     holds_all(leader.port, &acked);
+    hands_out_one_job_each(leader.port, &acked);
     drop((source, leader));
 
     let pair = Pair::new("layout-gone");
