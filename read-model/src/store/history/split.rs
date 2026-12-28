@@ -448,7 +448,7 @@ pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, Hi
             // correlation no event of this log brought.
             let position = conn
                 .prepare_cached(
-                    "SELECT pin + 1 FROM split_correlation_pins \
+                    "SELECT COALESCE(pin + 1, 0) FROM split_correlation_pins \
                      WHERE message_key = ?1 AND subscription_key = ?2",
                 )?
                 .query_row(params![m as i64, s as i64], |r| r.get::<_, i64>(0))

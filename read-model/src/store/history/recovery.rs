@@ -148,7 +148,7 @@ impl ReadStore {
                 hot::ensure(tx, split.config.partition)?;
                 if known == 0 {
                     install(tx, split, recovered.as_ref())?;
-                    hot::adopt_instances(tx)?;
+                    hot::adopt_rows(tx)?;
                     split.store.bind(hot::control(tx, "store_id")?);
                 }
                 let partition = hot::control(tx, "partition")?;
@@ -500,13 +500,20 @@ pub(super) fn check_schema_wipe(split: &Split, conn: &Connection) -> Result<(), 
         return Ok(());
     }
     let safe = if !hot::is_split(conn)? {
-        // From before the split: nothing says where its instances start.
-        !conn
-            .prepare(&format!(
-                "SELECT 1 FROM process_instances WHERE {}",
-                crate::store::terminal_state_predicate("state")
-            ))?
-            .exists([])?
+        // From before the split: nothing says where the log brought what it
+        // holds. A schema may be older than the correlations.
+        let any = |table: &str, filter: String| -> rusqlite::Result<bool> {
+            conn.prepare(&format!("SELECT 1 FROM {table} WHERE {filter}"))?
+                .exists([])
+        };
+        !any(
+            "process_instances",
+            crate::store::terminal_state_predicate("state"),
+        )? && !(crate::store::table_exists(conn, codec::CORRELATIONS)?
+            && any(
+                codec::CORRELATIONS,
+                hot::foreign("instance_key", split.config.partition),
+            )?)
     } else {
         hot::control(conn, "rebuilding")? != 0 || hot::ownership(conn, None)?.safe_position >= floor
     };

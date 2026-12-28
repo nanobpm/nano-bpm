@@ -160,8 +160,13 @@ leaves the search results once it has moved.
   the source keeps serving.
 - There is no way back in place. A build or a configuration without the split
   refuses a read model that has been split, and also refuses to start when only
-  its history files are left. Remove those files only to give that history up.
-  Take a backup first.
+  its history files or the old terminal archive (`<read model>.incomplete.sqlite`)
+  are left. That includes a first start with the split that was interrupted.
+  Remove those files only to give that history up. Take a backup first.
+- Message correlations of instances on another partition that were there before
+  the split move once that partition sent their definition. Until then only the
+  read model has them: if its file is lost and the journal was compacted, the
+  node refuses to start.
 - If an upgrade cannot migrate the read model's schema, the node refuses to
   start when the journal cannot rebuild completed instances that did not move
   yet. Start the previous version until they moved, or accept the loss.

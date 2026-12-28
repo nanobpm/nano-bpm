@@ -1039,6 +1039,123 @@ fn a_remote_correlation_outlives_its_instance_but_not_its_deletion() {
     }
 }
 
+/// A store from before the split that holds one remote correlation and no
+/// instance, not opened yet, and the partition of the correlation's instance.
+fn correlation_from_before_the_split(accept_loss: bool) -> (Rig, Rig, Key) {
+    let key = compose_key(1, 10);
+    let (sent, consumed) = remote(key, compose_key(0, 500));
+    let mut instances = Rig::with(SplitConfig {
+        partition: 1,
+        ..SplitConfig::default()
+    });
+    instances.push([created(key, None), consumed, completed(key)]);
+    let mut messages = Rig::with(SplitConfig {
+        accept_loss,
+        ..SplitConfig::default()
+    });
+    messages.lose_hot();
+    for f in messages.files("ledger") {
+        std::fs::remove_file(f).unwrap();
+    }
+    messages.log = vec![
+        Event::MessageSubscriptionCreated {
+            subscription_key: compose_key(0, 700),
+            instance_key: key,
+            element_instance_key: key + 1,
+            element_id: "e".into(),
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            start_message_key: None,
+            process_id: None,
+        },
+        sent,
+    ];
+    let plain = ReadStore::open(Some(&messages.path())).unwrap();
+    let all: Vec<&Event> = messages.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    (messages, instances, key)
+}
+
+const CORRELATIONS: &str = "SELECT COUNT(*) FROM correlated_message_subscriptions";
+
+/// Nothing says where the log brought a correlation from before the split, so
+/// until it moves only the hot store has it.
+#[test]
+fn a_taken_over_correlation_is_not_lost_with_the_hot_store() {
+    // Lost before or after the correlation moved; the log compacted or not.
+    for (moved, compacted) in [(false, true), (false, false), (true, true)] {
+        let context = format!("moved {moved}, compacted {compacted}");
+        let (mut messages, instances, _) = correlation_from_before_the_split(false);
+        if compacted {
+            messages.floor = messages.log.len() as u64;
+        }
+        messages.open().unwrap();
+        messages.drain();
+        assert_eq!(messages.query(CORRELATIONS), 1, "{context}: no answer yet");
+        assert_eq!(
+            messages.store().drain_before_wipe().is_err(),
+            compacted,
+            "{context}"
+        );
+        if moved {
+            exchange(&instances, &messages, 1);
+            messages.drain();
+            assert_eq!(messages.query(CORRELATIONS), 0, "{context}");
+            messages.store().drain_before_wipe().unwrap();
+        }
+        messages.lose_hot();
+        let opened = messages.open();
+        if compacted && !moved {
+            let err = opened.unwrap_err().to_string();
+            assert!(err.contains("the hot store is lost"), "{context}: {err}");
+            continue;
+        }
+        opened.unwrap();
+        exchange(&instances, &messages, 1);
+        assert_eq!(correlations(&messages), 1, "{context}");
+    }
+}
+
+#[test]
+fn a_taken_over_correlation_goes_with_its_deleted_instance() {
+    let (mut messages, _, key) = correlation_from_before_the_split(false);
+    messages.open().unwrap();
+    // The deletion alone: the definition never came.
+    let update = super::exchange::PeerUpdate {
+        deleted: vec![key],
+        version: 1,
+        ..Default::default()
+    };
+    messages.store().split_receive(&update).unwrap();
+    assert_eq!(messages.query(CORRELATIONS), 0);
+    let conn = messages.store().conn.lock().unwrap();
+    let own = hot::ownership(&conn, None).unwrap();
+    assert_eq!(own.safe_position, own.cursor, "nothing waits any more");
+}
+
+#[test]
+fn a_takeover_does_not_wipe_correlations_the_log_cannot_bring_back() {
+    for (compacted, accept_loss) in [(false, false), (true, false), (true, true)] {
+        let context = format!("{compacted} {accept_loss}");
+        let (mut messages, _, _) = correlation_from_before_the_split(accept_loss);
+        let conn = rusqlite::Connection::open(messages.path()).unwrap();
+        break_schema(&conn);
+        if compacted {
+            messages.floor = messages.log.len() as u64;
+        }
+        let opened = messages.open();
+        if accept_loss || !compacted {
+            opened.unwrap();
+            continue;
+        }
+        let err = opened.unwrap_err().to_string();
+        assert!(err.contains("not wiped"), "{context}: {err}");
+        let left: i64 = conn.query_row(CORRELATIONS, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1, "{context}");
+    }
+}
+
 /// The message partition, holding `n` remote correlations in files of their own
 /// and no instance.
 fn only_correlations(config: SplitConfig, n: u64) -> Rig {
@@ -1169,6 +1286,7 @@ fn incomplete(rig: &Rig) -> u64 {
 fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
     let start = with_archive(SplitConfig::default());
     let archive = |rig: &Rig| ReadStore::terminal_archive_path(&rig.path());
+    let mut renamed = 0;
     // A restart at every step of the takeover.
     for n in 0.. {
         let mut rig = Rig::new();
@@ -1200,6 +1318,13 @@ fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
         }));
         let finished = super::incomplete::take_over_archive(&rig.path(), &split).is_ok();
         drop(split);
+        if !archive(&rig).exists() {
+            // Without the split these records would be ignored in silence, also
+            // when nothing else says that there was one.
+            renamed += 1;
+            let err = ReadStore::open(Some(&rig.path())).err().unwrap();
+            assert!(err.to_string().contains("holds history"), "{n}: {err}");
+        }
         rig.open().unwrap();
         assert!(!archive(&rig).exists());
         assert_eq!(incomplete(&rig), 2);
@@ -1214,6 +1339,7 @@ fn what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it() {
         assert_eq!(incomplete(&rig), 0);
         if finished {
             assert!(n >= 4, "only {n} steps");
+            assert_eq!(renamed, 2, "stopped after the rename, and not at all");
             break;
         }
     }
@@ -1517,7 +1643,7 @@ fn the_log_bound_seeks_in_an_index() {
 fn the_correlation_bound_seeks_in_an_index() {
     let rig = Rig::new();
     let conn = rig.store().conn.lock().unwrap();
-    let sql = super::hot::CORRELATION_PIN;
+    let sql = super::hot::CORRELATION_PINS;
     let plan: Vec<String> = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap()
@@ -1525,10 +1651,12 @@ fn the_correlation_bound_seeks_in_an_index() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert!(
-        matches!(&plan[..], [l] if l.starts_with("SEARCH") && l.contains("idx_split_correlation_pins")),
-        "{plan:?}"
-    );
+    let seeks = plan
+        .iter()
+        .filter(|l| l.starts_with("SEARCH") && l.contains("idx_split_correlation_pins (pin"))
+        .count();
+    assert_eq!(seeks, 2, "{plan:?}");
+    assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
 }
 
 /// The hot store holds what runs, so neither its size nor the pages one

@@ -16882,7 +16882,7 @@ fn project_engine_state(
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
     if history::hot::is_split(tx)? {
-        history::hot::adopt_instances(tx)?;
+        history::hot::adopt_rows(tx)?;
     }
     tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }

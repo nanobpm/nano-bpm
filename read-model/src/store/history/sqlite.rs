@@ -188,12 +188,15 @@ impl SqliteHistory {
         }
     }
 
-    /// A file with history that belongs to the read model at `hot`, if any.
+    /// A file with history that belongs to the read model at `hot`, if any. The
+    /// incomplete records count: a takeover sets them apart before the hot
+    /// store says that it is split.
     pub(crate) fn left_beside(hot: &Path) -> Result<Option<PathBuf>, HistoryError> {
         let history = Self::beside(hot, 0, Box::new(|| None));
-        let ledger = history.ledger_path();
-        if ledger.is_file() {
-            return Ok(Some(ledger));
+        for file in [history.ledger_path(), super::incomplete::path_beside(hot)] {
+            if crate::store::archive_present(&file)? {
+                return Ok(Some(file));
+            }
         }
         if !history.dir.as_os_str().is_empty() && !history.dir.is_dir() {
             return Ok(None);

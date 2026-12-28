@@ -62,9 +62,10 @@ CREATE TABLE IF NOT EXISTS split_answers_in (
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_answers_in ON split_answers_in(instance_key);
--- The log must reach back to `pin` to bring a remote correlation again.
+-- The log must reach back to `pin` to bring a remote correlation again (NULL:
+-- unknown). Every remote correlation here has a row.
 CREATE TABLE IF NOT EXISTS split_correlation_pins (
-    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, pin INTEGER NOT NULL,
+    message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, pin INTEGER,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(pin);
@@ -132,15 +133,24 @@ pub(super) fn ensure(conn: &Connection, partition: u64) -> rusqlite::Result<()> 
     conn.execute_batch(&triggers(partition))
 }
 
-/// Records the instances no event brought: those from before the split, and
-/// those seeded from the engine's state. The log position that brings them
-/// again is unknown.
-pub(in crate::store) fn adopt_instances(conn: &Connection) -> rusqlite::Result<()> {
+/// Records what no event brought: the instances and remote correlations from
+/// before the split, and the instances seeded from the engine's state. The log
+/// position that brings them again is unknown.
+pub(in crate::store) fn adopt_rows(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO split_instances (key, created, revision, pin, done) \
              SELECT key, 0, 0, NULL, {} FROM process_instances",
             crate::store::terminal_state_predicate("state")
+        ),
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO split_correlation_pins \
+             SELECT message_key, subscription_key, NULL FROM correlated_message_subscriptions \
+             WHERE {}",
+            foreign("instance_key", control(conn, "partition")? as u64)
         ),
         [],
     )?;
@@ -282,8 +292,10 @@ fn check_terminal_pins(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The log position the oldest remote correlation still here needs.
-pub(super) const CORRELATION_PIN: &str = "SELECT MIN(pin) FROM split_correlation_pins";
+/// [`TERMINAL_PINS`] of the remote correlations still here.
+pub(super) const CORRELATION_PINS: &str = "SELECT \
+     EXISTS (SELECT 1 FROM split_correlation_pins WHERE pin IS NULL), \
+     (SELECT pin FROM split_correlation_pins WHERE pin IS NOT NULL ORDER BY pin LIMIT 1)";
 
 /// The ownership record, with the tombstones and expiries newer than `since`;
 /// `None` for none at all.
@@ -301,13 +313,14 @@ pub(super) fn ownership_in_batch(
 ) -> rusqlite::Result<Ownership> {
     let n = |k: &str| control(conn, k).map(|v| v as u64);
     let cursor = exported(conn)?;
-    // Terminal rows only this store has. Unknown pins cannot hold the log.
+    // Rows only this store has. Unknown pins cannot hold the log.
     let (unknown, pinned) = terminal_pins(conn)?;
-    let least = |sql| -> rusqlite::Result<Option<i64>> {
-        conn.prepare_cached(sql)?.query_row([], |r| r.get(0))
-    };
-    let queued = least("SELECT MIN(position) - 1 FROM split_changes")?;
-    let correlations = least(CORRELATION_PIN)?;
+    let queued: Option<i64> = conn
+        .prepare_cached("SELECT MIN(position) - 1 FROM split_changes")?
+        .query_row([], |r| r.get(0))?;
+    let (unknown_correlation, correlations): (bool, Option<i64>) = conn
+        .prepare_cached(CORRELATION_PINS)?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let log_bound = [pinned, queued, correlations]
         .into_iter()
         .flatten()
@@ -325,7 +338,11 @@ pub(super) fn ownership_in_batch(
         next_segment: n("next_segment")?,
         cursor,
         high_position: n("high_position")?.max(cursor),
-        safe_position: if unknown || recovering { 0 } else { log_bound },
+        safe_position: if unknown || unknown_correlation || recovering {
+            0
+        } else {
+            log_bound
+        },
         log_bound: if recovering || rebuilding {
             0
         } else {
