@@ -1095,6 +1095,12 @@ fn deployed_record(compensating: bool) -> serde_json::Value {
     };
     let def = model("p", &activating(r#"["a"]"#), &inner, "");
     assert_eq!(def.adhoc[0].compensation, compensating);
+    record_of(def)
+}
+
+/// The `ProcessDeployed` record of `def`.
+#[cfg(feature = "serde")]
+pub(super) fn record_of(def: ProcessDefinition) -> serde_json::Value {
     let events = Engine::new()
         .apply_command(Command::DeployProcess(def))
         .unwrap();

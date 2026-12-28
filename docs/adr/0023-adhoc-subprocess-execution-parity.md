@@ -159,8 +159,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   container is pruned from the graph, so the tool's `Element::parent` is the
   nearest retained ancestor. Its real flow scope is the catalog container; read
   it through `ProcessDefinition::flow_scope_of`, never `parent`. Gated by the
-  `adhoc-nested-subprocess-v1` model capability; its log entries carry cluster
-  version 25 (#4730).
+  `adhoc-nested-subprocess-v1` model capability. An older binary refuses storage
+  that holds such a definition: its log entries carry cluster version 25 (#4730)
+  and its stored form an `impl_type` that binary does not know (#4814).
 - **Compensation inside ad-hoc** (#633): each `#innerInstance` path and the
   container are compensation scopes. Tool subscriptions are recorded in the inner
   instance that started the path (`AdHocToolActivated.path_root`), and the paths'
