@@ -542,6 +542,20 @@ impl ServerImpl {
     }
 }
 
+/// The endpoint URL to POST for `cluster hand-back [--url <u>]`, from the
+/// arguments after `hand-back`; `base` is the default node. `Err(usage)` on
+/// bad arguments.
+pub(crate) fn parse_hand_back_args(args: &[String], mut base: String) -> Result<String, String> {
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match (a.as_str(), rest.next()) {
+            ("--url", Some(u)) => base = u.trim_end_matches('/').to_string(),
+            _ => return Err(crate::CLUSTER_ADMIN_USAGE.to_string()),
+        }
+    }
+    Ok(format!("{base}/debug/cluster/hand-back"))
+}
+
 /// `POST /debug/cluster/hand-back` (#4104): the operator's hand-back of
 /// every partition THIS manually promoted observer leads to a caught-up
 /// returning voter. 409 when refused (nothing changed), 500 when a membership
