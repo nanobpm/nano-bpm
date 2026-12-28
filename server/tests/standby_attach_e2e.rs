@@ -1136,8 +1136,10 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
     // The active segment counts against the hold, so the budget is several
     // segments: with less than one, a snapshot tick during the copy could
     // release the hold and refuse the attach. The load below still passes it.
+    let hold_budget: u64 = 32 * 1024;
+    let budget_env = hold_budget.to_string();
     let env = [
-        ("NANOBPMN_STANDBY_HOLD_BYTES", "32768"),
+        ("NANOBPMN_STANDBY_HOLD_BYTES", budget_env.as_str()),
         ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
         ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
     ];
@@ -1152,9 +1154,12 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
         load(source.port, 20, 10);
     }
     // The hold is released and compaction moves on: the journal shrinks
-    // back well below what the standby would have pinned.
+    // back below what the standby would have pinned. It must fit the budget
+    // before the new attach below: a copy taken while the source's exporter
+    // is still further behind than that is past the budget from the start.
+    // The source is idle from here on, so the journal cannot grow again.
     let started = Instant::now();
-    while journal_bytes(&data) > 64 * 1024 {
+    while journal_bytes(&data) > hold_budget {
         assert!(
             started.elapsed() < BUDGET,
             "the source's journal stayed at {} bytes",
