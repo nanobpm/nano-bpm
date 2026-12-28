@@ -43,6 +43,12 @@ const extraGuides = [
     linkBase: "docs",
   },
   {
+    slug: "runbook-cluster",
+    title: "Runbook: three-machine cluster",
+    path: join(root, "..", "docs", "runbook-cluster.md"),
+    linkBase: "docs",
+  },
+  {
     slug: "runbook-snapshot-blockers",
     title: "Runbook: snapshot blockers",
     path: join(root, "..", "docs", "runbook-snapshot-blockers.md"),

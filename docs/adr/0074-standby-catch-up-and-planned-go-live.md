@@ -304,8 +304,19 @@ What each side does after a crash, by the state it finds in its own file:
 - **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
   leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
   sees the connection drop and goes back to `Tailing` when the source returns.
-  **As built:** a source keeps segments for a standby only while its process lives, so a restarted
-  source tells the standby to take a new base copy (exit code 3) instead of letting it tail again.
+  **As built:** the source keeps its journal identity and the hold's acknowledged position in
+  `standby-source.json` in its data directory (issue https://github.com/nanobpm/nano-bpm/issues/4543)
+  and installs the hold again at boot, before its first compaction, so the standby tails again
+  without a new base copy. A source started on another data directory has another identity and
+  refuses the standby; a hold released past its budget, compacted records, or document changes
+  (still held only in memory) tell the standby to take a new base copy (exit code 3). The outbox
+  copy itself is never handed out again after a restart: a new attach takes a new one.
+  The file also holds the highest position served to any standby, durable before the records leave
+  the source. A power loss can take back records served before their fsync (`async` durability) or
+  the read model's last commits, and what replaces them differs. So every boot compares that
+  position with the recovered journal and read model before it writes anything, and gives the
+  journal a new identity when either ends below it: the standby is then told to take a new base
+  copy, however far the source has moved on since.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.

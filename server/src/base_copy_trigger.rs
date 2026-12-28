@@ -69,6 +69,9 @@ pub(crate) fn register(
     engine: crate::deepthi::DeepthiHandle,
 ) {
     if enabled() || crate::standby::source_enabled() {
+        // Before the first compaction: the standby's hold is back in place
+        // (#4543).
+        crate::standby::restore_source_state(&shared.dir);
         let _ = SOURCE.set(Source {
             shared,
             store,
