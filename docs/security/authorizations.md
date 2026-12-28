@@ -251,12 +251,38 @@ as Camunda filters on the flow row's own process id, rather than by the
 instance's current process: after a migration from `A` to `B`, a reader of
 `B` only does not see the flows taken under `A`, a reader of `A` only still
 does, and flows taken after the migration are visible to a reader of `B`.
-A migration changes no flow's stamp. This differs from Camunda, which
-re-stamps the flows still waiting at a parallel or inclusive gateway with the
-target process (https://github.com/nanobpm/nano-bpm/issues/4207). A flow
-whose origin is unknown (taken before read-model schema 52, or replayed from
-a journal tail that cannot name its process) is shown only to a caller who
-may read every process.
+A migration re-stamps only the flows on which a token is still parked at
+an open parallel or inclusive join: as Zeebe re-takes those flows under the
+target process, they move to the target, so after a migration from `A` to
+`B` a reader of `B` sees them and a reader of `A` only does not
+(https://github.com/nanobpm/nano-bpm/issues/4207).
+
+**Limit: only exactly known waiting flows are re-stamped.** The read model
+(from schema 57) re-stamps a flow only when it saw the flow's token arrive at
+the join, with the flow scope of the join, and saw everything that happened
+to that join since. When it cannot tell which tokens of a join still wait, it
+forgets the join's tokens instead of guessing. That happens:
+
+- on a legacy join event that names no flow scope, or a legacy migration that
+  merged an element's joins across scopes;
+- on an arrival over a flow whose taking the read model did not record by flow
+  id: a legacy event, or a flow defined without an id, names only its
+  endpoints, which the target process may not have;
+- when the read model skipped events, for example when it was below the
+  compaction floor (a flow replayed from the journal tail is not tracked
+  either);
+- after a reseed or an adopted engine snapshot, for every join whose tokens do
+  not match the engine's one to one, or whose instance the snapshot omits.
+
+Such a flow is not re-stamped: it stays readable under the process it was
+taken under, and a reader of the target process only does not see it. A flow
+whose token was already consumed is never re-stamped, because that would
+change who can read it.
+
+A flow whose origin is unknown (taken before read-model schema 52, or
+replayed from a journal tail that cannot name its process) is shown only to a
+caller who may read every process.
+
 Not yet filtered: the aggregate job and process statistics, wait-state,
 agent-instance, message-subscription, audit-log and batch-operation searches,
 and form reads by key or start form
