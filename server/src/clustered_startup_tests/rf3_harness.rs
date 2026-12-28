@@ -3,6 +3,8 @@
 //! views, symmetric network cuts / rejoins, leader agreement and an
 //! applied-index barrier. One implementation, so the scenarios cannot drift.
 
+use apis::process_instance::GetProcessInstanceResponse;
+
 use super::*;
 
 pub(super) fn node_id(node: &ServerImpl) -> u32 {
@@ -142,5 +144,153 @@ async fn a_transferred_leader_survives_a_heartbeat_gap_until_it_is_cut() {
 
     cut(nodes, 2).await;
     await_agreed_leaders(&[&n0, &n1]).await;
+    shutdown(nodes, handles).await;
+}
+
+/// How long [`settle`] waits for a partition's leader to confirm a read index.
+/// A fence that stays unavailable longer than this is a product defect.
+const READ_FENCE_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Repeats `attempt` while its answer is `unconfirmed`, and returns the last
+/// answer once it is not, or once [`READ_FENCE_SETTLE_BOUND`] has passed.
+///
+/// Every node naming the same leader does not prove that this leader can
+/// confirm a read index (#4720): it asks a quorum ONCE, within one heartbeat
+/// interval, so a loaded machine can miss that single round trip. The read is
+/// then answered with the documented retryable 503, which a client repeats and
+/// a test must too. Assert on the returned answer, so that a refusal which
+/// outlives the bound still fails the test.
+pub(super) async fn settle<T>(
+    attempt: impl AsyncFnMut() -> T,
+    unconfirmed: impl Fn(&T) -> bool,
+) -> T {
+    settle_within(READ_FENCE_SETTLE_BOUND, attempt, unconfirmed).await
+}
+
+async fn settle_within<T>(
+    bound: std::time::Duration,
+    mut attempt: impl AsyncFnMut() -> T,
+    unconfirmed: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let answer = attempt().await;
+        if !unconfirmed(&answer) || tokio::time::Instant::now() >= deadline {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// One `getProcessInstance` of `key` on `node`.
+async fn instance_read(node: &ServerImpl, key: u64) -> GetProcessInstanceResponse {
+    node.get_process_instance_impl(&models::GetProcessInstancePathParams {
+        process_instance_key: key.to_string(),
+    })
+    .await
+    .expect("getProcessInstance answers")
+}
+
+/// Whether `resp` is the retryable 503 of a read whose fence is unconfirmed.
+fn read_unavailable(resp: &GetProcessInstanceResponse) -> bool {
+    matches!(
+        resp,
+        GetProcessInstanceResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(pd)
+            if pd.status == 503
+    )
+}
+
+/// [`instance_read`], past an unconfirmed read fence ([`settle`]).
+pub(super) async fn settled_instance_read(
+    node: &ServerImpl,
+    key: u64,
+) -> GetProcessInstanceResponse {
+    settle(async || instance_read(node, key).await, read_unavailable).await
+}
+
+/// `node`'s owned-partition fence, past a leader that could not confirm its
+/// read index ([`settle`]). Every other refusal (a changed lineage, a lagging
+/// apply) is a decision of the fence and is returned at once.
+pub(super) async fn settled_owned_fence(node: &ServerImpl) -> Result<(), (u16, String)> {
+    settle(
+        async || {
+            node.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+                .await
+        },
+        fence_unconfirmed,
+    )
+    .await
+}
+
+fn fence_unconfirmed(fence: &Result<(), (u16, String)>) -> bool {
+    matches!(fence, Err((503, why)) if why.contains("cannot confirm a leader-applied position"))
+}
+
+/// #4720: after a leadership transfer every node can name the new leader while
+/// that leader cannot confirm a read index, so the owner answers a by-key read
+/// of an ACTIVE instance with a retryable 503. Holds that state open by cutting
+/// only the leader's OUTBOUND links (no peer may campaign, so all keep naming
+/// it), which a single read right after the transfer does not survive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_settles_once_an_agreed_leader_can_confirm_its_read_index() {
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    let (key, _c) = n0
+        .create_for_stream(Some("intake".into()), None, Default::default())
+        .await
+        .expect("raft-routed create commits via quorum");
+    assert_eq!(nanobpmn_engine_core::partition_of(key), 0);
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    // The read is served first, so that only the cut below can refuse it.
+    let served = settled_instance_read(&n0, key).await;
+    assert!(!read_unavailable(&served), "{served:?}");
+
+    for follower in [0, 2] {
+        n1.peers.fail_node(follower).await;
+    }
+    let refused = instance_read(&n0, key).await;
+    assert!(read_unavailable(&refused), "{refused:?}");
+    let fence = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await;
+    assert!(fence_unconfirmed(&fence), "{fence:?}");
+    assert_eq!(
+        nodes.map(|n| leader_view(n, 0)),
+        [Some(1); 3],
+        "agreement on the leader does not prove the read fence"
+    );
+    // A leader that never confirms is still reported, not waited out.
+    let outlived = settle_within(
+        std::time::Duration::from_millis(200),
+        async || instance_read(&n0, key).await,
+        read_unavailable,
+    )
+    .await;
+    assert!(read_unavailable(&outlived), "{outlived:?}");
+
+    // The leader reaches its quorum again only after two more refusals.
+    let mut attempts = 0;
+    let settled = settle(
+        async || {
+            attempts += 1;
+            if attempts == 3 {
+                for follower in [0, 2] {
+                    n1.peers.heal_node(follower).await;
+                }
+            }
+            instance_read(&n0, key).await
+        },
+        read_unavailable,
+    )
+    .await;
+    assert!(attempts >= 3, "settled after {attempts} attempts");
+    match settled {
+        GetProcessInstanceResponse::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
+            assert_eq!(r.process_instance_key.0, key.to_string());
+        }
+        other => panic!("the owner must serve the instance again, got {other:?}"),
+    }
+    assert_eq!(settled_owned_fence(&n0).await, Ok(()));
     shutdown(nodes, handles).await;
 }
