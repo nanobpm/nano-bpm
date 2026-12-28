@@ -9733,9 +9733,11 @@ mod tests {
                 attempt: "a".into(),
                 position: 1,
                 standby_id: "s".into(),
+                documents: None,
             },
             source_unreachable: false,
             activated,
+            documents_changed: false,
         };
         store(&dir, &leading(false)).unwrap();
         assert!(journal.activate_jobs("other", "w", 1, 10, 0).is_empty());
@@ -9761,9 +9763,11 @@ mod tests {
                 attempt: "a".into(),
                 position: 1,
                 standby_id: "s".into(),
+                documents: None,
             },
             source_unreachable: false,
             activated: true,
+            documents_changed: false,
         };
         store(&dir, &marked).unwrap();
         // No record can be written while its temporary name is a directory.

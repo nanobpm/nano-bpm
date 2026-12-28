@@ -107,6 +107,26 @@ pub fn documents_dir(dir: &Path) -> PathBuf {
     dir.join("external").join(DOCUMENTS_LABEL)
 }
 
+/// The document directory of the standby at `dir` (or the node that took over
+/// there), which must exist. Only an attach creates it, also for an empty
+/// store: anything else that finds it missing has lost the documents, and an
+/// empty one in its place would hide that (#4548).
+pub fn existing_documents_dir(dir: &Path) -> io::Result<PathBuf> {
+    let own = documents_dir(dir);
+    if own.try_exists()? {
+        return Ok(own);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} keeps its source's local document store, but {} is missing; restore it, or \
+             attach a standby again",
+            dir.display(),
+            own.display()
+        ),
+    ))
+}
+
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -1688,13 +1708,42 @@ pub fn check_store_paths(
     {
         return Ok(());
     }
-    check_layout(dir, journal, read_model, layout)
+    check_stores(dir, journal, read_model, layout)
 }
 
-/// The checks of [`check_store_paths`], whether or not the copy in `dir` was
-/// adopted already. An attach adopts its copy, so a directory that takes over
-/// from its source (#4333) has no manifest left.
+/// The checks of [`check_store_paths`] for a directory that takes over from
+/// its source (#4333), whether or not its copy was adopted already: an attach
+/// adopts it, so there is no manifest left. When the source handed over a
+/// local document store, the node must also serve that one (#4548), so
+/// `documents` is its configured document directory.
 pub fn check_layout(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+    documents: Option<&Path>,
+) -> Result<(), BaseCopyError> {
+    check_stores(dir, journal, read_model, layout)?;
+    let own = documents_dir(dir);
+    // The handover record, not the directory alone, says a store was handed
+    // over: one moved away must not let the node serve without it.
+    let record = crate::handover::load(dir).map_err(BaseCopyError::Io)?;
+    if record.is_some_and(|r| r.took_documents()) {
+        existing_documents_dir(dir).map_err(|e| BaseCopyError::Adoption(e.to_string()))?;
+    }
+    let present = own.try_exists().map_err(BaseCopyError::Io)?;
+    if present && !documents.is_some_and(|d| same_dir(d, &own)) {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured document store is {}; it must be the handed-over one: set \
+             NANOBPM_DOCUMENT_STORE=local and NANOBPM_DOCUMENT_STORE_PATH={}",
+            documents.map_or_else(|| "in memory".to_string(), |p| p.display().to_string()),
+            own.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_stores(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
