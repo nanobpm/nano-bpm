@@ -380,7 +380,7 @@ fn request_fields_of_served_operations_are_all_triaged() {
 
 /// The source text of every sort dispatcher for `schema` in `main.rs`: from
 /// each `models::<schema>| (r.field…` extractor up to the following
-/// `query::paginate(` call, plus the body of any named accessor fn the window
+/// `query::paginate(` / `query::paginate_pinned(` call, plus the body of any named accessor fn the window
 /// delegates to (e.g. `job_sort_val`).
 fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
     let needle = format!("models::{schema}|");
@@ -388,7 +388,11 @@ fn sort_dispatcher_sources(main_rs: &str, schema: &str) -> Vec<String> {
         .match_indices(&needle)
         .map(|(at, _)| {
             let rest = &main_rs[at..];
-            let end = rest.find("query::paginate(").unwrap_or(rest.len());
+            let end = ["query::paginate(", "query::paginate_pinned("]
+                .iter()
+                .filter_map(|call| rest.find(call))
+                .min()
+                .unwrap_or(rest.len());
             let mut window = rest[..end].to_string();
             // Follow, transitively, the named `*_sort_val` accessors the
             // window calls or passes as a fn pointer (e.g. `job_sort_val`),
@@ -1249,4 +1253,95 @@ fn batch_endpoint_derivation_finds_the_known_batches() {
     ] {
         assert!(endpoints.contains(op), "{op} not derived: {endpoints:?}");
     }
+}
+
+/// Defect-class guard (#4718): `query::paginate` issues key-only cursors,
+/// which resume at the boundary row's *current* sort position, so a search
+/// sorting on a mutable field skips or repeats rows when that field changes
+/// between two pages. Every fn calling it is listed here with why its sort
+/// fields never change; any other search calls `query::paginate_pinned`.
+#[test]
+fn plain_paginate_is_only_for_immutable_sorts() {
+    const IMMUTABLE: &[(&str, &str)] = &[
+        ("agent.rs::search_agent_instance_history", "append-only history items"),
+        ("audit_log.rs::run", "append-only audit entries"),
+        ("decisions.rs::search_decision_definitions_impl", "deployed definitions"),
+        ("decisions.rs::search_decision_instances_impl", "completed evaluations"),
+        ("decisions.rs::search_decision_requirements_impl", "deployed definitions"),
+        ("process.rs::search_process_definitions_windowed", "deployed definitions"),
+        ("remaining.rs::search_resources_in_memory", "deployed resources"),
+    ];
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read source dir") {
+            let path = entry.expect("source entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for dir in ["server/crates/nano-search/src", "server/src"] {
+        rust_files(&repo_root().join(dir), &mut files);
+    }
+    let mut callers = BTreeSet::new();
+    for path in files {
+        // The paginator itself, and this guard's own text.
+        if path.ends_with("nano-search/src/query.rs") || path.ends_with("request_field_guard.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("read source");
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        callers.extend(
+            plain_paginate_callers(&source)
+                .into_iter()
+                .map(|f| format!("{file}::{f}")),
+        );
+    }
+    let listed: BTreeSet<String> = IMMUTABLE.iter().map(|(f, _)| (*f).to_string()).collect();
+    assert_eq!(
+        callers, listed,
+        "fns calling plain `query::paginate` (left) vs. those listed as sorting only on \
+         immutable fields (right). A search with a mutable sort field must call \
+         `query::paginate_pinned` (#4718)."
+    );
+}
+
+/// The names of the fns in `source` calling plain `paginate`, however it is
+/// imported.
+fn plain_paginate_callers(source: &str) -> BTreeSet<String> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut current = String::new();
+    let mut callers = BTreeSet::new();
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or_default();
+        if let Some((head, tail)) = code.split_once("fn ")
+            && !head.ends_with(is_ident)
+        {
+            let name: String = tail.chars().take_while(|c| is_ident(*c)).collect();
+            if !name.is_empty() {
+                current = name;
+            }
+        }
+        let calls = code.match_indices("paginate").any(|(i, m)| {
+            let next = code[i + m.len()..].chars().next();
+            !code[..i].ends_with(is_ident) && next.is_none_or(|c| !is_ident(c))
+        });
+        // `paginate as p` / `use …::paginate` would hide later calls, so a
+        // bare mention counts as well as a call.
+        if calls {
+            callers.insert(current.clone());
+        }
+    }
+    callers
+}
+
+#[test]
+fn plain_paginate_callers_are_found_by_fn() {
+    let source = "fn a() {\n    query::paginate(rows, page)\n}\n\
+                  fn b() {\n    // query::paginate(\n    query::paginate_pinned(rows)\n}\n\
+                  fn c<T>() {\n    let p = paginate(rows);\n}\n";
+    let found: Vec<String> = plain_paginate_callers(source).into_iter().collect();
+    assert_eq!(found, ["a", "c"]);
 }

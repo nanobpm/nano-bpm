@@ -54,7 +54,7 @@ where
     let mut matched: Vec<&E> = rows.filter(|e| keep(e)).collect();
     query::sort_items(&mut matched, sort, |e, f| project(e, f), |e| key(e));
     let sorted: Vec<(u64, &E)> = matched.into_iter().map(|e| (key(e), e)).collect();
-    let p = query::paginate(sorted, page)?;
+    let p = query::paginate_pinned(sorted, page, sort, "", |e, f| project(e, f))?;
     Ok((p.items.into_iter().map(shape).collect(), p.response))
 }
 

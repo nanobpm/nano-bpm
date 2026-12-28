@@ -1418,7 +1418,8 @@ impl ServerImpl {
         sort_corr_entries(&mut matched, sort);
         let sorted: Vec<((u64, u64), CorrEntry)> =
             matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+        let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_val)
+            .map_err(CorrPageError::Cursor)?;
         Ok(CorrPage {
             items: page.items,
             response: page.response,
@@ -1656,10 +1657,13 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
-            items.first().map(corr_key),
-            items.last().map(corr_key),
+            sort,
+            "",
+            &items,
+            corr_key,
+            corr_sort_val,
         );
         response.has_more_total_items = capped;
         Ok(CorrPage { items, response })
@@ -1777,7 +1781,14 @@ impl ServerImpl {
             .into_iter()
             .map(|e| (e.subscription_key, e))
             .collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+        let page = query::paginate_pinned(
+            sorted,
+            page,
+            sort,
+            "messageSubscriptionKey",
+            msg_sub_sort_val,
+        )
+        .map_err(CorrPageError::Cursor)?;
         Ok(MsgSubPage {
             items: page.items,
             response: page.response,
@@ -2177,10 +2188,13 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
-            items.first().map(|e| e.subscription_key),
-            items.last().map(|e| e.subscription_key),
+            sort,
+            "messageSubscriptionKey",
+            &items,
+            |e| e.subscription_key,
+            msg_sub_sort_val,
         );
         response.has_more_total_items = capped;
         Ok(MsgSubPage { items, response })
