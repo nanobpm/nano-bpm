@@ -53,18 +53,26 @@ async fn served(node: &ServerImpl, key: u64) -> (bool, bool) {
     )
 }
 
-/// Waits until `node`'s own engine runs `key`.
+/// Waits until `node`'s own engine runs `key` and its Raft member counts as
+/// caught up. The engine alone is not enough: Raft publishes `last_applied`
+/// after the engine applied the entry, and until the member has latched its
+/// catch-up on that, every ACTIVE read is refused.
 async fn applied(node: &ServerImpl, key: u64) {
+    let part = node
+        .raft_registry()
+        .get(nanobpmn_engine_core::partition_of(key))
+        .expect("the node hosts the partition");
     for _ in 0..1500 {
         if matches!(
             node.process_instance_lookup_from_replica(key).await,
             Ok(Some(_))
-        ) {
+        ) && !part.awaiting_leader_state()
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("instance {key} never applied");
+    panic!("instance {key} never applied on a caught-up member");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

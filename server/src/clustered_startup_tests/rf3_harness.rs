@@ -153,6 +153,7 @@ const READ_FENCE_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_s
 
 /// Repeats `attempt` while its answer is `unconfirmed`, and returns the last
 /// answer once it is not, or once [`READ_FENCE_SETTLE_BOUND`] has passed.
+/// No attempt starts after the bound.
 ///
 /// Every node naming the same leader does not prove that this leader can
 /// confirm a read index (#4720): it asks a quorum ONCE, within one heartbeat
@@ -175,11 +176,36 @@ async fn settle_within<T>(
     let deadline = tokio::time::Instant::now() + bound;
     loop {
         let answer = attempt().await;
-        if !unconfirmed(&answer) || tokio::time::Instant::now() >= deadline {
+        if !unconfirmed(&answer) {
             return answer;
         }
+        // Checked after the backoff, so that no retry starts past the bound.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return answer;
+        }
     }
+}
+
+/// The backoff never carries a retry past the bound: a recovery that only an
+/// expired attempt could see is reported as the last refusal.
+#[tokio::test(start_paused = true)]
+async fn settle_starts_no_attempt_after_its_bound() {
+    let bound = std::time::Duration::from_millis(30);
+    let start = tokio::time::Instant::now();
+    let mut attempts = Vec::new();
+    let recovered = settle_within(
+        bound,
+        async || {
+            attempts.push(start.elapsed());
+            start.elapsed() >= bound
+        },
+        |recovered| !recovered,
+    )
+    .await;
+    assert!(!recovered, "accepted a recovery outside the bound");
+    assert!(attempts.len() > 1, "retried within the bound: {attempts:?}");
+    assert!(attempts.iter().all(|at| *at < bound), "{attempts:?}");
 }
 
 /// One `getProcessInstance` of `key` on `node`.
