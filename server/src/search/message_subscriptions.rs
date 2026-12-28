@@ -1418,7 +1418,8 @@ impl ServerImpl {
         sort_corr_entries(&mut matched, sort);
         let sorted: Vec<((u64, u64), CorrEntry)> =
             matched.into_iter().map(|e| (corr_key(&e), e)).collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+        let page = query::paginate_pinned(sorted, page, sort, "", corr_sort_val)
+            .map_err(CorrPageError::Cursor)?;
         Ok(CorrPage {
             items: page.items,
             response: page.response,
@@ -1435,7 +1436,7 @@ impl ServerImpl {
         &self,
         shard: &ReadStore,
         walk: &CorrWalk<'_>,
-        from: Option<readstore::CorrelatedMessageSubscriptionRow>,
+        from: Option<layer::CorrelationPos>,
         keep: usize,
         count_upto: usize,
     ) -> Result<WalkOut<CorrEntry>, NarrowFilter> {
@@ -1472,7 +1473,7 @@ impl ServerImpl {
             let over = rows.len() > in_budget;
             rows.truncate(in_budget);
             scanned = scanned.saturating_add(rows.len());
-            pos = rows.last().cloned();
+            pos = rows.last().map(|r| walk.order.row_pos(r));
             // Count-only chunks skip the definition hydration when the
             // filter cannot observe it (#4151).
             let entries = if out.kept.len() >= keep && !filter_needs_definition(walk.filter) {
@@ -1505,16 +1506,23 @@ impl ServerImpl {
         Ok(out)
     }
 
-    /// The history row a correlated-search cursor names, if it still exists
-    /// and still matches the filter. Like the in-memory path (which looks the
-    /// cursor up among the matches), a cursor whose row is gone or no longer
-    /// matches is rejected, never restarted at the first page.
-    fn correlated_cursor_row(
+    /// The position a correlated-search cursor resumes from: the `pinned`
+    /// one, wherever its row is now, else that of the history row it names,
+    /// if that still exists and matches the filter. Like the in-memory path
+    /// (which looks the cursor up among the matches), a cursor with nothing
+    /// pinned whose row is gone or no longer matches is rejected, never
+    /// restarted at the first page.
+    fn correlated_cursor_pos(
         &self,
         filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+        order: layer::CorrelationOrder,
+        pinned: Option<layer::CorrelationPos>,
         (message_key, subscription_key): (u64, u64),
         field: &'static str,
-    ) -> Result<readstore::CorrelatedMessageSubscriptionRow, CorrPageError> {
+    ) -> Result<layer::CorrelationPos, CorrPageError> {
+        if let Some(pos) = pinned {
+            return Ok(pos);
+        }
         for (_, shard) in self.store.shards() {
             let row = shard
                 .with_read_conn(|c| layer::correlation_by_key(c, message_key, subscription_key))
@@ -1527,7 +1535,7 @@ impl ServerImpl {
                 .first()
                 .is_some_and(|e| corr_matches(filter, e));
             if matches {
-                return Ok(row);
+                return Ok(order.row_pos(&row));
             }
         }
         Err(CorrPageError::Cursor(query::InvalidCursor { field }))
@@ -1551,9 +1559,21 @@ impl ServerImpl {
         budget: usize,
     ) -> Result<CorrPage, CorrPageError> {
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
+        let pinned = match window {
+            PageWindow::Forward { after, .. } => after,
+            PageWindow::Backward { before, .. } => Some(before),
+        }
+        .and_then(|key| {
+            let values = query::pinned_position::<(u64, u64)>(page, sort)?;
+            order.pos(query::value_of_sort_val(values.first()?)?, key)
+        });
         let Some(predicates) = pushed.predicates("subscriptionKey", true) else {
             // No row can match, so no cursor row can either.
             return match window {
+                _ if pinned.is_some() => Ok(CorrPage {
+                    items: Vec::new(),
+                    response: query::page_response::<(u64, u64)>(0, None, None),
+                }),
                 PageWindow::Forward { after: Some(_), .. } => {
                     Err(CorrPageError::Cursor(query::InvalidCursor {
                         field: "after",
@@ -1605,13 +1625,13 @@ impl ServerImpl {
                 limit,
                 ..
             } => (
-                Some(self.correlated_cursor_row(filter, k, "after")?),
+                Some(self.correlated_cursor_pos(filter, order, pinned, k, "after")?),
                 false,
                 limit,
                 false,
             ),
             PageWindow::Backward { before, limit } => (
-                Some(self.correlated_cursor_row(filter, before, "before")?),
+                Some(self.correlated_cursor_pos(filter, order, pinned, before, "before")?),
                 true,
                 limit,
                 false,
@@ -1656,10 +1676,13 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
-            items.first().map(corr_key),
-            items.last().map(corr_key),
+            sort,
+            "",
+            &items,
+            corr_key,
+            corr_sort_val,
         );
         response.has_more_total_items = capped;
         Ok(CorrPage { items, response })
@@ -1777,7 +1800,14 @@ impl ServerImpl {
             .into_iter()
             .map(|e| (e.subscription_key, e))
             .collect();
-        let page = query::paginate(sorted, page).map_err(CorrPageError::Cursor)?;
+        let page = query::paginate_pinned(
+            sorted,
+            page,
+            sort,
+            "messageSubscriptionKey",
+            msg_sub_sort_val,
+        )
+        .map_err(CorrPageError::Cursor)?;
         Ok(MsgSubPage {
             items: page.items,
             response: page.response,
@@ -2177,10 +2207,13 @@ impl ServerImpl {
                 found.into_iter().skip(skip).collect()
             }
         };
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             i64::try_from(total).unwrap_or(i64::MAX),
-            items.first().map(|e| e.subscription_key),
-            items.last().map(|e| e.subscription_key),
+            sort,
+            "messageSubscriptionKey",
+            &items,
+            |e| e.subscription_key,
+            msg_sub_sort_val,
         );
         response.has_more_total_items = capped;
         Ok(MsgSubPage { items, response })

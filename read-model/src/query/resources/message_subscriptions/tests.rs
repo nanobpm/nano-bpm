@@ -740,7 +740,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             order,
                             descending,
                             false,
-                            got.last(),
+                            got.last().map(|r| order.row_pos(r)).as_ref(),
                             (7, 10_000),
                         )?;
                         let done = chunk.len() < 7;
@@ -758,7 +758,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             order,
                             descending,
                             false,
-                            Some(row),
+                            Some(&order.row_pos(row)),
                             (1, 10_000),
                         )?;
                         assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
@@ -768,7 +768,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             order,
                             descending,
                             true,
-                            Some(row),
+                            Some(&order.row_pos(row)),
                             (1, 10_000),
                         )?;
                         let expected = i.checked_sub(1).and_then(|j| want.get(j));
@@ -779,6 +779,36 @@ fn ordered_correlation_walks_match_the_reference_sort() {
         }
         Ok(())
     });
+}
+
+/// A position holds only a value its column can: anything else is no
+/// position, and a key column's value is the key's own.
+#[test]
+fn a_correlation_position_has_its_columns_type() {
+    let (int, text) = (Value::Int(5), Value::Text("x".into()));
+    for (field, is_text) in [
+        ("messageKey", false),
+        ("subscriptionKey", false),
+        ("processInstanceKey", false),
+        ("elementInstanceKey", false),
+        ("elementId", true),
+        ("messageName", true),
+        ("correlationKey", true),
+        ("correlationTime", false),
+        ("partitionId", false),
+    ] {
+        let order = CorrelationOrder::from_field(field).expect("walkable");
+        let fits = |v: &Value| order.pos(v.clone(), (1, 2)).is_some();
+        assert_eq!(
+            (fits(&int), fits(&text), fits(&Value::Null)),
+            (!is_text, is_text, false),
+            "{field}"
+        );
+    }
+    let at = |order: CorrelationOrder| order.pos(int.clone(), (1, 2)).map(|p| p.at);
+    assert_eq!(at(CorrelationOrder::MessageKey), Some(Value::Int(1)));
+    assert_eq!(at(CorrelationOrder::SubscriptionKey), Some(Value::Int(2)));
+    assert_eq!(at(CorrelationOrder::InstanceKey), Some(int.clone()));
 }
 
 #[test]
@@ -843,6 +873,7 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
             let order = CorrelationOrder::from_field(field).expect("walkable");
             let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
             let read = |n: usize| {
+                let from = order.row_pos(&from);
                 correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), (5, 10_000))
             };
             assert!(read(room).is_ok(), "{field}: {room} values fit");
@@ -931,6 +962,7 @@ fn index_served_group_reads_are_bounded_by_the_group_budget() {
             let (&big, &size) = sizes.iter().max_by_key(|(_, n)| **n).expect("seeded");
             assert!(size >= 2, "{order:?}: the seed needs a tie group");
             let from = all.iter().find(|r| key(r) == big).expect("in group");
+            let from = &order.row_pos(from);
             for backwards in [false, true] {
                 let read = |budget| {
                     correlations_in_order(c, &[], order, false, backwards, Some(from), (1, budget))

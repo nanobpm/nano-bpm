@@ -254,6 +254,10 @@ pub(crate) const FAMILY_SOURCES: &[(&str, &str)] = &[
 ];
 
 #[cfg(test)]
+#[path = "tests/pinned_walk.rs"]
+mod pinned_walk_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
