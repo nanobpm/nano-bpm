@@ -691,6 +691,22 @@ impl DeepthiHandle {
             .flatten()
     }
 
+    /// [`try_with_within`](Self::try_with_within) for a read-only probe whose
+    /// caller must have an answer within `bound` (#4706 review): `None` also
+    /// when the actor started `f` but did not finish it in time. An abandoned
+    /// probe holds its place in the queue cap until the actor is through with
+    /// it. Only for an `f` without effects, which may still run to its end.
+    pub async fn try_probe_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        tokio::time::timeout(bound, self.try_with_within(bound, &Arc::new(()), f))
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Fallible [`with_low`](DeepthiHandle::with_low): like
     /// [`try_with`](DeepthiHandle::try_with) but at [`Priority::Low`], for
     /// off-hot-path reads that must answer an error rather than panic when the
@@ -1356,6 +1372,32 @@ mod tests {
                 .await,
             Some(7),
             "a drained queue admits again"
+        );
+    }
+
+    /// #4706 review: a probe the actor started but does not finish is given up
+    /// at the bound, and holds its place in the cap until the actor is through
+    /// with it. Red before the fix: the caller waited for the running probe.
+    #[tokio::test]
+    async fn try_probe_within_gives_up_on_a_probe_that_stalls_while_running() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = oneshot::channel::<()>();
+        let probe = h.try_probe_within(Duration::from_millis(500), move |_j| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(10), probe).await;
+        let started = in_rx.await.is_ok();
+        let free = h.mb.bounded_jobs.available_permits();
+        gate_tx.send(()).expect("release the probe");
+        assert!(started, "precondition: the actor started the probe");
+        assert_eq!(answer, Ok(None), "given up at the bound");
+        assert_eq!(free, MAX_QUEUED_BOUNDED_JOBS - 1, "it still holds its slot");
+        wait_until(|| h.mb.bounded_jobs.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
+        assert_eq!(
+            h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
+            Some(7)
         );
     }
 

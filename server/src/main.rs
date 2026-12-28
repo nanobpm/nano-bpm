@@ -2620,6 +2620,10 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#4706 review): while held, a feature probe an engine started
+    /// ([`Self::required_cluster_features`]) does not finish.
+    #[cfg(test)]
+    feature_probe_stall: Arc<tokio::sync::Mutex<()>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.
@@ -3705,6 +3709,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            feature_probe_stall: Arc::default(),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -29387,7 +29393,7 @@ impl ServerImpl {
     /// `None` = UNKNOWN: some partition's engine actor is dead or did not answer
     /// within [`ENGINE_HEALTH_PROBE_BOUND`], or too many abandoned probes are
     /// still queued on it (#4706 review). The probe is bounded and uses
-    /// `try_with_within` (never the panicking `with`), because it runs on the
+    /// `try_probe_within` (never the panicking `with`), because it runs on the
     /// partition-recovery path (`raft_transport_for_start`) BEFORE a failed
     /// actor is replaced — a panic there would unwind the recovery supervisor,
     /// a wedged actor would block it. Callers that admit peers must fail closed
@@ -29480,8 +29486,12 @@ impl ServerImpl {
                 unknown = true;
                 continue;
             }
+            #[cfg(test)]
+            let stall = Arc::clone(&self.feature_probe_stall);
             match handle
-                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &Arc::new(()), |journal| {
+                .try_probe_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                    #[cfg(test)]
+                    drop(stall.blocking_lock());
                     let engine = journal.engine();
                     let flags = [
                         engine.replicated_lenient_completion(),

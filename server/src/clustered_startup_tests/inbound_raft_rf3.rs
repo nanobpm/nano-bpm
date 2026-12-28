@@ -223,3 +223,42 @@ async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
         "a drained engine answers probes again"
     );
 }
+
+/// #4706 review: a feature probe the engine started but does not finish is
+/// unknown at the bound, so a `/cluster` join answers its retryable 503 and a
+/// recovering Raft group goes on. Red before the fix: both waited for as long
+/// as the engine stalled.
+#[tokio::test]
+async fn a_feature_probe_that_stalls_while_running_is_unknown() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology);
+    let stall = server.feature_probe_stall.lock().await;
+    let answer = tokio::time::timeout(
+        crate::ENGINE_HEALTH_PROBE_BOUND * 3,
+        server.required_cluster_features(),
+    )
+    .await;
+    let depth = server
+        .engine_handle_for(0)
+        .expect("partition 0 hosted")
+        .stats()
+        .hi_depth
+        .load(std::sync::atomic::Ordering::Relaxed);
+    drop(stall);
+    assert_eq!(depth, 0, "precondition: the engine started the probe");
+    assert_eq!(answer, Ok(None), "a stalled probe is unknown at the bound");
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(Vec::new()),
+        "the released engine answers probes again"
+    );
+}
