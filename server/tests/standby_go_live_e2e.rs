@@ -362,6 +362,7 @@ fn holds_all(port: u16, acked: &BTreeSet<String>) {
 }
 
 /// Those of `acked` that the journal in `dir` does not recover.
+#[cfg(target_os = "linux")]
 fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
     let (engine, _) = seglog::recover(dir).unwrap();
     let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
@@ -1417,6 +1418,49 @@ fn history_the_source_evicted_does_not_stop_the_go_live() {
     source.restarted();
     is_fenced(source.port);
     assert_eq!(count(&pair.standby_dir(), last).0, copied);
+}
+
+/// The source's retention waits until the go-live is fenced or over, not only
+/// until the write pause: it would delete history that both sides compare.
+#[test]
+fn retention_waits_through_the_write_pause() {
+    let pair = Pair::new("held");
+    let keep = [
+        ("NANOBPMN_HISTORY_RETENTION", "drop"),
+        ("NANOBPMN_HISTORY_RETENTION_MB", "8"),
+    ];
+    let source = pair.source(&keep);
+    create_n(source.port, 5);
+    for job in activate(source.port, 5, 600_000) {
+        assert_eq!(complete(source.port, &job), 204);
+    }
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let env = [&keep[..], &[(CRASH, "standby-applied")]].concat();
+    let (code, _, err) = pair.go_live(&env);
+    assert_eq!(code, -1, "killed, {err}");
+
+    let db = rusqlite::Connection::open(pair.source_dir().join("read-model.sqlite")).unwrap();
+    db.busy_timeout(BUDGET).unwrap();
+    let count = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 5);
+    // Past the budget, which the pruner checks every 200 ms.
+    db.execute_batch(
+        "CREATE TABLE test_ballast (b BLOB); INSERT INTO test_ballast VALUES (zeroblob(16777216));",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(), 5, "retention ran before the fence");
+
+    // The restarted standby has no totals, which ends this go-live.
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("restarted before the fence"), "{err}");
+    until("retention runs again", || count() == 0);
+    assert_eq!(pair.leaders(), (true, false));
 }
 
 /// A journal writer that never acknowledges the drain's barrier does not keep

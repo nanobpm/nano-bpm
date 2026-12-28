@@ -8093,6 +8093,7 @@ impl ReadStore {
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
+            audit::adopt_journaled_at_open(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).

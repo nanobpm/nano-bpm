@@ -11,11 +11,11 @@
 //! 3. both start their tracker (`compare`); the standby polls (`poll`) until
 //!    both have read their history.
 //!
-//! The drain names the comparison, and the source takes its own totals at `F`.
-//! The standby sends its totals with the fence request, and the source fences
-//! only when they are equal. A comparison the standby no longer asks for ends
-//! by itself after [`LEASE`], so retention never waits for a standby that is
-//! gone.
+//! The drain names the comparison and keeps it until it is fenced or ends, so
+//! retention waits as long. The standby sends its totals at `F` with the fence
+//! request; the source reads its own then, and fences only when they are equal.
+//! A comparison the standby no longer asks for ends by itself after [`LEASE`],
+//! so retention never waits for a standby that is gone.
 
 use std::collections::HashSet;
 use std::sync::Mutex;

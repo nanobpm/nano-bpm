@@ -32,9 +32,8 @@ use nano_server_storage::handover::{self, Record, Ticket};
 use nano_server_storage::journal::Commit;
 use nano_server_storage::seglog;
 use nanobpmn_engine_core::digest::{HandoverDigests, handover_digests};
-use nanobpmn_read_model::digest::HistoryDigest;
 
-use super::history_check::{self, Follower};
+use super::history_check::{self, Comparison, Follower};
 use super::retention::RetentionSettings;
 use super::*;
 
@@ -130,7 +129,9 @@ struct AtFence {
     /// Where clients go next.
     new_leader: String,
     digests: HandoverDigests,
-    history: HistoryDigest,
+    /// Kept until the drain ends, because retention waits only while it
+    /// lives; the history is read from it at the fence.
+    history: Arc<Comparison>,
 }
 
 struct Drain {
@@ -339,16 +340,6 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
         abort(&attempt).await;
         return Err(unavailable("the engine state could not be digested"));
     };
-    let history = tokio::task::spawn_blocking(move || comparison.totals(position)).await;
-    let history = match history.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(history) => history,
-        Err(e) => {
-            abort(&attempt).await;
-            return Err(unavailable(format!(
-                "the history could not be compared: {e}"
-            )));
-        }
-    };
     let ticket = Ticket {
         attempt: attempt.clone(),
         position,
@@ -362,7 +353,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
         ticket: ticket.clone(),
         new_leader,
         digests,
-        history,
+        history: Arc::new(comparison),
     });
     tracing::info!(position, "drained for a go-live; writes are paused");
     Ok(Drained { ticket, locks_at })
@@ -434,10 +425,21 @@ async fn fence(req: FenceRequest) -> Result<FenceAnswer, Refusal> {
             Some(standby) => match digests.difference(standby) {
                 Some(what) => Some(differs(format!("{what} differs"))),
                 None => {
-                    let tables = differing_tables(&history, &req.history)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                    (!tables.is_empty())
-                        .then(|| differs(format!("history differs in {}", tables.join(", "))))
+                    let position = ticket.position;
+                    let ours = tokio::task::spawn_blocking(move || history.totals(position)).await;
+                    match ours.unwrap_or_else(|e| Err(e.to_string())) {
+                        Err(e) => Some(format!(
+                            "the history could not be compared: {e}; the source serves on, run \
+                             `standby go-live` again"
+                        )),
+                        Ok(ours) => {
+                            let tables = differing_tables(&ours, &req.history)
+                                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                            (!tables.is_empty()).then(|| {
+                                differs(format!("history differs in {}", tables.join(", ")))
+                            })
+                        }
+                    }
                 }
             },
         };

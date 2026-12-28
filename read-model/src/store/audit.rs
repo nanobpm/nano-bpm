@@ -175,11 +175,20 @@ fn insert_entry(
     Ok(inserted > 0)
 }
 
-/// How often (in recorded entries) a cap is enforced: amortises its cost.
+/// How often (in recorded entries, for journaled ones on average) a cap is
+/// enforced: amortises its cost.
 const CAP_EVERY: i64 = 256;
 
-/// The `meta` key prefix of the marks [`cap_journaled`] leaves.
+/// `meta` key: how many journaled entries this store recorded. Only
+/// differences of it are used, so where a store started to count is irrelevant.
+const JOURNALED_KEY: &str = "audit_journaled";
+/// `meta` key: the count of older releases, which included rejected commands.
+const LEGACY_COUNT_KEY: &str = "audit_inserts";
+/// The `meta` key prefix of the marks [`cap_journaled`] leaves, followed by
+/// the position; the value is the [`JOURNALED_KEY`] count there.
 const MARK_PREFIX: &str = "audit_mark_";
+/// Selects the marks; `` ` `` is the character after `_`.
+const IS_MARK: &str = "k >= 'audit_mark_' AND k < 'audit_mark`'";
 
 /// Increments the persisted, monotonic `meta` counter `name` and returns its
 /// new value (1 on first use).
@@ -192,31 +201,104 @@ fn bump_counter(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<i64
     )
 }
 
-/// Counts the journaled entry just inserted at `position`, and every
-/// [`CAP_EVERY`] entries drops those older than the last `cap`.
-///
-/// What it drops follows from the journal alone, so a standby that follows the
-/// journal drops the same entries at the same position (#4542). It must
-/// therefore not depend on the rows present: only the serving node has the
-/// `FAIL` entries of rejected commands, and retention removes entries on that
-/// node only. So it keeps a mark (the position) for each [`CAP_EVERY`] entries
-/// instead of counting rows. A store from before the marks drops nothing
-/// until it has recorded `cap` more entries.
-fn cap_journaled(conn: &rusqlite::Connection, position: u64, cap: i64) -> rusqlite::Result<()> {
-    let n = bump_counter(conn, "audit_inserts")?;
-    if n % CAP_EVERY != 0 {
-        return Ok(());
-    }
+/// Whether the entry at `position` gets a mark: one in [`CAP_EVERY`] does,
+/// chosen by the position alone (the SplitMix64 finalizer), so that every node
+/// marks the same entries wherever it started to count. Two nodes may run
+/// different releases, so this function must not change.
+fn is_marked(position: u64) -> bool {
+    let mut z = position;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)).is_multiple_of(CAP_EVERY as u64)
+}
+
+fn set_mark(conn: &rusqlite::Connection, position: u64, count: i64) -> rusqlite::Result<()> {
     conn.cexecute(
         "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
-        params![format!("{MARK_PREFIX}{n}"), position as i64],
+        params![format!("{MARK_PREFIX}{position}"), count],
     )?;
-    let old = format!("{MARK_PREFIX}{}", n - cap / CAP_EVERY * CAP_EVERY);
-    conn.cexecute(
-        "DELETE FROM audit_logs WHERE key <= (SELECT v FROM meta WHERE k = ?1)",
-        params![old],
+    Ok(())
+}
+
+/// Counts and marks the journaled entries below `before` that a store from an
+/// older release already has, as a replay of the journal would have. Does
+/// nothing in a store that counts them already. What such a store no longer
+/// has it cannot count, so until it has recorded [`AUDIT_LOG_MAX_ROWS`] more
+/// entries it may keep more of the old ones than a replay.
+pub(super) fn adopt_journaled(conn: &rusqlite::Connection, before: u64) -> rusqlite::Result<()> {
+    let adopted: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE k = ?2)",
+        )?
+        .query_row(params![JOURNALED_KEY, LEGACY_COUNT_KEY], |r| r.get(0))?;
+    if adopted {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("DELETE FROM meta WHERE k = ?1 OR ({IS_MARK})"),
+        params![LEGACY_COUNT_KEY],
     )?;
-    conn.cexecute("DELETE FROM meta WHERE k = ?1", params![old])?;
+    let before = before.min(AUDIT_FAIL_KEY_BASE) as i64;
+    let mut count = 0;
+    let mut stmt = conn.prepare("SELECT key FROM audit_logs WHERE key < ?1 ORDER BY key")?;
+    let mut rows = stmt.query(params![before])?;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        let position = row.get::<_, i64>(0)? as u64;
+        if is_marked(position) {
+            set_mark(conn, position, count)?;
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+        params![JOURNALED_KEY, count],
+    )?;
+    Ok(())
+}
+
+/// [`adopt_journaled`] for the whole store, when it is opened: before a base
+/// copy of it is taken, and before retention removes more of its entries.
+pub(super) fn adopt_journaled_at_open(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    adopt_journaled(&tx, AUDIT_FAIL_KEY_BASE)?;
+    tx.commit()
+}
+
+/// Counts the journaled entry just inserted at `position`, and at every marked
+/// one ([`is_marked`]) drops the entries up to the latest mark that has at
+/// least `cap` entries after it.
+///
+/// What it drops follows from the journal alone, so a standby that follows the
+/// journal, or a store rebuilt from it, drops the same entries at the same
+/// position (#4542). It must therefore not depend on the rows present: only the
+/// serving node has the `FAIL` entries of rejected commands, and retention
+/// removes entries on that node only. Nor may it depend on where a store
+/// started to count, so the marks are chosen by position and only the
+/// difference between two counts is used.
+fn cap_journaled(conn: &rusqlite::Connection, position: u64, cap: i64) -> rusqlite::Result<()> {
+    // Not the entry just inserted, which is counted below.
+    adopt_journaled(conn, position)?;
+    let n = bump_counter(conn, JOURNALED_KEY)?;
+    if !is_marked(position) {
+        return Ok(());
+    }
+    set_mark(conn, position, n)?;
+    let old: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MAX(CAST(substr(k, {}) AS INTEGER)) FROM meta WHERE {IS_MARK} AND v <= ?1",
+            MARK_PREFIX.len() + 1
+        ),
+        params![n - cap],
+        |r| r.get(0),
+    )?;
+    if let Some(old) = old {
+        conn.cexecute("DELETE FROM audit_logs WHERE key <= ?1", params![old])?;
+        conn.cexecute(
+            &format!("DELETE FROM meta WHERE {IS_MARK} AND v <= ?1"),
+            params![n - cap],
+        )?;
+    }
     Ok(())
 }
 
@@ -468,8 +550,7 @@ pub(super) fn backfill_all_fail_entries_from(
 /// and any rebuild keeps the `FAIL` entries, which no journal records. The
 /// FAIL-key counter always rides along so a FAIL key is never reused. The
 /// journaled-entry counter and the cap marks ride along only with their
-/// entries (`keep_success`): a full replay counts from zero, so the cap drops
-/// the same entries as on a node that never rebuilt (#4542).
+/// entries (`keep_success`): a full replay counts and marks them itself.
 /// Copied into a TEMP table, which the user-table drop does not touch.
 pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -484,13 +565,9 @@ pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> ru
             params![AUDIT_FAIL_KEY_BASE as i64]
         },
     )?;
-    // A replay counts and marks its entries itself: an old count would move
-    // its marks, and an old mark would drop replayed entries.
+    // An old mark would make a replay drop entries too early.
     let journaled = if keep_success {
-        format!(
-            " OR k = 'audit_inserts' OR substr(k, 1, {}) = '{MARK_PREFIX}'",
-            MARK_PREFIX.len()
-        )
+        format!(" OR k IN ('{JOURNALED_KEY}', '{LEGACY_COUNT_KEY}') OR ({IS_MARK})")
     } else {
         String::new()
     };
@@ -1878,8 +1955,9 @@ mod tests {
             ReadStore::open(None).unwrap(),
         );
         let (ca, cb) = (a.conn.lock().unwrap(), b.conn.lock().unwrap());
-        for n in 1..=2_000 {
-            // Not multiples of CAP_EVERY.
+        // Marks are CAP_EVERY entries apart on average only.
+        const SLACK: i64 = 8 * super::CAP_EVERY;
+        for n in 1..=6_000 {
             let position = n * 3 + 1;
             journaled(&ca, position, CAP);
             journaled(&cb, position, CAP);
@@ -1890,7 +1968,7 @@ mod tests {
             }
             let mut expected = keys(&cb);
             assert!(expected.len() as i64 >= CAP.min(n as i64));
-            assert!((expected.len() as i64) < CAP + super::CAP_EVERY);
+            assert!((expected.len() as i64) < CAP + SLACK);
             expected.retain(|k| (k - 1) / 3 % 5 != 0);
             assert_eq!(keys(&ca), expected, "after {n} entries");
         }
@@ -1901,7 +1979,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(marks, CAP / super::CAP_EVERY, "used marks are removed");
+        assert!(keys(&cb).len() < 6_000, "the cap was passed");
+        assert!(
+            marks < (CAP + SLACK) / super::CAP_EVERY,
+            "used marks are removed"
+        );
     }
 
     /// A reseed keeps the marks with the entries. A replay projects the
@@ -1927,22 +2009,13 @@ mod tests {
         }
     }
 
-    fn counters(conn: &rusqlite::Connection) -> std::collections::BTreeMap<String, i64> {
-        let mut stmt = conn
-            .prepare("SELECT k, v FROM meta WHERE k LIKE 'audit_%'")
-            .unwrap();
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        rows.collect::<rusqlite::Result<_>>().unwrap()
-    }
-
     /// A replay counts the journaled entries from zero, so the cap drops the
     /// same entries as on a node that never rebuilt (#4542). A reseed projects
     /// nothing again, so it keeps the count.
     #[test]
     fn a_replay_after_a_rebuild_drops_the_same_entries_as_no_rebuild() {
         const CAP: i64 = 512;
-        // Not a multiple of CAP_EVERY.
-        const BEFORE: u64 = 100;
+        const BEFORE: u64 = 300;
         for keep in [true, false] {
             let (rebuilt, fresh) = (
                 ReadStore::open(None).unwrap(),
@@ -1951,28 +2024,89 @@ mod tests {
             let (cr, cf) = (rebuilt.conn.lock().unwrap(), fresh.conn.lock().unwrap());
             for position in 1..=BEFORE {
                 journaled(&cr, position, CAP);
+                journaled(&cf, position, CAP);
             }
             set_meta(&cr, "audit_fail_seq", 7);
             super::stash_audit(&cr, keep).unwrap();
             cr.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
                 .unwrap();
             super::restore_audit(&cr).unwrap();
-            let kept = counters(&cr);
-            assert_eq!(kept.get("audit_fail_seq"), Some(&7), "keep {keep}");
-            let count = keep.then_some(BEFORE as i64);
-            assert_eq!(kept.get("audit_inserts").copied(), count, "keep {keep}");
+            assert_eq!(super::bump_counter(&cr, "audit_fail_seq").unwrap(), 8);
+            if !keep {
+                for position in 1..=BEFORE {
+                    journaled(&cr, position, CAP);
+                }
+            }
+            for position in BEFORE + 1..=4_000 {
+                journaled(&cr, position, CAP);
+                journaled(&cf, position, CAP);
+                assert_eq!(keys(&cr), keys(&cf), "keep {keep}, at {position}");
+            }
+            assert!(keys(&cf).len() < 4_000, "the cap was passed");
+        }
+    }
 
-            // A reseed continues after its entries; a replay starts over.
-            for position in if keep { BEFORE + 1 } else { 1 }..=1_000 {
+    /// A store from an older release, whose count included rejections, drops
+    /// the same journaled entries as a replay of the same journal (#4542
+    /// review), also when it is rebuilt around its entries first.
+    #[test]
+    fn an_upgraded_store_drops_the_same_entries_as_a_replay() {
+        const CAP: i64 = 512;
+        for reseeded in [false, true] {
+            let (upgraded, replayed) = (
+                ReadStore::open(None).unwrap(),
+                ReadStore::open(None).unwrap(),
+            );
+            let (cu, cr) = (upgraded.conn.lock().unwrap(), replayed.conn.lock().unwrap());
+            for position in 1..=300 {
+                journaled(&cu, position, CAP);
                 journaled(&cr, position, CAP);
             }
-            for position in 1..=1_000 {
-                journaled(&cf, position, CAP);
+            // What the older release left: one count, 100 rejections in it.
+            cu.execute("DELETE FROM meta WHERE k LIKE 'audit_%'", [])
+                .unwrap();
+            set_meta(&cu, "audit_inserts", 400);
+            if reseeded {
+                super::stash_audit(&cu, true).unwrap();
+                cu.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                    .unwrap();
+                super::restore_audit(&cu).unwrap();
             }
-            set_meta(&cf, "audit_fail_seq", 7);
-            assert!(keys(&cf).len() < 1_000, "the cap was passed");
-            assert_eq!(keys(&cr), keys(&cf), "keep {keep}");
-            assert_eq!(counters(&cr), counters(&cf), "keep {keep}");
+            for position in 301..=4_000 {
+                journaled(&cu, position, CAP);
+                journaled(&cr, position, CAP);
+                assert_eq!(keys(&cu), keys(&cr), "at {position}");
+            }
+            assert!(keys(&cr).len() < 4_000, "the cap was passed");
+        }
+    }
+
+    /// An older release may have dropped entries that a replay still has. The
+    /// two agree once enough entries were recorded after the upgrade.
+    #[test]
+    fn an_upgraded_store_with_gaps_converges_to_a_replay() {
+        const CAP: i64 = 512;
+        let (upgraded, replayed) = (
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        );
+        let (cu, cr) = (upgraded.conn.lock().unwrap(), replayed.conn.lock().unwrap());
+        for position in 1..=1_000 {
+            if position > 700 {
+                journaled(&cu, position, CAP);
+            }
+            journaled(&cr, position, CAP);
+        }
+        cu.execute("DELETE FROM meta WHERE k LIKE 'audit_%'", [])
+            .unwrap();
+        set_meta(&cu, "audit_inserts", 1_234);
+        super::adopt_journaled_at_open(&cu).unwrap();
+        for position in 1_001..=6_000 {
+            journaled(&cu, position, CAP);
+            journaled(&cr, position, CAP);
+            if position > 4_000 {
+                assert_eq!(keys(&cu), keys(&cr), "at {position}");
+            }
         }
     }
 

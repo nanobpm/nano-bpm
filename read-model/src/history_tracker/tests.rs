@@ -255,22 +255,34 @@ fn a_full_audit_log_is_no_difference() {
     for evicted in [false, true] {
         let dir = Dir::new(&format!("audit-cap-{evicted}"));
         let (a, b) = (dir.store("a.sqlite", 0), dir.store("b.sqlite", 0));
+        let audited = [
+            nanobpmn_engine_core::Event::CallerAttributed {
+                command: "create_instance".into(),
+                caller: Default::default(),
+                records: 1,
+            },
+            nanobpmn_engine_core::Event::ProcessInstanceCompleted { instance_key: 5 },
+        ];
+        let command = |store: &ReadStore| {
+            store
+                .export_at_time(None, &audited.iter().collect::<Vec<_>>(), 9)
+                .unwrap();
+        };
         for store in [&a, &b] {
-            // One before the cap is next enforced, as a store has them.
-            let n = (cap / 256 + 1) * 256 - 1;
+            // As a store from an older release has them.
             sql(
                 store,
                 &format!(
-                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) \
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {cap}) \
                      INSERT INTO audit_logs (key, operation_type, entity_type, category, result, \
                        actor_type, tenant_id, timestamp_ms, process_instance_key, remaining) \
                      SELECT i, 'CREATE', 'RESOURCE', 'DEPLOYED_RESOURCES', 'SUCCESS', 'USER', \
-                       '<default>', i, CASE WHEN i > {cap} THEN 77 END, 0 FROM n; \
-                     INSERT OR REPLACE INTO meta (k, v) VALUES ('audit_inserts', {n}), \
-                       ('audit_mark_256', 256), \
-                       ('exported_position', {n});"
+                       '<default>', i, CASE WHEN i > {cap} / 2 THEN 77 END, 0 FROM n; \
+                     INSERT OR REPLACE INTO meta (k, v) VALUES ('audit_inserts', {cap}), \
+                       ('exported_position', {cap});"
                 ),
             );
+            command(store);
         }
         let gone: &[i64] = if evicted { &[77] } else { &[] };
         if evicted {
@@ -280,18 +292,9 @@ fn a_full_audit_log_is_no_difference() {
         wait(&ta);
         wait(&tb);
         if evicted {
-            let audited = [
-                nanobpmn_engine_core::Event::CallerAttributed {
-                    command: "create_instance".into(),
-                    caller: Default::default(),
-                    records: 1,
-                },
-                nanobpmn_engine_core::Event::ProcessInstanceCompleted { instance_key: 5 },
-            ];
-            for store in [&a, &b] {
-                store
-                    .export_at_time(None, &audited.iter().collect::<Vec<_>>(), 9)
-                    .unwrap();
+            for _ in 0..2_000 {
+                command(&a);
+                command(&b);
             }
         } else {
             for _ in 0..256 {
@@ -303,9 +306,9 @@ fn a_full_audit_log_is_no_difference() {
         let same = ta.totals().unwrap().compare(&tb.totals().unwrap());
         assert_eq!(same, HistoryComparison::FullMatch, "evicted: {evicted}");
         for store in [&a, &b] {
-            // The cap was enforced for the audited command, not for rejections.
-            assert_eq!(store.audit_log(256).is_none(), evicted);
-            assert!(store.audit_log(257).is_some());
+            // The cap was enforced for the audited commands, not for rejections.
+            assert_eq!(store.audit_log(1).is_none(), evicted);
+            assert!(store.audit_log(2_001).is_some());
         }
     }
 }
