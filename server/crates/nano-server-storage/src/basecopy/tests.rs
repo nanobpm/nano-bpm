@@ -14,7 +14,7 @@ use super::*;
 use crate::journal::Journal;
 use crate::seglog::{compact, write_snapshot};
 
-fn demo() -> ProcessDefinition {
+pub(crate) fn demo() -> ProcessDefinition {
     ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -1058,6 +1058,7 @@ fn an_adoption_cut_off_by_a_crash_completes_on_the_next_start() {
     let binding = |dest: &Path| copied_binding(dest);
     let marker = serde_json::to_vec(&Adopting {
         source_history_archive_id: SOURCE_ARCHIVE,
+        partitions: 0,
     })
     .unwrap();
 
@@ -2083,7 +2084,12 @@ fn the_copy_holds_the_documents_settled_at_its_position() {
 }
 
 fn open_split(path: &Path, end: u64) -> ReadStore {
+    open_split_shard(path, 0, end)
+}
+
+pub(super) fn open_split_shard(path: &Path, partition: u64, end: u64) -> ReadStore {
     let config = SplitConfig {
+        partition,
         segment_instances: 2,
         batch_units: 2,
         ..SplitConfig::default()

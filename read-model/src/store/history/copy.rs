@@ -70,7 +70,9 @@ impl ReadStore {
             return Ok(Vec::new());
         };
         let listed = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            // Its own connection: with several partitions the journal writer is
+            // paused here, so this must not wait for a query on the store's.
+            let conn = open_for_digest(path)?;
             // A copy taken now would keep only part of the history.
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Err(HistoryError::Rebuilding);

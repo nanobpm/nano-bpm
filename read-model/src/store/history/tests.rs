@@ -1321,6 +1321,40 @@ fn the_copy_barrier_stops_the_mover() {
     assert_eq!(store.split_files(&store.copy_barrier()).unwrap().len(), 2);
 }
 
+/// L3: with several partitions the copy asks while the journal writer is
+/// paused, so neither the mover nor a query may keep it waiting.
+#[test]
+fn a_copy_of_several_partitions_does_not_wait_for_the_mover_or_a_query() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    let store = rig.store();
+    {
+        let _moving = store.split_on().unwrap().0.mover.lock().unwrap();
+        assert!(store.try_copy_barrier().is_none());
+    }
+    let barrier = store.try_copy_barrier().expect("idle");
+    std::thread::scope(|s| {
+        let mover = s.spawn(|| store.move_completed().unwrap().moved);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!mover.is_finished());
+        // A query that ends once the files are listed, or after 10 s.
+        let (started, running) = std::sync::mpsc::channel();
+        let (listed, end) = std::sync::mpsc::channel();
+        let query = s.spawn(move || {
+            let _conn = store.conn.lock().unwrap();
+            started.send(()).unwrap();
+            end.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+        });
+        running.recv().unwrap();
+        assert_eq!(store.split_files(&barrier).unwrap().len(), 1, "the ledger");
+        let _ = listed.send(());
+        assert!(query.join().unwrap(), "the listing waited for the query");
+        assert!(!mover.is_finished());
+        drop(barrier);
+        assert_eq!(mover.join().unwrap(), 2);
+    });
+}
+
 #[test]
 fn a_store_that_is_being_rebuilt_is_not_copied() {
     let mut rig = Rig::new();
