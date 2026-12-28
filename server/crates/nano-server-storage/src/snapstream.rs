@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use nanobpmn_engine_core::{EngineSnapshot, InstanceSnapshot, Key};
 
+use crate::durable_fs::{FileIdentity, ensure_path_names_handle};
 use crate::varspill::VarSpillStore;
 use crate::varstore::VarStore;
 
@@ -431,19 +432,13 @@ where
 /// read-only one), rename, then fsync the containing directory so the rename
 /// itself is durable. Every failure propagates, so a caller never compacts or
 /// publishes a pointer to a body whose directory entry may not survive a crash.
-/// Off Unix std cannot open a directory handle, so there is no barrier to take.
 fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
     promote_snapshot_with(f, tmp, path, sync_rename_dir)
 }
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
-/// Off Unix std cannot open a directory handle, so there is nothing to sync.
 pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(sync_dir_of(path))?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    crate::durable_fs::sync_dir(sync_dir_of(path))
 }
 
 /// [`promote_snapshot`] with an injectable directory barrier (for tests).
@@ -457,7 +452,9 @@ pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// durability is uncertain: after a crash `path` may hold either the
 /// pre-rename state or this replacement, so recovery must not assume a
 /// rollback. The error still propagates, so the caller skips compaction and
-/// pointer publication; a later successful write's own cleanup reaps the file.
+/// pointer publication. Recovery syncs the directory before it uses the file, and
+/// falls back to the preserved one when the file is unusable; the single-journal
+/// writer adds no further checkpoint until a barrier succeeds (#4610).
 ///
 /// A previous checkpoint at `path` is first preserved beside it (#4065, see
 /// [`preserve_previous_checkpoint`]), so at every step at least one checkpoint
@@ -475,13 +472,28 @@ fn promote_snapshot_with(
     path: &Path,
     mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
-    f.sync_all()?;
-    ensure_path_names_handle(tmp, &f)?;
-    let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
-    std::fs::rename(tmp, path)?;
+    let identity = FileIdentity::of(&f)?;
+    let staged = (|| {
+        f.sync_all()?;
+        ensure_path_names_handle(tmp, identity)?;
+        let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
+        std::fs::rename(tmp, path)?;
+        Ok(prev)
+    })();
+    let prev = match staged {
+        Ok(prev) => prev,
+        Err(e) => {
+            // The body never reached `path`: drop it, or repeated failures under
+            // advancing names would fill the disk (#4610).
+            if ensure_path_names_handle(tmp, identity).is_ok() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+    };
     // Re-check after the rename: a swap between the check and the rename must
     // not be published as the writer's output either.
-    ensure_path_names_handle(path, &f)?;
+    ensure_path_names_handle(path, identity)?;
     dir_barrier(path)?;
     // The replacement's directory entry is durable: the preserved copy is no
     // longer the only usable checkpoint. A failed reap is harmless (the next
@@ -492,12 +504,30 @@ fn promote_snapshot_with(
     Ok(f)
 }
 
+/// The suffix of a preserved checkpoint's name.
+const PREVIOUS_SUFFIX: &str = ".prev";
+
 /// The side name a checkpoint at `path` is preserved under while a
 /// replacement is promoted over it (#4065).
 pub(crate) fn previous_checkpoint_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".prev");
+    name.push(PREVIOUS_SUFFIX);
     std::path::PathBuf::from(name)
+}
+
+/// The inverse of [`previous_checkpoint_path`]: the name a preserved copy is
+/// the previous version of, or `None` when `name` is not one.
+pub(crate) fn strip_previous_suffix(name: &str) -> Option<&str> {
+    name.strip_suffix(PREVIOUS_SUFFIX)
+}
+
+/// The path `path` is a checkpoint for: `path` itself, or the original of a
+/// preserved copy.
+pub(crate) fn current_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => path.with_file_name(strip_previous_suffix(name).unwrap_or(name)),
+        None => path.to_path_buf(),
+    }
 }
 
 /// Before a rename replaces the checkpoint at `path` (the shared-journal
@@ -557,32 +587,10 @@ fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
     target.sync_all()
 }
 
-/// Fail unless `path` (not following a symlink) names the same on-disk file
-/// as the open handle `f`. Off Unix std exposes no portable file identity, so
-/// the check is a no-op there.
-fn ensure_path_names_handle(path: &Path, f: &File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (h, p) = (f.metadata()?, std::fs::symlink_metadata(path)?);
-        if (h.dev(), h.ino()) != (p.dev(), p.ino()) {
-            return Err(std::io::Error::other(format!(
-                "snapshot staging path {} no longer names the serialized file",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (path, f);
-    Ok(())
-}
-
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
 /// yields `Some("")` for a bare filename (and `None` for a root), neither of
 /// which `File::open` accepts, so both map to the current directory (#3925
-/// review). Unix-or-test only: off Unix the production caller is compiled
-/// out, and an ungated helper would be `dead_code` under deny-warnings.
-#[cfg(any(unix, test))]
+/// review).
 fn sync_dir_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -1581,19 +1589,39 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// #3927 review: a staging path replaced after serialization (the
-    /// writer's handle is no longer what `tmp` names) is never promoted.
-    #[cfg(unix)]
+    /// writer's handle is no longer what `tmp` names) is never promoted, even
+    /// when the replacement has the same size and timestamp (#4610).
     #[test]
     fn swapped_staging_path_is_not_promoted() {
         let d = tmp_path("promote-swap").parent().unwrap().to_path_buf();
         let (tmp, fin) = (d.join("s.tmp"), d.join("snapshot.9.bin"));
         std::fs::write(&tmp, b"captured").unwrap();
         let held = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-        // Swap: unlink the serialized file and put different bytes at `tmp`.
-        std::fs::remove_file(&tmp).unwrap();
+        // Swap: move the serialized file away and put different bytes at `tmp`.
+        std::fs::rename(&tmp, d.join("moved")).unwrap();
         std::fs::write(&tmp, b"impostor").unwrap();
+        let impostor = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        let mtime = held.metadata().unwrap().modified().unwrap();
+        impostor.set_modified(mtime).unwrap();
         assert!(super::promote_snapshot_with(held, &tmp, &fin, |_| Ok(())).is_err());
         assert!(!fin.exists(), "a swapped staging file must not be promoted");
+        // It is not the writer's file, so the writer does not delete it either.
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"impostor");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #4610: a promotion that fails before its rename leaves no staging file.
+    #[test]
+    fn a_promotion_that_fails_before_the_rename_drops_its_staging_file() {
+        let d = tmp_path("promote-staging").parent().unwrap().to_path_buf();
+        let (tmp, fin) = (d.join("s.tmp"), d.join("msnapshot.bin"));
+        std::fs::write(&fin, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        let fail = |_: &std::path::Path| Err(std::io::Error::other("sync"));
+        assert!(super::promote_snapshot_with(f, &tmp, &fin, fail).is_err());
+        assert_eq!(std::fs::read(&fin).unwrap(), b"old");
+        assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1733,10 +1761,8 @@ mod tests {
             super::sync_dir_of(Path::new("d/snapshot.bin")),
             Path::new("d")
         );
-        // Opening a directory as a file is Unix-only (Windows needs
-        // FILE_FLAG_BACKUP_SEMANTICS), matching the production sync gate.
-        #[cfg(unix)]
-        assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
+        // The mapped directory takes the barrier on every platform.
+        super::sync_rename_dir(Path::new("snapshot.bin")).unwrap();
     }
 
     use nanobpmn_engine_core::{

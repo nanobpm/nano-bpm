@@ -1171,13 +1171,10 @@ impl ActiveSegment {
     }
 }
 
-/// fsync a directory so a contained rename/create is durable. Best-effort:
-/// directory fsync is unsupported on some platforms (e.g. Windows), where the
-/// rename is durable by other means.
+/// Best-effort [`sync_dir`](crate::durable_fs::sync_dir), for a rename or create
+/// whose loss recovery tolerates.
 pub(crate) fn fsync_dir(dir: &Path) {
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
-    }
+    let _ = crate::durable_fs::sync_dir(dir);
 }
 
 /// Atomically (tmp + rename) writes the active-segment start index to the head
@@ -1944,6 +1941,14 @@ fn is_unmigratable_snapshot_error(e: &io::Error) -> bool {
     )
 }
 
+/// `true` when `e` is a typed snapshot error recovery may work around by a
+/// fallback checkpoint or a full replay. Any other error is a real read failure.
+fn is_migratable_snapshot_error(e: &io::Error) -> bool {
+    !is_unmigratable_snapshot_error(e)
+        && e.get_ref()
+            .is_some_and(|r| r.downcast_ref::<SnapshotLoadError>().is_some())
+}
+
 impl std::fmt::Display for SnapshotLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2366,27 +2371,154 @@ fn load_latest_snapshot(dir: &Path) -> io::Result<Option<(EngineSnapshot, u64)>>
 fn load_latest_snapshot_based(
     dir: &Path,
 ) -> io::Result<Option<(EngineSnapshot, u64, Option<u64>)>> {
-    let mut best: Option<(u64, PathBuf)> = None;
+    let newest = list_checkpoints(dir)?
+        .into_iter()
+        .find(|c| !c.preserved)
+        .map(|c| c.path);
+    newest.map(|path| load_snapshot_file(&path)).transpose()
+}
+
+/// A single-partition checkpoint file.
+struct CheckpointFile {
+    covered: u64,
+    /// Whether this is the copy of a replaced checkpoint
+    /// ([`previous_checkpoint_path`](crate::snapstream::previous_checkpoint_path)).
+    preserved: bool,
+    path: PathBuf,
+}
+
+/// The single-partition checkpoint files in `dir`, newest first, each before
+/// the copy of the one it replaced. A directory entry that cannot be read is an
+/// error: skipping it could hide a checkpoint.
+fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    // A read_dir entry error would otherwise be silently skipped by `.flatten()`,
-    // which could return `Ok(None)` (or pick a stale snapshot) despite a present
-    // snapshot — undermining the fail-closed guarantee. Propagate it instead.
+    let mut found = Vec::new();
     for entry in rd {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(covered) = is_snap_file(&name.to_string_lossy())
-            && best.as_ref().map(|(c, _)| covered > *c).unwrap_or(true)
-        {
-            best = Some((covered, entry.path()));
+        let name = name.to_string_lossy();
+        let current = crate::snapstream::strip_previous_suffix(&name);
+        if let Some(covered) = is_snap_file(current.unwrap_or(&name)) {
+            found.push(CheckpointFile {
+                covered,
+                preserved: current.is_some(),
+                path: entry.path(),
+            });
         }
     }
-    let Some((_, path)) = best else {
+    found.sort_by_key(|c| (std::cmp::Reverse(c.covered), c.preserved));
+    Ok(found)
+}
+
+/// Picks the checkpoint recovery starts from (#4610), out of `candidates`: the
+/// current file first (it need not exist), then the fallbacks in order of
+/// preference.
+///
+/// The directory is synced first: after a failed post-rename barrier the current
+/// file's entry may not be durable, and recovery must not build on a file a
+/// power loss can still take away.
+///
+/// A fallback is used only when the current file is missing or is a typed,
+/// migratable [`SnapshotLoadError`], and only if `usable` accepts it: it must
+/// hold the published rebase floor, and the journal must still have every event
+/// after it. So the rebuilt state is complete, never a rewind (#1065). With no
+/// usable fallback the current file's own result is returned, and the replay
+/// migration or the fail-closed refusal decides as before.
+///
+/// A chosen fallback becomes the current file at once. Otherwise the next
+/// promotion would preserve the damaged file over the only good one.
+fn resolve_checkpoint<T>(
+    dir: &Path,
+    candidates: &[PathBuf],
+    load: impl Fn(&Path) -> io::Result<Option<T>>,
+    usable: impl Fn(&T) -> io::Result<bool>,
+) -> io::Result<Option<T>> {
+    let Some((current, fallbacks)) = candidates.split_first() else {
         return Ok(None);
     };
+    if candidates.iter().any(|c| c.exists()) {
+        crate::durable_fs::sync_dir(dir)?;
+    }
+    let outcome = load(current);
+    let reason = match &outcome {
+        Ok(Some(_)) => return outcome,
+        Ok(None) => "it is missing".to_string(),
+        Err(e) if is_migratable_snapshot_error(e) => e.to_string(),
+        Err(_) => return outcome,
+    };
+    for (i, path) in fallbacks.iter().enumerate() {
+        let loaded = match load(path) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("fallback checkpoint {} is unusable: {e}", path.display());
+                continue;
+            }
+        };
+        if !usable(&loaded)? {
+            tracing::warn!(
+                "fallback checkpoint {} does not hold the recovery floor, or the journal no \
+                 longer has every event after it; not using it",
+                path.display()
+            );
+            continue;
+        }
+        tracing::warn!(
+            "checkpoint {} is unusable ({reason}); recovering from {} and the journal after it",
+            current.display(),
+            path.display()
+        );
+        let target = crate::snapstream::current_checkpoint_path(path);
+        if target != *path {
+            fs::rename(path, &target)?;
+        }
+        for newer in std::iter::once(current).chain(fallbacks.iter().take(i)) {
+            if *newer != target {
+                remove_if_present(newer)?;
+            }
+        }
+        crate::durable_fs::sync_dir(dir)?;
+        return Ok(Some(loaded));
+    }
+    outcome
+}
+
+/// [`load_latest_snapshot_based`] for recovery: falls back to a preserved or
+/// older checkpoint ([`resolve_checkpoint`]) when the newest is unusable.
+/// `retained` is the journal's surviving event range.
+fn recover_latest_snapshot(
+    dir: &Path,
+    retained: std::ops::RangeInclusive<u64>,
+) -> io::Result<Option<(EngineSnapshot, u64, Option<u64>)>> {
+    let files = list_checkpoints(dir)?;
+    let mut candidates: Vec<PathBuf> = files.iter().map(|c| c.path.clone()).collect();
+    if let Some(newest) = files.first().filter(|c| c.preserved) {
+        // Only the preserved copy is left: its current file is the missing one.
+        candidates.insert(0, crate::snapstream::current_checkpoint_path(&newest.path));
+    }
+    resolve_checkpoint(
+        dir,
+        &candidates,
+        |path| {
+            if peek_snapshot_format_version(path)?.is_none() {
+                return Ok(None);
+            }
+            load_snapshot_file(path).map(Some)
+        },
+        |(_, covered, base_id)| {
+            Ok(retained.contains(covered)
+                && read_rebase_floor(dir, None)?
+                    .is_none_or(|floor| floor.satisfied_by(*covered, *base_id)))
+        },
+    )
+}
+
+/// Reads one single-partition snapshot file.
+fn load_snapshot_file(path: &Path) -> io::Result<(EngineSnapshot, u64, Option<u64>)> {
     // A file we selected by name is PRESENT: from here on, every failure is fatal.
     //
     // Version dispatch (#1463): the envelope header's `format_version` selects
@@ -2397,7 +2529,7 @@ fn load_latest_snapshot_based(
     // shape is unchanged, so they still load under this build (no migration
     // needed); only a NEWER-than-supported version is a `FormatMismatch`.
     let version =
-        peek_snapshot_format_version(&path)?.ok_or_else(|| SnapshotLoadError::Corrupt {
+        peek_snapshot_format_version(path)?.ok_or_else(|| SnapshotLoadError::Corrupt {
             reason: "snapshot file vanished between listing and read".to_string(),
         })?;
     if version > SNAPSHOT_FORMAT_VERSION {
@@ -2414,7 +2546,7 @@ fn load_latest_snapshot_based(
         // serialized body is never held as one buffer.
         let acc: std::cell::RefCell<Option<(EngineSnapshot, u64)>> = std::cell::RefCell::new(None);
         let base_id = crate::snapstream::read_streaming_snapshot_based(
-            &path,
+            path,
             |control, covered| *acc.borrow_mut() = Some((control, covered)),
             |snap| {
                 let mut guard = acc.borrow_mut();
@@ -2443,10 +2575,10 @@ fn load_latest_snapshot_based(
         })?;
         refuse_legacy_event_gateway_races([&engine])?;
         refuse_missing_root_completion_evidence(version, [&engine])?;
-        return Ok(Some((engine, covered, base_id)));
+        return Ok((engine, covered, base_id));
     }
     // Legacy monolithic framing (v0 headerless, v1, v2).
-    let bytes = fs::read(&path)?;
+    let bytes = fs::read(path)?;
     let (header, payload) = parse_envelope(&bytes)?;
     check_format_version(&header)?;
     let snap: PersistedSnapshot =
@@ -2455,7 +2587,7 @@ fn load_latest_snapshot_based(
         })?;
     refuse_legacy_event_gateway_races([&snap.engine])?;
     refuse_missing_root_completion_evidence(header.format_version, [&snap.engine])?;
-    Ok(Some((snap.engine, snap.covered_events, snap.base_id)))
+    Ok((snap.engine, snap.covered_events, snap.base_id))
 }
 
 /// Rewrites the `covered_events` in a v3 streaming single-partition snapshot's
@@ -2578,7 +2710,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     // when the history cannot fully reconstruct the engine (a pruned gap, or an
     // unreadable event frame — both snapshot AND journal gone).
     sweep_unique_tmp(dir);
-    let mut loaded = load_latest_snapshot_based(dir);
+    let mut loaded = recover_latest_snapshot(dir, first_index..=total_events);
     let found = loaded
         .as_ref()
         .ok()
@@ -2586,11 +2718,12 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     if resume_staged_base(dir, None, found, None)? {
         loaded = load_latest_snapshot_based(dir);
     }
-    // #2003: an unmigratable typed load error (a legacy event-gateway race)
-    // carries operator guidance; surface it BEFORE the rebase floor, whose
-    // generic "re-seed" error would otherwise mask it.
+    // #2003, #4610: an unmigratable typed load error (a legacy event-gateway
+    // race) carries operator guidance, and an I/O error (a failed directory sync)
+    // is no reason to re-seed; surface both BEFORE the rebase floor, whose
+    // generic "re-seed" error would otherwise mask them.
     let loaded = match loaded {
-        Err(e) if is_unmigratable_snapshot_error(&e) => return Err(e),
+        Err(e) if !is_migratable_snapshot_error(&e) => return Err(e),
         other => other,
     };
     enforce_rebase_floor(
@@ -2707,11 +2840,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             // A non-typed io error (a real read failure) just propagates, as
             // does an unmigratable typed one (#2003 legacy event-gateway race:
             // replay must not paper over it).
-            if is_unmigratable_snapshot_error(&e)
-                || e.get_ref()
-                    .and_then(|r| r.downcast_ref::<SnapshotLoadError>())
-                    .is_none()
-            {
+            if !is_migratable_snapshot_error(&e) {
                 return Err(e);
             }
             let mut progress = MigrationProgress::start(
@@ -2819,6 +2948,7 @@ fn write_snapshot_parts(
     stores: crate::snapstream::SpillStores,
     covered_events: u64,
 ) -> io::Result<()> {
+    confirm_pending_checkpoint(dir)?;
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
     let header_line =
         snapshot_envelope_header_line(dir, capture.state().snapshot_format_version())?;
@@ -2834,18 +2964,34 @@ fn write_snapshot_parts(
         false,
     )?;
 
-    // Drop superseded snapshots (keep only the newest covered count).
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            if let Some(covered) = is_snap_file(&name.to_string_lossy())
-                && covered < covered_events
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+    drop_checkpoints_below(dir, covered_events);
+    Ok(())
+}
+
+/// Bounds the checkpoints a failing directory sync can leave behind (#4610).
+/// Each checkpoint has its own name, and one whose post-rename barrier failed
+/// stays beside the last durable one. More than one file therefore means the
+/// newest is unconfirmed: its entry must become durable, which makes the older
+/// ones obsolete, before another full snapshot is written. While the barrier
+/// keeps failing this refuses, so at most two checkpoints ever exist.
+fn confirm_pending_checkpoint(dir: &Path) -> io::Result<()> {
+    let mut current = list_checkpoints(dir)?.into_iter().filter(|c| !c.preserved);
+    if let (Some(newest), Some(_)) = (current.next(), current.next()) {
+        crate::durable_fs::sync_dir(dir)?;
+        drop_checkpoints_below(dir, newest.covered);
     }
     Ok(())
+}
+
+/// Removes every checkpoint, and every preserved copy, older than the durable
+/// one at `covered`. Best-effort: the next checkpoint tries again.
+fn drop_checkpoints_below(dir: &Path, covered: u64) {
+    let Ok(files) = list_checkpoints(dir) else {
+        return;
+    };
+    for file in files.iter().filter(|f| f.covered < covered) {
+        let _ = fs::remove_file(&file.path);
+    }
 }
 
 /// Deletes every sealed segment fully covered by `watermark` — the lesser of the
@@ -4262,14 +4408,53 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
 fn load_multi_snapshot_marked(
     dir: &Path,
 ) -> io::Result<Option<(MultiEngines, crate::snapstream::MultiMarks)>> {
-    let path = dir.join(MULTI_SNAP_NAME);
+    load_multi_snapshot_file(&dir.join(MULTI_SNAP_NAME))
+}
+
+/// [`load_multi_snapshot_marked`] for recovery: falls back to the preserved
+/// copy ([`resolve_checkpoint`]) when `msnapshot.bin` is unusable.
+fn recover_multi_snapshot(
+    dir: &Path,
+    usable: impl Fn(&(MultiEngines, crate::snapstream::MultiMarks)) -> io::Result<bool>,
+) -> io::Result<Option<(MultiEngines, crate::snapstream::MultiMarks)>> {
+    let current = dir.join(MULTI_SNAP_NAME);
+    let previous = crate::snapstream::previous_checkpoint_path(&current);
+    resolve_checkpoint(dir, &[current, previous], load_multi_snapshot_file, usable)
+}
+
+/// Whether the rebase floor of `partition` can still be met when recovery starts
+/// from a snapshot at `loaded`: the snapshot holds it, or the staged base it
+/// names is there for [`resume_staged_base`] to publish.
+fn floor_reachable(
+    dir: &Path,
+    partition: u64,
+    loaded: Option<(u64, Option<u64>)>,
+) -> io::Result<bool> {
+    let Some(floor) = read_rebase_floor(dir, Some(partition))? else {
+        return Ok(true);
+    };
+    if loaded.is_some_and(|(covered, id)| floor.satisfied_by(covered, id)) {
+        return Ok(true);
+    }
+    match floor.id {
+        Some(id) => dir
+            .join(format!("{}{id}", staged_base_prefix(Some(partition))))
+            .try_exists(),
+        None => Ok(false),
+    }
+}
+
+/// Reads one combined snapshot file; `None` when it does not exist.
+fn load_multi_snapshot_file(
+    path: &Path,
+) -> io::Result<Option<(MultiEngines, crate::snapstream::MultiMarks)>> {
     // Version dispatch (#1463), mirroring `load_latest_snapshot`: v3 is the
     // chunked per-partition stream; v0/v1/v2 are the monolithic
     // `MultiPersistedSnapshot` JSON (payload shape unchanged, still loads).
     // Only an explicit NotFound is "no snapshot"; any other metadata/open error
     // (EACCES, ELOOP, ...) propagates — never `Path::exists`, which would mask
     // it as absence and route recovery down the no-snapshot replay path.
-    let Some(version) = peek_snapshot_format_version(&path)? else {
+    let Some(version) = peek_snapshot_format_version(path)? else {
         return Ok(None);
     };
     if version > SNAPSHOT_FORMAT_VERSION {
@@ -4281,7 +4466,7 @@ fn load_multi_snapshot_marked(
     }
     if version >= STREAMING_SNAPSHOT_FORMAT_VERSION {
         let (map, marks) =
-            crate::snapstream::read_multi_streaming_snapshot_based(&path).map_err(|e| {
+            crate::snapstream::read_multi_streaming_snapshot_based(path).map_err(|e| {
                 match e
                     .get_ref()
                     .and_then(|r| r.downcast_ref::<SnapshotLoadError>())
@@ -4298,7 +4483,7 @@ fn load_multi_snapshot_marked(
         return Ok(Some((map, marks)));
     }
     // Legacy monolithic framing (v0 headerless, v1, v2).
-    let bytes = fs::read(&path)?;
+    let bytes = fs::read(path)?;
     let (header, payload) = parse_envelope(&bytes)?;
     check_format_version(&header)?;
     let snap: MultiPersistedSnapshot =
@@ -4563,18 +4748,45 @@ fn recover_multi_scoped_unchecked(
         let (map, marks) = loaded.as_ref().ok()?.as_ref()?;
         Some((map.get(&p)?.0, marks.base_ids.get(&p).copied()))
     };
-    let mut loaded = load_multi_snapshot_marked(dir);
+    let mut loaded = recover_multi_snapshot(dir, |(map, marks)| {
+        for &p in owned {
+            let entry = map.get(&p);
+            let at = entry.map(|(covered, _)| (*covered, marks.base_ids.get(&p).copied()));
+            if !floor_reachable(dir, p, at)? {
+                return Ok(false);
+            }
+            // The journal must hold every event after the entry.
+            let base = pp_base.get(p as usize).copied().unwrap_or(0);
+            let total = per_partition_total.get(p as usize).copied();
+            let covered = at.map_or(0, |(covered, _)| covered);
+            if covered < base || total.is_some_and(|t| covered > t) {
+                return Ok(false);
+            }
+            let Some((_, snap)) = entry else { continue };
+            let position = varstore
+                .map(|vs| vs.position(p))
+                .transpose()
+                .map_err(io::Error::other)?;
+            let mark = marks.control_only.get(&p).copied();
+            if let Err(e) = snapshot_needs_stored_vars(p, covered, snap, mark, position) {
+                tracing::warn!("{e}");
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
     for &p in owned {
         let found = base_of(&loaded, p);
         if resume_staged_base(dir, Some(p), found, varstore)? {
             loaded = load_multi_snapshot_marked(dir);
         }
     }
-    // #2003: an unmigratable typed load error (a legacy event-gateway race)
-    // carries operator guidance; surface it BEFORE the rebase floor, whose
-    // generic "re-seed" error would otherwise mask it.
+    // #2003, #4610: an unmigratable typed load error (a legacy event-gateway
+    // race) carries operator guidance, and an I/O error (a failed directory sync)
+    // is no reason to re-seed; surface both BEFORE the rebase floor, whose
+    // generic "re-seed" error would otherwise mask them.
     let loaded = match loaded {
-        Err(e) if is_unmigratable_snapshot_error(&e) => return Err(e),
+        Err(e) if !is_migratable_snapshot_error(&e) => return Err(e),
         other => other,
     };
     for &p in owned {
@@ -4654,11 +4866,7 @@ fn recover_multi_scoped_unchecked(
             }
         }
         Err(e) => {
-            if is_unmigratable_snapshot_error(&e)
-                || e.get_ref()
-                    .and_then(|r| r.downcast_ref::<SnapshotLoadError>())
-                    .is_none()
-            {
+            if !is_migratable_snapshot_error(&e) {
                 return Err(e);
             }
             crate::migration_progress::announce_preparation(
@@ -15858,6 +16066,250 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("partition 0 was rebased"), "{err}");
         upsert_multi_snapshot_entry(&dir, 0, 0, old, false).unwrap();
         recover_multi(&dir, &[0, 1], 2, None).expect("stamped base recovers");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// How the current checkpoint is lost in the fallback tests.
+    fn damage(path: &Path, missing: bool) {
+        if missing {
+            fs::remove_file(path).unwrap();
+        } else {
+            fs::write(path, b"{not a snapshot").unwrap();
+        }
+    }
+
+    /// #4610: the post-rename directory sync of a checkpoint fails, and the
+    /// restart finds that checkpoint unusable. Recovery starts from the one
+    /// before it. The history the older one covers is pruned, so nothing else
+    /// can rebuild it.
+    #[test]
+    fn recovery_falls_back_to_the_older_single_checkpoint() {
+        for missing in [false, true] {
+            let dir = temp_dir(&format!("fallback-single-{missing}"));
+            let mut keys = Vec::new();
+            {
+                let (mut journal, recovery) =
+                    crate::journal::Journal::open_segmented(&dir).expect("open");
+                let _ = journal
+                    .apply_synced(Command::DeployProcess(demo()))
+                    .unwrap();
+                let mut create = |j: &mut crate::journal::Journal| {
+                    let ev = j.apply_synced(Command::create_instance("demo")).unwrap();
+                    keys.push(ev.iter().find_map(|e| e.instance_key()).unwrap());
+                };
+                create(&mut journal);
+                let (snap, old) = journal.snapshot_and_rotate().unwrap();
+                write_snapshot(&dir, snap, old).unwrap();
+                assert_eq!(compact(&recovery.shared, old), 1);
+                assert_eq!(prune_cold_archive(&dir, old), 1);
+                create(&mut journal);
+                let (snap, new) = journal.snapshot_and_rotate().unwrap();
+                {
+                    let _fault = crate::durable_fs::sync_fault::arm(&dir);
+                    write_snapshot(&dir, snap, new).expect_err("the barrier fails");
+                }
+                create(&mut journal);
+                assert_eq!(snap_files(&dir).len(), 2);
+                damage(
+                    &dir.join(format!("{SNAP_PREFIX}{new:020}{SNAP_SUFFIX}")),
+                    missing,
+                );
+            }
+            for boot in ["fallback", "next"] {
+                let (journal, _) = crate::journal::Journal::open_segmented(&dir)
+                    .unwrap_or_else(|e| panic!("missing={missing}, {boot} boot: {e}"));
+                for key in &keys {
+                    assert!(journal.instance(*key).is_some(), "{boot} boot lost {key}");
+                }
+            }
+            assert_eq!(snap_files(&dir).len(), 1, "the damaged file is gone");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610, #4065: the same for the shared journal, whose one checkpoint file
+    /// is overwritten in place: recovery starts from the preserved `.prev`,
+    /// which becomes the current file, so the next promotion cannot preserve the
+    /// damaged one over it. A `.prev` that does not hold the published rebase
+    /// floor is refused, and stays on disk.
+    #[test]
+    fn recovery_falls_back_to_the_preserved_multi_checkpoint_unless_the_floor_forbids_it() {
+        for (missing, floor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("missing={missing} floor={floor}");
+            let dir = temp_dir(&format!("fallback-multi-{missing}-{floor}"));
+            let current = dir.join(MULTI_SNAP_NAME);
+            let previous = crate::snapstream::previous_checkpoint_path(&current);
+            let mut keys = Vec::new();
+            let old_bytes = {
+                let (writer, recovery) =
+                    crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                        .expect("open multi");
+                let mut journals: Vec<_> = recovery
+                    .engines
+                    .into_iter()
+                    .map(|(p, e)| crate::journal::Journal::from_engine_shared(p, e, true, &writer))
+                    .collect();
+                let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+                for j in &mut journals {
+                    j.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+                }
+                let deploy = journals[0]
+                    .apply_synced(Command::DeployProcess(demo()))
+                    .unwrap();
+                journals[1].install_deployment(&deploy).unwrap();
+                let mut create = |journals: &mut Vec<crate::journal::Journal>| {
+                    for (p, j) in journals.iter_mut().enumerate() {
+                        let ev = j.apply_synced(Command::create_instance("demo")).unwrap();
+                        keys.push((p as u64, ev.iter().find_map(|e| e.instance_key()).unwrap()));
+                    }
+                };
+                let capture = |journals: &mut Vec<crate::journal::Journal>| {
+                    let mut entries = Vec::new();
+                    for (p, j) in journals.iter_mut().enumerate() {
+                        let (snap, covered) = j.snapshot_and_rotate().unwrap();
+                        entries.push((p as u64, covered, snap));
+                    }
+                    entries
+                };
+                create(&mut journals);
+                let entries = capture(&mut journals);
+                let covered = [entries[0].1, entries[1].1];
+                write_multi_snapshot(&dir, entries).unwrap();
+                let _ = compact_multi(&recovery.shared, &covered, &[u64::MAX; 2]);
+                let _ = prune_cold_archive(&dir, u64::MAX);
+                assert_eq!(cold_archive_span(&dir).unwrap(), None);
+                let old_bytes = fs::read(&current).unwrap();
+
+                create(&mut journals);
+                let entries = capture(&mut journals);
+                if floor {
+                    // Published before the checkpoint that carries its base.
+                    write_rebase_floor(&dir, Some(0), entries[0].1).unwrap();
+                }
+                write_multi_snapshot_with_barrier(&dir, entries, |path| {
+                    if fs::read(path)? == old_bytes {
+                        return Ok(());
+                    }
+                    Err(io::Error::other("injected"))
+                })
+                .expect_err("the barrier fails");
+                create(&mut journals);
+                old_bytes
+            };
+            damage(&current, missing);
+
+            let recovered = recover_multi(&dir, &[0, 1], 2, None);
+            if floor {
+                let err = recovered.err().expect("the floor forbids the fallback");
+                assert!(
+                    err.to_string().contains("partition 0 was rebased"),
+                    "{case}: {err}"
+                );
+                assert_eq!(fs::read(&previous).unwrap(), old_bytes, "{case}");
+            } else {
+                let engines: std::collections::BTreeMap<u64, Engine> = recovered
+                    .unwrap_or_else(|e| panic!("{case}: {e}"))
+                    .engines
+                    .into_iter()
+                    .collect();
+                for (p, key) in &keys {
+                    assert!(engines[p].instance(*key).is_some(), "{case}: lost {key}");
+                }
+                assert_eq!(fs::read(&current).unwrap(), old_bytes, "{case}");
+                assert!(!previous.exists(), "{case}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: a fallback checkpoint from before a compaction is refused: the
+    /// journal no longer has the events after it.
+    #[test]
+    fn a_fallback_below_the_compacted_journal_is_refused() {
+        let dir = temp_dir("fallback-compacted");
+        {
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open");
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            let (snap, old) = journal.snapshot_and_rotate().unwrap();
+            write_snapshot(&dir, snap, old).unwrap();
+            let stale = snapshot_file(&dir);
+            let stale_bytes = fs::read(&stale).unwrap();
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+            let (snap, new) = journal.snapshot_and_rotate().unwrap();
+            write_snapshot(&dir, snap, new).unwrap();
+            compact(&recovery.shared, new);
+            prune_cold_archive(&dir, new);
+            damage(&snapshot_file(&dir), false);
+            fs::write(&stale, stale_bytes).unwrap();
+        }
+        assert!(recover(&dir).is_err(), "must not rewind to the stale file");
+        assert_eq!(snap_files(&dir).len(), 2, "nothing is removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4610, #4065: a rebase publishes its floor, then the barrier of the base
+    /// snapshot fails, at a new name and over an older checkpoint. The base stays
+    /// and matches the floor; recovery syncs the directory before it uses it.
+    #[test]
+    fn recovery_syncs_a_floor_matching_checkpoint_before_it_uses_it() {
+        let (snap, _) = donor_snapshot("floor-sync-donor");
+        for overwrite in [false, true] {
+            let dir = temp_dir(&format!("floor-sync-{overwrite}"));
+            fs::create_dir_all(&dir).unwrap();
+            if overwrite {
+                write_snapshot(&dir, snap.clone(), 0).unwrap();
+            }
+            write_rebase_floor(&dir, None, 0).unwrap();
+            {
+                // Overwriting syncs the preserved copy first.
+                let passes = usize::from(overwrite);
+                let _fault = crate::durable_fs::sync_fault::arm_after(&dir, passes);
+                write_snapshot(&dir, snap.clone(), 0).expect_err("the barrier fails");
+                let err = recover(&dir).err().expect("recovery takes the barrier");
+                assert!(err.to_string().contains("injected"), "{err}");
+            }
+            recover(&dir).expect("the base matches the floor");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: while the directory sync keeps failing, checkpoints under
+    /// advancing names do not pile up, and the last durable one stays. The first
+    /// success removes everything older.
+    #[test]
+    fn repeated_dir_sync_failures_do_not_accumulate_checkpoints() {
+        let (snap, _) = donor_snapshot("accumulate-donor");
+        let dir = temp_dir("accumulate");
+        fs::create_dir_all(&dir).unwrap();
+        // Every snapshot file, staging files and preserved copies included.
+        let snapshots = || -> Vec<String> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(SNAP_PREFIX))
+                .collect()
+        };
+        write_snapshot(&dir, snap.clone(), 1).unwrap();
+        let durable = snapshot_file(&dir);
+        {
+            let _fault = crate::durable_fs::sync_fault::arm(&dir);
+            for covered in 2..8 {
+                write_snapshot(&dir, snap.clone(), covered).expect_err("the barrier fails");
+                assert!(durable.exists(), "the durable checkpoint is kept");
+                let files = snapshots();
+                assert!(files.len() <= 2, "{files:?} after checkpoint {covered}");
+            }
+        }
+        write_snapshot(&dir, snap, 8).unwrap();
+        assert_eq!(
+            snapshots(),
+            [format!("{SNAP_PREFIX}{:020}{SNAP_SUFFIX}", 8)]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1046,21 +1046,10 @@ fn write(
 /// Fsyncs every directory under `root` (children before parents), then
 /// `root` and its parent, so the entries the copy created survive a power
 /// loss. A missing `root` is nothing to sync. Unlike the best-effort
-/// [`seglog::fsync_dir`], every open/fsync failure propagates (on Unix), and
+/// [`seglog::fsync_dir`], every open/fsync failure propagates, and
 /// a bare relative `root` syncs `.` as its parent rather than an empty path.
 pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
-    sync_dirs_under_with(root, &strict_sync_dir)
-}
-
-#[cfg(unix)]
-fn strict_sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn strict_sync_dir(_dir: &Path) -> io::Result<()> {
-    // Directory handles cannot be fsynced portably on Windows.
-    Ok(())
+    sync_dirs_under_with(root, &crate::durable_fs::sync_dir)
 }
 
 /// The directory holding `path`'s entry: `.` for a bare relative name.

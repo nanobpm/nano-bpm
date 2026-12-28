@@ -36,6 +36,7 @@ use crate::basecopy::{
     ManifestFile, RECOVERING_NAME, persisted, read_own_file, recover_base_copy, startup_check,
     verify_base_copy,
 };
+use crate::durable_fs::sync_dir;
 use crate::seglog::SegRecovery;
 
 /// The pull's own record of the manifest it is pulling (removed on success).
@@ -727,18 +728,6 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(p) => sync_dir(p),
         None => Ok(()),
-    }
-}
-
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
     }
 }
 
