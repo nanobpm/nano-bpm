@@ -2671,6 +2671,32 @@ fn warn_journal_gap(from: u64, to: u64) {
     );
 }
 
+/// The per-partition event counts before global event `at`, from their `saved`
+/// form (#4610). They are written separately from the segments and the head, so
+/// they can be missing or stale. Every event belongs to one partition, so they
+/// must add up to `at`; recovering from others would misplace, and skip, later
+/// events. Before the first event they are zero and need not be saved.
+fn partition_counts_at(
+    saved: Option<Vec<u64>>,
+    num_partitions: usize,
+    at: u64,
+) -> io::Result<Vec<u64>> {
+    let sum = |v: &[u64]| v.iter().try_fold(0u64, |sum, n| sum.checked_add(*n));
+    match saved {
+        None if at == 0 => Ok(vec![0; num_partitions]),
+        Some(v) if at == 0 && sum(&v) == Some(0) => Ok(vec![0; num_partitions]),
+        Some(v) if v.len() == num_partitions && sum(&v) == Some(at) => Ok(v),
+        saved => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the shared journal continues at event {at}, but its saved per-partition \
+                 counts there are missing or wrong ({saved:?} for {num_partitions} \
+                 partitions); refusing to recover"
+            ),
+        )),
+    }
+}
+
 /// The outcome of recovering a segmented journal directory.
 pub struct SegRecovery {
     /// `false` when prior durable state was recovered.
@@ -3013,7 +3039,11 @@ fn write_snapshot_parts(
         false,
     )?;
 
-    drop_superseded_checkpoints(dir, covered_events);
+    // The new checkpoint is durable. What stays behind must go before the next
+    // one is written ([`confirm_pending_checkpoint`]).
+    if let Err(e) = drop_superseded_checkpoints(dir, covered_events) {
+        tracing::warn!("removing superseded checkpoints failed: {e}");
+    }
     Ok(())
 }
 
@@ -3022,31 +3052,29 @@ fn write_snapshot_parts(
 /// stays beside the last durable one: an older file, or the preserved copy of
 /// the one it replaced. More than one file therefore means the newest is
 /// unconfirmed: its entry must become durable, which makes the others obsolete,
-/// before another full snapshot is written. While the barrier keeps failing this
-/// refuses, so at most two checkpoints ever exist.
+/// before another full snapshot is written. While the barrier or a removal keeps
+/// failing this refuses, so at most two checkpoints ever exist.
 fn confirm_pending_checkpoint(dir: &Path) -> io::Result<()> {
     let files = list_checkpoints(dir)?;
     if files.len() > 1
         && let Some(newest) = files.iter().find(|c| !c.preserved)
     {
         crate::durable_fs::sync_dir(dir)?;
-        drop_superseded_checkpoints(dir, newest.covered);
+        drop_superseded_checkpoints(dir, newest.covered)?;
     }
     Ok(())
 }
 
 /// Removes every checkpoint older than the durable one at `covered`, and every
-/// preserved copy up to it. Best-effort: the next checkpoint tries again.
-fn drop_superseded_checkpoints(dir: &Path, covered: u64) {
-    let Ok(files) = list_checkpoints(dir) else {
-        return;
-    };
-    for file in files
+/// preserved copy up to it.
+fn drop_superseded_checkpoints(dir: &Path, covered: u64) -> io::Result<()> {
+    for file in list_checkpoints(dir)?
         .iter()
         .filter(|f| f.covered < covered || (f.preserved && f.covered == covered))
     {
-        let _ = fs::remove_file(&file.path);
+        remove_if_present(&file.path)?;
     }
+    Ok(())
 }
 
 /// Deletes every sealed segment fully covered by `watermark` — the lesser of the
@@ -3061,6 +3089,41 @@ pub fn compact(shared: &SegShared, watermark: u64) -> usize {
         |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
         |_| {},
     )
+}
+
+/// Makes sure the event counts at the end of `seg` are saved where recovery
+/// looks for them once `seg` is gone (#4610): with the next sealed segment, or in
+/// the head files when the active segment comes next. A seal writes them
+/// best-effort and in several steps, so a crash or a failed write can leave them
+/// stale. That is harmless only while `seg` is there to count from. Returns
+/// whether they are saved.
+fn save_boundary_after(shared: &SegShared, seg: &SealedSeg) -> bool {
+    let counts = &seg.per_partition_end;
+    if shared.sealed_name(seg.end).exists() {
+        let meta = shared.pp_meta_path(seg.end);
+        let saved = || counts.is_empty() || read_pp_meta(&meta).as_ref() == Some(counts);
+        if !saved() {
+            write_pp_meta(&meta, counts);
+        }
+        return saved();
+    }
+    if shared.active_start.load(Ordering::Acquire) != seg.end {
+        // A hole follows, and recovery checked the counts after it; or the
+        // writer is sealing the next segment right now and saves its own.
+        return true;
+    }
+    let (head, pphead) = (shared.head_path(), shared.pphead_path());
+    let saved = || {
+        read_head(&head) == Some(seg.end)
+            && (counts.is_empty() || read_pphead(&pphead).as_ref() == Some(counts))
+    };
+    if !saved() {
+        write_head(&head, seg.end);
+        if !counts.is_empty() {
+            write_pphead(&pphead, counts);
+        }
+    }
+    saved()
 }
 
 /// The one compaction loop behind [`compact`] and [`compact_multi`] (#3270).
@@ -3107,6 +3170,13 @@ fn compact_prefix_with(
         if let Err(e) = archive(seg) {
             tracing::warn!(
                 "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
+                seg.path.display()
+            );
+            break;
+        }
+        if !save_boundary_after(shared, seg) {
+            tracing::warn!(
+                "the event counts after sealed segment {} cannot be saved; keeping it",
                 seg.path.display()
             );
             break;
@@ -4701,17 +4771,18 @@ fn recover_multi_scoped_unchecked(
     // (i.e. the count compacted away). For the first surviving sealed segment it
     // is its sidecar; with no sealed segments it is the per-partition head; with
     // nothing compacted it is zero.
-    let first_sealed_start = sealed_files.first().map(|(s, _)| *s);
-    let zeros = || vec![0u64; num_partitions];
-    let mut pp_base: Vec<u64> = match first_sealed_start {
-        Some(start) => read_pp_meta(&dir.join(format!(
+    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
+    let counts_at_segment = |start: u64| {
+        let meta = dir.join(format!(
             "{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}"
-        )))
-        .filter(|v| v.len() == num_partitions)
-        .unwrap_or_else(zeros),
-        None => read_pphead(&dir.join(PPHEAD_NAME))
-            .filter(|v| v.len() == num_partitions)
-            .unwrap_or_else(zeros),
+        ));
+        partition_counts_at(read_pp_meta(&meta), num_partitions, start)
+    };
+    let counts_at_head =
+        || partition_counts_at(read_pphead(&dir.join(PPHEAD_NAME)), num_partitions, head);
+    let mut pp_base: Vec<u64> = match sealed_files.first() {
+        Some((start, _)) => counts_at_segment(*start)?,
+        None => counts_at_head()?,
     };
 
     // Read every surviving sealed segment in order, tracking global indices and
@@ -4721,19 +4792,6 @@ fn recover_multi_scoped_unchecked(
     // replicated `ProcessDeployed` (written under its first-owned partition but
     // keyed to the deployment partition) back to the partition that produced it.
     let mut first_index_opt = sealed_files.first().map(|(s, _)| *s);
-    // After a hole ([`warn_journal_gap`]) the counts restart from the persisted
-    // ones. Guessing them would misplace every later event.
-    let counts_after_gap = |counts: Option<Vec<u64>>, at: u64| {
-        counts.filter(|v| v.len() == num_partitions).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "the journal has a hole before event {at} and no per-partition counts \
-                         there; refusing to recover"
-                ),
-            )
-        })
-    };
     let mut sealed: Vec<SealedSeg> = Vec::with_capacity(sealed_files.len());
     // Surviving events with their write-partition tag, in global log order.
     let mut tagged: Vec<(u64, Event)> = Vec::new();
@@ -4744,10 +4802,8 @@ fn recover_multi_scoped_unchecked(
         let end = start + seg_events.len() as u64;
         if *start != cursor {
             warn_journal_gap(cursor, *start);
-            let meta = dir.join(format!(
-                "{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}"
-            ));
-            pp_base = counts_after_gap(read_pp_meta(&meta), *start)?;
+            // The counts restart from the saved ones ([`warn_journal_gap`]).
+            pp_base = counts_at_segment(*start)?;
             pp_running.clone_from(&pp_base);
             tagged.clear();
             first_index_opt = Some(*start);
@@ -4770,13 +4826,12 @@ fn recover_multi_scoped_unchecked(
 
     // The active segment begins where the last sealed segment ended; with none,
     // fall back to the persisted head (every sealed segment compacted), else 0.
-    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
     let active_start = if sealed.is_empty() {
         head
     } else if head > cursor {
         // The segments just before the active one are gone.
         warn_journal_gap(cursor, head);
-        pp_base = counts_after_gap(read_pphead(&dir.join(PPHEAD_NAME)), head)?;
+        pp_base = counts_at_head()?;
         pp_running.clone_from(&pp_base);
         tagged.clear();
         first_index_opt = None;
@@ -16482,17 +16537,122 @@ pub(crate) mod tests {
                 );
             }
 
-            // Without the counts at the hole's end nothing can be placed.
-            fs::remove_file(dir.join(PPHEAD_NAME)).unwrap();
-            if let Some(path) = sealed.get(lost.end) {
+            // Without the right counts at the hole's end nothing can be placed:
+            // they are those of the seal before, or missing.
+            let meta = |path: &PathBuf| {
                 let mut meta = path.clone().into_os_string();
                 meta.push(PP_META_SUFFIX);
-                fs::remove_file(meta).unwrap();
+                PathBuf::from(meta)
+            };
+            let counts = sealed
+                .get(lost.end)
+                .map_or_else(|| dir.join(PPHEAD_NAME), meta);
+            fs::copy(meta(&sealed[lost.end - 1]), &counts).unwrap();
+            for case in ["stale", "missing"] {
+                if case == "missing" {
+                    fs::remove_file(&counts).unwrap();
+                }
+                let err = recover_multi(&dir, &[0, 1], 2, None)
+                    .err()
+                    .unwrap_or_else(|| panic!("{lost:?}: {case} counts are refused"));
+                assert!(err.to_string().contains("missing or wrong"), "{err}");
             }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: a seal's saved counts can be stale after a crash or a failed write.
+    /// Compaction repairs them before it removes the segment they could be
+    /// counted from, or keeps the segment. Recovery refuses stale ones.
+    #[test]
+    fn stale_saved_counts_never_place_the_events_after_a_compacted_prefix() {
+        for successor_sealed in [false, true] {
+            let dir = temp_dir(&format!("stale-counts-{successor_sealed}"));
+            let mut keys = Vec::new();
+            let (writer, recovery) =
+                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                    .expect("open multi");
+            let seg = Arc::clone(&recovery.shared);
+            let mut journals: Vec<_> = recovery
+                .engines
+                .into_iter()
+                .map(|(p, e)| crate::journal::Journal::from_engine_shared(p, e, true, &writer))
+                .collect();
+            let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+            for j in &mut journals {
+                j.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+            }
+            let deploy = journals[0]
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            journals[1].install_deployment(&deploy).unwrap();
+            let mut covered = Vec::new();
+            for round in 0..2 {
+                for (p, j) in journals.iter_mut().enumerate() {
+                    let ev = j.apply_synced(Command::create_instance("demo")).unwrap();
+                    keys.push((p, ev.iter().find_map(|e| e.instance_key()).unwrap()));
+                }
+                if round == 0 {
+                    let mut entries = Vec::new();
+                    for (p, j) in journals.iter_mut().enumerate() {
+                        let (snap, c) = j.snapshot_and_rotate().unwrap();
+                        covered.push(c);
+                        entries.push((p as u64, c, snap));
+                    }
+                    write_multi_snapshot(&dir, entries).unwrap();
+                } else if successor_sealed {
+                    let _ = journals[0].snapshot_and_rotate().unwrap();
+                }
+            }
+            let boundary = seg.sealed.lock().unwrap()[0].end;
+            let counts = if successor_sealed {
+                seg.pp_meta_path(boundary)
+            } else {
+                seg.pphead_path()
+            };
+            let right = fs::read(&counts).unwrap();
+            let stale = || {
+                fs::write(&counts, "0,0").unwrap();
+                if !successor_sealed {
+                    fs::write(seg.head_path(), "0").unwrap();
+                }
+            };
+
+            // The counts cannot be written: the segment stays.
+            stale();
+            let tmp = counts.with_extension(if successor_sealed {
+                "ppmeta.tmp"
+            } else {
+                "pphead.tmp"
+            });
+            fs::create_dir(&tmp).unwrap();
+            assert_eq!(compact_multi(&seg, &covered, &[u64::MAX; 2]), 0);
+            fs::remove_dir(&tmp).unwrap();
+
+            stale();
+            assert_eq!(compact_multi(&seg, &covered, &[u64::MAX; 2]), 1);
+            assert_eq!(fs::read(&counts).unwrap(), right);
+            drop(journals);
+            drop(writer);
+
+            let engines: std::collections::BTreeMap<u64, Engine> =
+                recover_multi(&dir, &[0, 1], 2, None)
+                    .expect("the repaired counts")
+                    .engines
+                    .into_iter()
+                    .collect();
+            for (p, key) in &keys {
+                assert!(
+                    engines[&(*p as u64)].instance(*key).is_some(),
+                    "lost {key} of partition {p}"
+                );
+            }
+
+            fs::write(&counts, "0,0").unwrap();
             let err = recover_multi(&dir, &[0, 1], 2, None)
                 .err()
-                .expect("refused");
-            assert!(err.to_string().contains("no per-partition counts"), "{err}");
+                .expect("stale counts are refused");
+            assert!(err.to_string().contains("missing or wrong"), "{err}");
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -16628,6 +16788,29 @@ pub(crate) mod tests {
         }
         write_snapshot(&dir, snap, 5).unwrap();
         assert_eq!(list_checkpoints(&dir).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4610: a superseded checkpoint that cannot be removed counts too: no
+    /// further one is written until it is gone.
+    #[test]
+    fn a_checkpoint_that_cannot_be_removed_blocks_the_next() {
+        let (snap, _) = donor_snapshot("undeletable-donor");
+        let dir = temp_dir("undeletable");
+        fs::create_dir_all(&dir).unwrap();
+        // `remove_file` fails on a directory on every platform.
+        let stuck = dir.join(format!("{SNAP_PREFIX}{:020}{SNAP_SUFFIX}", 1));
+        fs::create_dir(&stuck).unwrap();
+        write_snapshot(&dir, snap.clone(), 2).expect("the new checkpoint is durable");
+        write_snapshot(&dir, snap.clone(), 3).expect_err("two bodies are left");
+        let covered = || -> Vec<u64> {
+            let files = list_checkpoints(&dir).unwrap();
+            files.iter().map(|c| c.covered).collect()
+        };
+        assert_eq!(covered(), [2, 1]);
+        fs::remove_dir(&stuck).unwrap();
+        write_snapshot(&dir, snap, 3).unwrap();
+        assert_eq!(covered(), [3]);
         let _ = fs::remove_dir_all(&dir);
     }
 
