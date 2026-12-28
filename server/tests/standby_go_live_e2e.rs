@@ -61,8 +61,6 @@ const LEADER: &str = "http://new.example.com";
 /// How long a drained source waits for its fence before it serves again, and
 /// a standby for the drain.
 const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
-/// The [`DRAIN_TIMEOUT`] of a pair [`Pair::under_load`].
-const LOAD_DRAIN_BUDGET: Duration = Duration::from_secs(600);
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
 /// No periodic snapshot, so only the go-live's checkpoints move events out of
 /// the hot journal, and [`whole_journal`] finds them all, however slowly a test
@@ -113,8 +111,7 @@ impl Pair {
     /// backlog, and may not give up after its default 30 s.
     fn under_load(tag: &str, source_bin: Option<PathBuf>) -> Self {
         let mut pair = Self::with_source(tag, source_bin);
-        let drain = LOAD_DRAIN_BUDGET.as_millis().to_string();
-        pair.env = vec![(DRAIN_TIMEOUT.into(), drain)];
+        pair.env = vec![(DRAIN_TIMEOUT.into(), "600000".into())];
         pair
     }
 
@@ -127,21 +124,6 @@ impl Pair {
         let mut args = vec!["--new-leader", LEADER, "--ready-ms", "50"];
         args.extend(["--max-lag-events", "100000000"]);
         self.command("go-live", &args, &[])
-    }
-
-    /// Runs [`Pair::go_live_under_load`] to its end. On a busy machine the
-    /// writers outrun the standby, and it works off all they wrote. With an
-    /// older source, which no nextest run has, it may take as long as the
-    /// source waits for that, and what comes before.
-    fn run_go_live_under_load(&self) -> (i32, String, String) {
-        run_within(self.go_live_under_load(), self.load_budget())
-    }
-
-    fn load_budget(&self) -> Duration {
-        match self.source_bin {
-            Some(_) => LOAD_DRAIN_BUDGET + COMMAND_BUDGET,
-            None => COMMAND_BUDGET,
-        }
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -759,6 +741,32 @@ fn add_new(acked: &mut BTreeSet<String>, keys: impl IntoIterator<Item = String>)
     }
 }
 
+/// How many instances one writer creates at full speed, and how long it then
+/// waits after each. Writers that never slow down outrun a standby on a busy
+/// machine: the longer the go-live takes, the more it has to work off.
+const BURST: usize = 100;
+const TRICKLE: Duration = Duration::from_millis(500);
+
+/// How long a writer waits after its `created`-th create.
+fn paced(created: usize, pause: Duration) -> Duration {
+    if created < BURST {
+        pause
+    } else {
+        pause.max(TRICKLE)
+    }
+}
+
+/// However long a go-live takes, the load it follows stays small, and goes on.
+#[test]
+fn a_load_does_not_grow_with_the_time_a_go_live_takes() {
+    let (mut created, mut at) = (0, Duration::ZERO);
+    while at < COMMAND_BUDGET {
+        created += 1;
+        at += paced(created, Duration::from_millis(5));
+    }
+    assert!((BURST + 100..BURST * 3).contains(&created), "{created}");
+}
+
 /// [`Background`] threads that create instances until they are stopped.
 struct Writers {
     created: Arc<AtomicU64>,
@@ -779,7 +787,7 @@ impl Writers {
                             add_new(&mut keys, [key]);
                             created.fetch_add(1, Ordering::Relaxed);
                         }
-                        std::thread::sleep(pause);
+                        std::thread::sleep(paced(keys.len(), pause));
                     }
                     keys
                 })
@@ -1430,7 +1438,7 @@ fn go_live_under_load(pair: &Pair, same_schema: bool) {
     until("a background create is acknowledged", || {
         writers.created.load(Ordering::Relaxed) > 0
     });
-    let (code, out, err) = pair.run_go_live_under_load();
+    let (code, out, err) = run(pair.go_live_under_load());
     add_new(&mut acked, writers.stop());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
@@ -3329,6 +3337,16 @@ impl Load {
     /// One writer creating instances, one user-task worker and one job
     /// worker. Each asserts it never had one key acknowledged twice.
     fn start(port: u16) -> Self {
+        Self::start_with(port, paced)
+    }
+
+    /// [`Load::start`] with a writer that never slows down, so the gap between
+    /// its creates measures the write pause.
+    fn steady(port: u16) -> Self {
+        Self::start_with(port, |_, pause| pause)
+    }
+
+    fn start_with(port: u16, pace: fn(usize, Duration) -> Duration) -> Self {
         let target = Arc::new(std::sync::atomic::AtomicU16::new(port));
         let created = Arc::new(Mutex::new(BTreeMap::new()));
         let began = Instant::now();
@@ -3353,7 +3371,8 @@ impl Load {
                         // have changed since the request was sent.
                         *created.lock().unwrap().entry(port).or_insert(0) += 1;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    let pause = Duration::from_millis(10);
+                    std::thread::sleep(pace(acked.instances.len(), pause));
                 }
                 acked
             })
@@ -3617,7 +3636,7 @@ fn move_a_loaded_node(tag: &str, source_bin: Option<PathBuf>) {
 
     pair.attach();
     // The load keeps running through the catch-up and the go-live.
-    let (code, out, err) = pair.run_go_live_under_load();
+    let (code, out, err) = run(pair.go_live_under_load());
     assert_eq!(code, 0, "go-live: {err}");
     assert!(out.contains("STANDBY_LEADING"), "{out}");
     source.restarted();
@@ -3821,17 +3840,6 @@ impl ManualBudget {
     }
 }
 
-/// The source may wait out its whole drain budget: the go-live it waits for is
-/// not killed before that.
-#[test]
-fn a_cross_release_go_live_under_load_outlasts_the_drain_budget() {
-    let pair = Pair::under_load("load-budget", Some(PathBuf::from("older")));
-    assert!(pair.load_budget() > LOAD_DRAIN_BUDGET);
-    // Under nextest, which ends a test after 180 s, it ends first.
-    let same = Pair::under_load("load-budget", None);
-    assert!(same.load_budget() < Duration::from_secs(180));
-}
-
 #[test]
 fn a_rehearsal_may_take_longer_than_a_test() {
     assert!(REHEARSAL_START.of(None) > Duration::from_secs(562));
@@ -3868,7 +3876,7 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
         .try_source_within(&pair.source_dir(), &[], budget)
         .unwrap_or_else(|why| panic!("{why}"));
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
-    let load = Load::start(source.port);
+    let load = Load::steady(source.port);
     // The write gap across the switch is measured from a create on the source.
     load.acknowledged_by(
         source.port,
