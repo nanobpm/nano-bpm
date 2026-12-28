@@ -1652,6 +1652,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 budget_semantics,
                             } in batch.items
                             {
+                                journal.note_raft_entry_instant(now);
                                 // #2370: the budget semantics the leader
                                 // stamped, applied as written. Validated at
                                 // decode; an unknown stamp that got here

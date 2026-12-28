@@ -39,6 +39,7 @@ mod audit;
 mod cold_jobs_latency_tests;
 #[cfg(test)]
 mod cold_jobs_tests;
+mod entry_instant;
 mod export_window;
 mod open_waits;
 #[cfg(test)]
@@ -10172,7 +10173,11 @@ impl ReadStore {
         } else {
             LaterEvaluations::default()
         };
-        for (i, &event) in events.iter().enumerate() {
+        // #4603: an event is dated by the Raft entry it belongs to, so every
+        // voter that projects this log stores the same dates; `now` only dates
+        // events no entry covers.
+        let instants = entry_instant::entry_instants(events, now);
+        for (i, (&event, &now)) in events.iter().zip(&instants).enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event

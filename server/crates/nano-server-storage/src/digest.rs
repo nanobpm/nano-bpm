@@ -303,6 +303,7 @@ pub fn verify_journal_chain(
             index,
             raft_state,
             start_dispatch_rr,
+            ..
         } = event
         else {
             continue;
@@ -459,6 +460,7 @@ mod tests {
             index,
             raft_state: state.to_string(),
             start_dispatch_rr: rr(index),
+            at_ms: 0,
         }
     }
 
@@ -581,6 +583,7 @@ mod tests {
             index: 2,
             raft_state: malformed(&"z".repeat(64)),
             start_dispatch_rr: rr(2),
+            at_ms: 0,
         };
         let err = verify_journal_chain(None, &j, Coverage::Complete).unwrap_err();
         assert_eq!(err.index, 2);
@@ -622,6 +625,7 @@ mod tests {
                 raft_state: r#"{"log_id":3,"digest":{"v":1,"base":3,"hash":"89f55a23e7edcde77955e5cd0824e48c3c6ada2e9c9b90e9b60ca5adabd9d06b","events":2}}"#
                     .into(),
                 start_dispatch_rr: 7,
+                at_ms: 0,
             },
         ];
         assert_eq!(

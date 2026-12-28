@@ -902,6 +902,9 @@ pub struct Journal {
     /// events, so the frame journals each [`Record`](nanobpmn_engine_core::Record)
     /// envelope exactly.
     raft_entry: Option<(Vec<Event>, Vec<Option<i64>>)>,
+    /// The armed Raft entry's latest command instant (#4603); see
+    /// [`Self::note_raft_entry_instant`].
+    raft_entry_at_ms: u64,
     /// Set by [`abort_raft_entry`](Self::abort_raft_entry) (#1405): the live
     /// engine may hold a refused entry's partial, NON-durable effects, so this
     /// journal is FENCED until the process rebuilds it from disk — no further
@@ -2146,6 +2149,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2204,6 +2208,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2708,6 +2713,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2775,6 +2781,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2850,6 +2857,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -2919,6 +2927,7 @@ impl Journal {
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
+            raft_entry_at_ms: 0,
             fenced: false,
             held: false,
             activation_noted: false,
@@ -5768,6 +5777,14 @@ impl Journal {
     /// their events instead of journaling them.
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
+        self.raft_entry_at_ms = 0;
+    }
+
+    /// Notes a command instant of the armed Raft entry (#4603). The entry's
+    /// record carries the latest one, so every replica dates the entry's rows
+    /// identically whenever it projects them. `now` must be the one in the log.
+    pub fn note_raft_entry_instant(&mut self, now: u64) {
+        self.raft_entry_at_ms = self.raft_entry_at_ms.max(now);
     }
 
     /// Journals the armed Raft entry as ONE atomic frame (#1405): every
@@ -5796,6 +5813,7 @@ impl Journal {
             index,
             raft_state: raft_state.clone(),
             start_dispatch_rr: self.engine.start_dispatch_rr(),
+            at_ms: self.raft_entry_at_ms,
         });
         let events = Arc::new(events);
         let shared_backed = self.shared_exporter.is_some();

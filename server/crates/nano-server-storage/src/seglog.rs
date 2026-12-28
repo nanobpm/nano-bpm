@@ -15305,12 +15305,14 @@ pub(crate) mod tests {
             index: index * 1000,
             raft_state: "cmd".into(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         })
         .unwrap();
         let marker = serde_json::to_string(&Event::RaftEntryApplied {
             index,
             raft_state: "{}".into(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         })
         .unwrap();
         (
@@ -15606,6 +15608,7 @@ pub(crate) mod tests {
                     index: 2,
                     raft_state: "{}".into(),
                     start_dispatch_rr: 0,
+                    at_ms: 0,
                 })
             );
             drop(ActiveSegment::open(Arc::clone(&shared)).unwrap());

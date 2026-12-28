@@ -1319,6 +1319,7 @@ fn build_event_witnesses() -> Vec<Event> {
             index: 41,
             raft_state: "{\"opaque\":true}".to_string(),
             start_dispatch_rr: 7,
+            at_ms: 1_700_000_000_000,
         },
         // The #2198 cross-partition subscription opening of a message-started
         // instance: carries the starting message key the routed subscription
@@ -2352,6 +2353,7 @@ fn raft_entry_applied_without_cursor_decodes_with_default() {
             index: 9,
             raft_state: "{}".to_string(),
             start_dispatch_rr: 0,
+            at_ms: 0,
         }
     );
 }

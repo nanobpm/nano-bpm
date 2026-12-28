@@ -9638,6 +9638,7 @@ fn incremental_replay_equals_replay_of_every_prefix() {
         index: 7,
         raft_state: "s".into(),
         start_dispatch_rr: 3,
+        at_ms: 0,
     });
     let mut acc = crate::Replay::new(0);
     for n in 0..=log.len() {

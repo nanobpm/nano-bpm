@@ -376,6 +376,7 @@ impl Engine {
                 index,
                 raft_state,
                 start_dispatch_rr,
+                ..
             } = event
             {
                 self.raft_applied = Some((index, raft_state));
