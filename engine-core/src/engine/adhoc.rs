@@ -314,38 +314,58 @@ impl Engine {
     }
 
     /// The ad-hoc containers of `instance_key` hosting an event sub-process
-    /// that have nothing left to do (#4717): no child, job or incident will
-    /// drive them any more. The drain sweep, which runs once every armed
-    /// trigger had its chance to fire, completes them: such a container never
+    /// that the current sweep window may have drained (#4717). The drain sweep,
+    /// which runs once every armed trigger had its chance to fire, completes
+    /// those that are [`Self::adhoc_event_host_drained`]: such a container never
     /// completes from a queued step (see [`Self::complete_adhoc_container`]).
     ///
     /// Like the sub-process sweep (#3075) this visits only what the window
-    /// touched and reads the maintained child counts.
-    pub(super) fn drained_adhoc_event_hosts(&mut self, instance_key: Key) -> Vec<Key> {
+    /// touched.
+    pub(super) fn adhoc_event_host_candidates(&self, instance_key: Key) -> Vec<Key> {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
         let targeted = self.drain_watch.bounded() && self.drain_watch.tracks(instance_key);
         let mut containers: Vec<Key> = if targeted {
-            self.drain_watch
-                .candidates_of(instance_key)
-                .into_iter()
-                .filter(|k| instance.adhoc_instances.contains_key(k))
-                .collect()
+            self.drain_watch.candidates_of(instance_key)
         } else {
             instance.adhoc_instances.keys().copied().collect()
         };
-        let children = self.drain_watch.children_of(instance_key, &instance.scopes);
-        containers.retain(|&c| !children.has_child(c));
-        containers.retain(|&c| {
-            self.adhoc_hosts_event_subprocess(instance_key, c)
-                && !self.state.jobs_on(c).any(|j| j.state.is_live())
-                && !self.adhoc_container_blocked_by_incident(instance_key, c)
-                && !self.adhoc_waits_for_paths(instance_key, c)
-                && !self.in_deferred_boundary_scope(instance_key, c)
-                && !self.scope_teardown_halts(instance_key, c)
-        });
+        self.count_entries_examined(containers.len());
+        containers.retain(|&c| self.adhoc_hosts_event_subprocess(instance_key, c));
         containers
+    }
+
+    /// Whether the live container `container_key`, which hosts an event
+    /// sub-process, has nothing left to do (#4717): no child, job or incident
+    /// will drive it any more. An open agent job does not count once the
+    /// completion condition was met: the container completes without another
+    /// turn, and cancels it. A listener's job always does.
+    pub(super) fn adhoc_event_host_drained(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return false;
+        };
+        let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
+            return false;
+        };
+        let fulfilled = adhoc.completion_condition_fulfilled;
+        if self
+            .drain_watch
+            .children_of(instance_key, &instance.scopes)
+            .has_child(container_key)
+        {
+            return false;
+        }
+        !self.state.jobs_on(container_key).any(|j| {
+            j.state.is_live() && !(fulfilled && matches!(j.kind, state::JobKind::BpmnElement))
+        }) && !self.adhoc_container_blocked_by_incident(instance_key, container_key)
+            && !self.adhoc_waits_for_paths(instance_key, container_key)
+            && !self.in_deferred_boundary_scope(instance_key, container_key)
+            && !self.scope_teardown_halts(instance_key, container_key)
     }
 
     /// What an interrupting event sub-process ends in its ad-hoc container
@@ -3405,11 +3425,14 @@ impl Engine {
         container_key: Key,
         cancel: bool,
     ) -> Vec<Event> {
-        let compensates = self.adhoc_compensates(instance_key, container_key);
+        // Containers of either kind require a model capability, so no older
+        // peer completes them without these cancellations.
+        let owns_all = self.adhoc_compensates(instance_key, container_key)
+            || self.adhoc_hosts_event_subprocess(instance_key, container_key);
         self.state
             .jobs_on(container_key)
             .filter(|j| {
-                if compensates {
+                if owns_all {
                     j.state.is_live()
                 } else {
                     cancel && j.state == state::JobState::Failed

@@ -6546,7 +6546,10 @@ impl Engine {
         // active instance instead made this O(total active backlog) per command:
         // under a large undrained backlog that scan dominated the engine thread
         // (per-command cost grew linearly with the backlog).
-        let touched: BTreeSet<Key> = log[self.sweep_from..]
+        let window_from = self.sweep_from.max(self.drain_watch.swept_to());
+        let window = log.get(window_from..).unwrap_or_default();
+        self.count_entries_examined(window.len());
+        let touched: BTreeSet<Key> = window
             .iter()
             .filter_map(|e| e.instance_key())
             .collect();
@@ -6931,26 +6934,71 @@ impl Engine {
         if log.len() > emitted_from || !followups.is_empty() {
             return followups;
         }
-        for instance_key in touched {
-            let sweepable = self.state.instances.get(&instance_key).is_some_and(|i| {
-                i.state == ProcessInstanceState::Active && !i.adhoc_instances.is_empty()
-            }) && !self.cancel_is_pending(instance_key);
-            if !sweepable {
-                continue;
-            }
-            for container_key in self.drained_adhoc_event_hosts(instance_key) {
-                let (events, steps) =
-                    self.complete_adhoc_container_now(instance_key, container_key, false);
-                if events.is_empty() && steps.is_empty() {
-                    continue;
-                }
-                for event in events {
-                    self.emit(log, event);
-                }
-                return steps;
+        let mut hosts: Vec<(Key, Key)> = Vec::new();
+        for &instance_key in &touched {
+            if self.adhoc_event_hosts_sweepable(instance_key) {
+                hosts.extend(
+                    self.adhoc_event_host_candidates(instance_key)
+                        .into_iter()
+                        .map(|c| (instance_key, c)),
+                );
             }
         }
+        // Everything this window touched is swept but for these: keep them, so
+        // that the pass after each completion looks only at what that changed.
+        self.drain_watch.park_hosts(hosts, log.len());
+        while let Some((instance_key, container_key)) = self.drain_watch.next_parked_host() {
+            if !self.adhoc_event_hosts_sweepable(instance_key)
+                || !self.adhoc_event_host_drained(instance_key, container_key)
+            {
+                continue;
+            }
+            let (events, steps) =
+                self.complete_adhoc_container_now(instance_key, container_key, false);
+            if events.is_empty() && steps.is_empty() {
+                continue;
+            }
+            for event in events {
+                self.emit(log, event);
+            }
+            return steps;
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_drained_adhoc_event_host(&touched);
         followups
+    }
+
+    /// Whether the drain sweep may complete ad-hoc containers of `instance_key`.
+    fn adhoc_event_hosts_sweepable(&self, instance_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.state == ProcessInstanceState::Active)
+            && !self.cancel_is_pending(instance_key)
+    }
+
+    /// Pins the parked-host sweep to a full scan, as the sub-process sweep is:
+    /// it must leave no drained container behind.
+    #[cfg(debug_assertions)]
+    fn debug_assert_no_drained_adhoc_event_host(&mut self, touched: &BTreeSet<Key>) {
+        for &instance_key in touched {
+            if !self.adhoc_event_hosts_sweepable(instance_key) {
+                continue;
+            }
+            let containers: Vec<Key> = self
+                .state
+                .instances
+                .get(&instance_key)
+                .map(|i| i.adhoc_instances.keys().copied().collect())
+                .unwrap_or_default();
+            for container_key in containers {
+                debug_assert!(
+                    !self.adhoc_hosts_event_subprocess(instance_key, container_key)
+                        || !self.adhoc_event_host_drained(instance_key, container_key),
+                    "#4717: the drain sweep missed container {container_key}"
+                );
+            }
+        }
     }
 
     /// The compensation throw waiting on the completing sub-process `eik`, when

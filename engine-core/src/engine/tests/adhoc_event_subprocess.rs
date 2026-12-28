@@ -441,6 +441,63 @@ fn a_met_completion_condition_waits_for_a_running_one() {
     run.finish();
 }
 
+/// A met condition ends the agent's turn: a tool activated from outside drains
+/// the container while the agent job is still open, and that job goes with it.
+#[test]
+fn a_met_completion_condition_does_not_wait_for_the_agent_job() {
+    let end_listener = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    for tool in [job_task("A"), compensable("A")] {
+        for cancel_remaining in [false, true] {
+            for (claimed, handler_runs, listener) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let inner = tool.clone()
+                    + &handler_esp(false, NON_INTERRUPTING_SIGNAL)
+                    + "<bpmn:completionCondition>=true</bpmn:completionCondition>";
+                let ext = if listener {
+                    AGENT.replace("</bpmn:extensionElements>", end_listener)
+                } else {
+                    AGENT.to_string()
+                };
+                let host = adhoc(&ext, &inner).replace(
+                    r#"id="host""#,
+                    &format!(r#"id="host" cancelRemainingInstances="{cancel_remaining}""#),
+                );
+                let mut run = Run::start(parse(&host));
+                if claimed {
+                    run.claim("agent");
+                }
+                run.apply(Command::ActivateAdHocActivities {
+                    ad_hoc_instance_key: run.container(),
+                    activate_elements: vec![crate::model::AdHocActivateElement {
+                        element_id: "A".into(),
+                        variables: BTreeMap::new(),
+                    }],
+                    cancel_remaining: false,
+                });
+                if handler_runs {
+                    run.signal();
+                }
+                assert_eq!(run.open("agent").len(), 1);
+                run.complete("A");
+                if handler_runs && !cancel_remaining {
+                    assert!(run.open("next").is_empty(), "the handler still runs");
+                    run.complete("H");
+                }
+                assert!(run.open("agent").is_empty(), "the agent job is obsolete");
+                if listener && !cancel_remaining {
+                    assert!(run.open("next").is_empty(), "the listener still runs");
+                    run.complete("bye");
+                }
+                run.finish();
+            }
+        }
+    }
+}
+
 /// `end` listeners run once it has ended; it cannot trigger while they do.
 #[test]
 fn end_listeners_wait_for_it_and_find_it_disarmed() {
