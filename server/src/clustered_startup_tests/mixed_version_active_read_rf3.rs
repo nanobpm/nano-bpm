@@ -53,18 +53,26 @@ async fn served(node: &ServerImpl, key: u64) -> (bool, bool) {
     )
 }
 
-/// Waits until `node`'s own engine runs `key`.
+/// Waits until `node`'s own engine runs `key` and its Raft member counts as
+/// caught up. The engine alone is not enough: Raft publishes `last_applied`
+/// after the engine applied the entry, and until the member has latched its
+/// catch-up on that, every ACTIVE read is refused.
 async fn applied(node: &ServerImpl, key: u64) {
+    let part = node
+        .raft_registry()
+        .get(nanobpmn_engine_core::partition_of(key))
+        .expect("the node hosts the partition");
     for _ in 0..1500 {
         if matches!(
             node.process_instance_lookup_from_replica(key).await,
             Ok(Some(_))
-        ) {
+        ) && !part.awaiting_leader_state()
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("instance {key} never applied");
+    panic!("instance {key} never applied on a caught-up member");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -136,7 +144,14 @@ async fn active_reads_skip_the_fence_only_for_a_leader_without_read_index() {
     );
     let new_led = create(&n1, 0).await;
     applied(&n0, new_led).await;
-    assert_eq!(served(&n0, new_led).await, (true, true));
+    assert_eq!(
+        rf3_harness::settle(
+            async || served(&n0, new_led).await,
+            |served| *served != (true, true),
+        )
+        .await,
+        (true, true)
+    );
     // Its apply is held behind the leader's confirmed index.
     n0.owned_partitions_raft_fence_read_index_lead
         .store(1_000_000, SeqCst);
