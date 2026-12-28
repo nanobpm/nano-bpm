@@ -922,6 +922,120 @@ impl RaftPartition {
             .await?)
     }
 
+    /// The last entry this member holds of its group's log, applied or not
+    /// (#4684). An error means its core did not answer within `budget`: how
+    /// much it holds is unknown, which is not the same as nothing.
+    ///
+    /// Entries past the commit position count only while the leader they came
+    /// from is a sole voter: it never truncates its log and may have
+    /// acknowledged them before it could tell this member so. Any other group
+    /// can still drop them. A stopped core can no longer apply what it only
+    /// received, so it holds what it applied.
+    pub async fn received_log_id(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<Option<openraft::LogId<NodeId>>> {
+        Ok(self.received(budget).await?.0)
+    }
+
+    /// [`received_log_id`](Self::received_log_id), and the vote of the leader
+    /// whose entries past the commit position count, unless this member is
+    /// that leader and commits them itself.
+    async fn received(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<(
+        Option<openraft::LogId<NodeId>>,
+        Option<openraft::Vote<NodeId>>,
+    )> {
+        let applied = || self.raft.metrics().borrow().last_applied;
+        if self.is_shutdown() {
+            return Ok((applied(), None));
+        }
+        let me = self.raft.metrics().borrow().id;
+        let read = self.raft.with_raft_state(move |s| {
+            let vote = *s.vote_ref();
+            let ms = &s.membership_state;
+            let sole_voter = |node: NodeId| {
+                [ms.committed(), ms.effective()].into_iter().any(|m| {
+                    m.membership()
+                        .get_joint_config()
+                        .iter()
+                        .any(|voters| voters.len() == 1 && voters.contains(&node))
+                })
+            };
+            let leader = vote.leader_id().node_id;
+            let follows = leader != me && vote.is_committed() && sole_voter(leader);
+            let whole_log = follows || sole_voter(me);
+            (s.committed, whole_log, follows.then_some(vote))
+        });
+        let (committed, whole_log, vote) = match tokio::time::timeout(budget, read).await {
+            Ok(Ok(read)) => read,
+            // It stopped while it was asked.
+            Ok(Err(_)) => (None, false, None),
+            Err(_) => anyhow::bail!(
+                "partition {}: the raft core did not report its log within {budget:?}",
+                self.partition_id
+            ),
+        };
+        // The core publishes its log position before it takes a request, so
+        // this is at least what it held when it was asked.
+        let logged = self.raft.data_metrics().borrow().last_log;
+        Ok((
+            committed.max(logged.filter(|_| whole_log)).max(applied()),
+            vote,
+        ))
+    }
+
+    /// Applies everything this member received
+    /// ([`received_log_id`](Self::received_log_id)) to its engine, within
+    /// `budget` (#4684). For a member about to seed a new lineage from its
+    /// engine after its leader died: the last commit position a sole voter
+    /// reached is lost with it, so this member commits what it holds itself,
+    /// as the leader's next heartbeat would have.
+    pub async fn apply_received(&self, budget: std::time::Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let (Some(target), vote) = self.received(budget).await? else {
+            return Ok(());
+        };
+        let mut metrics = self.raft.metrics();
+        if metrics.borrow().last_applied >= Some(target) {
+            return Ok(());
+        }
+        let apply = async {
+            if let Some(vote) = vote {
+                let answer = self
+                    .raft
+                    .append_entries(openraft::raft::AppendEntriesRequest {
+                        vote,
+                        prev_log_id: Some(target),
+                        entries: Vec::new(),
+                        leader_commit: Some(target),
+                    })
+                    .await?;
+                anyhow::ensure!(
+                    matches!(answer, openraft::raft::AppendEntriesResponse::Success),
+                    "partition {}: its log changed while it was applied: {answer:?}",
+                    self.partition_id
+                );
+            }
+            metrics
+                .wait_for(|m| m.last_applied >= Some(target) || m.running_state.is_err())
+                .await?
+                .running_state
+                .clone()?;
+            Ok(())
+        };
+        tokio::time::timeout_at(deadline, apply)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "partition {}: the entries up to {target} are received but not applied yet",
+                    self.partition_id
+                )
+            })?
+    }
+
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
     /// a default vote, and nothing committed, applied or snapshotted.
     pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {

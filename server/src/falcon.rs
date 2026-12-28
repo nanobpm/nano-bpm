@@ -3235,12 +3235,17 @@ async fn handle_client_frame_body(
                 });
             });
         }
-        // How much of each partition this node holds (#4684): in-memory reads.
+        // How much of each partition this node holds (#4684). Spawned: it asks
+        // each Raft core, bounded, which must not stall the reader loop.
         ClientFrame::ReplicaLineage { corr } => {
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: 200,
-                body: Some(server.replica_lineage_report()),
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(server.replica_lineage_report().await),
+                });
             });
         }
         ClientFrame::RaftReadIndex {

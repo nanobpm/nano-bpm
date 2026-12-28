@@ -138,10 +138,9 @@ rebuild the group as a fresh sole-voter group seeded from its replica engine.
   leaderless passes (`NANOBPMN_LEADER_DURABLE_GRACE_TICKS`, default 3) the node
   acts. The failure detector is `peer_reachable(node)` (a dialable Falcon
   uplink; `true` for self).
-- **Single-promoter safety.** `designated_successor(p)` is the first node in
-  `replicas_of(p)` order (leader-first, deterministic) that is reachable. Every
-  survivor computes the same successor from the same replica order with no
-  coordination, so **at most one node promotes**.
+- **Single-promoter safety.** The survivor that received the most of the log takes
+  over; on a tie, the first in a replica order (owner first) that every node
+  computes alike. See the lineage gate amendment below (#4684).
 - **Promotion.** `promote_partition(p, epoch)` takes the engine actor that already
   holds the replicated state (its replica engine, or the owned actor), shuts down
   the stale group, and rebuilds a fresh single-voter group via
@@ -287,6 +286,12 @@ promoted survivor's log was in memory only. Both lost replicated work.
   It yields to a peer that leads or holds more, waits for one that is still reading
   its disk, and, if it holds nothing itself, refuses while a replica is silent.
   The decision is the pure kernel `server/src/lineage_gate.rs`.
+- **Received, not applied.** `entries` counts what the member received of a sole
+  voter's log, whether or not its engine has applied it: the dead leader may have
+  acknowledged it. The chosen node applies all of it before it claims an epoch,
+  because its announcement makes the others replace their copies. A connected peer
+  that does not say how much it holds is waited for, for 10 seconds; then it counts
+  as silent.
 - **Durable promotion.** A promoted lineage forms on the member's own `raft/p<N>`.
   It accepts writes only once its seed snapshot and its epoch stamp are on disk.
   The directory it replaces is kept until then.

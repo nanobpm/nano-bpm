@@ -9819,45 +9819,6 @@ fn cold_spill_from_env() -> Option<(u64, u64)> {
     Some((high, low))
 }
 
-/// Chooses the surviving successor for a leaderless partition, given the
-/// partition's ordered replica set (`replicas`, owner first), a parallel
-/// `reachable` mask, the cluster `num_nodes`, and the partition id `p`.
-///
-/// Rules:
-/// - A reachable owner (replica-set head) is always the successor — a live owner
-///   re-assumes leadership; it is never displaced.
-/// - When the owner is down, the orphaned partition is assigned by round-robin
-///   across the *reachable* remaining replicas, keyed by the partition's index
-///   within its owner's set (`p / num_nodes`), so a dead owner's partitions fan
-///   out evenly over the survivors instead of all landing on the first reachable
-///   one (which would leave one survivor carrying the entire failover load).
-/// - Returns `None` if no replica is reachable.
-///
-/// Pure and deterministic: `replicas`, `reachable`, and `num_nodes` are identical
-/// on every node, so all survivors independently agree on the same successor with
-/// no coordination — at most one node promotes.
-fn pick_successor(replicas: &[u32], reachable: &[bool], num_nodes: u32, p: u64) -> Option<u32> {
-    // A reachable owner (replica-set head) always re-assumes leadership.
-    if let (Some(&owner), Some(&true)) = (replicas.first(), reachable.first()) {
-        return Some(owner);
-    }
-    // Owner down (or absent): reachable remaining replicas, in replica order.
-    let candidates: Vec<u32> = replicas
-        .iter()
-        .zip(reachable.iter())
-        .skip(1)
-        .filter_map(|(&n, &up)| up.then_some(n))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let part_index = (p / num_nodes.max(1) as u64) as usize;
-    Some(candidates[part_index % candidates.len()])
-}
-
-#[cfg(test)]
-mod successor_balance_tests;
-
 /// Resolves a create request's `(by_id, by_key, by_version)` selector against
 /// the engine state to `(process_id, selector_key, selector_version)` for a
 /// [`Command::create_instance_versioned`]:
@@ -26588,10 +26549,13 @@ impl ServerImpl {
             }
             // #4684: the longest reachable history takes over, not the first.
             let successor = match &view {
-                Some(view) => !self.hold_if_only_on_disk(p) && self.may_take_over(p, view),
-                None => self.designated_successor(p).await == Some(me as u32),
+                Some(view) => {
+                    !self.hold_if_only_on_disk(p).await && self.may_take_over(p, view).await
+                }
+                None => self.may_take_over_ungated(p).await,
             };
-            if successor {
+            // Before the claim: the epoch it registers is this node's rank.
+            if successor && self.apply_received_log(p).await {
                 let next_epoch = self.lineage_claim(p, self.next_promotion_epoch(p), view.as_ref());
                 tracing::warn!(
                     "leader-durable: partition {p} leaderless; node {me} self-promoting (epoch {next_epoch})"
@@ -26639,20 +26603,6 @@ impl ServerImpl {
         // beside the live, refusing voter.
         let probe = self.peers.link_fresh_probe(node).await.map(|_link| ());
         promotion_witness_answered(&probe)
-    }
-
-    /// The deterministic surviving successor for partition `p`: probes each
-    /// replica's reachability, then delegates the (pure) choice to
-    /// [`pick_successor`]. Returns `None` if no replica is reachable (impossible
-    /// in practice: `self` is always reachable to itself).
-    async fn designated_successor(&self, p: u64) -> Option<u32> {
-        let topo = self.engine.topology();
-        let replicas = topo.replicas_of(p);
-        let mut reachable = Vec::with_capacity(replicas.len());
-        for &n in &replicas {
-            reachable.push(self.peer_reachable(n).await);
-        }
-        pick_successor(&replicas, &reachable, topo.num_nodes(), p)
     }
 
     /// Reserves the next promotion epoch for partition `p` (current max + 1) and
@@ -26840,6 +26790,10 @@ impl ServerImpl {
         }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
+        // The one place every promotion passes before it seeds from the engine.
+        if !self.apply_received_log(p).await {
+            return None;
+        }
         let me = u64::from(self.engine.topology().node_id);
         // #3479 review: re-validate the claim now that the rebuild lock is
         // held. A peer promotion adopted while this one queued supersedes it
