@@ -699,7 +699,8 @@ impl RaftPartition {
         )
         .await?;
         if let Err(e) = part.ensure_fresh_receiver_state().await {
-            part.raft.shutdown().await.ok();
+            // Close its log too: the caller's retry discards `log_dir`.
+            part.retire().await.ok();
             return Err(e);
         }
         // The member directory was (re)created by the log and snapshot setup,
@@ -707,7 +708,8 @@ impl RaftPartition {
         // durable (the directory and its parent) before the receiver can be
         // confirmed as a durable hand-off target; fail closed otherwise.
         if let Err(e) = sync_member_dir_barrier(&log_dir) {
-            part.raft.shutdown().await.ok();
+            // Close its log too: the caller's retry discards `log_dir`.
+            part.retire().await.ok();
             return Err(e.into());
         }
         Ok(part)
@@ -1276,7 +1278,26 @@ impl RaftPartition {
     }
 
     /// [`retire`](Self::retire) with an explicit drain bound.
+    ///
+    /// Also closes the durable log (#4684): what it still deferred is flushed
+    /// and its background flusher joined, so the caller may move, replace or
+    /// reopen the member directory.
     pub async fn retire_within(
+        &self,
+        bound: std::time::Duration,
+    ) -> std::io::Result<LifecycleExclusive> {
+        let exclusive = self.shut_down_and_drain(bound).await?;
+        if let Some(flusher) = self.log_flusher.clone() {
+            tokio::task::spawn_blocking(move || flusher.flush_and_close())
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+        Ok(exclusive)
+    }
+
+    /// Shuts the core down and joins its state-machine work; the durable log
+    /// stays open.
+    async fn shut_down_and_drain(
         &self,
         bound: std::time::Duration,
     ) -> std::io::Result<LifecycleExclusive> {
@@ -1322,9 +1343,9 @@ impl RaftPartition {
     ///
     /// Halts the state machine first, so an install that has not published
     /// yet (including one parked on an [`InstallBarrier`](super::InstallBarrier))
-    /// refuses to publish, then [`retire`](Self::retire)s the member, which
-    /// shuts the core down, drains and refuses received snapshot chunk writes,
-    /// and joins every apply, detached snapshot build and install through the
+    /// refuses to publish, then drains the member like
+    /// [`retire`](Self::retire), which shuts the core down, drains and refuses
+    /// received snapshot chunk writes, and joins every apply, detached snapshot build and install through the
     /// engine lifecycle lock. A durable directory is left
     /// exactly as the crash found it.
     pub async fn crash(&self) -> std::io::Result<()> {
@@ -1335,15 +1356,22 @@ impl RaftPartition {
             let _publish = self.sm_engine.snapshot_publish_lock().await;
             self.sm_halt.halt();
         }
-        let retired = self.retire().await.map(drop);
-        // Stop and join the durable log flusher, so it can never persist this
-        // member's `state.json` over a successor's reopened directory.
+        let retired = self.shut_down_and_drain(RETIRE_DRAIN_BOUND).await.map(drop);
+        // Unlike a retirement, a crash flushes nothing. Stop and join the
+        // durable log flusher, so it can never persist this member's
+        // `state.json` over a successor's reopened directory.
         if let Some(flusher) = self.log_flusher.clone() {
             tokio::task::spawn_blocking(move || flusher.stop_and_join())
                 .await
                 .map_err(std::io::Error::other)?;
         }
         retired
+    }
+
+    /// TEST-ONLY (#4684): whether the durable log is fenced against writes.
+    #[cfg(test)]
+    pub(super) fn log_is_closed(&self) -> bool {
+        self.log_flusher.as_ref().is_some_and(|f| f.is_stopped())
     }
 
     /// TEST-ONLY (#4497): arms a one-shot barrier this member's next snapshot

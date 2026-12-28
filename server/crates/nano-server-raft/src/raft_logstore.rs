@@ -747,11 +747,12 @@ impl Drop for Inner {
         // for a destructor flush already under way instead of returning while
         // it still writes over a successor's markers.
         let fence = Arc::clone(&self.fence);
-        let _gate = fence.writes.lock().unwrap_or_else(|e| e.into_inner());
-        if fence.is_stopped() {
-            return;
+        let mut gate = fence.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if !fence.is_stopped() {
+            let _ = self.flush_async();
         }
-        let _ = self.flush_async();
+        *gate = true;
+        fence.dropped.notify_all();
     }
 }
 
@@ -795,13 +796,51 @@ pub struct FlusherStop {
     stopped: std::sync::atomic::AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Held by a destructor flush across its fence check and its writes, so
-    /// `stop_and_join` can drain a write already started (#4497).
-    writes: Mutex<()>,
+    /// `stop_and_join` can drain a write already started (#4497). `true` once
+    /// the destructor is through.
+    writes: Mutex<bool>,
+    /// Signals `writes` turning `true`.
+    dropped: std::sync::Condvar,
+    /// The store this handle stops; unset only in a bare test handle.
+    store: std::sync::OnceLock<Weak<Mutex<Inner>>>,
 }
 
 impl FlusherStop {
-    fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Closes the log for a planned retirement (#4684): makes everything the
+    /// store still defers durable, then fences and joins its writers. After
+    /// `Ok`, the directory can be moved, replaced or reopened. After an error
+    /// the store is still open and nothing may touch the directory. Idempotent:
+    /// a store already stopped writes nothing. Blocks on disk I/O.
+    pub(crate) fn flush_and_close(&self) -> io::Result<()> {
+        match self.store.get().map(Weak::upgrade) {
+            Some(Some(store)) => {
+                let mut inner = store.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.is_stopped() {
+                    inner.flush_async()?;
+                    // Raised under the store lock, so nothing is deferred
+                    // between the flush and the fence.
+                    self.stopped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            // The last owner is dropping the store: let its flush finish
+            // instead of fencing it off.
+            Some(None) => {
+                let gate = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+                drop(
+                    self.dropped
+                        .wait_while(gate, |done| !*done)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+            None => {}
+        }
+        self.stop_and_join();
+        Ok(())
     }
 
     /// Stops the flusher and waits for its thread to exit. Idempotent; a store
@@ -1460,6 +1499,7 @@ impl RaftLogStore {
             #[cfg(test)]
             offloaded_started: Arc::default(),
         };
+        let _ = store.flusher.store.set(Arc::downgrade(&store.inner));
         crate::metrics::raft_log_delta(entries, log_bytes as i64);
         crate::metrics::raft_log_ram_delta(ram_total as i64);
         // A recovered tail loads fully resident; demote its cold prefix so a
@@ -2890,6 +2930,52 @@ mod tests {
         // Idempotent.
         store.flusher_handle().stop_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4684: closing a retired store first makes its deferred marker durable,
+    /// then writes nothing more, even with the directory moved away and a
+    /// successor's in its place.
+    #[tokio::test]
+    async fn a_closed_store_flushes_once_and_never_writes_to_a_successor() {
+        use openraft::storage::RaftLogStorage;
+
+        let dir = tmp_dir("flush-and-close");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.force_defer_committed(true);
+        store.save_committed(Some(log_id(11))).await.unwrap();
+        store.flusher_handle().flush_and_close().unwrap();
+        let on_disk: PersistedState = read_json(&state_path(&dir)).unwrap().unwrap();
+        assert_eq!(on_disk.committed, Some(log_id(11)), "nothing is lost");
+
+        // Dirty again (a late writer), with the directory gone.
+        store.save_committed(Some(log_id(12))).await.unwrap();
+        let moved = dir.with_extension("superseded");
+        fs::rename(&dir, &moved).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        store.flusher_handle().flush_and_close().unwrap();
+        fs::create_dir(&dir).unwrap();
+        drop(store);
+        assert!(!state_path(&dir).exists(), "the successor is untouched");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&moved);
+    }
+
+    /// #4684: closing a store its last owner already dropped returns, and
+    /// keeps what the destructor flushed.
+    #[tokio::test]
+    async fn closing_a_dropped_store_keeps_its_last_flush() {
+        use openraft::storage::RaftLogStorage;
+
+        let dir = tmp_dir("close-dropped");
+        let mut store = RaftLogStore::open(&dir).unwrap();
+        store.force_defer_committed(true);
+        store.save_committed(Some(log_id(11))).await.unwrap();
+        let handle = store.flusher_handle();
+        drop(store);
+        handle.flush_and_close().unwrap();
+        let on_disk: PersistedState = read_json(&state_path(&dir)).unwrap().unwrap();
+        assert_eq!(on_disk.committed, Some(log_id(11)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #4497: a reader that outlives a crash (a replication task still

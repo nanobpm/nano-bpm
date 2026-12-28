@@ -782,3 +782,104 @@ async fn a_new_voter_fences_at_its_epoch_before_the_completion_arrives() {
         shutdown_cluster(&nodes, handles).await;
     }
 }
+
+/// What both peers of `p` report when they hold nothing of it.
+fn both_peers_empty(p: u64) -> LineageView {
+    let empty = || {
+        serde_json::json!({ "partitions": { p.to_string(): {
+            "leads": false,
+            "history": { "epoch": 0, "term": 0, "entries": 0 },
+        }}})
+    };
+    LineageView::default()
+        .with_report(0, empty())
+        .with_report(2, empty())
+}
+
+/// #4773 review: the first read of an owned partition's disk fails. The
+/// recovery tick reads it again, so the partition leads from its own data once
+/// the disk works, without a restart or an announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owned_copy_unreadable_at_boot_is_read_again_and_leads() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    assert!(
+        node.handle_promotion(p, 99, u64::from(OBSERVER)).await,
+        "adopted"
+    );
+    drive_to(node, p, 99, CrashPoint::Released)
+        .await
+        .expect("the vote moved");
+    let dir = crash_seeded(node, p).await;
+    let stamp = dir.join("lineage.json");
+    let aside = dir.join("lineage.aside");
+    std::fs::rename(&stamp, &aside).expect("stamped");
+    std::fs::create_dir(&stamp).expect("block the read");
+
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    assert!(node.lineage_held(p) && node.known_disk_copy(p).is_none());
+    let view = both_peers_empty(p);
+    assert_eq!(node.resolve_lineage(p, &view).await, None, "still broken");
+    assert!(node.lineage_held(p), "nothing leads over an unread copy");
+
+    std::fs::remove_dir(&stamp).expect("unblock");
+    std::fs::rename(&aside, &stamp).expect("restore");
+    assert_eq!(
+        node.resolve_lineage(p, &view).await,
+        Some(crate::lineage_gate::LineageVerdict::Lead)
+    );
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+    let core = node.raft_registry().get(p).expect("hosted");
+    assert!(core.has_durable_log(), "from its own data");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: the same for a partition whose directory turns out to hold
+/// nothing of this node's own, because another node owns it or because an
+/// adoption superseded it. Boot would have hosted a receiver, so the retry does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_copy_unreadable_at_boot_ends_as_a_receiver() {
+    for adopted in [false, true] {
+        let (nodes, handles, owned, root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        let p = if adopted {
+            assert!(node.handle_promotion(owned, 99, observer).await, "adopted");
+            owned
+        } else {
+            (owned + 1) % 3
+        };
+        restart_member(node, p).await;
+        let blocked = if adopted {
+            crate::adopted_lineage::record_path(root.path())
+        } else {
+            node.raft_member_dir(p).expect("dir").join("lineage.json")
+        };
+        let aside = root.path().join("aside");
+        if adopted {
+            std::fs::rename(&blocked, &aside).expect("on record");
+        }
+        std::fs::create_dir_all(&blocked).expect("block the read");
+
+        node.read_lineages_at_boot(|_| false).await;
+        node.settle_lineage_peers();
+        let view = both_peers_empty(p);
+        assert_eq!(node.resolve_lineage(p, &view).await, None);
+        assert!(node.lineage_held(p), "{adopted}: still broken");
+        assert!(node.raft_registry().get(p).is_none(), "{adopted}");
+
+        std::fs::remove_dir(&blocked).expect("unblock");
+        if adopted {
+            std::fs::rename(&aside, &blocked).expect("restore");
+        }
+        assert_eq!(node.resolve_lineage(p, &view).await, None);
+        assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+        let core = node.raft_registry().get(p).expect("hosted");
+        assert!(!core.has_durable_log(), "{adopted}: a blank receiver");
+        assert!(core.raft.metrics().borrow().last_applied.is_none());
+        let pin = adopted.then_some((99, observer));
+        assert_eq!(node.receiver_adopted_for(p), pin, "the pin stands");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}

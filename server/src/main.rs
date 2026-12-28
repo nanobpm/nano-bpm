@@ -26953,6 +26953,7 @@ impl ServerImpl {
         );
         if let Err(e) = part.initialize(members).await {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
@@ -26960,7 +26961,7 @@ impl ServerImpl {
                 "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
                  promotion superseded it during the rebuild"
             );
-            part.raft.shutdown().await.ok();
+            self_promotion_server::retire_uninstalled_member(&part).await;
             return None;
         }
         if !require_seeded {

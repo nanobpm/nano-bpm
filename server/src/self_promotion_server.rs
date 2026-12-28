@@ -109,6 +109,18 @@ impl LineageView {
     }
 }
 
+/// Closes a member that was built but never installed: no later rebuild finds
+/// it to retire, and whoever holds the rebuild lock next replaces its
+/// directory (#4684).
+pub(crate) async fn retire_uninstalled_member(part: &RaftPartition) {
+    if let Err(e) = part.retire().await {
+        tracing::error!(
+            partition = part.partition_id,
+            "raft: retiring a member that was never installed: {e}"
+        );
+    }
+}
+
 #[cfg(test)]
 impl ServerImpl {
     /// Forgets what a process restart forgets of the lineage gate.
@@ -402,13 +414,21 @@ impl ServerImpl {
         &self,
         p: u64,
     ) -> std::io::Result<Option<crate::adopted_lineage::AdoptedPartition>> {
+        Ok(self
+            .adoption_record(p)?
+            .filter(|e| e.handoff_reserved && !e.handoff_preparing))
+    }
+
+    /// The durable adoption of `p`.
+    fn adoption_record(
+        &self,
+        p: u64,
+    ) -> std::io::Result<Option<crate::adopted_lineage::AdoptedPartition>> {
         let Some(root) = self.observer_promotion_root() else {
             return Ok(None);
         };
         let record = crate::adopted_lineage::read_record(&root).map_err(std::io::Error::other)?;
-        Ok(record
-            .and_then(|r| r.of(p))
-            .filter(|e| e.handoff_reserved && !e.handoff_preparing))
+        Ok(record.and_then(|r| r.of(p)))
     }
 
     /// Reads this node's copy of `p`. The caller holds the rebuild lock, and
@@ -621,6 +641,9 @@ impl ServerImpl {
             self.unhold_lineage(p);
             return None;
         }
+        if !locked(&self.lineage.disk).contains_key(&p) && !self.retry_unread_lineage(p).await {
+            return None;
+        }
         let mut local = locked(&self.lineage.disk).get(&p).copied()?;
         if local.kind != LocalKind::Forming
             && let Some(dir) = self.raft_member_dir(p)
@@ -698,6 +721,64 @@ impl ServerImpl {
             LineageVerdict::Wait | LineageVerdict::Refuse(_) => self.hold_lineage(p, reason),
         }
         Some(verdict)
+    }
+
+    /// Held `p` has no copy on record: its disk could not be read at boot, so
+    /// boot hosted nothing. Reads it again. `true`: a copy is on record now and
+    /// the gate decides. Without one there is nothing to weigh, and `p` is
+    /// hosted as boot would have: as a receiver. The caller holds the rebuild
+    /// lock.
+    async fn retry_unread_lineage(&self, p: u64) -> bool {
+        let hosted = || self.raft.get(p).is_some_and(|m| !m.is_shutdown());
+        if hosted() {
+            // An announcement hosted it meanwhile; its directory is in use.
+            self.unhold_lineage(p);
+            return false;
+        }
+        if !self.lineage_held(p) || !self.lineage_readable(p).await {
+            return false;
+        }
+        if locked(&self.lineage.disk).contains_key(&p) {
+            return true;
+        }
+        if self.promotion_adoption_pending(p) {
+            // The announcement's own rebuild hosts the receiver.
+            return false;
+        }
+        let adopted = match self.adoption_record(p) {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.hold_lineage(p, format!("its adoption record cannot be read: {e}"));
+                return false;
+            }
+        };
+        let Some(engine) = self
+            .retire_and_resolve_engine(p, RebuildEngineMode::Receiver)
+            .await
+        else {
+            self.hold_lineage(p, "it has no healthy engine".to_string());
+            return false;
+        };
+        let transport = self.raft_transport_for_start().await;
+        if let Some(entry) = adopted {
+            self.host_adopted_receiver_locked(p, entry, engine, transport)
+                .await;
+        } else {
+            let me = u64::from(self.engine.topology().node_id);
+            match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await {
+                Ok(part) => self.raft.insert(Arc::new(part)),
+                Err(e) => tracing::error!(
+                    partition = p,
+                    "leader-durable: cannot host this partition as a receiver: {e:#}"
+                ),
+            }
+        }
+        if hosted() {
+            self.unhold_lineage(p);
+        } else {
+            self.hold_lineage(p, "it cannot be hosted as a receiver".to_string());
+        }
+        false
     }
 
     /// Resumes the durable receiver of a reserved hand-off once the gate let
