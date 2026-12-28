@@ -265,6 +265,11 @@ impl DocumentTail {
         true
     }
 
+    /// The newest change's number.
+    pub(crate) fn head(&self) -> u64 {
+        self.inner().head
+    }
+
     /// The bytes held for the standby; more than any budget once broken.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.inner()
@@ -402,11 +407,181 @@ pub(crate) fn document_files(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+/// The id of the document whose metadata file `path` is.
+pub(crate) fn metadata_id(path: &Path) -> Option<&str> {
+    let is_metadata = path.extension().and_then(|e| e.to_str()) == Some("json");
+    let id = path.file_stem()?.to_str()?;
+    (is_metadata && validate_document_id(id).is_ok()).then_some(id)
+}
+
+/// The ids of every document in a store directory, sorted.
+fn document_ids(dir: &Path) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        ids.extend(metadata_id(&entry?.path()).map(str::to_string));
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// `None` when there is no such file.
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// One digest over every document in a store directory: its id, its metadata
+/// (which names the content hash) and its content's size. The source and the
+/// standby compare it at the fence (ADR 0074 section 2, #4548). It reads no
+/// content, since writes are paused meanwhile; [`check_contents`] does, before.
+/// The caller excludes changes.
+pub(crate) fn inventory(dir: &Path) -> io::Result<String> {
+    use std::fmt::Write as _;
+    let mut all = String::new();
+    for id in document_ids(dir)? {
+        let (bin, json) = document_files(dir, &id);
+        // Neither alone is a document.
+        if let (Some(meta), Some(content)) =
+            (if_present(fs::read(json))?, if_present(fs::metadata(bin))?)
+        {
+            let _ = writeln!(all, "{id} {} {}", content_hash(&meta), content.len());
+        }
+    }
+    Ok(content_hash(all.as_bytes()))
+}
+
+/// Checks the content of every document in the store directory `dir` against
+/// its content hash, for a store no one applies to meanwhile.
+pub(crate) fn check_contents(dir: &Path) -> io::Result<()> {
+    check_contents_with(dir, &|p: &Path| fs::read(p))
+}
+
+/// [`check_contents`] reading content through `read_content`, so a test can
+/// interleave a change with the check.
+pub(crate) fn check_contents_with(
+    dir: &Path,
+    read_content: &dyn Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    recheck_contents(dir, &suspect_contents_with(dir, read_content)?)
+}
+
+/// The ids of the documents in the standby's directory `dir` whose content
+/// looks damaged. [`apply`] may run meanwhile, so a read can race with a
+/// change: [`recheck_contents`] decides, where nothing applies.
+pub(crate) fn suspect_contents(dir: &Path) -> io::Result<Vec<String>> {
+    suspect_contents_with(dir, &|p: &Path| fs::read(p))
+}
+
+fn suspect_contents_with(
+    dir: &Path,
+    read_content: &dyn Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<String>> {
+    let mut suspects = Vec::new();
+    for id in document_ids(dir)? {
+        let (bin, json) = document_files(dir, &id);
+        let Some(meta) = if_present(fs::read(&json))? else {
+            continue;
+        };
+        if intact(&meta, if_present(read_content(&bin))?) {
+            continue;
+        }
+        // `apply` removes the metadata before it touches the content, but a
+        // replayed change writes the same metadata again: the document looks
+        // damaged only if its content still fails once the metadata is back.
+        if if_present(fs::read(&json))?.as_ref() == Some(&meta)
+            && !intact(&meta, if_present(read_content(&bin))?)
+        {
+            suspects.push(id);
+        }
+    }
+    Ok(suspects)
+}
+
+/// Fails if one of the documents `ids` in `dir` that still has metadata does
+/// not match its content hash. The caller excludes changes.
+pub(crate) fn recheck_contents(dir: &Path, ids: &[String]) -> io::Result<()> {
+    for id in ids {
+        let (bin, json) = document_files(dir, id);
+        let Some(meta) = if_present(fs::read(&json))? else {
+            continue;
+        };
+        if !intact(&meta, if_present(fs::read(&bin))?) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("document {id} does not match its content hash"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `content` is what the metadata `meta` names.
+fn intact(meta: &[u8], content: Option<Vec<u8>>) -> bool {
+    serde_json::from_slice::<StoredMetadata>(meta).is_ok_and(|m| {
+        content.is_some_and(|c| c.len() as i64 == m.size && content_hash(&c) == m.content_hash)
+    })
+}
+
+/// Refuses a store in `dir` holding content without metadata: what a
+/// follower killed inside [`apply`] leaves of a document it was replacing or
+/// storing, which the store would then answer as missing. Only for a store no
+/// one applies to meanwhile (a takeover without the source).
+pub(crate) fn check_complete(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| path.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .filter(|id| validate_document_id(id).is_ok())
+        else {
+            continue;
+        };
+        if !document_files(dir, id).1.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "document {id} has content but no metadata: a change to it was cut off, so \
+                     this store may have lost it; go live with the source reachable, or remove \
+                     {} if the document is not wanted",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Applies the source's `changes`, in order, to the standby's documents in
+/// `dir`; `fetch` gets a stored document's content. Only the last change to
+/// each document is applied: a deletion that a later upload replaces would
+/// otherwise leave neither version for a while, and a follower that ends then
+/// has lost a document no takeover could miss (#4548). As it is, the old
+/// content stays until the new one is on disk.
+pub(crate) fn apply_all<E>(
+    dir: &Path,
+    changes: &[DocumentChange],
+    mut fetch: impl FnMut(&DocumentChange) -> Result<Vec<u8>, E>,
+    failed: impl Fn(io::Error) -> E,
+) -> Result<(), E> {
+    let last: std::collections::HashMap<&str, u64> =
+        changes.iter().map(|c| (c.id.as_str(), c.seq)).collect();
+    for change in changes {
+        if last.get(change.id.as_str()) == Some(&change.seq) {
+            let content = fetch(change)?;
+            apply(dir, change, &content).map_err(&failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies one change of the source to the standby's documents in `dir`,
@@ -438,16 +613,20 @@ pub(crate) fn apply(dir: &Path, change: &DocumentChange, content: &[u8]) -> io::
 /// the data-directory lock); a crash leaves at most this one behind.
 fn write_durable(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(".tmp-standby");
-    let mut f = File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
+    write_synced(&tmp, bytes)?;
     fs::rename(&tmp, path)
+}
+
+/// Writes a file and syncs its content, not its name ([`sync_dir`]).
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Makes the applied changes durable up to the data directory `root`: the
 /// entries in `dir`, and `dir` itself and every directory between them, which
-/// the first document may have created. Always all of them: a follower killed
+/// the attach may have created. Always all of them: a follower killed
 /// before this ran finds them already there.
 pub(crate) fn sync_dirs(dir: &Path, root: &Path) -> io::Result<()> {
     sync_dirs_with(dir, root, &sync_dir)
@@ -464,14 +643,66 @@ pub(crate) fn sync_dirs_with(
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+/// Creates `dir` with every missing directory above it, durably. Always syncs
+/// all the parents: a start that was killed, or whose sync failed, leaves its
+/// directories behind for the next one to find.
+pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
+    create_dirs_with(dir, &sync_dir)
+}
+
+/// A parent is synced before anything is created in it. One that this process
+/// can never sync (say, it may not read it) therefore holds nothing it created,
+/// and is left as it is when the next directory down exists.
+pub(crate) fn create_dirs_with(
+    dir: &Path,
+    sync: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    let mut children: Vec<&Path> = dir.ancestors().collect();
+    children.pop();
+    for child in children.into_iter().rev() {
+        let parent = match child.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let synced = sync(parent)
+            .map_err(|e| io::Error::new(e.kind(), format!("syncing {}: {e}", parent.display())));
+        if !child.is_dir() {
+            synced?;
+            match fs::create_dir(child) {
+                Err(_) if child.is_dir() => {}
+                created => created?,
+            }
+            sync(parent)?;
+        } else if let Err(e) = synced
+            && !matches!(
+                e.kind(),
+                PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
+            )
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Makes the names in `dir` durable. Only Unix can, and only there is a store
+/// handed over ([`nano_server_storage::handover::check_platform`]).
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        File::open(dir)?.sync_all()
-    }
+    sync_opened(&File::open(dir)?)?;
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+    let _ = dir;
+    Ok(())
+}
+
+/// Syncs a file or directory opened for reading, which only Unix allows.
+#[cfg(unix)]
+pub(crate) fn sync_opened(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_opened(_: &File) -> io::Result<()> {
+    Ok(())
 }

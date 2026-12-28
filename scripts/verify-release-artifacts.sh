@@ -13,11 +13,18 @@
 # matrix job is named literally `Build ${{ matrix.asset }}` (#2860), so skipped
 # jobs and unexpanded (`${{`) names are excluded.
 #
-# Usage: verify-release-artifacts.sh <dir>
+# A leg may ship companion binaries next to its asset (#4599: nano-exporter
+# with each server binary). Each `<asset-prefix>=<companion-prefix>` argument
+# adds, for every leg asset starting with <asset-prefix>, the same name with
+# that prefix swapped for <companion-prefix>, so the companion set is derived
+# from the same legs and a missing companion fails like a missing leg.
+#
+# Usage: verify-release-artifacts.sh <dir> [<asset-prefix>=<companion-prefix> ...]
 # Env:   GH_TOKEN (actions: read), GITHUB_REPOSITORY, GITHUB_RUN_ID
 set -euo pipefail
 
-dir="${1:?usage: verify-release-artifacts.sh <dir>}"
+dir="${1:?usage: verify-release-artifacts.sh <dir> [<asset-prefix>=<companion-prefix> ...]}"
+shift
 : "${GITHUB_REPOSITORY:?}" "${GITHUB_RUN_ID:?}"
 
 # shellcheck disable=SC2016 # `${{` is a literal jq string, not a shell expansion
@@ -28,6 +35,22 @@ if [ -z "$expected" ]; then
   echo "::error::no 'Build <asset>' jobs found in run $GITHUB_RUN_ID; cannot verify the artifact set" >&2
   exit 1
 fi
+legs="$expected"
+for map in "$@"; do
+  from="${map%%=*}"; to="${map#*=}"
+  if [ "$from" = "$map" ] || [ -z "$from" ] || [ -z "$to" ]; then
+    echo "::error::bad companion mapping '$map' (want <asset-prefix>=<companion-prefix>)" >&2
+    exit 2
+  fi
+  companions="$(printf '%s\n' "$legs" | while IFS= read -r a; do
+    if [[ "$a" == "$from"* ]]; then printf '%s%s\n' "$to" "${a#"$from"}"; fi
+  done)"
+  if [ -z "$companions" ]; then
+    echo "::error::no build leg asset starts with '$from'; companion '$to' cannot be derived" >&2
+    exit 1
+  fi
+  expected="$(printf '%s\n%s\n' "$expected" "$companions" | LC_ALL=C sort -u)"
+done
 # No exemption for SHA256SUMS: this runs before the manifest is written, so a
 # downloaded one would be hashed into (and attested in) the new manifest.
 actual="$(cd "$dir" && ls -A | LC_ALL=C sort)"

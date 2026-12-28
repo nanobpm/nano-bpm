@@ -19,6 +19,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use nano_server_storage::basecopy::MANIFEST_NAME;
 use nano_server_storage::handover::{ABORTS_NAME, HANDOVER_NAME, Record};
 
 use super::*;
@@ -107,6 +108,13 @@ fn has_sealed(dir: &Path) -> bool {
     })
 }
 
+/// Those of `acked` that the journal in `dir` does not recover.
+fn lost_writes(dir: &Path, acked: &BTreeSet<String>) -> BTreeSet<String> {
+    let (engine, _) = seglog::recover(dir).unwrap();
+    let lost = |k: &&String| engine.instance(k.parse().unwrap()).is_none();
+    acked.iter().filter(lost).cloned().collect()
+}
+
 fn inode(path: &Path) -> String {
     fs::symlink_metadata(path).unwrap().ino().to_string()
 }
@@ -175,6 +183,7 @@ impl Hosts {
     fn both_lose_power(&self) {
         self.lose_power(&self.source_dir());
         self.lose_power(&self.root.join("outbox"));
+        self.lose_power(&self.root.join("documents"));
         self.lose_power(&self.standby_dir());
         // The operator's copy of the release is never synced.
         let _ = fs::remove_file(self.proof());
@@ -240,7 +249,7 @@ impl Hosts {
         if !on_b {
             self.standby_refuses_to_serve();
         }
-        finish_go_live(self, &mut source, acked, at, on_a);
+        finish_go_live(self, &mut source, &[], acked, &Known::new(), at, on_a);
     }
 
     fn standby_refuses_to_serve(&self) {
@@ -564,7 +573,7 @@ fn cut_journal(lost: Lost, inherited: bool, step: &str, appended: bool, sealed: 
     } else {
         // The source still knows the standby, which goes on from its journal.
         hosts.standby_refuses_to_serve();
-        finish_go_live(&hosts, &mut source, acked, &at, false);
+        finish_go_live(&hosts, &mut source, &[], acked, &Known::new(), &at, false);
     }
 }
 
@@ -654,6 +663,69 @@ fn every_write_of_an_aborted_go_live_is_cut() {
     drop(source);
     assert_eq!(hosts.durable_changes(HANDOVER_NAME), 3, "settled, removed");
     assert_eq!(hosts.durable_changes(ABORTS_NAME), 1, "one abort");
+}
+
+/// A rollback returns to the source's own documents. Those it acknowledged
+/// right before the go-live are still as the clients left them after a power
+/// loss, and so are those from before the attach (#4548).
+#[test]
+fn a_rollback_after_a_power_loss_keeps_the_documents() {
+    let hosts = Hosts::new("documents");
+    let (ours, theirs) = stores(&hosts);
+    let mut source = hosts.source(&local(&ours));
+    let mut known = Known::new();
+    for id in ["kept", "deleted", "replaced"] {
+        put(source.port, &mut known, id, "before the attach");
+    }
+    hosts.attach();
+    remove(source.port, &mut known, "deleted");
+    remove(source.port, &mut known, "replaced");
+    put(source.port, &mut known, "replaced", "after the attach");
+    put(source.port, &mut known, "new", "after the attach");
+    let (code, _, err) = hosts.go_live(&local(&theirs));
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    source.kill();
+    hosts.both_lose_power();
+    for (sub, dir) in [
+        ("rollback-release", hosts.standby_dir()),
+        ("rollback-resume", hosts.source_dir()),
+    ] {
+        let (code, _, err) = hosts.rollback(sub, &dir, &[]);
+        assert_eq!(code, 0, "{sub}: {err}");
+    }
+    let source = hosts.source(&local(&ours));
+    serves_documents(source.port, &known);
+}
+
+/// The shim's own link to each file is hidden from the server, and no other: a
+/// base copy that shares a file with another directory is refused here too.
+#[test]
+fn a_real_second_hard_link_is_still_refused() {
+    let hosts = Hosts::new("linked");
+    let mut source = hosts.source(&[]);
+    let acked = create_n(source.port, 5);
+    hosts.attach();
+    source.kill();
+    // The finished copy that the standby pulled.
+    let copy = hosts.root.join("outbox");
+    let env: Vec<_> = hosts.shared_env().collect();
+    let other = hosts.root.join("other");
+    for name in [MANIFEST_NAME, "journal.jsonl"] {
+        let file = copy.join(name);
+        let links = || fs::metadata(&file).unwrap().nlink();
+        assert_eq!(links(), 2, "{name}: itself and its pin");
+        fs::hard_link(&file, &other).unwrap();
+        assert_eq!(links(), 3, "{name}");
+        let (code, _, err) = run_refused(Node::command(&copy, &env));
+        assert_eq!(code, 2, "{name}: {err}");
+        let expected = format!("{name} has more than one hard link");
+        assert!(err.contains(&expected), "{name}: {err}");
+        fs::remove_file(&other).unwrap();
+    }
+    // With only the pins left, the same copy is adopted and served.
+    let node = Node::boot(&copy, &env);
+    holds_all(node.port, &acked);
 }
 
 /// The control for lost writes: a source whose journal never becomes durable

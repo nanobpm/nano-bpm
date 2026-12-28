@@ -48,6 +48,11 @@
 //! is upgraded, the result survives snapshot recovery, and the old binary
 //! refuses the upgraded data.
 //!
+//! `a_promoted_observer_admits_no_ungranted_caller_after_a_real_rolling_upgrade`
+//! (#4304) adds an observer (ADR 0072) that lags the roll of an enforcing
+//! cluster: once the voters delegate to the engine its links carry no command,
+//! and after its own upgrade and promotion it admits no ungranted caller.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (workflow
 //! `upgrade-harness.yml`, nightly and on merge batches).
@@ -62,6 +67,9 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+mod server_guard;
+#[path = "support/standby_attach.rs"]
+mod standby_attach;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -74,8 +82,12 @@ use nano_server_raft::raft::{
     HOLD_REGISTRATION_ENV,
 };
 
+/// The voting members of every cluster (also its RF). Observers, when a
+/// scenario adds them ([`Cluster::with_observer`]), take the ids after them.
 const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
+/// The observer's member id in a [`Cluster::with_observer`] cluster.
+const OBSERVER: usize = NODES;
 
 /// Log line a new member writes when it refuses an old peer because the
 /// replicated state already depends on the latched capability
@@ -92,7 +104,23 @@ fn feature() -> String {
 /// (`nano-server-raft` `raft.rs`). An unsupported capability name fails the
 /// test instead of silently checking another latch's bit.
 fn envelope_field() -> &'static str {
-    match feature().as_str() {
+    let feature = feature();
+    envelope_field_of(&feature)
+        .unwrap_or_else(|| panic!("unsupported NANO_UPGRADE_FEATURE {feature:?}"))
+}
+
+/// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
+/// latch, so the generic latch test skips them.
+const NOT_A_LATCH: [&str; 4] = [
+    ENFORCEMENT_FEATURE,
+    DELEGATION_FEATURE,
+    SEQUENCE_FLOW_IDS_FEATURE,
+    STANDBY_ATTACH_FEATURE,
+];
+
+/// [`envelope_field`] of `feature`; `None` when it is no supported latch.
+fn envelope_field_of(feature: &str) -> Option<&'static str> {
+    Some(match feature {
         "message-correlation-ack-v1" => "remote_buffered_delivery",
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
@@ -101,7 +129,30 @@ fn envelope_field() -> &'static str {
         "signal-output-staging-v1" => "signal_output_staging",
         "adhoc-container-outputs-v1" => "adhoc_container_outputs",
         ACTIVATION_FEATURE => "activate_capabilities",
-        other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
+        _ => return None,
+    })
+}
+
+/// Each workflow lane runs every test of this file, so a lane whose feature is
+/// neither a supported latch nor in [`NOT_A_LATCH`] fails in the generic latch
+/// test even when its own scenario passes.
+#[test]
+fn every_workflow_lane_selects_a_known_feature() {
+    let workflow =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/upgrade-harness.yml");
+    let workflow = std::fs::read_to_string(workflow).expect("read upgrade-harness.yml");
+    let lanes: Vec<&str> = workflow
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- feature: "))
+        .map(str::trim)
+        .collect();
+    assert!(lanes.contains(&STANDBY_ATTACH_FEATURE), "lanes: {lanes:?}");
+    for lane in lanes {
+        assert!(
+            envelope_field_of(lane).is_some() != NOT_A_LATCH.contains(&lane),
+            "upgrade-harness.yml lane {lane:?} must be exactly one of: a latch with an \
+             envelope field, or listed in NOT_A_LATCH"
+        );
     }
 }
 
@@ -170,6 +221,9 @@ struct Cluster {
     /// scenario that needs an optimized one.
     new_bin: Option<PathBuf>,
     nodes: String,
+    /// `NANOBPMN_OBSERVERS` for every member (ADR 0072): the ids of the
+    /// non-voting members, empty when there are none.
+    observers: String,
     members: Vec<Member>,
     /// Extra environment for every member boot (a binary that does not know a
     /// variable ignores it).
@@ -177,7 +231,18 @@ struct Cluster {
 }
 
 impl Cluster {
+    /// [`NODES`] voters and no observer.
     fn new(name: &str) -> Self {
+        Self::on_ports(name, &ports::reserve_node_ports::<NODES>())
+    }
+
+    /// [`NODES`] voters and one observer (ADR 0072), member [`OBSERVER`].
+    fn with_observer(name: &str) -> Self {
+        Self::on_ports(name, &ports::reserve_node_ports::<{ NODES + 1 }>())
+    }
+
+    /// One member per port: the first [`NODES`] vote, the others observe.
+    fn on_ports(name: &str, ports: &[u16]) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -190,10 +255,13 @@ impl Cluster {
                 std::process::id()
             ));
         std::fs::create_dir_all(&root).unwrap();
-        let ports = ports::reserve_node_ports::<NODES>();
         let nodes = ports
             .iter()
             .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let observers = (NODES..ports.len())
+            .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
         let members = ports
@@ -212,6 +280,7 @@ impl Cluster {
             root,
             new_bin: None,
             nodes,
+            observers,
             members,
             env: Vec::new(),
         }
@@ -236,6 +305,7 @@ impl Cluster {
         };
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
+            .env("NANOBPMN_OBSERVERS", &self.observers)
             // #2302: a multi-node topology refuses to start without a secret.
             .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
             // Both binaries share one transport mode. No baseline predating
@@ -381,7 +451,7 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
-        for id in 0..NODES {
+        for id in 0..self.members.len() {
             self.kill(id);
         }
         if !std::thread::panicking() && std::env::var_os("NANO_UPGRADE_KEEP").is_none() {
@@ -796,8 +866,17 @@ fn partition0_leader(c: &Cluster) -> Option<usize> {
 
 /// The member every live node reports as partition `p`'s leader, if they agree.
 fn partition_leader(c: &Cluster, p: u64) -> Option<usize> {
+    let voters: Vec<usize> = (0..NODES)
+        .filter(|&j| c.members[j].child.is_some())
+        .collect();
+    partition_leader_seen_by(c, &voters, p)
+}
+
+/// The member every one of `members` reports as partition `p`'s leader, if they
+/// agree.
+fn partition_leader_seen_by(c: &Cluster, members: &[usize], p: u64) -> Option<usize> {
     let mut seen = None;
-    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+    for &j in members {
         let leader = usize::try_from(raft_status(c, j)?.get(p as usize)?.0).ok()?;
         if seen.is_some_and(|s| s != leader) {
             return None;
@@ -1934,13 +2013,7 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if [
-        ENFORCEMENT_FEATURE,
-        DELEGATION_FEATURE,
-        SEQUENCE_FLOW_IDS_FEATURE,
-    ]
-    .contains(&feature().as_str())
-    {
+    if NOT_A_LATCH.contains(&feature().as_str()) {
         eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
@@ -2156,13 +2229,18 @@ fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
 /// One multipart deployment attempt through `via`: the HTTP status and the
 /// whole raw response, or `None` when the member did not answer.
 fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Option<(u16, String)> {
+    deploy_attempt_at(c.port(via), filename, content)
+}
+
+/// [`deploy_attempt`] against the node listening on `port`.
+fn deploy_attempt_at(port: u16, filename: &str, content: &str) -> Option<(u16, String)> {
     let boundary = "----nanoUpgradeBoundary";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
          filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
          --{boundary}--\r\n"
     );
-    let mut s = TcpStream::connect(("127.0.0.1", c.port(via))).ok()?;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let req = format!(
         "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
@@ -2336,7 +2414,7 @@ fn ingress_leader_wait_fails_with_placement_diagnostics() {
 /// (#3592). Unreachable members are reported as such.
 fn placement_diagnostics(c: &Cluster) -> String {
     let mut out = String::from("placement diagnostics (#3592):");
-    for id in 0..NODES {
+    for id in 0..c.members.len() {
         for path in ["/debug/raft", "/debug/peers"] {
             let answer = match request(c.port(id), "GET", path, None) {
                 Some((code, body)) => format!("{code} {body}"),
@@ -5973,8 +6051,8 @@ fn created_partition(body: &str) -> usize {
     nanobpmn_engine_core::partition_of(key) as usize
 }
 
-/// Creates as `caller` through every running member in turn until each
-/// member admitted at least one and the admitted creates reached every
+/// Creates as `caller` through every member of `vias` in turn until each
+/// admitted at least one and the admitted creates reached every
 /// partition leader, asserting each verdict is 200. Beside every create each
 /// caller of `refused` is tried through the same member and must be refused
 /// with 403, so refused callers travel the same routes.
@@ -5984,22 +6062,21 @@ fn created_partition(body: &str) -> usize {
 /// is no leadership rebalancing) creates on one of them, so the others can
 /// receive no create at all. Every leader runs the same binary and engine
 /// check for all partitions it leads. The per-partition counts are logged.
-fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refused: &[&str]) {
-    let vias: Vec<usize> = (0..NODES).filter(|&id| c.running(id)).collect();
+fn assert_admitted_via(c: &Cluster, phase: &str, vias: &[usize], caller: &str, refused: &[&str]) {
     let mut leaders = Vec::new();
     wait_for(
         &format!("{phase}: every partition to have one agreed leader"),
         Duration::from_secs(60),
         || {
             leaders = (0..PARTITIONS)
-                .filter_map(|p| partition_leader(c, p))
+                .filter_map(|p| partition_leader_seen_by(c, vias, p))
                 .collect();
             leaders.len() == PARTITIONS as usize
         },
         c,
     );
     let mut landed = vec![0usize; PARTITIONS as usize];
-    let mut per_member = [0usize; NODES];
+    let mut per_member = vec![0usize; c.members.len()];
     let mut attempts = 0;
     let deadline = Instant::now() + Duration::from_secs(120);
     let covered = |landed: &[usize]| {
@@ -6025,7 +6102,7 @@ fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refuse
         per_member[via] += 1;
         for other in refused {
             let (status, body) = verdict_as(c, via, other);
-            if *other == "b" && status == 200 && old_release_stripped(c, &body) {
+            if *other == "b" && status == 200 && old_release_stripped(c, vias, &body) {
                 continue;
             }
             assert_eq!(
@@ -6037,7 +6114,7 @@ fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refuse
         }
     }
     eprintln!(
-        "[upgrade] {phase}: {caller} admitted through every member and partition leader \
+        "[upgrade] {phase}: {caller} admitted through members {vias:?} and every partition leader \
          (leaders {leaders:?}, per partition {landed:?}), {refused:?} refused"
     );
 }
@@ -6050,9 +6127,9 @@ fn assert_admitted_everywhere(c: &mut Cluster, phase: &str, caller: &str, refuse
 /// (`nano-server-raft` `caller_gate.rs`). That window is a defect of the
 /// released binary HEAD cannot reach into, so it is reported, not failed; an
 /// admission on a partition a HEAD member leads still fails the test.
-fn old_release_stripped(c: &Cluster, body: &str) -> bool {
+fn old_release_stripped(c: &Cluster, vias: &[usize], body: &str) -> bool {
     let p = created_partition(body);
-    let leader = partition_leader(c, p as u64);
+    let leader = partition_leader_seen_by(c, vias, p as u64);
     let old = leader.is_some_and(|l| c.members[l].child.as_ref().map(|x| x.1) == Some(Bin::Old));
     if old {
         eprintln!(
@@ -6063,44 +6140,56 @@ fn old_release_stripped(c: &Cluster, body: &str) -> bool {
     old
 }
 
-/// The #3954 case-2 matrix through every running member: `d` is admitted on
+/// [`assert_delegation_matrix_via`] through every running voter.
+fn assert_delegation_matrix(c: &mut Cluster, phase: &str, delegated: Option<bool>) {
+    let vias: Vec<usize> = (0..NODES).filter(|&id| c.running(id)).collect();
+    assert_delegation_matrix_via(c, phase, &vias, delegated);
+}
+
+/// The #3954 case-2 matrix through every member of `vias`: `d` is admitted on
 /// every partition, `b` and `c` are refused. `a` is refused while
 /// `delegated == Some(false)` (a gateway still checks its file grants),
 /// admitted on every partition when `Some(true)`, and not asserted when
 /// `None` (the moment the last member swaps, before the bypass latches).
-fn assert_delegation_matrix(c: &mut Cluster, phase: &str, delegated: Option<bool>) {
+fn assert_delegation_matrix_via(c: &Cluster, phase: &str, vias: &[usize], delegated: Option<bool>) {
     let mut refused = vec!["b", "c"];
     if delegated == Some(false) {
         refused.push("a");
     }
-    assert_admitted_everywhere(c, phase, "d", &refused);
+    assert_admitted_via(c, phase, vias, "d", &refused);
     if delegated == Some(true) {
-        assert_admitted_everywhere(c, phase, "a", &["b", "c"]);
+        assert_admitted_via(c, phase, vias, "a", &["b", "c"]);
     }
     c.assert_no_divergence(phase);
 }
 
 /// Waits until caller `a` (engine grant only) is admitted through every
-/// running member: each member's gateway has latched the delegation.
+/// running voter: each voter's gateway has latched the delegation.
 fn await_delegation(c: &mut Cluster, phase: &str) {
     for via in 0..NODES {
-        if !c.running(via) {
-            continue;
+        if c.running(via) {
+            await_delegation_via(c, phase, via);
         }
-        wait_for(
-            &format!("{phase}: node {via} to leave commands to the engine (caller a admitted)"),
-            Duration::from_secs(180),
-            || matches!(create_as(c.port(via), "a"), Some((200, _))),
-            c,
-        );
     }
+}
+
+/// Waits until caller `a` (engine grant only) is admitted through `via`.
+fn await_delegation_via(c: &Cluster, phase: &str, via: usize) {
+    wait_for(
+        &format!("{phase}: node {via} to leave commands to the engine (caller a admitted)"),
+        Duration::from_secs(180),
+        || matches!(create_as(c.port(via), "a"), Some((200, _))),
+        c,
+    );
 }
 
 /// Callers `b` and `c` sending creates through every port from a background
 /// thread until stopped. Returns every admitted create and the 403 count.
 struct RefusedTraffic {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<(Vec<String>, usize)>,
+    /// 403 verdicts so far.
+    refusals: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: std::thread::JoinHandle<Vec<String>>,
 }
 
 impl RefusedTraffic {
@@ -6108,9 +6197,10 @@ impl RefusedTraffic {
         use std::sync::atomic::Ordering;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
+        let refusals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refused = refusals.clone();
         let handle = std::thread::spawn(move || {
             let mut admitted = Vec::new();
-            let mut refusals = 0;
             while !flag.load(Ordering::Relaxed) {
                 for &port in &ports {
                     for caller in ["b", "c"] {
@@ -6118,27 +6208,114 @@ impl RefusedTraffic {
                             Some((s, body)) if (200..300).contains(&s) => {
                                 admitted.push(format!("{caller} via port {port}: {s} {body}"));
                             }
-                            Some((403, _)) => refusals += 1,
+                            Some((403, _)) => {
+                                refused.fetch_add(1, Ordering::Relaxed);
+                            }
                             _ => {}
                         }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            (admitted, refusals)
+            admitted
         });
-        Self { stop, handle }
+        Self {
+            stop,
+            refusals,
+            handle,
+        }
+    }
+
+    fn refusals(&self) -> usize {
+        self.refusals.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn finish(self, phase: &str) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (admitted, refusals) = self.handle.join().expect("traffic thread");
+        let refusals = self.refusals.clone();
+        let admitted = self.handle.join().expect("traffic thread");
+        let refusals = refusals.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             admitted.is_empty(),
             "{phase}: refused callers were admitted: {admitted:?}"
         );
         assert!(refusals > 0, "{phase}: no refused caller got a verdict");
         eprintln!("[upgrade] {phase}: {refusals} refusals, none admitted");
+    }
+}
+
+/// Boots every member of `c` (its observer included) on the old release with
+/// [`write_delegation_config`], writes the engine grants of [`CALLERS`], then
+/// restarts every member with enforcement on and waits until each refuses `b`.
+/// Checks first that the old binary ships the setting and not caller retention.
+fn start_enforcing_old_cluster(c: &mut Cluster) {
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        binary_carries_feature(&old, ENFORCEMENT_ENV),
+        "harness precondition: the old binary must ship the {ENFORCEMENT_ENV} setting"
+    );
+    assert!(
+        !binary_carries_feature(&old, CALLER_RETENTION),
+        "harness precondition: the old binary already retains callers ({CALLER_RETENTION})"
+    );
+    let config = write_delegation_config(c);
+    let config: &'static str = Box::leak(config.display().to_string().into_boxed_str());
+    c.env.push(("NANOBPM_CONFIG", config));
+    for id in 0..c.members.len() {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..c.members.len() {
+        wait_ready(c, id);
+    }
+    wait_all_partitions_led(c);
+
+    // Engine grants, then enforcement on the old release.
+    deploy_demo(c, 0);
+    grant_loopback(
+        c,
+        0,
+        "AUTHORIZATION",
+        "*",
+        &["CREATE", "READ", "UPDATE", "DELETE"],
+    );
+    grant_loopback(
+        c,
+        0,
+        "PROCESS_DEFINITION",
+        "*",
+        &[
+            "CREATE_PROCESS_INSTANCE",
+            "READ_PROCESS_DEFINITION",
+            "READ_PROCESS_INSTANCE",
+        ],
+    );
+    for owner in ["static:a", "static:d"] {
+        grant_client(
+            c,
+            0,
+            owner,
+            "PROCESS_DEFINITION",
+            "demo",
+            &["CREATE_PROCESS_INSTANCE"],
+        );
+    }
+    // Before enforcement: `b` passes the file grants and nothing else checks.
+    let (status, body) = verdict_as(c, 0, "b");
+    assert_eq!(status, 200, "b refused before enforcement\n{body}");
+    c.env.push((ENFORCEMENT_ENV, "true"));
+    for id in 0..c.members.len() {
+        kill_and_await_reelection(c, id);
+        c.start(id, Bin::Old);
+        wait_ready(c, id);
+    }
+    wait_all_partitions_led(c);
+    for via in 0..c.members.len() {
+        wait_for(
+            &format!("the old release to enforce engine grants via node {via} (b refused)"),
+            Duration::from_secs(180),
+            || matches!(create_as(c.port(via), "b"), Some((403, _))),
+            c,
+        );
     }
 }
 
@@ -6176,75 +6353,8 @@ fn engine_delegation_turns_on_across_a_real_rolling_upgrade_of_an_enforcing_clus
         );
         return;
     }
-    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
-    assert!(
-        binary_carries_feature(&old, ENFORCEMENT_ENV),
-        "harness precondition: the old binary must ship the {ENFORCEMENT_ENV} setting"
-    );
-    assert!(
-        !binary_carries_feature(&old, CALLER_RETENTION),
-        "harness precondition: the old binary already retains callers ({CALLER_RETENTION})"
-    );
     let mut c = Cluster::new("engine-delegation");
-    let config = write_delegation_config(&c);
-    let config: &'static str = Box::leak(config.display().to_string().into_boxed_str());
-    c.env.push(("NANOBPM_CONFIG", config));
-    for id in 0..NODES {
-        c.start(id, Bin::Old);
-    }
-    for id in 0..NODES {
-        wait_ready(&c, id);
-    }
-    wait_all_partitions_led(&c);
-
-    // ---- Phase 0: engine grants, then enforcement on the old release.
-    deploy_demo(&c, 0);
-    grant_loopback(
-        &c,
-        0,
-        "AUTHORIZATION",
-        "*",
-        &["CREATE", "READ", "UPDATE", "DELETE"],
-    );
-    grant_loopback(
-        &c,
-        0,
-        "PROCESS_DEFINITION",
-        "*",
-        &[
-            "CREATE_PROCESS_INSTANCE",
-            "READ_PROCESS_DEFINITION",
-            "READ_PROCESS_INSTANCE",
-        ],
-    );
-    for owner in ["static:a", "static:d"] {
-        grant_client(
-            &c,
-            0,
-            owner,
-            "PROCESS_DEFINITION",
-            "demo",
-            &["CREATE_PROCESS_INSTANCE"],
-        );
-    }
-    // Before enforcement: `b` passes the file grants and nothing else checks.
-    let (status, body) = verdict_as(&c, 0, "b");
-    assert_eq!(status, 200, "b refused before enforcement\n{body}");
-    c.env.push((ENFORCEMENT_ENV, "true"));
-    for id in 0..NODES {
-        kill_and_await_reelection(&mut c, id);
-        c.start(id, Bin::Old);
-        wait_ready(&c, id);
-    }
-    wait_all_partitions_led(&c);
-    for via in 0..NODES {
-        wait_for(
-            &format!("the old release to enforce engine grants via node {via} (b refused)"),
-            Duration::from_secs(180),
-            || matches!(create_as(c.port(via), "b"), Some((403, _))),
-            &c,
-        );
-    }
+    start_enforcing_old_cluster(&mut c);
     assert_delegation_matrix(&mut c, "before the roll", Some(false));
 
     // ---- Phase 1: the roll. While an old member remains, `a` is refused.
@@ -6314,6 +6424,157 @@ fn engine_delegation_turns_on_across_a_real_rolling_upgrade_of_an_enforcing_clus
     wait_all_partitions_led(&c);
     await_delegation(&mut c, &format!("after node {back} rejoined on HEAD"));
     assert_delegation_matrix(&mut c, "after the old member left", Some(true));
+}
+
+/// How often a HEAD member refused a peer's `/cluster` join because it lacks
+/// [`CALLER_RETENTION`].
+fn caller_retention_refusals(c: &Cluster) -> usize {
+    let needle = format!("refusing /cluster join: {REFUSAL} \"{CALLER_RETENTION}\"");
+    let logs = c.members.iter().flat_map(|m| &m.boots);
+    logs.filter(|(bin, _)| *bin == Bin::New)
+        .map(|(_, log)| {
+            let log = std::fs::read_to_string(log).unwrap_or_default();
+            strip_ansi(&log).matches(&needle).count()
+        })
+        .sum()
+}
+
+/// Promotes the observer to the sole voter of every partition over the
+/// operator route (#3590), retrying while a killed voter still counts as
+/// reachable, and checks that it reports every partition promoted.
+fn promote_observer(c: &Cluster) {
+    let mut report = String::new();
+    wait_for(
+        "the observer to be promoted",
+        Duration::from_secs(120),
+        || {
+            let path = "/debug/cluster/promote-observer?generation=1";
+            let answer = request_within(
+                Duration::from_secs(60),
+                c.port(OBSERVER),
+                "POST",
+                path,
+                None,
+            );
+            let (status, body) = answer.unwrap_or_default();
+            if status != 200 {
+                eprintln!("[upgrade] promotion answered {status} {body}");
+            }
+            report = body;
+            status == 200
+        },
+        c,
+    );
+    let v: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let parts = v["partitions"].as_array().unwrap();
+    assert_eq!(parts.len(), PARTITIONS as usize, "{report}");
+    assert!(parts.iter().all(|p| p["promoted"] == true), "{report}");
+}
+
+/// #4304: the delegation scenario above for an observer (ADR 0072) that lags
+/// the roll and is then promoted. Observers do not hold the delegation latch
+/// back, so the voters delegate while the observer still runs the old release.
+///
+/// 1. **voters rolled** — `a` is refused through every member while an old
+///    voter remains; once every voter runs HEAD they delegate, with the
+///    observer still on the old release;
+/// 2. **the fenced observer** — it keeps running, but no create sent through it
+///    is admitted, not even `d`'s (granted in both layers, so only the link can
+///    stop it): neither over a link it dialled before the latch nor over a new
+///    one, whose join the voters refuse for the missing capability;
+/// 3. **observer rolled** — on HEAD it rejoins, catches up and delegates;
+/// 4. **failover** — every voter is killed and the observer promoted while `b`
+///    and `c` keep sending through every member: neither is ever admitted, and
+///    `a` and `d` are admitted on the partitions it now leads.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_promoted_observer_admits_no_ungranted_caller_after_a_real_rolling_upgrade() {
+    if feature() != DELEGATION_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={DELEGATION_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let mut c = Cluster::with_observer("observer-delegation");
+    start_enforcing_old_cluster(&mut c);
+    let everyone: Vec<usize> = (0..c.members.len()).collect();
+    assert_delegation_matrix_via(&c, "before the roll", &everyone, Some(false));
+
+    // ---- Phase 1: the voters roll; the observer stays on the old release.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        // Once the last voter swapped, the latch may fence the observer at any
+        // moment: it is judged in phase 2.
+        if id + 1 < NODES {
+            let phase = format!("after swapping voter {id}");
+            assert_delegation_matrix_via(&c, &phase, &everyone, Some(false));
+        }
+    }
+    await_delegation(&mut c, "with the observer on the old release");
+    assert_delegation_matrix(&mut c, "with the observer on the old release", Some(true));
+
+    // ---- Phase 2: the old observer's links carry no command.
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut attempts = 0;
+    while Instant::now() < until {
+        for caller in CALLERS {
+            let answer = create_as(c.port(OBSERVER), caller);
+            assert!(
+                !answer.as_ref().is_some_and(|(s, _)| (200..300).contains(s)),
+                "a create of {caller} crossed the old observer's link after the delegation \
+                 latched: {answer:?}"
+            );
+            attempts += 1;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    wait_for(
+        "a voter to refuse the old observer's join for the missing capability",
+        Duration::from_secs(60),
+        || caller_retention_refusals(&c) > 0,
+        &c,
+    );
+    assert!(c.running(OBSERVER), "the old observer exited");
+    eprintln!("[upgrade] the old observer carried none of {attempts} creates");
+
+    // ---- Phase 3: the observer rolls and delegates.
+    c.kill(OBSERVER);
+    c.start(OBSERVER, Bin::New);
+    wait_ready(&c, OBSERVER);
+    wait_ingress_knows_every_leader(Duration::from_secs(90), &c, OBSERVER);
+    await_delegation_via(&c, "after the observer's roll", OBSERVER);
+    assert_delegation_matrix_via(&c, "after the observer's roll", &everyone, Some(true));
+
+    // ---- Phase 4: every voter is lost; the observer takes over.
+    let traffic = RefusedTraffic::start(everyone.iter().map(|&id| c.port(id)).collect());
+    for id in 0..NODES {
+        c.kill(id);
+    }
+    promote_observer(&c);
+    for p in 0..PARTITIONS {
+        wait_for(
+            &format!("the promoted observer to lead partition {p}"),
+            Duration::from_secs(60),
+            || partition_leader_seen_by(&c, &[OBSERVER], p) == Some(OBSERVER),
+            &c,
+        );
+    }
+    assert_delegation_matrix_via(&c, "after the promotion", &[OBSERVER], Some(true));
+    // The sender may still be waiting on a create the lost leaders never
+    // answered: its traffic must resume and be judged by the promoted member.
+    let before = traffic.refusals();
+    wait_for(
+        "the refused callers' traffic to outlive the promotion",
+        Duration::from_secs(120),
+        || traffic.refusals() >= before + 4,
+        &c,
+    );
+    traffic.finish("across the promotion of the observer");
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that
@@ -6590,4 +6851,336 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
     assert_state_on(&mut c, &all, &probes, "COMPLETED");
     assert_visible_everywhere(&mut c, &keys);
     c.assert_no_divergence("after replaying the oversized teardown");
+}
+
+// ---------------------------------------------------------------------------
+// #4670: the kill-and-resume sweep of `standby attach` across a real version
+// upgrade (the same-build sweep is `standby_attach_e2e.rs`, #4424).
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` value that selects the standby-attach sweep. It
+/// names no capability: the old release is pinned in the workflow matrix.
+const STANDBY_ATTACH_FEATURE: &str = "standby-attach-upgrade";
+const STANDBY_SECRET: &str = "standby-upgrade-e2e-secret-0123456789abcdef";
+
+/// A single old-release node serving as a standby source.
+struct OldSource {
+    /// Guarded from the moment of spawn, so a panic while waiting for the
+    /// startup markers or readiness still kills and reaps the source.
+    _guard: server_guard::ServerGuard,
+    port: u16,
+    standby_url: String,
+}
+
+impl OldSource {
+    fn boot(data: &Path, outbox: &Path, archive: &Path, log: &Path) -> Self {
+        let mut command = common::server_command_for(&Bin::Old.path());
+        command
+            .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
+            .env("PORT", "0")
+            .env("NANOBPMN_STANDBY_SOURCE", "1")
+            .env("NANOBPMN_STANDBY_OUTBOX", outbox)
+            // The copy carries the archive, so the attach adopts it and
+            // reaches the adoption crash points.
+            .env("NANOBPMN_HISTORY_ARCHIVE_DIR", archive)
+            .env("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:0")
+            .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
+            // Snapshot soon, so the copy carries an old-format snapshot.
+            .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "500")
+            .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET);
+        let mut child = command.spawn().expect("spawn the old source");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let guard = server_guard::ServerGuard::new(child);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = log.to_path_buf();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut file = std::fs::File::create(log).expect("source log");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let _ = file.write_all(line.as_bytes());
+                let l = line.trim();
+                if let Some(p) = l.strip_prefix("LISTENING_PORT=") {
+                    let _ = tx.send(("port", p.to_string()));
+                }
+                if let Some(a) = l.strip_prefix("STANDBY_SOURCE_ADDR=") {
+                    let _ = tx.send(("standby", a.to_string()));
+                }
+                line.clear();
+            }
+        });
+        let (mut port, mut standby) = (None, None);
+        while port.is_none() || standby.is_none() {
+            let (k, v) = rx
+                .recv_timeout(Duration::from_secs(90))
+                .expect("the old source reported its ports");
+            match k {
+                "port" => port = Some(v.parse::<u16>().expect("port")),
+                _ => standby = Some(v),
+            }
+        }
+        let port = port.expect("port");
+        assert!(
+            holds_within(Duration::from_secs(90), || request(
+                port,
+                "GET",
+                "/v2/process-instances/0",
+                None
+            )
+            .is_some()),
+            "the old source never became ready"
+        );
+        Self {
+            _guard: guard,
+            port,
+            standby_url: format!("http://{}", standby.expect("standby address")),
+        }
+    }
+}
+
+/// `standby attach` on this build, killed at `crash` (`""`: never).
+fn attach_with_this_build(source: &str, dest: &Path, crash: &str) -> (i32, String, String) {
+    let out = Command::new(common::server_bin())
+        .args(["standby", "attach", "--source", source, "--data-dir"])
+        .arg(dest)
+        .env("NANOBPMN_CLUSTER_SECRET", STANDBY_SECRET)
+        .env(
+            "NANOBPMN_HISTORY_ARCHIVE_DIR",
+            dest.join("external")
+                .join(nano_server_storage::basecopy::HISTORY_ARCHIVE_LABEL),
+        )
+        .env("NANOBPMN_DEBUG_BASE_COPY", "1")
+        .env("NANOBPMN_DEBUG_HANDOVER_CRASH", crash)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run standby attach");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn standby_base_position(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("STANDBY_BASE_POSITION="))
+        .expect("base position reported")
+        .trim()
+        .parse()
+        .expect("numeric base position")
+}
+
+/// `meta.schema_version` of the read model in `dir`.
+fn read_model_schema(dir: &Path) -> i64 {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("read-model.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the read model");
+    conn.query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
+        r.get(0)
+    })
+    .expect("schema_version")
+}
+
+/// The highest envelope format version of the snapshots in `dir`, if any.
+fn snapshot_format(dir: &Path) -> Option<u32> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot."))
+        .filter_map(|e| {
+            nano_server_storage::seglog::peek_snapshot_format_version(&e.path()).ok()?
+        })
+        .max()
+}
+
+/// Whether a migration assertion applies: the old release wrote an older
+/// `copy` stamp than this build's `current`. A skip is printed, never silent.
+fn migration_applies<T: PartialOrd + std::fmt::Debug>(
+    what: &str,
+    copy: Option<T>,
+    current: T,
+) -> bool {
+    match copy {
+        Some(old) if old < current => {
+            eprintln!(
+                "[upgrade] standby attach: checking the {what} migration ({old:?} -> {current:?})"
+            );
+            true
+        }
+        other => {
+            eprintln!(
+                "[upgrade] standby attach: SKIPPED the {what} migration assertion: the old \
+                 release's copy has {other:?}, this build writes {current:?} (no migration runs; \
+                 #4670 stays open for a release that qualifies)"
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn migration_applies_only_to_an_older_stamp() {
+    assert!(migration_applies("x", Some(55_i64), 56));
+    assert!(!migration_applies("x", Some(56_i64), 56));
+    assert!(!migration_applies::<u32>("x", None, 18));
+}
+
+/// #4670: `standby attach` on this build, from a source running the previous
+/// release, killed at every crash point after its pull and run again, ends as
+/// an uninterrupted attach does: no byte moves again (zero-transfer resume),
+/// the engine state at `B` equals the uninterrupted attach's, and the
+/// recovery record is gone. When the old release wrote an older snapshot
+/// format or read-model schema, every resumed standby carries this build's
+/// (the migration ran on the standby); otherwise that assertion is skipped
+/// with a printed notice.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_standby_attach_from_an_old_release_resumes_after_every_kill() {
+    if feature() != STANDBY_ATTACH_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={STANDBY_ATTACH_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    assert!(
+        binary_carries_feature(&old, "NANOBPMN_STANDBY_SOURCE"),
+        "harness precondition: the old binary can serve as a standby source"
+    );
+    let c = Cluster::new("standby-attach");
+    let data = c.root.join("source");
+    let outbox = c.root.join("outbox");
+    std::fs::create_dir_all(&data).expect("source dir");
+    let source = OldSource::boot(
+        &data,
+        &outbox,
+        &c.root.join("source-archive"),
+        &c.root.join("source.log"),
+    );
+
+    let demo = parked_bpmn("demo");
+    assert!(
+        holds_within(Duration::from_secs(90), || {
+            deploy_attempt_at(source.port, "demo.bpmn", &demo).is_some_and(|(s, _)| s == 200)
+        }),
+        "deploy on the old source"
+    );
+    for _ in 0..20 {
+        let (status, body) = request(
+            source.port,
+            "POST",
+            "/v2/process-instances",
+            Some(r#"{"processDefinitionId":"demo"}"#),
+        )
+        .expect("create");
+        assert_eq!(status, 200, "create: {body}");
+    }
+    if !holds_within(Duration::from_secs(30), || snapshot_format(&data).is_some()) {
+        eprintln!("[upgrade] standby attach: the old source wrote no snapshot in 30s");
+    }
+
+    let reference = c.root.join("standby-reference");
+    let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &reference, "");
+    assert_eq!(code, 0, "standby attach from the old release: {stderr}");
+    let b = standby_base_position(&stdout);
+    assert!(
+        nano_server_storage::basecopy::verify_base_copy(&outbox)
+            .expect("verify the old release's copy")
+            .source_history_archive_id
+            .is_some(),
+        "the copy carries the history archive, so every crash point is reached"
+    );
+    // This build's schema, from a fresh database it creates: never from the
+    // migration result, so a no-op migration fails instead of skipping.
+    let fresh = c.root.join("fresh-read-model");
+    std::fs::create_dir_all(&fresh).expect("fresh dir");
+    drop(
+        nanobpmn_read_model::ReadStore::open(Some(&fresh.join("read-model.sqlite")))
+            .expect("open a fresh read model"),
+    );
+    let current_schema = read_model_schema(&fresh);
+    let check_schema = migration_applies(
+        "read-model schema",
+        Some(read_model_schema(&outbox)),
+        current_schema,
+    );
+    if check_schema {
+        assert_eq!(
+            read_model_schema(&reference),
+            current_schema,
+            "the read-model schema migration ran on the uninterrupted standby"
+        );
+    }
+    // This build's snapshot format: recovery rewrites any snapshot it cannot
+    // load, so an attach that left the migration undone changes it here.
+    let attached_snapshot = snapshot_format(&reference);
+    let (engine, recovery) = nano_server_storage::seglog::recover(&reference).expect("recover");
+    assert_eq!(recovery.total_events, b);
+    let state = serde_json::to_value(engine.snapshot()).expect("state");
+    let current_snapshot = snapshot_format(&reference);
+    assert_eq!(
+        attached_snapshot, current_snapshot,
+        "the attach left no snapshot format migration for the next recovery"
+    );
+    let check_snapshot = match current_snapshot {
+        Some(current) => migration_applies("snapshot format", snapshot_format(&outbox), current),
+        None => {
+            eprintln!(
+                "[upgrade] standby attach: SKIPPED the snapshot format migration assertion: \
+                 the attached standby holds no snapshot"
+            );
+            false
+        }
+    };
+
+    for point in standby_attach::RECOVERY_POINTS {
+        let dest = c.root.join(format!("standby-{}", point.replace(' ', "-")));
+        let (code, _, stderr) = attach_with_this_build(&source.standby_url, &dest, point);
+        assert_ne!(code, 0, "{point}: the attach was killed: {stderr}");
+        assert!(
+            stderr.contains(&format!("NANOBPMN_DEBUG_HANDOVER_CRASH={point}")),
+            "{point}: killed at the point: {stderr}"
+        );
+        if point != standby_attach::LAST_POINT {
+            let (code, stdout, stderr) = attach_with_this_build(&source.standby_url, &dest, "");
+            assert_eq!(code, 0, "{point}: the attach again: {stderr}");
+            assert!(
+                stderr.contains(standby_attach::ZERO_TRANSFER),
+                "{point}: no byte moves again: {stderr}"
+            );
+            assert_eq!(standby_base_position(&stdout), b, "{point}");
+        }
+        nano_server_storage::basecopy_transfer::check_attached(&dest, &source.standby_url)
+            .unwrap_or_else(|e| panic!("{point}: attached: {e}"));
+        if check_schema {
+            assert_eq!(
+                read_model_schema(&dest),
+                current_schema,
+                "{point}: the read-model schema migration ran on the standby"
+            );
+        }
+        if check_snapshot {
+            assert_eq!(
+                snapshot_format(&dest),
+                current_snapshot,
+                "{point}: the snapshot replay migration ran on the standby"
+            );
+        }
+        let (engine, recovery) = nano_server_storage::seglog::recover(&dest)
+            .unwrap_or_else(|e| panic!("{point}: recover: {e}"));
+        assert_eq!(recovery.total_events, b, "{point}");
+        assert_eq!(
+            serde_json::to_value(engine.snapshot()).expect("state"),
+            state,
+            "{point}: the engine state at B"
+        );
+    }
+    drop(source);
 }

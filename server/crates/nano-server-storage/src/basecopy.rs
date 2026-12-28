@@ -49,7 +49,10 @@
 //! explicitly configured layout holds, as regular files and directories.
 //! Everything else (a symlink, a socket, a device, a pipe, an unreadable or
 //! missing configured path, a name the inventory does not know) refuses the
-//! copy while it is pinned, before anything is written.
+//! copy while it is pinned, before anything is written. A finished copy holds
+//! only its own regular files: verification refuses a symlink and, on Unix, a
+//! file with more than one hard link (#4382), so a tool that moves a copy must
+//! not hard-link its files.
 //!
 //! Scope: the single-partition segmented layout. The multi-partition layout
 //! (`msnapshot.bin`, `*.ppmeta`) is refused; see ADR 0074 step I2.
@@ -104,6 +107,26 @@ pub fn documents_dir(dir: &Path) -> PathBuf {
     dir.join("external").join(DOCUMENTS_LABEL)
 }
 
+/// The document directory of the standby at `dir` (or the node that took over
+/// there), which must exist. Only an attach creates it, also for an empty
+/// store: anything else that finds it missing has lost the documents, and an
+/// empty one in its place would hide that (#4548).
+pub fn existing_documents_dir(dir: &Path) -> io::Result<PathBuf> {
+    let own = documents_dir(dir);
+    if own.try_exists()? {
+        return Ok(own);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} keeps its source's local document store, but {} is missing; restore it, or \
+             attach a standby again",
+            dir.display(),
+            own.display()
+        ),
+    ))
+}
+
 /// The manifest format version this build writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -132,7 +155,9 @@ pub enum Disposition {
 /// journal directory, or `None` for a name the inventory does not know.
 pub fn classify(name: &str) -> Option<Disposition> {
     use Disposition::*;
-    if name.contains(UNIQUE_TMP_INFIX) || name.ends_with(".tmp") {
+    // A `.prev` is the checkpoint a promotion preserved while its replacement's
+    // directory barrier was pending (#4065): the copy carries the replacement.
+    if name.contains(UNIQUE_TMP_INFIX) || name.ends_with(".tmp") || name.ends_with(".bin.prev") {
         return Some(Transient);
     }
     if name == MANIFEST_NAME {
@@ -191,6 +216,8 @@ pub fn classify(name: &str) -> Option<Disposition> {
         || name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
         || name == crate::handover::HANDOVER_NAME
         || name == crate::handover::ABORTS_NAME
+        || name == crate::standby_tail::SOURCE_STATE_NAME
+        || name == crate::standby_tail::SOURCE_STATE_STAGING_NAME
         || name.ends_with(".promotion-formed-epoch")
     {
         return Some(NotMoved);
@@ -363,18 +390,22 @@ pub enum CopyStage {
     Copying,
 }
 
-/// A persisted step of the copy or of the adoption: the point right after one
-/// durable change on disk. In tests, [`tests::crash_at`] makes the n-th step
-/// fail as a crash would (the step's change stays on disk, nothing after it
-/// runs), so one table-driven test stops at every step and restarts. In
-/// production it does nothing.
+/// A persisted step of the copy, the pull or the adoption: the point right
+/// after one durable change on disk. In unit tests, [`tests::crash_at`] makes
+/// the n-th step fail as a crash would (the step's change stays on disk,
+/// nothing after it runs), so one table-driven test stops at every step and
+/// restarts. In a built binary it is a [`crate::handover::crash_point`]: the
+/// real-process tests kill the process there
+/// (`NANOBPMN_DEBUG_HANDOVER_CRASH=<step>`, with the debug hooks on);
+/// otherwise it does nothing.
 #[cfg(not(test))]
-fn persisted(_step: &'static str) -> io::Result<()> {
+pub(crate) fn persisted(step: &'static str) -> io::Result<()> {
+    crate::handover::crash_point(step);
     Ok(())
 }
 
 #[cfg(test)]
-fn persisted(step: &'static str) -> io::Result<()> {
+pub(crate) fn persisted(step: &'static str) -> io::Result<()> {
     tests::persisted_step(step)
 }
 
@@ -1009,9 +1040,7 @@ fn write(
     // publishes the copy: each directory under `external/`, then `dest`'s
     // own parent (a newly created destination).
     sync_dirs_under(&dest.join("external"))?;
-    if let Some(parent) = dest.parent() {
-        seglog::fsync_dir(parent);
-    }
+    seglog::fsync_dir(parent_dir_of(dest))?;
 
     let manifest = Manifest {
         version: MANIFEST_VERSION,
@@ -1027,29 +1056,17 @@ fn write(
     write_manifest(dest, &manifest)?;
     persisted("manifest")?;
     fs::remove_file(dest.join(IN_PROGRESS_NAME))?;
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     persisted("in-progress marker removed")?;
     Ok(manifest)
 }
 
 /// Fsyncs every directory under `root` (children before parents), then
 /// `root` and its parent, so the entries the copy created survive a power
-/// loss. A missing `root` is nothing to sync. Unlike the best-effort
-/// [`seglog::fsync_dir`], every open/fsync failure propagates (on Unix), and
-/// a bare relative `root` syncs `.` as its parent rather than an empty path.
+/// loss. A missing `root` is nothing to sync. Every failure propagates, and a
+/// bare relative `root` syncs `.` as its parent rather than an empty path.
 pub(crate) fn sync_dirs_under(root: &Path) -> io::Result<()> {
-    sync_dirs_under_with(root, &strict_sync_dir)
-}
-
-#[cfg(unix)]
-fn strict_sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn strict_sync_dir(_dir: &Path) -> io::Result<()> {
-    // Directory handles cannot be fsynced portably on Windows.
-    Ok(())
+    sync_dirs_under_with(root, &seglog::fsync_dir)
 }
 
 /// The directory holding `path`'s entry: `.` for a bare relative name.
@@ -1271,7 +1288,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     };
     f.sync_all()?;
     drop(f);
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     let mut others = false;
     for entry in fs::read_dir(dest)? {
         if entry?.file_name() != IN_PROGRESS_NAME {
@@ -1282,7 +1299,7 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     if others {
         // Ours alone: no other copy can hold the marker while we do.
         let _ = fs::remove_file(&marker);
-        seglog::fsync_dir(dest);
+        let _ = seglog::fsync_dir(dest);
         return Err(not_empty());
     }
     restrict_dest(dest)
@@ -1342,7 +1359,7 @@ fn manifest_entry(root: &Path, rel: &str) -> io::Result<ManifestFile> {
 }
 
 fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
-    seglog::fsync_dir(dest);
+    seglog::fsync_dir(dest)?;
     let json = serde_json::to_vec_pretty(manifest).map_err(|e| invalid(e.to_string()))?;
     let tmp = dest.join(format!("{MANIFEST_NAME}.tmp"));
     {
@@ -1351,8 +1368,7 @@ fn write_manifest(dest: &Path, manifest: &Manifest) -> io::Result<()> {
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
     fs::rename(&tmp, dest.join(MANIFEST_NAME))?;
-    seglog::fsync_dir(dest);
-    Ok(())
+    seglog::fsync_dir(dest)
 }
 
 /// Why a base copy was refused.
@@ -1400,14 +1416,10 @@ impl From<BaseCopyError> for io::Error {
 /// the recorded size and SHA-256, the read model at the base position, and
 /// its full history digest equal to the one the source recorded (#4397).
 pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
-    if dir.join(IN_PROGRESS_NAME).exists() {
+    if own_metadata(&dir.join(IN_PROGRESS_NAME))?.is_some() {
         return Err(BaseCopyError::Incomplete);
     }
-    let raw = match fs::read(dir.join(MANIFEST_NAME)) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BaseCopyError::Incomplete),
-        Err(e) => return Err(BaseCopyError::Io(e)),
-    };
+    let raw = read_own_file(dir, MANIFEST_NAME)?.ok_or(BaseCopyError::Incomplete)?;
     let manifest: Manifest = serde_json::from_slice(&raw)
         .map_err(|e| BaseCopyError::Corrupt(format!("manifest: {e}")))?;
     if manifest.version != MANIFEST_VERSION {
@@ -1459,11 +1471,24 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     Ok(manifest)
 }
 
-/// Refuses any file in the copy the manifest does not list (other than the
-/// manifest itself): recovery and the stores read whatever is on disk (an
+/// Root-level names a copy may hold without the manifest listing them: the
+/// manifest itself, the files adoption and recovery write next to it, and the
+/// data-directory lock attach holds through recovery (the running process's,
+/// never read by recovery or the stores).
+const RESERVED_NAMES: [&str; 4] = [
+    MANIFEST_NAME,
+    ADOPTING_TMP_NAME,
+    RECOVERING_NAME,
+    crate::basecopy_transfer::DATA_DIR_LOCK_NAME,
+];
+
+/// Refuses any file in the copy the manifest does not list (other than
+/// [`RESERVED_NAMES`]): recovery and the stores read whatever is on disk (an
 /// extra journal segment or snapshot, a SQLite WAL or rollback journal), so an
 /// unlisted file could change the recovered state without failing the
 /// checksums. Directories are walked; `external/` holds listed files only.
+/// Every file, reserved or listed, must be the copy's own
+/// ([`require_own_file`]).
 fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError> {
     let listed: std::collections::BTreeSet<&str> =
         manifest.files.iter().map(|f| f.path.as_str()).collect();
@@ -1473,40 +1498,71 @@ fn reject_unlisted(dir: &Path, manifest: &Manifest) -> Result<(), BaseCopyError>
             let entry = entry.map_err(BaseCopyError::Io)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = format!("{prefix}{name}");
-            if prefix.is_empty()
-                && (name == MANIFEST_NAME || name == ADOPTING_TMP_NAME || name == RECOVERING_NAME)
-            {
-                continue;
-            }
             let ty = entry.file_type().map_err(BaseCopyError::Io)?;
-            // The data-directory lock attach holds through recovery: the
-            // running process's, never read by recovery or the stores.
-            if prefix.is_empty()
-                && ty.is_file()
-                && name == crate::basecopy_transfer::DATA_DIR_LOCK_NAME
-            {
-                continue;
-            }
             if ty.is_dir() && (!prefix.is_empty() || name == "external") {
                 stack.push((entry.path(), format!("{rel}/")));
                 continue;
             }
-            if ty.is_dir() || !listed.contains(rel.as_str()) {
+            let reserved = prefix.is_empty() && RESERVED_NAMES.contains(&name.as_str());
+            if !reserved && (ty.is_dir() || !listed.contains(rel.as_str())) {
                 return Err(BaseCopyError::Corrupt(format!(
                     "{rel} is not listed in the manifest"
                 )));
             }
-            // A listed name must still be a regular file: checksums follow a
-            // symlink, so a link to the source's journal would verify and then
-            // be opened for append by the restored node.
-            if !ty.is_file() {
-                return Err(BaseCopyError::Corrupt(format!(
-                    "{rel} is not a regular file"
-                )));
-            }
+            // Does not follow a symlink.
+            require_own_file(&rel, &entry.metadata().map_err(BaseCopyError::Io)?)?;
         }
     }
     Ok(())
+}
+
+/// Refuses a file of the copy that is, or may be, another directory's file
+/// too: anything but a regular file and, on Unix, a file with more than one
+/// hard link (#4382). Checksums follow either link, so a link to the source's
+/// journal would verify and then be appended to by the restored node, and
+/// adoption would write its marker through a linked staging file. The copy
+/// tool only writes fresh files. Off Unix std exposes no link count.
+fn require_own_file(rel: &str, meta: &fs::Metadata) -> Result<(), BaseCopyError> {
+    if !meta.file_type().is_file() {
+        return Err(BaseCopyError::Corrupt(format!(
+            "{rel} is not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(BaseCopyError::Corrupt(format!(
+                "{rel} has more than one hard link; copy the directory without preserving hard \
+                 links"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the control file `name` at the root of the copy `dir`, or `None`
+/// when there is none. The file is checked ([`require_own_file`]) before it is
+/// opened: a link to a pipe or device must be refused, not read, and these
+/// files are read before [`reject_unlisted`] walks the directory.
+pub(crate) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, BaseCopyError> {
+    let path = dir.join(name);
+    let Some(meta) = own_metadata(&path)? else {
+        return Ok(None);
+    };
+    require_own_file(name, &meta)?;
+    fs::read(&path).map(Some).map_err(BaseCopyError::Io)
+}
+
+/// The metadata of `path` itself, not of a link's target; `None` when there is
+/// no such name. Unlike [`Path::exists`], a dangling link counts as present and
+/// an unreadable path is an error, so neither skips a check.
+fn own_metadata(path: &Path) -> Result<Option<fs::Metadata>, BaseCopyError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BaseCopyError::Io(e)),
+    }
 }
 
 /// Verifies and adopts a base copy ([`startup_check`]), then recovers its
@@ -1569,24 +1625,23 @@ struct Adopting {
 /// that crashes in between translates again (an id already translated counts
 /// as done). The source's data is never touched.
 pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(), BaseCopyError> {
-    if dir.join(IN_PROGRESS_NAME).exists() {
+    if own_metadata(&dir.join(IN_PROGRESS_NAME))?.is_some() {
         return Err(BaseCopyError::Incomplete);
     }
     let marker = dir.join(ADOPTING_NAME);
-    let pending = match fs::read(&marker) {
-        Ok(raw) => Some(
+    let pending = match read_own_file(dir, ADOPTING_NAME)? {
+        Some(raw) => Some(
             serde_json::from_slice::<Adopting>(&raw)
                 .map_err(|e| BaseCopyError::Corrupt(format!("{ADOPTING_NAME}: {e}")))?
                 .source_history_archive_id,
         ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(BaseCopyError::Io(e)),
+        None => None,
     };
     let source_id = match pending {
         // The copy was verified before the marker was written.
         Some(id) => Some(id),
         None => {
-            if !dir.join(MANIFEST_NAME).exists() {
+            if own_metadata(&dir.join(MANIFEST_NAME))?.is_none() {
                 return Ok(());
             }
             let manifest = verify_base_copy(dir)?;
@@ -1599,7 +1654,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
                 write_synced(&tmp, &json).map_err(BaseCopyError::Io)?;
                 persisted("adoption marker staged").map_err(BaseCopyError::Io)?;
                 fs::rename(&tmp, &marker).map_err(BaseCopyError::Io)?;
-                seglog::fsync_dir(dir);
+                seglog::fsync_dir(dir).map_err(BaseCopyError::Io)?;
                 persisted("adoption marker").map_err(BaseCopyError::Io)?;
             }
             manifest.source_history_archive_id
@@ -1614,7 +1669,7 @@ pub fn startup_check(dir: &Path, archive: Option<&ArchiveBinding>) -> Result<(),
         adopt_history_archive(dir, source_id, archive)?;
         persisted("archive provenance translated").map_err(BaseCopyError::Io)?;
         fs::remove_file(&marker).map_err(BaseCopyError::Io)?;
-        seglog::fsync_dir(dir);
+        seglog::fsync_dir(dir).map_err(BaseCopyError::Io)?;
         persisted("adoption marker removed").map_err(BaseCopyError::Io)?;
     }
     Ok(())
@@ -1648,16 +1703,47 @@ pub fn check_store_paths(
     read_model: Option<&Path>,
     layout: StoreLayout,
 ) -> Result<(), BaseCopyError> {
-    if !dir.join(MANIFEST_NAME).exists() && !dir.join(ADOPTING_NAME).exists() {
+    if own_metadata(&dir.join(MANIFEST_NAME))?.is_none()
+        && own_metadata(&dir.join(ADOPTING_NAME))?.is_none()
+    {
         return Ok(());
     }
-    check_layout(dir, journal, read_model, layout)
+    check_stores(dir, journal, read_model, layout)
 }
 
-/// The checks of [`check_store_paths`], whether or not the copy in `dir` was
-/// adopted already. An attach adopts its copy, so a directory that takes over
-/// from its source (#4333) has no manifest left.
+/// The checks of [`check_store_paths`] for a directory that takes over from
+/// its source (#4333), whether or not its copy was adopted already: an attach
+/// adopts it, so there is no manifest left. When the source handed over a
+/// local document store, the node must also serve that one (#4548), so
+/// `documents` is its configured document directory.
 pub fn check_layout(
+    dir: &Path,
+    journal: Option<&Path>,
+    read_model: Option<&Path>,
+    layout: StoreLayout,
+    documents: Option<&Path>,
+) -> Result<(), BaseCopyError> {
+    check_stores(dir, journal, read_model, layout)?;
+    let own = documents_dir(dir);
+    // The handover record, not the directory alone, says a store was handed
+    // over: one moved away must not let the node serve without it.
+    let record = crate::handover::load(dir).map_err(BaseCopyError::Io)?;
+    if record.is_some_and(|r| r.took_documents()) {
+        existing_documents_dir(dir).map_err(|e| BaseCopyError::Adoption(e.to_string()))?;
+    }
+    let present = own.try_exists().map_err(BaseCopyError::Io)?;
+    if present && !documents.is_some_and(|d| same_dir(d, &own)) {
+        return Err(BaseCopyError::Adoption(format!(
+            "the configured document store is {}; it must be the handed-over one: set \
+             NANOBPM_DOCUMENT_STORE=local and NANOBPM_DOCUMENT_STORE_PATH={}",
+            documents.map_or_else(|| "in memory".to_string(), |p| p.display().to_string()),
+            own.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_stores(
     dir: &Path,
     journal: Option<&Path>,
     read_model: Option<&Path>,
@@ -1751,10 +1837,7 @@ fn adopt_history_archive(
 /// change, so the manifest no longer describes them.
 fn retire_startup_check(dir: &Path) -> io::Result<()> {
     match fs::remove_file(dir.join(MANIFEST_NAME)) {
-        Ok(()) => {
-            seglog::fsync_dir(dir);
-            Ok(())
-        }
+        Ok(()) => seglog::fsync_dir(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
