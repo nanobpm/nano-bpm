@@ -385,3 +385,50 @@ fn a_copy_needs_every_shard_and_one_layout() {
     }
     assert!(verify_base_copy(&dest).is_err(), "no usable copy is left");
 }
+
+/// A journal of one partition in the layout of several: a node with one
+/// partition starts on the other layout, so its copy would not open.
+#[test]
+fn a_single_partition_in_the_layout_of_several_is_refused() {
+    let dir = temp_dir("multi-one");
+    let (_writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+    let store = Arc::new(ReadStore::open(Some(&dir.join(shard_file(0)))).unwrap());
+    let dest = temp_dir("multi-one-dest");
+    let e = create_multi_base_copy(
+        &recovery.shared,
+        recovery.shared.try_checkpoint_permit().unwrap(),
+        &[(0, store)],
+        &dest,
+        &BaseCopySources::default(),
+        &|_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("1 partition(s)"), "{e}");
+}
+
+/// The single-partition recoveries refuse the copy before they adopt it, so it
+/// still recovers with the right one.
+#[test]
+fn a_single_partition_recovery_leaves_the_copy_as_it_was() {
+    use crate::basecopy_transfer::recover_pulled_copy;
+    let refused = |e: io::Error| {
+        let e = e.to_string();
+        assert!(e.contains("recover_multi_base_copy"), "{e}");
+    };
+    let node = MultiNode::loaded("multi-as-single");
+    let dest = temp_dir("multi-as-single-dest");
+    node.copy(&dest).unwrap();
+    refused(recover_base_copy(&dest, None).err().unwrap());
+    refused(recover_pulled_copy(&dest, None).err().unwrap());
+    // A pull resumed in the middle of its adoption: the marker stays.
+    let manifest = fs::read(dest.join(MANIFEST_NAME)).unwrap();
+    fs::write(dest.join(RECOVERING_NAME), &manifest).unwrap();
+    let adopting = br#"{"source_history_archive_id":7,"partitions":2}"#;
+    fs::write(dest.join(ADOPTING_NAME), adopting).unwrap();
+    refused(recover_pulled_copy(&dest, None).err().unwrap());
+    assert!(dest.join(ADOPTING_NAME).exists());
+    assert_eq!(fs::read(dest.join(MANIFEST_NAME)).unwrap(), manifest);
+    fs::remove_file(dest.join(ADOPTING_NAME)).unwrap();
+    recover_multi_base_copy(&dest, None, no_varstore).unwrap();
+}

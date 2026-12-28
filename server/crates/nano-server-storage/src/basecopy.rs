@@ -556,13 +556,21 @@ pub fn create_multi_base_copy(
     sources: &BaseCopySources,
     stage: &dyn Fn(CopyStage),
 ) -> io::Result<Manifest> {
+    // A node with one partition starts on the single-partition layout, so it
+    // could not open a copy in this one.
+    if shared.partitions() < 2 {
+        return Err(io::Error::other(format!(
+            "base copy: the journal has {} partition(s) in the layout of several, which no node \
+             starts on",
+            shared.partitions()
+        )));
+    }
     let mut shards: Vec<(u64, &ReadStore)> = shards.iter().map(|(p, s)| (*p, &**s)).collect();
     shards.sort_by_key(|(p, _)| *p);
-    if shared.partitions() == 0
-        || !shards
-            .iter()
-            .map(|(p, _)| *p)
-            .eq(0..shared.partitions() as u64)
+    if !shards
+        .iter()
+        .map(|(p, _)| *p)
+        .eq(0..shared.partitions() as u64)
     {
         return Err(io::Error::other(format!(
             "base copy needs the read-model shard of each of the journal's {} partitions",
@@ -1959,6 +1967,19 @@ fn own_metadata(path: &Path) -> Result<Option<fs::Metadata>, BaseCopyError> {
     }
 }
 
+/// Refuses a copy with several partitions where a single one is recovered.
+/// Called before the adoption, which retires the manifest that
+/// [`recover_multi_base_copy`] needs.
+pub(crate) fn require_single_partition(manifest: &Manifest) -> io::Result<()> {
+    if manifest.partitions.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "the base copy has {} partitions; recover it with recover_multi_base_copy",
+        manifest.partitions.len()
+    )))
+}
+
 /// Verifies and adopts a base copy ([`startup_check`]), then recovers its
 /// engine with the normal [`recover`](seglog::recover) and checks the journal
 /// ends at `B`.
@@ -1967,6 +1988,7 @@ pub fn recover_base_copy(
     archive: Option<&ArchiveBinding>,
 ) -> io::Result<(Engine, SegRecovery, Manifest)> {
     let manifest = verify_base_copy(dir)?;
+    require_single_partition(&manifest)?;
     // Recovery may rewrite the snapshot and prune cold files (a format
     // migration), so adopt (retiring the manifest) first, as a normal start does.
     startup_check(dir, archive)?;
