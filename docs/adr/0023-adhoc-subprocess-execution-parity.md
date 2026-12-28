@@ -155,6 +155,11 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
 - **Boundary events on tools** (#632): armed on tool activation; an interrupting
   boundary releases the tool (no output) and its path continues through the
   boundary's inner flows; a non-interrupting one spawns its targets as tools.
+- **Embedded sub-process tools in a nested container** (#4729): the nested
+  container is pruned from the graph, so the tool's `Element::parent` is the
+  nearest retained ancestor. Its real flow scope is the catalog container; read
+  it through `ProcessDefinition::flow_scope_of`, never `parent`. Gated by the
+  `adhoc-nested-subprocess-v1` model capability.
 - **Compensation inside ad-hoc** (#633): each `#innerInstance` path and the
   container are compensation scopes. Tool subscriptions are recorded in the inner
   instance that started the path (`AdHocToolActivated.path_root`), and the paths'

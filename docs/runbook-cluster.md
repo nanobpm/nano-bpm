@@ -228,6 +228,11 @@ address**.
 
    Between them, the two nodes must lead all three partitions (`state=Leader`).
    Do not start the empty node before that.
+
+   **Nothing stops you if you do.** The empty node votes like any other. If one of
+   the other two was down and missed writes, it and the empty node form a majority
+   without those writes: they are lost, and their keys are given out again
+   ([#4713](https://github.com/nanobpm/nano-bpm/issues/4713)).
 2. On the damaged machine, delete what is left of the data. This keeps the
    cluster settings and the secret:
 
@@ -249,6 +254,26 @@ or job was lost. A large data set takes longer.
 **Do not restore only this node from an old backup.** It would return with a log
 that lacks writes it had already confirmed. Let it copy the current state from
 the others.
+
+### The node refuses to start: wrong data directory
+
+Each node records its node id in its data directory on its first start, in
+`node-identity.json`. If the id in the settings is another one, it stops with:
+
+```text
+nanobpm: refusing to start: the data directory … belongs to cluster member 1, but NANOBPMN_NODE_ID is 2. …
+```
+
+The node checks every directory it opens store files in. The directory in the
+message can therefore also be the one of `NANOBPMN_READ_DB`, or the target of a
+symlink. A separate `NANOBPMN_READ_DB` directory gets no file of its own, so the
+node cannot see that such a directory was used by another member.
+
+Correct `--node-id` (`NANOBPMN_NODE_ID`) or the data directory. **Do not delete or
+edit the file.** With the wrong id, the node would vote as another member, with
+that member's place in the cluster but not its data. A changed address does not
+matter here. `c8ctl nano clean` removes the file with the rest of the data, so an
+emptied node starts as a new directory of the same member.
 
 ## Change a machine's address
 
