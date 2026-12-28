@@ -783,36 +783,267 @@ async fn batch_operation_items() {
     .await;
 }
 
+/// A cursor for `key` whose value for `field` is text, whatever the field
+/// holds.
+fn mistyped<K: nanobpmn_search::query::CursorKey>(key: K, field: &str) -> String {
+    nanobpmn_search::query::PinnedCursor {
+        key,
+        pins: vec![(
+            field.to_string(),
+            nanobpmn_search::query::SortVal::Str("x".into()),
+        )],
+    }
+    .encode()
+}
+
+/// The two pages around the middle of rows `FIRST_KEY..=FIRST_KEY + 2`,
+/// resumed from `cursor`, hold the other two rows.
+async fn check_resumes_at_the_middle_row<F: Future<Output = Json>>(
+    server: &ServerImpl,
+    search: impl Fn(ServerImpl, Json) -> F,
+    field: &str,
+    id: &str,
+    cursor: String,
+) {
+    for (order, side, want) in [
+        ("ASC", "after", FIRST_KEY + 2),
+        ("ASC", "before", FIRST_KEY),
+        ("DESC", "after", FIRST_KEY + 2),
+        ("DESC", "before", FIRST_KEY),
+    ] {
+        let body = json!({
+            "sort": [{"field": field, "order": order}],
+            "page": {"limit": 5, side: cursor}
+        });
+        let page = got(&search(server.clone(), body).await, &[id]);
+        assert_eq!(
+            page.ids,
+            [[json!(want.to_string())]],
+            "{field} {order} {side}"
+        );
+    }
+}
+
 /// Pinned values are client input: a cursor whose value has the wrong type
-/// for a query-layer sort still pages from its row, never fails.
+/// for its sort still pages from its row, never fails or skips, whichever
+/// path (query layer, history walk or in-memory reference) serves the sort.
 #[tokio::test]
 async fn a_mistyped_pin_falls_back_to_the_key() {
+    use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
     let server = ServerImpl::default();
     for row in 0..3 {
         sql(
             &server,
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
-             process_definition_key, version, state, start_date_ms, has_incident, tags) \
-             VALUES (?1, 'p', 'p', '9', 1, 0, 0, 0, '[]')",
+             process_definition_key, version, state, start_date_ms, has_incident, tags, \
+             end_date_ms) VALUES (?1, 'p', 'p', '9', 1, 0, 0, 0, '[]', 5)",
+            [(FIRST_KEY + row) as i64],
+        );
+        sql(
+            &server,
+            "INSERT INTO element_instances (element_instance_key, instance_key, \
+             process_definition_id, process_definition_key, element_id, element_type, state, \
+             start_date_ms, end_date_ms) \
+             VALUES (?1, 1000, 'p', '9', 't', 'SERVICE_TASK', 0, 1, 5)",
+            [(FIRST_KEY + row) as i64],
+        );
+        sql(
+            &server,
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id) VALUES (7, ?1, 1000, 1, 'e', 'm', 'c', 1, 1)",
             [(FIRST_KEY + row) as i64],
         );
     }
-    let cursor = nanobpmn_search::query::PinnedCursor {
-        key: FIRST_KEY,
-        pins: vec![(
-            "startDate".to_string(),
-            nanobpmn_search::query::SortVal::Str("x".into()),
-        )],
+    for field in ["startDate", "endDate"] {
+        check_resumes_at_the_middle_row(
+            &server,
+            search!(
+                search_process_instances_impl,
+                apis::process_instance::SearchProcessInstancesResponse::Status200_TheProcessInstanceSearchResult
+            ),
+            field,
+            "processInstanceKey",
+            mistyped(FIRST_KEY + 1, field),
+        )
+        .await;
+        check_resumes_at_the_middle_row(
+            &server,
+            search!(
+                search_element_instances_impl,
+                apis::element_instance::SearchElementInstancesResponse::Status200_TheElementInstanceSearchResult
+            ),
+            field,
+            "elementInstanceKey",
+            mistyped(FIRST_KEY + 1, field),
+        )
+        .await;
     }
-    .encode();
+    for field in ["processInstanceKey", "correlationTime"] {
+        check_resumes_at_the_middle_row(
+            &server,
+            search!(
+                search_correlated_message_subscriptions_impl,
+                Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+            ),
+            field,
+            "subscriptionKey",
+            mistyped((7, FIRST_KEY + 1), field),
+        )
+        .await;
+    }
+}
+
+/// A walked correlated search (#4126) resumes from its pinned position too:
+/// losing the boundary row's history between the pages neither fails nor
+/// moves the walk. Message keys are above `i64::MAX`, which the history
+/// stores as negative numbers.
+#[tokio::test]
+async fn a_correlated_walk_survives_losing_its_boundary_row() {
+    use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
+    const HIGH: u64 = (1 << 63) + 7;
     let search = search!(
-        search_process_instances_impl,
-        apis::process_instance::SearchProcessInstancesResponse::Status200_TheProcessInstanceSearchResult
+        search_correlated_message_subscriptions_impl,
+        Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult
     );
-    let body = json!({
-        "sort": [{"field": "startDate", "order": "ASC"}],
-        "page": {"limit": 5, "after": cursor}
-    });
-    let page = got(&search(server, body).await, &["processInstanceKey"]);
-    assert_eq!(page.ids, [[json!("1001")], [json!("1002")]]);
+    // `messageName` walks only under a keyed filter.
+    let one = json!({"processInstanceKey": INSTANCE.to_string()});
+    for (field, filter) in [
+        ("processInstanceKey", json!({})),
+        ("messageKey", json!({})),
+        ("messageName", one.clone()),
+        ("subscriptionKey", one),
+    ] {
+        for order in ["ASC", "DESC"] {
+            for forward in [true, false] {
+                let context = format!("{field} {order} forward {forward}");
+                let server = ServerImpl::default();
+                for instance in INSTANCE..INSTANCE + 3 {
+                    sql(
+                        &server,
+                        "INSERT INTO process_instances (key, process_id, \
+                         process_definition_id, process_definition_key, version, state, \
+                         start_date_ms, has_incident, tags) \
+                         VALUES (?1, 'p', 'p', '9', 1, 0, 0, 0, '[]')",
+                        [instance as i64],
+                    );
+                }
+                for row in 0..ROWS as u64 {
+                    let instance = if filter == json!({}) {
+                        INSTANCE + row / 3
+                    } else {
+                        INSTANCE
+                    };
+                    sql(
+                        &server,
+                        "INSERT INTO correlated_message_subscriptions (message_key, \
+                         subscription_key, instance_key, element_instance_key, element_id, \
+                         message_name, correlation_key, correlation_time_ms, partition_id) \
+                         VALUES (?1, ?2, ?3, 1, 'e', 'm' || (?2 % 3), 'c', 1, 1)",
+                        [
+                            (HIGH - row % 2) as i64,
+                            (FIRST_KEY + row) as i64,
+                            instance as i64,
+                        ],
+                    );
+                }
+                let page = async |page: Json| {
+                    let body = json!({
+                        "filter": filter,
+                        "sort": [{"field": field, "order": order}],
+                        "page": page
+                    });
+                    got(
+                        &search(server.clone(), body).await,
+                        &["messageKey", "subscriptionKey"],
+                    )
+                };
+                let all = page(json!({"limit": ROWS})).await.ids;
+                assert_eq!(all.len(), ROWS, "{context}");
+                for at in 1..ROWS - 1 {
+                    let boundary = page(json!({"from": at, "limit": 1})).await;
+                    assert_eq!(boundary.ids, [all[at].clone()], "{context} {at}");
+                    let key = |i: usize| {
+                        let key = all[at][i].as_str().expect("a key");
+                        key.parse::<u64>().expect("a number") as i64
+                    };
+                    let gone = |offset: i64| {
+                        sql(
+                            &server,
+                            "UPDATE correlated_message_subscriptions \
+                             SET subscription_key = subscription_key + ?3 \
+                             WHERE message_key = ?1 AND subscription_key + ?3 = ?2 + MAX(?3, 0)",
+                            [key(0), key(1), offset],
+                        );
+                    };
+                    // Away, then back: past every seeded key.
+                    gone(1_000_000);
+                    let (request, want) = if forward {
+                        (
+                            json!({"limit": ROWS, "after": boundary.end}),
+                            &all[at + 1..],
+                        )
+                    } else {
+                        (json!({"limit": ROWS, "before": boundary.start}), &all[..at])
+                    };
+                    let moved = (key(1) + 1_000_000).to_string();
+                    let mut rest = page(request).await.ids;
+                    rest.retain(|id| id[1] != json!(moved));
+                    assert_eq!(rest, want, "{context} {at}");
+                    gone(-1_000_000);
+                }
+            }
+        }
+    }
+}
+
+/// Keys above `i64::MAX` are stored as negative numbers: a cursor pinning
+/// one still resumes from its pinned position, in every query layer.
+#[tokio::test]
+async fn unsigned_key_pins_keep_the_position() {
+    const HIGH: u64 = (1 << 63) + 7;
+    let server = ServerImpl::default();
+    seed_instance(&server);
+    for (row, value) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        sql(
+            &server,
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) \
+             VALUES (?1, 100, ?2, 'v' || ?1, ?3, 'p', '9')",
+            rusqlite::params![(HIGH + row as u64) as i64, HIGH as i64, value],
+        );
+    }
+    let search = search!(
+        search_variables_impl,
+        apis::variable::SearchVariablesResponse::Status200_TheVariableSearchResult,
+        models::SearchVariablesQueryParams {
+            truncate_values: None,
+        }
+    );
+    let id = |row: u64| vec![json!((HIGH + row).to_string())];
+    for sort in [
+        json!([{"field": "scopeKey"}, {"field": "value"}]),
+        json!([{"field": "value"}, {"field": "variableKey"}]),
+        json!([{"field": "value"}, {"field": "scopeKey"}]),
+    ] {
+        let set = |value: &str| {
+            sql(
+                &server,
+                "UPDATE variables SET value = ?1 WHERE key = ?2",
+                rusqlite::params![value, (HIGH + 1) as i64],
+            );
+        };
+        let page = async |page: Json| {
+            let body = json!({"sort": sort, "page": page});
+            got(&search(server.clone(), body).await, &["variableKey"])
+        };
+        let first = page(json!({"limit": 2})).await;
+        assert_eq!(first.ids, [id(0), id(1)], "{sort}");
+        set("z");
+        // The moved row may show again; every other one must, in order.
+        let mut rest = page(json!({"limit": 5, "after": first.end})).await.ids;
+        rest.retain(|row| *row != id(1));
+        assert_eq!(rest, [id(2), id(3)], "{sort}");
+        set("b");
+    }
 }

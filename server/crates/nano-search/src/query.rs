@@ -1724,7 +1724,9 @@ pub fn paginate_pinned<T, K: CursorKey + Ord>(
     }
     let total = i64::try_from(sorted.len()).unwrap_or(i64::MAX);
     let (window, limit) = page_window::<K>(page)?;
-    let pinned = pinned_position::<K>(page, keys);
+    // A cursor is client input: values no row could hold are ignored.
+    let pinned = pinned_position::<K>(page, keys)
+        .filter(|pv| pins_fit(&sorted, keys, pv, |(_, t), f| project(t, f)));
     // Orders a row against the pinned position as `sort_items` orders rows.
     let cmp_to = |(k, t): &(K, T), pv: &[SortVal], pk: K| {
         for (sk, pv) in keys.iter().zip(pv) {
@@ -1780,6 +1782,29 @@ pub fn paginate_pinned<T, K: CursorKey + Ord>(
     })
 }
 
+/// Whether every pinned value has the type its field sorts by, as far as
+/// `rows` show it: a value whose type none of the rows' present values has
+/// would order before or after all of them, and so skip or repeat rows. An
+/// absent value fits any field, and any value fits a field no row has.
+fn pins_fit<R>(
+    rows: &[R],
+    keys: &[SortKey],
+    pins: &[SortVal],
+    project: impl Fn(&R, &str) -> SortVal,
+) -> bool {
+    keys.iter().zip(pins).all(|(key, pin)| {
+        if *pin == SortVal::Null {
+            return true;
+        }
+        let mut present = rows
+            .iter()
+            .map(|r| project(r, &key.field))
+            .filter(|v| *v != SortVal::Null)
+            .peekable();
+        present.peek().is_none() || present.any(|v| v.rank() == pin.rank())
+    })
+}
+
 /// Whether a search sorted by `keys` pins sort values in its cursors: not in
 /// key order (no sort, or one led by the unique `key_field`).
 fn pins_sort(keys: &[SortKey], key_field: &str) -> bool {
@@ -1818,12 +1843,18 @@ pub fn seekable(
 }
 
 /// The read-model value of a pinned [`SortVal`], for a query layer seeking
-/// from it; `None` for a number beyond `i64`.
+/// from it. The read model stores a `u64` key as its `i64` bits, so a key
+/// above `i64::MAX` converts to its (negative) stored value; `None` for a
+/// number no column can hold.
 pub fn value_of_sort_val(v: &SortVal) -> Option<nanobpmn_read_model::query::field::Value> {
     use nanobpmn_read_model::query::field::Value;
     Some(match v {
         SortVal::Null => Value::Null,
-        SortVal::Num(n) => Value::Int(i64::try_from(*n).ok()?),
+        SortVal::Num(n) => Value::Int(
+            i64::try_from(*n)
+                .or_else(|_| u64::try_from(*n).map(|key| key as i64))
+                .ok()?,
+        ),
         SortVal::Str(s) => Value::Text(s.clone()),
     })
 }
@@ -2140,7 +2171,8 @@ const PINNED_CURSOR_VERSION: u8 = 3;
 /// Any number of values pinned for a key of any width.
 const MULTI_PINNED_CURSOR_VERSION: u8 = 4;
 
-/// The largest pinned cursor issued, before base64. A sort value has no
+/// The largest pinned cursor issued, in bytes before base64 (headers, length
+/// prefixes and padding included). A sort value has no
 /// length bound (a variable's `value`), and a client sends the cursor back
 /// in its next request; past this the boundary gets a key-only cursor.
 const MAX_PINNED_CURSOR_BYTES: usize = 64 * 1024;
@@ -2169,14 +2201,16 @@ impl<K: CursorKey> PinnedCursor<K> {
     /// version 4 (key width, key, count, then `(field, value)` pairs). Over
     /// [`MAX_PINNED_CURSOR_BYTES`] it degrades to the key-only form.
     pub fn encode(&self) -> String {
-        let size = self.pins.iter().fold(0usize, |n, (f, v)| {
+        // A lower bound (the text alone), so an oversized value is never
+        // copied; the encoded size is checked below.
+        let text = self.pins.iter().fold(0usize, |n, (f, v)| {
             let v = match v {
                 SortVal::Str(s) => s.len(),
                 SortVal::Null | SortVal::Num(_) => 0,
             };
             n.saturating_add(f.len()).saturating_add(v)
         });
-        if self.pins.is_empty() || size > MAX_PINNED_CURSOR_BYTES {
+        if self.pins.is_empty() || text > MAX_PINNED_CURSOR_BYTES {
             return self.key.encode();
         }
         let words = self.key.words();
@@ -2203,6 +2237,9 @@ impl<K: CursorKey> PinnedCursor<K> {
                 push_bytes(&mut out, field.as_bytes());
                 push_sort_val(&mut out, value);
             }
+        }
+        if out.len().next_multiple_of(3) > MAX_PINNED_CURSOR_BYTES {
+            return self.key.encode();
         }
         encode_padded(out)
     }
@@ -2653,6 +2690,72 @@ mod tests {
             )],
         };
         assert_eq!(big.encode(), encode_cursor(7));
+    }
+
+    /// The cap holds for the whole encoded cursor (headers, length prefixes,
+    /// numbers and padding included), in both encodings, and the largest
+    /// position that fits is still pinned.
+    #[test]
+    fn the_cursor_cap_counts_every_encoded_byte() {
+        let text = |n: usize| ("value".to_string(), SortVal::Str("x".repeat(n)));
+        let check = |encoded: String, key_only: String| {
+            let len = base64_decode(&encoded).expect("base64").len();
+            assert!(len <= MAX_PINNED_CURSOR_BYTES, "{len} bytes");
+            encoded != key_only
+        };
+        let (mut pinned, mut dropped) = ([0usize; 3], [0usize; 3]);
+        for n in MAX_PINNED_CURSOR_BYTES - 120..=MAX_PINNED_CURSOR_BYTES {
+            let single = PinnedCursor {
+                key: 7u64,
+                pins: vec![text(n)],
+            };
+            let multi = PinnedCursor {
+                key: 7u64,
+                pins: vec![
+                    ("a".to_string(), SortVal::Num(1)),
+                    ("b".to_string(), SortVal::Null),
+                    text(n),
+                ],
+            };
+            let pair = PinnedCursor {
+                key: (7u64, 8u64),
+                pins: vec![text(n)],
+            };
+            let kept = [
+                check(single.encode(), encode_cursor(7)),
+                check(multi.encode(), encode_cursor(7)),
+                check(pair.encode(), (7u64, 8u64).encode()),
+            ];
+            for (i, kept) in kept.into_iter().enumerate() {
+                if kept {
+                    assert_eq!(dropped[i], 0, "monotonic");
+                    pinned[i] += 1;
+                } else {
+                    dropped[i] += 1;
+                }
+            }
+        }
+        assert!(pinned.iter().chain(&dropped).all(|n| *n > 0));
+        // A position with many numeric keys has no text to count.
+        let numbers = PinnedCursor {
+            key: 7u64,
+            pins: vec![(String::new(), SortVal::Num(1)); MAX_PINNED_CURSOR_BYTES / 16],
+        };
+        assert!(!check(numbers.encode(), encode_cursor(7)));
+    }
+
+    /// Key columns hold a `u64` as its `i64` bits, so a pinned key above
+    /// `i64::MAX` converts to the stored value rather than to nothing.
+    #[test]
+    fn unsigned_key_pins_convert_to_their_stored_bits() {
+        use nanobpmn_read_model::query::field::Value;
+        let num = |n: i128| value_of_sort_val(&SortVal::Num(n));
+        for k in [0, 7, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(num(i128::from(k)), Some(Value::Int(k as i64)), "{k}");
+        }
+        assert_eq!(num(-5), Some(Value::Int(-5)));
+        assert_eq!(num(i128::from(u64::MAX) + 1), None);
+        assert_eq!(num(i128::from(i64::MIN) - 1), None);
     }
 
     /// #3756: a keyset window is a first page or a forward cursor page;
@@ -3329,6 +3432,46 @@ mod pinned_reference_walk_tests {
             // r3 starts at row 4: resume from the deleted row's cursor.
             let next = page(&rows, &keys, &fwd(Some(cursor(&r3.start_cursor)), 10)).0;
             assert_eq!(next, vec![5, 6]);
+        }
+    }
+
+    /// A pin whose type no row's value has cannot place the walk: the
+    /// cursor is then only good for its key.
+    #[test]
+    fn a_mistyped_pin_resumes_at_the_row() {
+        let rows: Vec<(u64, i64)> = (1..=4).map(|k| (k, k as i64)).collect();
+        for descending in [false, true] {
+            let keys = [SortKey {
+                field: "n".into(),
+                descending,
+            }];
+            let bad = |key: u64| {
+                PinnedCursor {
+                    key,
+                    pins: vec![("n".to_string(), SortVal::Str("x".into()))],
+                }
+                .encode()
+            };
+            let back = models::SearchQueryPageRequest::CursorBackwardPagination(
+                models::CursorBackwardPagination {
+                    before: Some(bad(2)),
+                    limit: Some(9),
+                },
+            );
+            let (after, before) = if descending {
+                (vec![1], vec![4, 3])
+            } else {
+                (vec![3, 4], vec![1])
+            };
+            assert_eq!(page(&rows, &keys, &fwd(Some(bad(2)), 9)).0, after);
+            assert_eq!(page(&rows, &keys, &back).0, before);
+            // The row a key-only cursor names must exist.
+            let gone = fwd(Some(bad(9)), 9);
+            let missing =
+                paginate_pinned(sorted(&rows, &keys), Some(&gone), &keys, "key", |r, _| {
+                    SortVal::Num(i128::from(r.1))
+                });
+            assert!(missing.is_err());
         }
     }
 

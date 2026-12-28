@@ -225,12 +225,20 @@ impl ServerImpl {
     > {
         let mut spec = plan.spec;
         if let Some((key, field, direction)) = plan.cursor {
-            let sort_values = match plan.pinned {
-                // Resume where the previous page ended, wherever the cursor
-                // row is now.
-                Some(values) => values,
-                // A key-only cursor's row must still exist and match the
-                // filter, exactly as the in-memory paginator requires.
+            // Resume where the previous page ended, wherever the cursor row is
+            // now.
+            let pinned = plan.pinned.and_then(|sort_values| {
+                let cursor = rq::Cursor {
+                    sort_values,
+                    key: key as i64,
+                };
+                query::seekable(&ei_q::ELEMENT_INSTANCES, &spec.sort, cursor)
+            });
+            let cursor = match pinned {
+                Some(cursor) => cursor,
+                // The row of a cursor with no usable position must still
+                // exist and match the filter, exactly as the in-memory
+                // paginator requires.
                 None => {
                     let row = self
                         .store
@@ -243,13 +251,13 @@ impl ServerImpl {
                         .sort
                         .first()
                         .map_or("elementInstanceKey", |s| s.field.as_str());
-                    vec![ei_q::field_value(&row, sort_field)]
+                    rq::Cursor {
+                        sort_values: vec![ei_q::field_value(&row, sort_field)],
+                        key: key as i64,
+                    }
                 }
             };
-            spec.cursor = Some(rq::Cursor {
-                sort_values,
-                key: key as i64,
-            });
+            spec.cursor = Some(cursor);
             spec.direction = direction;
         }
         let started = std::time::Instant::now();
