@@ -514,7 +514,7 @@ impl ServerImpl {
         // element-instance row is materialised. Any other request collects
         // every owner's element instances (#3282), never the receiving
         // gateway's shards only.
-        if self.engine.peer_nodes().is_empty()
+        if self.peer_nodes().is_empty()
             && body
                 .as_ref()
                 .and_then(|q| q.filter.as_ref())

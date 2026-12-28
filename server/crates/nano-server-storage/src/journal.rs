@@ -5795,13 +5795,9 @@ impl Journal {
         self.engine.raft_applied().map(|(index, _)| *index)
     }
 
-    /// Whether applied entries go to `tap` (a rebuilt journal has none).
-    pub fn feeds_voter_tap(&self, tap: &Arc<crate::voter_tap::VoterTap>) -> bool {
-        self.voter_tap.as_ref().is_some_and(|t| Arc::ptr_eq(t, tap))
-    }
-
-    pub fn clear_voter_tap(&mut self) {
-        self.voter_tap = None;
+    /// The voter projection fed by this journal, if any.
+    pub fn voter_tap(&self) -> Option<Arc<crate::voter_tap::VoterTap>> {
+        self.voter_tap.clone()
     }
 
     /// Definitions installed outside the partition's log (#2224) reach the

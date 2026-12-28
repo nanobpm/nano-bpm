@@ -246,6 +246,18 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #4603: the read-model peer request round-trips on the wire.
+    #[test]
+    fn read_model_peer_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "readModelPeer", "corr": 7, "request": {"copy": {"partition": 1}}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(frame, ClientFrame::ReadModelPeer { corr: 7, .. }));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
     /// spelling.
     #[test]
@@ -1861,6 +1873,16 @@ pub enum ClientFrame {
         partition: u64,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** A request about partition read models (#4603):
+    /// a chunk of a copy of a complete read model, or a client read this node
+    /// cannot answer. Local-only: the peer never forwards it. Answered by a
+    /// `CommandResult`; the gateway defines both bodies. Sent only to peers
+    /// advertising [`cluster_join::FEATURE_READ_MODEL_PEER`].
+    #[serde(rename_all = "camelCase")]
+    ReadModelPeer {
+        corr: u64,
+        request: Value,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -2478,6 +2500,7 @@ impl ClientFrame {
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::RaftReadIndex { corr, .. } => *corr,
+            Self::ReadModelPeer { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
@@ -2607,6 +2630,7 @@ impl ClientFrame {
             | F::GetByKey { .. }
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
+            | F::ReadModelPeer { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.
             | F::Raft { .. }

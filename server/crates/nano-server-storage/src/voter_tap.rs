@@ -61,12 +61,30 @@ pub fn follows(cursor: Option<u64>, prev: Option<u64>, index: u64) -> Follows {
     }
 }
 
+/// Called once, on the engine's thread and before the adopted base is
+/// durable, when a watched partition's own projection misses entries.
+type OnGap = Box<dyn FnOnce() + Send>;
+
+/// A tap over a partition this node projects otherwise (its owned shard):
+/// nothing is queued until an adopted snapshot skips entries.
+struct Watch {
+    last: Option<u64>,
+    on_gap: OnGap,
+}
+
 #[derive(Default)]
 struct Queue {
     items: VecDeque<TapItem>,
     events: usize,
     dropped: u64,
     closed: bool,
+    watch: Option<Watch>,
+    /// The last entry the projector's store holds.
+    projected: Option<u64>,
+    /// The projector stopped at missing entries: only a copy helps it.
+    stalled: bool,
+    /// Times log cleanup went ahead of this projection.
+    overruns: u64,
 }
 
 /// A bounded, never-blocking queue between one partition's journal and its
@@ -86,6 +104,46 @@ impl VoterTap {
         }
     }
 
+    /// A tap that queues nothing until a snapshot past `last` is adopted;
+    /// `on_gap` runs then, and the queue starts at that adoption.
+    pub fn watching(limit: usize, last: Option<u64>, on_gap: OnGap) -> Self {
+        let tap = Self::new(limit);
+        tap.lock().watch = Some(Watch { last, on_gap });
+        tap
+    }
+
+    /// Whether the tap only watches for skipped entries.
+    pub fn is_watching(&self) -> bool {
+        self.lock().watch.is_some()
+    }
+
+    /// The projector's progress: the last entry its store holds, and whether
+    /// it stopped at missing entries.
+    pub fn note_projected(&self, cursor: Option<u64>, stalled: bool) {
+        let mut q = self.lock();
+        q.projected = cursor;
+        q.stalled = stalled;
+    }
+
+    /// Whether removing the log up to `index` would take entries the
+    /// projection still needs after a restart. A projection that already
+    /// stopped at a gap needs a copy, not the log.
+    pub fn holds_log(&self, index: u64) -> bool {
+        let q = self.lock();
+        q.watch.is_none() && !q.closed && !q.stalled && q.projected < Some(index)
+    }
+
+    /// Records that log cleanup no longer waited for this projection.
+    pub fn note_overrun(&self) {
+        let mut q = self.lock();
+        q.overruns = q.overruns.saturating_add(1);
+    }
+
+    /// Times log cleanup went ahead of this projection since start.
+    pub fn overruns(&self) -> u64 {
+        self.lock().overruns
+    }
+
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -95,6 +153,10 @@ impl VoterTap {
     pub fn push_entry(&self, prev: Option<u64>, index: u64, events: Arc<Vec<Event>>) {
         let mut q = self.lock();
         if q.closed {
+            return;
+        }
+        if let Some(watch) = &mut q.watch {
+            watch.last = Some(index);
             return;
         }
         q.events = q.events.saturating_add(events.len());
@@ -128,17 +190,28 @@ impl VoterTap {
         if q.closed {
             return;
         }
+        let mut on_gap = None;
+        if let Some(watch) = q.watch.take() {
+            if index <= watch.last {
+                q.watch = Some(watch);
+                return;
+            }
+            on_gap = Some(watch.on_gap);
+        }
         q.items.retain(|i| matches!(i, TapItem::Definitions(_)));
         q.events = 0;
         q.items.push_back(TapItem::Adopted(index));
         drop(q);
         self.ready.notify_one();
+        if let Some(on_gap) = on_gap {
+            on_gap();
+        }
     }
 
     /// Queues definitions installed outside the log.
     pub fn push_definitions(&self, events: Arc<Vec<Event>>) {
         let mut q = self.lock();
-        if q.closed || events.is_empty() {
+        if q.closed || q.watch.is_some() || events.is_empty() {
             return;
         }
         q.items.push_back(TapItem::Definitions(events));
@@ -177,11 +250,6 @@ impl VoterTap {
     /// Entries dropped at the bound since start.
     pub fn dropped_entries(&self) -> u64 {
         self.lock().dropped
-    }
-
-    /// Whether the queue is more than half full: log cleanup waits then.
-    pub fn is_behind(&self) -> bool {
-        self.queued_events() > self.limit / 2
     }
 
     /// Ends the projector's wait; later pushes are ignored.
@@ -237,6 +305,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_watched_partition_queues_nothing_until_a_snapshot_skips_entries() {
+        let gaps = Arc::new(Mutex::new(0));
+        let seen = Arc::clone(&gaps);
+        let tap = VoterTap::watching(100, Some(3), Box::new(move || *seen.lock().unwrap() += 1));
+        tap.push_entry(Some(3), 4, events(1));
+        tap.push_adopted(Some(4));
+        assert!(tap.is_watching(), "nothing was skipped");
+        assert!(!tap.holds_log(9), "the owned shard has its own journal");
+        assert!(tap.take(usize::MAX, Duration::ZERO).is_empty());
+        tap.push_adopted(Some(9));
+        tap.push_entry(Some(9), 10, events(1));
+        assert_eq!(*gaps.lock().unwrap(), 1);
+        assert_eq!(indices(&tap.take(usize::MAX, Duration::ZERO)), [9, 10]);
+    }
+
+    #[test]
+    fn the_log_is_held_until_the_projection_covers_it_or_needs_a_copy() {
+        let tap = VoterTap::new(100);
+        assert!(tap.holds_log(5));
+        tap.note_projected(Some(4), false);
+        assert!(tap.holds_log(5));
+        assert!(!tap.holds_log(4));
+        tap.note_projected(Some(4), true);
+        assert!(!tap.holds_log(5));
     }
 
     #[test]

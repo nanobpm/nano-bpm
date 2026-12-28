@@ -692,7 +692,7 @@ impl ServerImpl {
         &self,
         query: InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
-        let peers = self.engine.peer_nodes();
+        let peers = self.peer_nodes();
         let local = if peers.is_empty() {
             self.local_instance_facts_blocking(&query).await?
         } else {

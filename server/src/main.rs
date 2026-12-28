@@ -2663,6 +2663,11 @@ pub struct ServerImpl {
     /// path (reads and job dispatch always go to the leader's owned actor). Empty
     /// unless per-partition Raft is enabled with RF>1 — zero overhead otherwise.
     raft_replicas: Arc<std::sync::Mutex<std::collections::HashMap<u64, DeepthiHandle>>>,
+    /// The read models this node keeps as a voter (#4603), when enabled.
+    pub(crate) voter_reads: Option<Arc<voter_read::VoterReads>>,
+    /// Set on the clone that answers reads from `voter_reads` (#4603): every
+    /// partition's rows are in its `store`, so a read never leaves the node.
+    pub(crate) local_reads: bool,
     /// Spill-tier configuration (variable + cold) captured at startup, applied to
     /// every engine actor this node hosts — owned partitions AND lazily-created
     /// Raft replica engines. `None` when spill is disabled. Wiring it into replica
@@ -3621,11 +3626,15 @@ impl ServerImpl {
         // controller (when present) is driven by the first owned partition's
         // command latency — a representative single sample of engine load that
         // sizes the create-admission watermark applied across all partitions.
+        let voter_reads = voter_read::VoterReads::from_env(&store, &topology);
         let owned_count = journals.len();
         let handles: Vec<DeepthiHandle> = journals
             .into_iter()
             .enumerate()
-            .map(|(i, journal)| {
+            .map(|(i, mut journal)| {
+                if let Some(voter) = &voter_reads {
+                    voter.attach_owned(&mut journal);
+                }
                 let ctrl = if i == 0 { controller.take() } else { None };
                 let partition = journal.partition_id();
                 DeepthiHandle::spawn(journal, partition, ctrl)
@@ -3723,6 +3732,8 @@ impl ServerImpl {
             raft: crate::raft::RaftRegistry::new(),
             raft_configured: raft_enabled(),
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            voter_reads,
+            local_reads: false,
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
             orphan_sweep_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
@@ -15688,7 +15699,7 @@ impl ServerImpl {
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
         // A manually promoted observer projects the partitions it leads
         // (#3732): the lost static owners cannot answer for them.
-        if self.projects_promoted_partition(partition_of(key)) {
+        if self.local_reads || self.projects_promoted_partition(partition_of(key)) {
             return None;
         }
         self.remote_owner_of(key)
@@ -15699,6 +15710,9 @@ impl ServerImpl {
     /// dispatcher's job-aggregation fan-out is a no-op and the hot path is
     /// byte-identical to the pre-cluster build.
     pub(crate) fn peer_nodes(&self) -> Vec<u32> {
+        if self.local_reads {
+            return Vec::new();
+        }
         self.engine.peer_nodes()
     }
 
@@ -29808,6 +29822,8 @@ impl ServerImpl {
         if let Some(config) = &self.spill_config {
             config.apply(&mut journal);
         }
+        // Before the seed, so the projection gets its definitions too (#4603).
+        self.attach_voter_read(p, &mut journal);
         // A replica of partition 0 is NOT seeded: it folds every deployment
         // from partition 0's Raft log / snapshot (#2224, #2229). Seeding it
         // would turn the logged deploy into an idempotent no-op on this replica
@@ -40246,6 +40262,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
     body.push_str(&metrics::active_backlog_text(server.active_backlog()));
+    body.push_str(&server.voter_read_metrics());
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.
@@ -43951,8 +43968,9 @@ async fn main() {
     #[cfg(feature = "console")]
     let mcp_catalog_server = server.clone();
 
+    let voter_server = server.clone();
     let mut app =
-        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
+        nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(voter_route::ReadRouted::new(server))
             .merge(cs_router)
             .merge(default_tenant_public_alias_router(alias_server))
             .route(
@@ -44061,6 +44079,8 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // A read goes to a voter's complete, caught-up read model (#4603).
+    app = voter_route::layer(app, &voter_server);
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search
@@ -47915,3 +47935,6 @@ mod search;
 
 #[cfg(test)]
 mod serving_lock_dirs_tests;
+mod voter_copy;
+mod voter_read;
+mod voter_route;

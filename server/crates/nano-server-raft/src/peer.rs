@@ -1918,6 +1918,16 @@ impl PeerLink {
         .await
     }
 
+    /// Sends a read-model request (#4603) and waits up to `timeout`.
+    pub async fn read_model_peer(
+        &self,
+        request: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(timeout, |corr| ClientFrame::ReadModelPeer { corr, request })
+            .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,
