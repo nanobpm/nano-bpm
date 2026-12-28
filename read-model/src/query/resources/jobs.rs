@@ -103,7 +103,7 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             ops: RANGE,
             sortable: true,
         },
-        // Nullable timestamps (#3983), clamped as `map_job` reads them
+        // Nullable timestamp (#3983), clamped as `map_job` reads it
         // (`MAX(NULL, 0)` is NULL, so absent stays absent). Filter only:
         // a sort key must be NOT NULL.
         FieldDecl {
@@ -113,12 +113,18 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             ops: NULLABLE_RANGE,
             sortable: false,
         },
+        // Read NOT NULL (#4577): clamped as `map_job` reads it, an absent end
+        // as [`END_TIME_ABSENT`], below every present value. So it is a sort
+        // key ordering exactly as the reference (`SortVal::Null` first
+        // ascending), and one index serves its filters and its sort. The
+        // gateway spells "absent" as `= END_TIME_ABSENT`, "present" as
+        // `>= 0`, and adds `>= 0` to every value operator.
         FieldDecl {
             name: "endTime",
-            column: "MAX(end_ms, 0)",
+            column: END_TIME,
             ty: ColumnType::Integer,
-            ops: NULLABLE_RANGE,
-            sortable: false,
+            ops: RANGE,
+            sortable: true,
         },
         // `map_job` reads `deadline_ms` unclamped.
         FieldDecl {
@@ -219,6 +225,29 @@ pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
 /// carries the same predicate).
 pub const OPEN_WHERE: &str = "state IN (0, 1)";
 
+/// The one spelling of the `endTime` expression (see the field).
+macro_rules! end_time {
+    () => {
+        "IFNULL(MAX(end_ms, 0), -1)"
+    };
+}
+
+/// The `endTime` column: `end_ms` clamped as `map_job` reads it, an absent
+/// end read as [`END_TIME_ABSENT`] (#4577).
+pub const END_TIME: &str = end_time!();
+
+/// [`END_TIME`] as a descending index term.
+const END_TIME_DESC: &str = concat!(end_time!(), " DESC");
+
+/// The value [`END_TIME`] reads for a job with no end (pinned by a test):
+/// below every present (clamped, so non-negative) end.
+pub const END_TIME_ABSENT: i64 = -1;
+
+/// The `endTime` sort / cursor value of a job's (clamped) end instant.
+pub fn end_time_value(end_ms: Option<u64>) -> i64 {
+    end_ms.map_or(END_TIME_ABSENT, |v| i64::try_from(v).unwrap_or(i64::MAX))
+}
+
 /// The one spelling of the clamped creation-time expression.
 macro_rules! created_at_sort {
     () => {
@@ -309,6 +338,51 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["state", "(key < 0)", "key"],
         where_clause: Some(CLOSED_WHERE),
     },
+    // Closed jobs by state, then a time (#4577): `state = <closed>` with a
+    // one-sided time range seeks its matches instead of walking every job
+    // of that state in key order (`qx_jobs_closed_state` gives key order
+    // for free, so the planner prefers it). The `endTime` pair also serves
+    // a closed-state search sorted by `endTime`, both directions.
+    IndexDecl {
+        name: "qx_jobs_closed_end",
+        table: "jobs",
+        columns: &["state", END_TIME, "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_closed_end_desc",
+        table: "jobs",
+        columns: &["state", END_TIME_DESC, "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_closed_last_update",
+        table: "jobs",
+        columns: &["state", "MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_closed_created",
+        table: "jobs",
+        columns: &["state", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: Some(CLOSED_WHERE),
+    },
+    // A `$eq` plus a time range (#4657): "jobs of type X updated since T"
+    // and "this instance's jobs created since T" seek their matches instead
+    // of walking every job of the `$eq` value. (`type` with `creationTime`
+    // is already flat.)
+    IndexDecl {
+        name: "qx_jobs_type_last_update",
+        table: "jobs",
+        columns: &["job_type", "MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_created",
+        table: "jobs",
+        columns: &["instance_key", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_jobs_instance",
         table: "jobs",
@@ -360,10 +434,12 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["MAX(last_update_ms, 0)", "(key < 0)", "key"],
         where_clause: None,
     },
+    // On the NOT NULL `endTime` expression (#4577; it replaced the
+    // `MAX(end_ms, 0)` shape, rebuilt at open): its filters and its sort.
     IndexDecl {
         name: "qx_jobs_end",
         table: "jobs",
-        columns: &["MAX(end_ms, 0)", "(key < 0)", "key"],
+        columns: &[END_TIME, "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -436,6 +512,12 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_jobs_created_desc",
         table: "jobs",
         columns: &[CREATED_AT_SORT_DESC, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_end_desc",
+        table: "jobs",
+        columns: &[END_TIME_DESC, "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -793,9 +875,16 @@ pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 /// it pushed into SQL add `$eq` shapes that walk a sort index and filter
 /// (each was a full residual scan before, so none is a regression).
 /// #3994 lowered it to 157 with [`ADMITTED_SHAPES`].
+///
+/// #4577 raised it to 185: `endTime` became sortable, adding its sorts
+/// under each `$eq` filter (each was the in-memory fallback before, which
+/// loads every match; closed-state searches sorted by `endTime` are served
+/// by the closed-state end indexes, pinned by their own test).
+/// #4657 lowered it to 184: `qx_jobs_type_last_update` serves `type` sorted
+/// by `lastUpdateTime`.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    157,
+    184,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
@@ -930,12 +1019,6 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
-        shape: "filter endTime IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
         shape: "filter deadline Neq",
         reason: "SQLite cannot seek a negated operator: it walks every index entry",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4180",
@@ -1010,10 +1093,33 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4577 raised it from 87 to 88: the guard now also measures a guarded
+/// field's other side, and `hasFailedWithRetriesLeft = 0` with `creationTime`
+/// cannot use the retries-left partial index (it grew before, unmeasured).
+/// #4657 lowered it to 86 with the `$eq` x time composite indexes.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    87,
+    86,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
+)];
+
+/// This family's entries of the `$eq` × range cost ratchet (#4577); see
+/// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+///
+/// #4657 serves the pairs real requests use (`type` with `creationTime` or
+/// `lastUpdateTime`, `processInstanceKey` with `creationTime`; pinned by
+/// `served_eq_range_pairs_do_not_scale_with_history`) and accepts the rest:
+/// a range on a text column (`type`, `elementId`, `errorCode`,
+/// `errorMessage`) is not a request anyone makes, an open `state` is read
+/// through the open partial indexes (O(open jobs), not history), a closed
+/// `state` with a time is served since #4577, and an index per remaining
+/// `$eq` x time pair would tax every job write, the hottest path, for
+/// filters no client sends.
+pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
+    "jobs",
+    292,
+    "https://github.com/nanobpm/nano-bpm/issues/4657",
 )];
 
 #[cfg(test)]

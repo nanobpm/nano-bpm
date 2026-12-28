@@ -15,6 +15,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
 mod usage_metrics_rf3;
 
@@ -5230,13 +5231,19 @@ async fn serve_router(app: axum::Router) -> (String, u16) {
     (crate::test_peer_url::peer_url(port), port)
 }
 
+type PeerSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Reads text frames from a peer socket until a `commandResult` arrives,
 /// returning its `status`. Skips the `welcome`/`submissionCredits` greeting.
-async fn next_command_status(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> u64 {
+async fn next_command_status(ws: &mut PeerSocket) -> u64 {
+    next_command_result(ws).await["status"]
+        .as_u64()
+        .expect("status")
+}
+
+/// [`next_command_status`], returning the whole `commandResult` frame.
+async fn next_command_result(ws: &mut PeerSocket) -> serde_json::Value {
     use futures_util::StreamExt;
     for _ in 0..10 {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -5247,7 +5254,7 @@ async fn next_command_status(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
             let v: serde_json::Value = serde_json::from_str(&txt).expect("json frame");
             if v["type"] == "commandResult" {
-                return v["status"].as_u64().expect("status");
+                return v;
             }
         }
     }
@@ -5282,6 +5289,160 @@ async fn update_job_distinguishes_malformed_keys_from_missing_jobs() {
         .unwrap();
         assert_eq!(next_command_status(&mut ws).await, status, "{key}");
     }
+}
+
+/// #4304: the join check's feature requirement holds for the life of an inbound
+/// `/cluster` socket. When a feature becomes required after two peers joined,
+/// the socket of the one that lacks it ends, whether it is idle or sends another
+/// command, and the other one's keeps working.
+#[tokio::test]
+async fn a_feature_required_after_the_join_ends_a_peer_socket_that_lacks_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let (_, port) = serve_router(peer_facing_app(server.clone(), falcon::Registry::new())).await;
+    let dial = |features: Vec<&'static str>| {
+        let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+        request.headers_mut().insert(
+            cj::CLUSTER_FEATURES_HEADER,
+            features.join(",").parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    let command = || {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": 1, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    let all = cj::LOCAL_CLUSTER_FEATURES.to_vec();
+    let legacy: Vec<_> = all.iter().copied().filter(|f| *f != LATE).collect();
+    let (mut current, _) = dial(all).await.unwrap();
+    let (mut idle, _) = dial(legacy.clone()).await.unwrap();
+    let (mut busy, _) = dial(legacy).await.unwrap();
+    for ws in [&mut current, &mut idle, &mut busy] {
+        ws.send(command()).await.unwrap();
+        assert_eq!(next_command_status(ws).await, 404, "joined and serving");
+    }
+
+    server.peers.require_feature(LATE).await;
+    // May fail if the socket is already gone, which is the point.
+    let _ = busy.send(command()).await;
+    for (name, ws) in [("idle", &mut idle), ("busy", &mut busy)] {
+        let ended = async {
+            while let Some(Ok(message)) = ws.next().await {
+                assert!(
+                    !message.to_string().contains("commandResult"),
+                    "{name}: a command crossed the link after the requirement: {message}"
+                );
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the legacy peer's socket stayed open"));
+    }
+    current.send(command()).await.unwrap();
+    assert_eq!(next_command_status(&mut current).await, 404);
+}
+
+/// #4304 review: the fence does not wait for the peer's in-flight command. A
+/// reader awaiting an inline handler cannot act on the requirement, so the
+/// connection must be unregistered (no more frames written to the peer)
+/// independently of it. The accepted command still runs to completion, and the
+/// next frame, already buffered behind it, is not executed.
+#[tokio::test]
+async fn a_feature_required_during_an_inline_command_unregisters_the_peer_at_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let wait = std::time::Duration::from_secs(5);
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let registry = falcon::Registry::new();
+    let (_, port) = serve_router(peer_facing_app(server.clone(), registry.clone())).await;
+    let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let legacy: Vec<_> = cj::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != LATE)
+        .collect();
+    request.headers_mut().insert(
+        cj::CLUSTER_FEATURES_HEADER,
+        legacy.join(",").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let command = |corr: u64| {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": corr, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    ws.send(command(1)).await.unwrap();
+    assert_eq!(next_command_status(&mut ws).await, 404, "joined");
+
+    // A definition this server lacks (it boots with the demo one).
+    let donor = ServerImpl::default();
+    donor
+        .deploy_resources_locally_with_forms(
+            vec![rf3_callee()],
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            "<default>",
+        )
+        .await
+        .expect("donor deploy");
+    let events = donor
+        .engine
+        .deploy_partition()
+        .with(|journal| deployment_replication_events(journal))
+        .await;
+
+    // Block the install handler, which the reader awaits inline, on the
+    // partition's lifecycle lock.
+    let engine = server.engine.all()[0].clone();
+    let before = engine.with(|j| j.state().processes.len()).await;
+    let exclusive = engine.lifecycle_exclusive().await;
+    let install = nano_falcon_protocol::ClientFrame::InstallDeployment {
+        corr: 2,
+        events,
+        operation_reference: None,
+    };
+    let install = serde_json::to_string(&install).unwrap();
+    ws.send(Message::Text(install.into())).await.unwrap();
+    ws.send(command(3)).await.unwrap();
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        next_command_status(&mut ws),
+    );
+    assert!(blocked.await.is_err(), "the reader awaits the install");
+    assert_eq!(registry.connection_count(), 1);
+
+    server.peers.require_feature(LATE).await;
+    tokio::time::timeout(wait, async {
+        while registry.connection_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fenced peer is unregistered while its command is still running");
+
+    drop(exclusive);
+    tokio::time::timeout(wait, async {
+        while let Some(Ok(message)) = ws.next().await {
+            assert!(
+                !message.to_string().contains("commandResult"),
+                "a reply crossed the link after the requirement: {message}"
+            );
+        }
+    })
+    .await
+    .expect("the socket ends once the in-flight command is done");
+    let installed = engine.with(|j| j.state().processes.len()).await;
+    assert_eq!(before, 1, "only the demo definition at boot");
+    assert_eq!(installed, 2, "the accepted install was abandoned");
 }
 
 /// ADR 0039: the public client `/falcon` channel must refuse intra-cluster
@@ -20312,6 +20473,10 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 /// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
 /// calls an election) and waits until every node agrees. The one canonical
 /// leadership-transfer helper for the RF=3 suites (#3055).
+///
+/// The target then KEEPS the role: its peers call no election of their own
+/// until the next transfer of `p` or a `rf3_harness::cut` (#4549). A test that
+/// fails the leader any other way must turn their elections back on first.
 pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
     rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
 }
@@ -20390,16 +20555,15 @@ async fn rf3_transfer_leadership_polling(
     // incumbent's leader lease; it still deposes the incumbent, and the
     // deposed incumbent's own election timer then races the target's. Left
     // enabled, the incumbent can win that race on every attempt (#3055).
-    let set_peer_elections = |enabled: bool| {
-        for (i, n) in nodes.iter().enumerate() {
-            if i != to
-                && let Some(part) = n.raft_registry().get(p)
-            {
-                part.raft.runtime_config().elect(enabled);
-            }
+    // They stay off once the target leads (#4549): a leader starved of CPU
+    // misses heartbeats, and a peer's timer would then depose it between two
+    // of the caller's assertions. The target itself may have been held back
+    // by an earlier transfer. `rf3_harness::cut` lifts the hold.
+    for (i, n) in nodes.iter().enumerate() {
+        if let Some(part) = n.raft_registry().get(p) {
+            part.raft.runtime_config().elect(i == to);
         }
-    };
-    set_peer_elections(false);
+    }
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -20409,7 +20573,6 @@ async fn rf3_transfer_leadership_polling(
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
-            set_peer_elections(true);
             return;
         }
         let max_peer_last_log = views
@@ -20432,7 +20595,6 @@ async fn rf3_transfer_leadership_polling(
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
     }
-    set_peer_elections(true);
     let views: Vec<String> = nodes
         .iter()
         .map(|n| match metrics_of(n) {
@@ -21651,7 +21813,25 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
         process_instance_key: instance_key.to_string(),
     };
     for node in [&node0, &node1, &node2] {
-        match node.get_process_instance_impl(&path).await.unwrap() {
+        // Right after the transfer the owner's apply barrier may not yet be
+        // confirmable against the new leader (it has not committed in its
+        // term), so the owner answers the documented retryable 503. A client
+        // retries that; only a non-retryable answer, or a 503 that outlives
+        // the bound, fails the test.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let resp = loop {
+            let resp = node.get_process_instance_impl(&path).await.unwrap();
+            let retryable = matches!(
+                &resp,
+                R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(pd)
+                    if pd.status == 503
+            );
+            if !retryable || tokio::time::Instant::now() >= deadline {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        match resp {
             R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
                 assert_eq!(r.process_instance_key.0, instance_key.to_string());
             }
@@ -30043,4 +30223,146 @@ fn enforcement_policy_fence_proposal_gate() {
             }
         }
     }
+}
+
+/// Arms `node`'s active-backlog rail as `NANOBPMN_ADMISSION_MAX_BACKLOG=<cap>`
+/// would, with the memory signals in MiB.
+fn arm_fixed_backlog_cap(node: &mut ServerImpl, cap: usize, watermark_mib: u64, resident_mib: u64) {
+    node.sla_mode.set(crate::backpressure::SlaMode::Latency);
+    node.backlog_gov = None;
+    node.backlog_cap = Arc::new(AtomicUsize::new(cap));
+    node.backlog_cap_floor = MIN_BACKLOG_GOVERNOR_CAP.min(cap);
+    node.backlog_cap_ceiling = cap;
+    node.mem_watermark_bytes = watermark_mib << 20;
+    node.mem_pressure_bytes
+        .store(resident_mib << 20, Ordering::Relaxed);
+}
+
+/// #4353: the memory backstop added the free headroom to the *in-flight* count
+/// but was compared against the *runnable-job* count, so a large runnable
+/// backlog shed with gigabytes free. The numbers are the reported ones.
+#[test]
+fn memory_backstop_does_not_shed_a_runnable_backlog_with_memory_free() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.inflight.store(14_000, Ordering::Relaxed);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    node.refresh_effective_backlog_cap(node.active_backlog());
+    assert_eq!(
+        node.admission_shed_probe(ShedProbe::Observe),
+        None,
+        "below the fixed cap and gigabytes below the watermark: nothing may shed"
+    );
+}
+
+/// Trips the runnable-backlog rail once as a load probe and returns the message,
+/// asserting the trip is counted under `term`.
+fn backlog_shed_message(node: &ServerImpl, term: &str) -> String {
+    let count = || crate::metrics::admission_backlog_shed_count("active_backlog", term, "observe");
+    let before = count();
+    let message = node
+        .admission_shed_probe(ShedProbe::Observe)
+        .expect("the backlog rail sheds");
+    assert!(count() > before, "the shed is counted under term={term}");
+    message
+}
+
+#[test]
+fn a_shed_at_the_fixed_cap_names_the_fixed_cap() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.runnable_backlog.store(800_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "fixed");
+    assert!(message.contains("cap of 800000."), "{message}");
+    assert!(message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_auto_cap_names_the_governor() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 60_000, 27_287, 15_900);
+    let (gov, cap, _obs) = BacklogGovernor::new(2_000, 60_000, 0.9, 0.05, 0.7, 1.1, 3.0);
+    node.backlog_gov = Some(gov);
+    node.backlog_cap = cap;
+    node.runnable_backlog.store(60_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "auto");
+    assert!(message.contains("cap of 60000."), "{message}");
+    assert!(message.contains("auto-tuned"), "{message}");
+    assert!(message.contains("ceiling 60000"), "{message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_memory_watermark_names_the_memory_backstop() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 27_300);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "memory");
+    assert!(message.contains("memory backstop"), "{message}");
+    assert!(message.contains("27300 MiB"), "resident: {message}");
+    assert!(message.contains("27287 MiB"), "watermark: {message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+/// The recovery clamp paces the credit servo and never rejects a create, so it
+/// is named where it binds: on the setpoint.
+#[test]
+fn a_recovery_clamped_setpoint_names_the_recovery_clamp() {
+    use crate::backlog_cap::{BacklogCap, BacklogCapTerm};
+
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.recovery_backlog_cap.store(5_000, Ordering::Relaxed);
+    let clamped = Some(BacklogCap {
+        cap: 5_000,
+        term: BacklogCapTerm::Recovery,
+    });
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.effective_backlog_cap.load(Ordering::Relaxed), 5_000);
+    let message = node.backlog_cap_explainer(BacklogCapTerm::Recovery, 0);
+    assert!(message.contains("recovery clamp"), "{message}");
+
+    // Honoured with the general cap off, which still sheds nothing.
+    arm_fixed_backlog_cap(&mut node, 0, 27_287, 15_900);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.admission_shed_probe(ShedProbe::Observe), None);
+}
+
+/// #4353: in admission SLA mode the backlog shed rail is disarmed, so the
+/// published shed cap must be `None` rather than a threshold admission never
+/// enforces; in latency mode it is the enforced cap.
+#[test]
+fn published_shed_cap_is_none_when_the_backlog_rail_is_disarmed() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    assert!(node.published_backlog_shed_cap(10, 15_900 << 20).is_some());
+    node.sla_mode.set(crate::backpressure::SlaMode::Admission);
+    assert!(!node.backlog_rail_armed());
+    assert_eq!(node.published_backlog_shed_cap(10, 15_900 << 20), None);
+}
+
+/// #4353: the memory backstop depends on the count it bounds, so runnable jobs
+/// and queued creates are published as separate caps, each from its own count:
+/// a single gauge would name a threshold that did not reject the other backlog.
+#[test]
+fn published_shed_caps_derive_each_cap_from_its_own_count() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 2_000, 15_900);
+    let resident = 4_513u64 << 20;
+    let [
+        (runnable_cap, runnable_limit, runnable),
+        (create_cap, create_limit, create),
+    ] = node.published_backlog_shed_caps(1_000, 800_000, resident);
+    assert_eq!((runnable_cap, runnable_limit), ("shed", "backlog_shed"));
+    assert_eq!(
+        (create_cap, create_limit),
+        ("create_shed", "create_backlog_shed")
+    );
+    assert_eq!(runnable, node.backlog_shed_cap(1_000, resident));
+    assert_eq!(create, node.backlog_shed_cap(800_000, resident));
+    assert_ne!(
+        runnable, create,
+        "the two counts must yield distinct caps here"
+    );
 }

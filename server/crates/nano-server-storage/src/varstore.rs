@@ -26,10 +26,19 @@
 //! map for *every live instance* as of the recorded position. A lean snapshot at
 //! that same position can then be rehydrated by [`load_all`](VarStore::load_all)
 //! plus a replay of the journal tail past the position (which re-applies any
-//! newer creates / variable merges). `synchronous=NORMAL` is safe: position and
-//! contents commit together, so a power-loss rollback leaves them mutually
-//! consistent, and compaction is gated on this position so the journal still
-//! holds every segment needed to replay forward from it.
+//! newer creates / variable merges). Position and contents commit together, so
+//! they always agree with each other.
+//!
+//! ## Power loss
+//! The snapshot that omits these variables is synced, so they must be too, and
+//! first: otherwise a power loss could keep the snapshot and roll this store
+//! back (<https://github.com/nanobpm/nano-bpm/issues/4561>). The connection runs
+//! at `synchronous=NORMAL`, whose commits survive a process kill only, so
+//! [`checkpoint`](VarStore::checkpoint) commits at FULL. The lean snapshot
+//! writers publish only after that commit, and recovery refuses a control-only
+//! snapshot whose store is behind it. The spill write-through
+//! ([`put_current`](VarStore::put_current)) stays at NORMAL: recovery never
+//! reads a pending row, and promotion copies it inside a checkpoint's commit.
 
 // Phase 1 scaffolding: the public API (open/checkpoint/position/load_all/…) is
 // exercised by unit tests now and wired into the snapshot maintenance + recovery
@@ -73,6 +82,10 @@ pub struct VarStore {
     /// a write in that window.
     #[cfg(test)]
     after_live_read: Mutex<Option<AfterLiveRead>>,
+    /// Test-only seam: `PRAGMA synchronous` as read inside each checkpoint
+    /// transaction, just before its commit.
+    #[cfg(test)]
+    commit_synchronous: Mutex<Vec<i64>>,
 }
 
 #[cfg(test)]
@@ -256,8 +269,8 @@ impl VarStore {
     /// Crucially — and unlike the spill cache — this **does not** wipe existing
     /// rows: the store is durable across restarts. A schema-version mismatch is
     /// the one case where the tables are dropped and recreated empty (the format
-    /// changed, so old rows are unreadable); recovery then falls back to a full
-    /// snapshot until the next checkpoint repopulates the store.
+    /// changed, so old rows are unreadable); recovery then refuses a control-only
+    /// snapshot, whose variables are gone.
     pub fn open(path: Option<&Path>) -> rusqlite::Result<Self> {
         let conn = match path {
             Some(p) => Connection::open(p)?,
@@ -266,6 +279,9 @@ impl VarStore {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             -- A plain macOS fsync does not reach the platter; the snapshot's
+             -- File::sync_all does. No effect elsewhere or on NORMAL commits.
+             PRAGMA fullfsync=ON;
              CREATE TABLE IF NOT EXISTS schema (version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS vars (key INTEGER PRIMARY KEY, vars TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS position (partition INTEGER PRIMARY KEY, pos INTEGER NOT NULL);
@@ -316,6 +332,8 @@ impl VarStore {
             views: Mutex::new(VarViews::default()),
             #[cfg(test)]
             after_live_read: Mutex::new(None),
+            #[cfg(test)]
+            commit_synchronous: Mutex::default(),
         })
     }
 
@@ -404,6 +422,12 @@ impl VarStore {
     /// evicted), and record `position` (the partition's applied event count that
     /// this checkpoint is current through). Atomicity keeps the recorded position
     /// consistent with the rows it describes.
+    ///
+    /// On return the commit survives a power loss, so the caller may publish a
+    /// snapshot that omits these variables. On an error nothing was promised:
+    /// the caller must not publish it, and must keep the delta for the next
+    /// checkpoint
+    /// ([`Journal::requeue_lean_delta`](crate::journal::Journal::requeue_lean_delta)).
     pub fn checkpoint(
         &self,
         partition: u64,
@@ -442,6 +466,27 @@ impl VarStore {
             }
             views.preserve_before_write(&conn, touched)?;
         }
+        // The level cannot change inside a transaction, so it is set around it.
+        // At FULL the commit syncs the WAL before it returns, or fails.
+        conn.execute_batch("PRAGMA synchronous=FULL")?;
+        let result =
+            self.commit_checkpoint(&mut conn, watermark, partition, position, upserts, forgets);
+        let result = result.and(conn.execute_batch("PRAGMA synchronous=NORMAL"));
+        drop(conn);
+        drop(views);
+        result
+    }
+
+    /// The transaction of [`checkpoint`](VarStore::checkpoint).
+    fn commit_checkpoint(
+        &self,
+        conn: &mut Connection,
+        watermark: Option<i64>,
+        partition: u64,
+        position: u64,
+        upserts: &[(Key, &BTreeMap<String, Value>)],
+        forgets: &[Key],
+    ) -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
         {
             // Promote this partition's spill rows written BEFORE the snapshot
@@ -478,10 +523,31 @@ impl VarStore {
             tx.prepare_cached("INSERT OR REPLACE INTO position (partition, pos) VALUES (?1, ?2)")?
                 .execute(params![partition as i64, position as i64])?;
         }
-        tx.commit()?;
-        drop(conn);
-        drop(views);
-        Ok(())
+        #[cfg(test)]
+        self.commit_synchronous
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Self::synchronous(&tx)?);
+        tx.commit()
+    }
+
+    #[cfg(test)]
+    fn synchronous(conn: &Connection) -> rusqlite::Result<i64> {
+        conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+    }
+
+    /// Test-only: `PRAGMA synchronous` of every checkpoint commit attempted so
+    /// far (1 = NORMAL, 2 = FULL).
+    #[cfg(test)]
+    pub(crate) fn commit_synchronous(&self) -> Vec<i64> {
+        self.commit_synchronous.lock().unwrap().clone()
+    }
+
+    /// Test-only: while `on`, SQLite itself refuses every commit on this store.
+    #[cfg(test)]
+    pub(crate) fn fail_commits(&self, on: bool) {
+        let mut conn = self.conn.lock().unwrap();
+        conn.commit_hook(on.then_some(|| true)).unwrap();
     }
 
     /// The keys returned by a single-column `key` query.
@@ -605,19 +671,17 @@ impl VarStore {
     }
 
     /// The last checkpointed event position for `partition` (0 if never
-    /// checkpointed). Compaction gates on this so no segment needed to replay the
-    /// journal tail past it is deleted.
-    pub fn position(&self, partition: u64) -> u64 {
+    /// checkpointed). A control-only snapshot past it is missing variables.
+    pub fn position(&self, partition: u64) -> rusqlite::Result<u64> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT pos FROM position WHERE partition = ?1",
-            params![partition as i64],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0) as u64
+        let pos = conn
+            .query_row(
+                "SELECT pos FROM position WHERE partition = ?1",
+                params![partition as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(pos.unwrap_or(0) as u64)
     }
 
     /// Bulk-loads every **checkpointed** instance's variable map (never a
@@ -712,7 +776,7 @@ mod tests {
             all.get(&2).and_then(|m| m.get("data")),
             Some(&Value::Str("beta".into()))
         );
-        assert_eq!(store.position(0), 10);
+        assert_eq!(store.position(0).unwrap(), 10);
     }
 
     /// Epic #1357 failure-injection guard: a poisoned connection mutex must be
@@ -744,7 +808,7 @@ mod tests {
         store.put_current(0, 2, &vars("after")).unwrap();
         assert_eq!(store.try_get(2).unwrap(), Some(vars("after")));
         store.checkpoint(0, 2, &[(3, &vars("c"))], &[1]).unwrap();
-        assert_eq!(store.position(0), 2);
+        assert_eq!(store.position(0).unwrap(), 2);
         let all = store.load_all();
         assert!(all.contains_key(&3) && !all.contains_key(&1));
         store.checkpoint_wal().unwrap();
@@ -815,7 +879,7 @@ mod tests {
         let all = store.load_all();
         assert!(!all.contains_key(&7), "forgotten instance is gone");
         assert!(all.contains_key(&8));
-        assert_eq!(store.position(0), 3);
+        assert_eq!(store.position(0).unwrap(), 3);
     }
 
     #[test]
@@ -824,9 +888,9 @@ mod tests {
         let v = vars("x");
         store.checkpoint(0, 5, &[(1, &v)], &[]).unwrap();
         store.checkpoint(1, 9, &[(2, &v)], &[]).unwrap();
-        assert_eq!(store.position(0), 5);
-        assert_eq!(store.position(1), 9);
-        assert_eq!(store.position(2), 0, "unseen partition is 0");
+        assert_eq!(store.position(0).unwrap(), 5);
+        assert_eq!(store.position(1).unwrap(), 9);
+        assert_eq!(store.position(2).unwrap(), 0, "unseen partition is 0");
     }
 
     #[test]
@@ -851,7 +915,7 @@ mod tests {
             all.get(&3).and_then(|m| m.get("data")),
             Some(&Value::Str("durable".into()))
         );
-        assert_eq!(store.position(0), 42);
+        assert_eq!(store.position(0).unwrap(), 42);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -991,6 +1055,53 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = VarStore::open(Some(&dir.join("vars.sqlite"))).unwrap();
         (dir, Arc::new(store))
+    }
+
+    /// #4561: a checkpoint commits at `synchronous=FULL`, and the connection is
+    /// back at NORMAL afterwards, a failed commit included.
+    #[test]
+    fn checkpoint_commits_at_synchronous_full() {
+        const NORMAL: i64 = 1;
+        const FULL: i64 = 2;
+        let (dir, store) = file_store("durable-commit");
+        let current = || VarStore::synchronous(&store.conn.lock().unwrap()).unwrap();
+
+        store.checkpoint(0, 2, &[(1, &vars("b"))], &[]).unwrap();
+        assert_eq!(store.commit_synchronous(), [FULL]);
+        assert_eq!(current(), NORMAL, "restored after a commit");
+
+        store.fail_commits(true);
+        store
+            .checkpoint(0, 3, &[(1, &vars("c"))], &[])
+            .expect_err("the commit is refused");
+        store.fail_commits(false);
+        assert_eq!(store.commit_synchronous(), [FULL, FULL]);
+        assert_eq!(current(), NORMAL, "restored after a failed commit");
+        assert_eq!(store.position(0).unwrap(), 2, "nothing was left");
+        assert_eq!(store.try_get(1).unwrap(), Some(vars("b")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4500 review: SQLite syncs the WAL only for a commit that appends to it.
+    /// An adoption can repeat exactly what an unsynced periodic checkpoint wrote
+    /// (it appends no events, so even the position can match), so a durable
+    /// checkpoint that changes nothing must still append.
+    #[test]
+    fn checkpoint_that_changes_nothing_still_reaches_the_wal() {
+        let (dir, store) = file_store("durable-unchanged");
+        let wal = || {
+            std::fs::metadata(dir.join("vars.sqlite-wal"))
+                .unwrap()
+                .len()
+        };
+        store.checkpoint(0, 1, &[(1, &vars("a"))], &[]).unwrap();
+        for upserts in [&[(1, &vars("a"))][..], &[]] {
+            let before = wal();
+            store.checkpoint(0, 1, upserts, &[]).unwrap();
+            assert!(wal() > before, "nothing was appended, so nothing synced");
+        }
+        assert_eq!(store.position(0).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #3807: the off-actor snapshot writer reads every captured payload

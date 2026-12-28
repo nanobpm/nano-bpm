@@ -121,6 +121,7 @@ pub use command::*;
 pub use digest_ledger::*;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use halt::InstallBarrier;
+pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
 pub use install::*;
 pub use mem_log::*;
 use orphan::*;

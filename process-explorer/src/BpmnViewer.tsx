@@ -89,6 +89,8 @@ interface BpmnViewerProps {
   activeElementIds?: string[];
   /// Element ids to highlight as having an incident.
   incidentElementIds?: string[];
+  /// Element id to mark as the current selection.
+  selectedId?: string | null;
   /// Re-fit the diagram to the viewport whenever the container is resized (e.g.
   /// a phone rotating, or the diagram opening into a full-screen mobile card).
   /// Off by default so the resizable desktop model pane keeps a manual zoom.
@@ -119,6 +121,7 @@ export default function BpmnViewer({
   xml,
   activeElementIds = [],
   incidentElementIds = [],
+  selectedId = null,
   fitOnResize = false,
   onImportError,
   onImportSuccess,
@@ -162,6 +165,7 @@ export default function BpmnViewer({
   // not).
   const markedActiveRef = useRef<string[]>([]);
   const markedIncidentRef = useRef<string[]>([]);
+  const markedSelectedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -172,6 +176,7 @@ export default function BpmnViewer({
     importedXmlRef.current = null;
     markedActiveRef.current = [];
     markedIncidentRef.current = [];
+    markedSelectedRef.current = null;
 
     // NavigatedViewer ships mouse/keyboard/wheel navigation only — this
     // diagram-js has no touch module — so a phone gets neither pan nor
@@ -288,6 +293,7 @@ export default function BpmnViewer({
         // A fresh import clears every marker, so drop our bookkeeping too.
         markedActiveRef.current = [];
         markedIncidentRef.current = [];
+        markedSelectedRef.current = null;
         viewer.get<Canvas>("canvas").zoom("fit-viewport");
       }
       const canvas = viewer.get<Canvas>("canvas");
@@ -321,6 +327,21 @@ export default function BpmnViewer({
       }
       markedActiveRef.current = activeElementIds;
       markedIncidentRef.current = incidentElementIds;
+      if (markedSelectedRef.current !== selectedId) {
+        for (const [id, mark] of [
+          [markedSelectedRef.current, false],
+          [selectedId, true],
+        ] as const) {
+          if (id === null) continue;
+          try {
+            if (mark) canvas.addMarker(id, "nano-selected");
+            else canvas.removeMarker(id, "nano-selected");
+          } catch {
+            /* element may not exist in this version's diagram */
+          }
+        }
+        markedSelectedRef.current = selectedId;
+      }
 
       const overlays = viewer.get<Overlays>("overlays");
       overlays.remove({ type: BADGE_OVERLAY });
@@ -351,7 +372,7 @@ export default function BpmnViewer({
     // Keep the chain alive even when this op fails, so one bad import doesn't
     // wedge every later load.
     opChainRef.current = op.catch(() => {});
-  }, [xml, activeKey, incidentKey, badgeKey]);
+  }, [xml, activeKey, incidentKey, badgeKey, selectedId]);
 
   // On mobile the diagram opens into a full-screen card and the phone can
   // rotate; re-fit to the viewport whenever the container resizes so the whole

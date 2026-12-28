@@ -211,3 +211,46 @@ fn a_wal_past_the_budget_interrupts_the_digest_scan() {
     // The handler is removed: a later scan on the same connection runs clean.
     assert!(digest_pinned(&mut conn, || None).is_ok());
 }
+
+/// #4418: a copy digested under other hashing rules is refused by name, not
+/// reported as history that differs.
+#[test]
+fn a_copy_digested_under_other_hashing_rules_is_refused_by_name() {
+    let mut s = setup("hd-rules");
+    s.recorded.digest_rules = HISTORY_DIGEST_RULES + 1;
+    // Other rules hash the same history to other values.
+    for t in &mut s.recorded.tables {
+        t.digest = format!("{:032x}", 1);
+    }
+    let err = check_copy(&s.copy, &s.recorded).unwrap_err();
+    assert!(err.contains("hashing rules"), "{err}");
+    assert!(!err.contains("differs"), "{err}");
+    // At one schema version, coverage names the columns only full rules cover.
+    let ours = SchemaInfo {
+        digest_rules: HISTORY_DIGEST_RULES,
+        ..s.recorded.schema_info()
+    };
+    let cov = history_coverage(&s.recorded, &ours);
+    assert!(cov.comparable);
+    assert!(
+        cov.not_compared
+            .contains(&"incidents.created_at_ms".to_string()),
+        "{:?}",
+        cov.not_compared
+    );
+}
+
+/// #4418: manifests written before the rules were recorded used rules 1.
+#[test]
+fn a_manifest_without_hashing_rules_reads_as_rules_1() {
+    let s = setup("hd-no-rules");
+    let mut raw = serde_json::to_value(&s.recorded).unwrap();
+    assert!(
+        raw.as_object_mut()
+            .unwrap()
+            .remove("digest_rules")
+            .is_some()
+    );
+    let back: CopyDigest = serde_json::from_value(raw).unwrap();
+    assert_eq!(back.digest_rules, 1);
+}

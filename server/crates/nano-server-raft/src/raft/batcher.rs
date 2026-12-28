@@ -253,6 +253,14 @@ pub(super) fn latchable_gates_bound(
     )
 }
 
+/// Refuses, retryably, a batch whose gates are no longer bound to this node's
+/// leadership term ([`latchable_gates_bound`]).
+fn refuse_unbound(subs: Vec<Submission>) {
+    for s in subs {
+        s.reject(ProposeError::Leader);
+    }
+}
+
 /// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
 /// when the partition durably activated the capability (from this replica's
 /// APPLIED engine state, which every replica holds), else the live gate.
@@ -984,6 +992,12 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::shed_engine_starts);
                 }
+                // #4295: a pre-log rejection is permanent for its caller, so it
+                // needs current verdicts as much as a proposal does.
+                if !latchable.bound(&raft) {
+                    refuse_unbound(subs);
+                    continue;
+                }
                 // Refuse a too-deep payload BEFORE it reaches the log (#2390
                 // review): its tagged Raft encoding nests deeper than the
                 // decoder's recursion limit, so once persisted it would wedge
@@ -1078,10 +1092,9 @@ impl Batcher {
                 // the leadership term they were gathered in. A node promoted
                 // (or re-elected) since may hold a stale latch view, so
                 // refuse the batch retryably rather than propose it.
+                // Asked again here: the digest gates above await peers.
                 if !latchable.bound(&raft) {
-                    for s in subs {
-                        let _ = s.resp.send(Err(ProposeError::Leader));
-                    }
+                    refuse_unbound(subs);
                     continue;
                 }
                 // A hold taken after these submissions were queued still

@@ -74,7 +74,6 @@ impl SmHalt {
     }
 
     /// Resolves once the member is halted.
-    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn halted(&self) {
         loop {
             let notified = self.notify.notified();
@@ -103,6 +102,19 @@ impl SmHalt {
     /// reached the barrier, then parks until the test releases it or the member
     /// is halted. The barrier is one-shot.
     pub(crate) async fn install_checkpoint(&self) {
+        // #4539: an operator/harness hook a real binary honours, so a process
+        // can be SIGKILLed while an install is provably in flight.
+        if take_debug_install_park(
+            std::env::var(DEBUG_PARK_INSTALL_ENV).ok().as_deref(),
+            &DEBUG_INSTALL_PARKED,
+        ) {
+            tracing::warn!(
+                "{DEBUG_INSTALL_PARKED_LINE}: the received snapshot is deserialized and \
+                 unpublished ({DEBUG_PARK_INSTALL_ENV} is set); parked until the member is halted"
+            );
+            self.halted().await;
+            return;
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         {
             let armed = self
@@ -119,6 +131,24 @@ impl SmHalt {
             }
         }
     }
+}
+
+/// Debug hook (#4539): when set to `1`/`true`, the FIRST snapshot install this
+/// process receives parks after deserializing the body and before publishing
+/// it, logging [`DEBUG_INSTALL_PARKED_LINE`], until the member is halted. The
+/// upgrade harness kills the process there, so the kill reliably lands
+/// mid-install. Off (unset) by default; never set it in production.
+pub const DEBUG_PARK_INSTALL_ENV: &str = "NANOBPMN_DEBUG_PARK_SNAPSHOT_INSTALL";
+
+/// The log line a parked install writes; the harness waits on it.
+pub const DEBUG_INSTALL_PARKED_LINE: &str = "debug: snapshot install parked before publication";
+
+static DEBUG_INSTALL_PARKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this install parks: the hook is enabled by `value` and no install
+/// of this process has parked yet (one-shot, claimed through `parked`).
+fn take_debug_install_park(value: Option<&str>, parked: &AtomicBool) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true")) && !parked.swap(true, Ordering::SeqCst)
 }
 
 /// A test-only barrier a receiving member's `install_snapshot` reaches after
@@ -151,6 +181,21 @@ impl InstallBarrier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4539: the debug park is opt-in and parks one install per process.
+    #[test]
+    fn the_debug_install_park_is_opt_in_and_one_shot() {
+        let parked = AtomicBool::new(false);
+        for off in [None, Some(""), Some("0"), Some("yes")] {
+            assert!(!take_debug_install_park(off, &parked), "{off:?} parks");
+        }
+        assert!(take_debug_install_park(Some(" 1 "), &parked));
+        assert!(!take_debug_install_park(Some("1"), &parked), "parks twice");
+        assert!(take_debug_install_park(
+            Some("true"),
+            &AtomicBool::new(false)
+        ));
+    }
 
     #[tokio::test]
     async fn a_halt_releases_a_parked_install_and_latches() {

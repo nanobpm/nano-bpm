@@ -438,7 +438,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
 /// Off Unix std cannot open a directory handle, so there is nothing to sync.
-fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(sync_dir_of(path))?.sync_all()?;
     #[cfg(not(unix))]
@@ -456,9 +456,13 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// checkpoint. The content is complete and fsynced; only the directory entry's
 /// durability is uncertain: after a crash `path` may hold either the
 /// pre-rename state or this replacement, so recovery must not assume a
-/// rollback. A previous checkpoint at `path` is not preserved separately
-/// (tracked in #4065). The error still propagates, so the caller skips compaction and
+/// rollback. The error still propagates, so the caller skips compaction and
 /// pointer publication; a later successful write's own cleanup reaps the file.
+///
+/// A previous checkpoint at `path` is first preserved beside it (#4065, see
+/// [`preserve_previous_checkpoint`]), so at every step at least one checkpoint
+/// is durable. A barrier failure while preserving it aborts BEFORE the rename:
+/// `path` keeps the previous checkpoint, as for a failed content fsync.
 ///
 /// `f` is the writer's OWN serialization handle (#3927 review), never a reopen
 /// of `tmp`: the content is fsynced through it, and the promotion refuses
@@ -469,16 +473,88 @@ fn promote_snapshot_with(
     f: File,
     tmp: &Path,
     path: &Path,
-    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+    mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
     f.sync_all()?;
     ensure_path_names_handle(tmp, &f)?;
+    let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
     std::fs::rename(tmp, path)?;
     // Re-check after the rename: a swap between the check and the rename must
     // not be published as the writer's output either.
     ensure_path_names_handle(path, &f)?;
     dir_barrier(path)?;
+    // The replacement's directory entry is durable: the preserved copy is no
+    // longer the only usable checkpoint. A failed reap is harmless (the next
+    // promotion replaces it), so it never fails the promotion.
+    if let Some(prev) = prev {
+        let _ = std::fs::remove_file(prev);
+    }
     Ok(f)
+}
+
+/// The side name a checkpoint at `path` is preserved under while a
+/// replacement is promoted over it (#4065).
+pub(crate) fn previous_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".prev");
+    std::path::PathBuf::from(name)
+}
+
+/// Before a rename replaces the checkpoint at `path` (the shared-journal
+/// `msnapshot.bin` is overwritten in place), keep the existing body reachable
+/// under [`previous_checkpoint_path`] (#4065): if the post-rename directory
+/// barrier fails, the last checkpoint known to be durable is not lost.
+///
+/// The copy is a hard link where the file system has them: the rename swaps the
+/// directory entry and leaves the old inode's bytes untouched, so the link
+/// keeps them intact.
+///
+/// Two directory barriers keep a durable checkpoint at every step, and either
+/// one failing aborts the promotion with `path` untouched:
+/// - A `.prev` left by an earlier failed barrier may be the ONLY durable
+///   checkpoint, so it is dropped only once the entry at `path` is durable.
+/// - The new `.prev` entry is durable before the caller's rename replaces
+///   `path`, so a crash after a failed post-rename barrier cannot lose it.
+///
+/// Returns the preserved path, or `None` when `path` did not exist.
+fn preserve_previous_checkpoint(
+    path: &Path,
+    dir_barrier: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if !entry_exists(path)? {
+        return Ok(None);
+    }
+    let prev = previous_checkpoint_path(path);
+    if entry_exists(&prev)? {
+        dir_barrier(path)?;
+        std::fs::remove_file(&prev)?;
+    }
+    std::fs::hard_link(path, &prev).or_else(|_| copy_checkpoint(path, &prev))?;
+    dir_barrier(path)?;
+    Ok(Some(prev))
+}
+
+/// Whether `path` names a directory entry (not following a symlink). Any error
+/// other than "not found" propagates, never reads as absence.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The fallback for a file system without hard links: an fsynced copy into a
+/// file it creates. It never truncates an existing `to`, which could be a link
+/// to `from`.
+fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()
 }
 
 /// Fail unless `path` (not following a symlink) names the same on-disk file
@@ -1066,6 +1142,9 @@ struct MultiControlFrame {
     /// Additive: absent decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_id: Option<u64>,
+    /// See [`MultiMarks::control_only`]. Additive: absent decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_only: Option<bool>,
 }
 
 /// One instance chunk in a combined multi-partition snapshot, tagged with the
@@ -1090,18 +1169,42 @@ struct MultiInstanceChunk {
 /// resolving it. Fail-closed and atomic (tmp + fsync + rename, partial file
 /// removed on error), exactly like [`write_streaming_snapshot_from_stores`].
 ///
-/// `base_ids` maps a partition to the rebase-floor identity stamped into its
-/// control frame (#1405); a partition absent from the map is written without one.
+/// `marks` is what is stamped into each partition's control frame.
 pub fn write_multi_streaming_snapshot(
     path: &Path,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
+) -> std::io::Result<()> {
+    write_multi_streaming_snapshot_with(path, header_line, entries, marks, sync_rename_dir)
+}
+
+/// [`write_multi_streaming_snapshot`] with an injectable directory barrier
+/// (production passes [`sync_rename_dir`]; tests inject a failure to pin the
+/// crash-recovery guarantee of #4066). The barrier also runs BEFORE the rename
+/// when a checkpoint is being replaced (#4065, see [`promote_snapshot_with`]);
+/// a failure there leaves the old checkpoint at `path`.
+///
+/// **Guarantee when the post-rename barrier fails (#4066).** The rename has
+/// already happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// propagates. After a crash the directory entry may hold either the OLD or
+/// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
+/// write returned an error, the maintenance tick skips `compact_multi` and
+/// prune for that round, so the journal prefix the new checkpoint covers is
+/// still retained (hot, or in the cold archive the old checkpoint's
+/// compaction produced). Replay from EITHER checkpoint therefore rebuilds the
+/// full history.
+pub(crate) fn write_multi_streaming_snapshot_with(
+    path: &Path,
+    header_line: &str,
+    entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
+    marks: &MultiMarks,
+    dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
+    let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, marks);
     match outcome {
-        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
+        Ok(f) => promote_snapshot_with(f, &tmp, path, dir_barrier).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -1113,7 +1216,7 @@ fn write_multi_streaming_snapshot_inner(
     tmp: &Path,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
 ) -> std::io::Result<File> {
     // Off the engine actor: decompose any deferred capture here (#3218).
     let entries: Vec<_> = entries
@@ -1147,7 +1250,8 @@ fn write_multi_streaming_snapshot_inner(
                 partition: *partition,
                 covered_events: *covered_events,
                 control: control.clone(),
-                base_id: base_ids.get(partition).copied(),
+                base_id: marks.base_ids.get(partition).copied(),
+                control_only: marks.control_only.get(partition).copied(),
             },
         )
         .map_err(into_invalid_data)?;
@@ -1378,16 +1482,25 @@ pub fn read_multi_streaming_snapshot(
 /// control frames (#1405); a partition without one is absent.
 pub type MultiBaseIds = std::collections::BTreeMap<u64, u64>;
 
-/// [`read_multi_streaming_snapshot`] plus each partition's control-frame
-/// rebase-floor identity.
+/// What each partition's control frame in a combined snapshot records about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiMarks {
+    pub base_ids: MultiBaseIds,
+    /// Whether the entry leaves its instances' variables to the var store
+    /// (`true`) or holds them itself (`false`) (#4561). A partition is absent
+    /// when the entry was written before this was recorded.
+    pub control_only: std::collections::BTreeMap<u64, bool>,
+}
+
+/// [`read_multi_streaming_snapshot`] plus each partition's [`MultiMarks`].
 #[allow(clippy::type_complexity)]
 pub fn read_multi_streaming_snapshot_based(
     path: &Path,
 ) -> std::io::Result<(
     std::collections::BTreeMap<u64, (u64, EngineSnapshot)>,
-    MultiBaseIds,
+    MultiMarks,
 )> {
-    let mut bases = MultiBaseIds::new();
+    let mut marks = MultiMarks::default();
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
 
@@ -1420,7 +1533,10 @@ pub fn read_multi_streaming_snapshot_based(
             let frame: MultiControlFrame =
                 serde_json::from_value(value).map_err(into_invalid_data)?;
             if let Some(id) = frame.base_id {
-                bases.insert(frame.partition, id);
+                marks.base_ids.insert(frame.partition, id);
+            }
+            if let Some(control_only) = frame.control_only {
+                marks.control_only.insert(frame.partition, control_only);
             }
             map.insert(frame.partition, (frame.covered_events, frame.control));
         } else {
@@ -1450,7 +1566,7 @@ pub fn read_multi_streaming_snapshot_based(
              restore an incomplete instance set",
         ));
     }
-    Ok((map, bases))
+    Ok((map, marks))
 }
 
 #[cfg(test)]
@@ -1495,17 +1611,28 @@ mod tests {
         assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
         assert_eq!(std::fs::read(&fin).unwrap(), b"first");
         assert!(!tmp.exists());
-        // A file already at the final name is replaced, not rolled back.
+        // A file already at the final name is replaced, not rolled back, when
+        // only the post-rename barrier fails.
         std::fs::write(&tmp, b"new").unwrap();
-        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        let mut calls = 0;
+        let fail_after_rename = |_: &Path| {
+            calls += 1;
+            if calls == 1 { Ok(()) } else { fail(&fin) }
+        };
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail_after_rename).is_err());
         // ...and keeps the fsynced replacement: a rollback would discard the
         // only snapshot matching a recovery floor the caller already published.
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
+        // #4065: the replaced checkpoint stays reachable, intact, beside it.
+        let prev = super::previous_checkpoint_path(&fin);
+        assert_eq!(std::fs::read(&prev).unwrap(), b"first");
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
         super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // ...and a durable promotion reaps the preserved copy.
+        assert!(!prev.exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
@@ -1521,6 +1648,77 @@ mod tests {
         }
         drop(held);
         assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #4611 review: whatever sequence of barriers fails over consecutive
+    /// promotions, a checkpoint whose directory entry is durable stays on disk.
+    /// The barrier records the durable entries (name -> body) at each success;
+    /// at every barrier and return, one of them must still be in place.
+    #[test]
+    fn a_durable_checkpoint_survives_every_barrier_failure_sequence() {
+        use std::cell::RefCell;
+        use std::path::Path;
+        let wr = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        // Two promotions take at most 2 + 3 barriers.
+        for mask in 0u32..1 << 5 {
+            let d = tmp_path("promote-seq").parent().unwrap().to_path_buf();
+            let (tmp, fin) = (d.join("m.tmp"), d.join("msnapshot.bin"));
+            let prev = super::previous_checkpoint_path(&fin);
+            let entries = || [&fin, &prev].map(|p| std::fs::read(p).ok());
+            std::fs::write(&fin, b"0").unwrap();
+            let durable = RefCell::new(entries());
+            let check = |at: &str| {
+                let now = entries();
+                let kept = durable
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .any(|b| now.iter().flatten().any(|n| n == b));
+                assert!(kept, "mask {mask:#b}, {at}: no durable checkpoint is left");
+            };
+            let mut calls = 0;
+            for body in [b"1", b"2"] {
+                std::fs::write(&tmp, body).unwrap();
+                let before = std::fs::read(&fin).unwrap();
+                let res = super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| {
+                    check("barrier");
+                    // The preserved entry must be durable before the rename.
+                    if std::fs::read(&fin).unwrap() == body {
+                        assert_eq!(
+                            durable.borrow()[1].as_deref(),
+                            Some(before.as_slice()),
+                            "mask {mask:#b}: renamed over an unsynced backup"
+                        );
+                    }
+                    calls += 1;
+                    if mask & (1 << (calls - 1)) != 0 {
+                        return Err(std::io::Error::other("sync"));
+                    }
+                    *durable.borrow_mut() = entries();
+                    Ok(())
+                });
+                check("return");
+                if res.is_ok() {
+                    assert_eq!(std::fs::read(&fin).unwrap(), body);
+                    assert!(!prev.exists());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The no-hard-link fallback copies the body and never truncates a target.
+    #[test]
+    fn copy_checkpoint_copies_and_never_overwrites() {
+        let d = tmp_path("promote-copy").parent().unwrap().to_path_buf();
+        let (from, to) = (d.join("a.bin"), d.join("a.bin.prev"));
+        std::fs::write(&from, b"body").unwrap();
+        super::copy_checkpoint(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
+        std::fs::write(&from, b"other").unwrap();
+        assert!(super::copy_checkpoint(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1644,7 +1842,10 @@ mod tests {
 
             let (control, resident) = Engine::decompose_state_for_streaming(engine.state().clone());
             let path = tmp_path("multi-base-id");
-            let ids: MultiBaseIds = base_id.map(|id| (0, id)).into_iter().collect();
+            let written = MultiMarks {
+                base_ids: base_id.map(|id| (0, id)).into_iter().collect(),
+                control_only: base_id.map(|_| (0, true)).into_iter().collect(),
+            };
             write_multi_streaming_snapshot(
                 &path,
                 &header_line(),
@@ -1656,12 +1857,12 @@ mod tests {
                     SpillStores::default(),
                     false,
                 )],
-                &ids,
+                &written,
             )
             .expect("multi streaming write");
-            let (map, bases) = read_multi_streaming_snapshot_based(&path).unwrap();
+            let (map, marks) = read_multi_streaming_snapshot_based(&path).unwrap();
             assert_eq!(map.get(&0).map(|(c, _)| *c), Some(5));
-            assert_eq!(bases.get(&0).copied(), base_id);
+            assert_eq!(marks, written);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
     }
