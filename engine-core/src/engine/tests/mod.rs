@@ -13,6 +13,7 @@ mod adhoc_compensation;
 mod adhoc_completion_wait;
 mod adhoc_container_outputs;
 mod adhoc_drain_scaling;
+mod adhoc_nested_subprocess;
 mod agent_scan_guard;
 mod boundary;
 mod boundary_canceling_listeners;

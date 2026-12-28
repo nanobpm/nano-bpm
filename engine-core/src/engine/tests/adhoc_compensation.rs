@@ -9,7 +9,13 @@ use super::*;
 /// the container's extension elements, `inner` its content, `outer` is added at
 /// process level.
 pub(super) fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> ProcessDefinition {
-    let xml = format!(
+    crate::bpmn::parse_bpmn(&model_xml(process, adhoc, inner, outer))
+        .unwrap()
+        .remove(0)
+}
+
+pub(super) fn model_xml(process: &str, adhoc: &str, inner: &str, outer: &str) -> String {
+    format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                         xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -30,8 +36,7 @@ pub(super) fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> Pro
         </bpmn:process>
       </bpmn:definitions>"#,
         next = task("next", ""),
-    );
-    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+    )
 }
 
 /// A service task whose job type is its id.

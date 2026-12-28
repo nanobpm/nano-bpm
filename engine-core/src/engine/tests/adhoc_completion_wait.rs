@@ -200,6 +200,49 @@ fn an_agent_completing_across_the_activation_is_not_restarted() {
     }
 }
 
+/// A migration that adds compensation must not turn bookkeeping a previous
+/// release never wrote into a decision: the container is unmarked, as in that
+/// release's snapshot, and after the activation its open listener job says the
+/// loop ended. `Run::apply` compares every step with a replay of the log.
+#[test]
+fn a_migration_adding_compensation_carries_no_completing_mark() {
+    let mut run = start(&agent(AUDIT));
+    run.engine.set_adhoc_completion_waits(false);
+    run.complete("agent");
+    let compensating = task("A", "") + &compensable_task("B");
+    let target = run
+        .apply(Command::DeployProcess(model(
+            "p2",
+            &agent(AUDIT),
+            &compensating,
+            "",
+        )))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    run.apply(Command::migrate_instance(
+        run.inst,
+        target,
+        vec![("host".into(), "host".into())],
+    ));
+    assert!(!completing(&run), "a previous release records no mark");
+    run.engine
+        .set_capability_activation_envelope(vec![crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into()]);
+    activate_tool(&mut run, "host", "B");
+    run.complete("B");
+    assert!(run.open("agent").is_empty(), "the loop ended");
+    run.complete("audit");
+    run.complete("next");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
 /// The agent's completion is parked on a failing output mapping, before
 /// anything recorded that it ended its loop.
 #[test]

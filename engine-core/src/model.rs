@@ -2112,6 +2112,15 @@ impl ProcessDefinition {
         validate_event_subprocesses(&self.elements)
     }
 
+    /// The id of the flow scope directly enclosing `id`: its ad-hoc container
+    /// for a tool, else its [`Element::parent`] (`None` = the process, or an
+    /// unknown id). The container comes first because an embedded sub-process
+    /// tool of a *nested* ad-hoc container stays in the graph while that
+    /// container is pruned, so its `parent` names an outer scope (#4729).
+    pub fn flow_scope_of(&self, id: &str) -> Option<&str> {
+        flow_scope_in(&self.elements, &self.adhoc, id)
+    }
+
     /// Validates every targeted compensation throw's `activityRef` (#2709).
     /// [`ProcessBuilder::build`] runs this; deployment re-runs it for
     /// definitions handed straight to `DeployProcess`.
@@ -3684,6 +3693,19 @@ impl ProcessBuilder {
     }
 }
 
+/// See [`ProcessDefinition::flow_scope_of`].
+fn flow_scope_in<'a>(
+    elements: &'a BTreeMap<ElementId, Element>,
+    adhoc: &'a [AdHocSubProcessDef],
+    id: &str,
+) -> Option<&'a str> {
+    adhoc
+        .iter()
+        .find(|d| d.tools.iter().any(|t| t.element_id == id))
+        .map(|d| d.container_id.as_str())
+        .or_else(|| elements.get(id)?.parent.as_deref())
+}
+
 /// Validation of every [`ElementKind::CompensationActivityThrowEvent`]'s
 /// `activity_ref` (Zeebe `CompensationEventDefinitionValidator`, same
 /// messages) — the single model-level check shared by the BPMN parser, the
@@ -3728,7 +3750,7 @@ pub(crate) fn validate_compensation_references(
         // sub-processes record a scope subscription.
         let referenced = match (elements.get(activity_ref), tool(activity_ref)) {
             (Some(e), _) if e.kind.is_activity() => Some((
-                e.parent.as_deref(),
+                flow_scope_in(elements, adhoc, activity_ref),
                 e.kind.owns_token_scope() || is_container(activity_ref),
             )),
             (None, Some((container, t)))
