@@ -38,8 +38,7 @@ import {
  * phase on this, not record one more `camunda:error` divergence and continue
  * (#1246 review). `exhaustive.mjs`'s runtimePhase rethrows on `instanceof
  * BackendCleanupError` instead of swallowing it as a per-scenario divergence;
- * run.mjs's per-scenario loop has no such catch, so a cleanup failure already
- * propagates out of `runScenario` and aborts the run there.
+ * run.mjs's `runScenarios` records it, stops and lists the scenarios not run.
  */
 export class BackendCleanupError extends Error {
   constructor(message, options) {
@@ -945,9 +944,9 @@ export class CamundaBackend {
     //     job of a shared type survives into the next scenario.
     //   * An INCOMPLETE scenario cannot silently contaminate the next: a create
     //     that can't complete (e.g. more same-type jobs than the activation cap,
-    //     or a stuck token) times out and THROWS, failing the run loudly instead
-    //     of proceeding to the next scenario. Isolation failures are loud here,
-    //     never silent.
+    //     or a stuck token) times out and THROWS, which fails the run. The runner
+    //     still plays the later scenarios (#4815), after the cancellation above.
+    //     Isolation failures are loud here, never silent.
     // The only sticky global mutation a completed scenario leaves is the PINNED
     // clock — which is exactly what we rewind. That failure must be loud too: a
     // swallowed `/clock/reset` (401/500/503) could leave the global clock pinned

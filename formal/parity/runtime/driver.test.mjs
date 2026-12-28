@@ -19,7 +19,7 @@ import {
 } from "./nano-backend.mjs";
 import { CamundaBackend, BackendCleanupError } from "./camunda-backend.mjs";
 import { runScenario, startInstance } from "./driver.mjs";
-import { discoverScenarios, installSignalCleanup, backendEligible } from "./run.mjs";
+import { discoverScenarios, installSignalCleanup, backendEligible, runScenarios } from "./run.mjs";
 import { EventEmitter } from "node:events";
 import {
   checkExpectations,
@@ -1578,5 +1578,86 @@ test("CamundaBackend message start: a written object matches its exported value 
     server.closeAllConnections();
     server.close();
     await once(server, "close");
+  }
+});
+
+// --- the runner continues past a failing scenario (#4815) -------------------
+
+/** A backend whose deploy throws `failures[xml]`; everything else completes. */
+function stubBackend(failures = {}) {
+  const played = [];
+  return {
+    played,
+    provides: new Set(["completed", "variables"]),
+    async reset() {},
+    async deploy(xml) {
+      played.push(xml);
+      if (failures[xml]) throw failures[xml];
+    },
+    async start() {
+      return {};
+    },
+    async observe() {
+      return { ...emptyObservation(), completed: true };
+    },
+    async close() {},
+  };
+}
+
+const stubScenario = (name) => ({ name, xml: name, processId: name, expect: { completed: true } });
+const quiet = { log() {}, error() {} };
+
+test("runScenarios plays every scenario and lists every failure (#4815)", async () => {
+  const scenarios = ["a", "b", "c", "d"].map(stubScenario);
+  const nano = stubBackend({ c: new Error("nano refuses c") });
+  const camunda = stubBackend({
+    a: new Error("deploy failed: HTTP 400"),
+    c: new Error("camunda refuses c"),
+  });
+  const { failures, notRun } = await runScenarios(scenarios, { nano, camunda }, quiet);
+  assert.deepEqual(nano.played, ["a", "b", "c", "d"]);
+  assert.deepEqual(camunda.played, ["a", "b", "c", "d"]);
+  assert.deepEqual(notRun, []);
+  assert.deepEqual(failures, [
+    { scenario: "a", phase: "camunda", summary: "deploy failed: HTTP 400" },
+    { scenario: "c", phase: "nano", summary: "nano refuses c" },
+    { scenario: "c", phase: "camunda", summary: "camunda refuses c" },
+  ]);
+});
+
+test("runScenarios stops when a backend cannot clean up, and says what it skipped (#4815)", async () => {
+  const camunda = stubBackend({ b: new BackendCleanupError("reset clock failed") });
+  const { failures, notRun } = await runScenarios(
+    ["a", "b", "c", "d"].map(stubScenario),
+    { camunda },
+    quiet,
+  );
+  assert.deepEqual(camunda.played, ["a", "b"]);
+  assert.deepEqual(failures, [{ scenario: "b", phase: "camunda", summary: "reset clock failed" }]);
+  assert.deepEqual(notRun, ["c", "d"]);
+});
+
+test("the CLI exits non-zero and lists a scenario that failed to deploy (#4815)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { cpSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "parity-corpus-"));
+  try {
+    // "a-…" sorts first, so the good scenario only runs if the runner continues.
+    for (const name of ["a-broken", "linear-service-task"]) {
+      cpSync(join(corpusDir, "linear-service-task"), join(dir, name), { recursive: true });
+    }
+    const file = join(dir, "a-broken", "scenario.json");
+    const scenario = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...scenario, name: "a-broken" }));
+    writeFileSync(join(dir, "a-broken", scenario.bpmn), "<not-bpmn/>");
+    const runner = fileURLToPath(new URL("./run.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, [runner, "--corpus", dir], { encoding: "utf8" });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stdout, /ok {3}linear-service-task \[nano\]/);
+    assert.match(run.stderr, /\n1 failure\(s\):\n {2}a-broken \[nano\]: /);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

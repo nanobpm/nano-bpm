@@ -1550,6 +1550,13 @@ jobs:
         with:
           path: ~/.cache/nanobpm-harvest
           key: zeebe-harvest-${{ hashFiles('formal/harvest/zeebe-test-pin.json') }}
+      - name: BPMN models under formal/ are valid against the BPMN schema (#4815)
+        # The XSD validation a Camunda 8 broker does on deployment (element order
+        # included), run on the pinned zeebe-bpmn-model jars cached above. Nano's
+        # parser does not check it, and the live Camunda jobs are not required.
+        run: |
+          node --test formal/parity/schema/*.test.mjs
+          node formal/parity/schema/check-schema.mjs
       - name: Harvest tests
         run: node --test formal/harvest/*.test.mjs
       - name: Harvested corpus is derived from the pinned Zeebe tests
