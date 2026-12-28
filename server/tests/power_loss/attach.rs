@@ -72,15 +72,25 @@ impl Hosts {
         }
     }
 
-    /// Whether the name of the standby's directory itself is durable.
-    fn standby_is_named(&self) -> bool {
-        let root = self.shadow.join("dirs").join(inode(&self.root));
-        let entry = format!("d {} standby", inode(&self.standby_dir()));
-        fs::read_to_string(root).is_ok_and(|all| all.lines().any(|l| l == entry))
+    /// The record of the root's durable entries.
+    fn root_listing(&self) -> PathBuf {
+        self.shadow.join("dirs").join(inode(&self.root))
     }
 
+    /// Whether the name of the standby's directory itself is durable.
+    fn standby_is_named(&self) -> bool {
+        let entry = format!("d {} standby", inode(&self.standby_dir()));
+        fs::read_to_string(self.root_listing()).is_ok_and(|all| all.lines().any(|l| l == entry))
+    }
+
+    /// Removes the standby's directory and its durable name, which the next
+    /// one, that may get the same inode number, must not inherit.
     fn drop_standby(&self) {
         fs::remove_dir_all(self.standby_dir()).unwrap();
+        let all = fs::read_to_string(self.root_listing()).unwrap();
+        let others = all.lines().filter(|l| !l.ends_with(" standby"));
+        let others: String = others.map(|l| format!("{l}\n")).collect();
+        fs::write(self.root_listing(), others).unwrap();
     }
 }
 
