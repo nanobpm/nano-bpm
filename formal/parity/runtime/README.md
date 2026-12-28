@@ -109,6 +109,11 @@ follow-ups before the next, so the first arrival is held by the still-live
 path and the join fires **once** (confirmed on `camunda/camunda:8.10.11`). It
 declares its readiness barrier in `timersArmedBy` (a job activated in the
 creation batch that arms both timers, completed before the tick).
+Two ad-hoc sub-process scenarios (#633) cover compensation of dynamically
+activated tools: `adhoc-compensation-after-completion` (a throw in the enclosing
+scope undoes every tool of the completed container, including the start of a path
+that ends in a non-compensable tool) and `adhoc-compensation-inside-path` (a throw
+on a tool's own path undoes only that path).
 The **single-source corpus generator** ([#1258], `formal/corpus/`) has since
 landed; wiring this runner to its output (pointing `--corpus` at the generated
 directory) is a follow-up, with the scenario schema above as the contract.

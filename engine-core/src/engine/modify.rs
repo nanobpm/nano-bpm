@@ -924,15 +924,28 @@ impl Engine {
         }
 
         let mut terminated_any = false;
+        let mut ended_paths = BTreeMap::new();
         for eik in plan.terminations {
             let Some(element_id) = self.element_id_of_instance(instance_key, eik) else {
                 continue;
             };
             let parent = self.scope_of(instance_key, eik);
             self.release_mi_child(log, instance_key, eik, parent);
+            self.note_ended_adhoc_path(instance_key, eik, &mut ended_paths);
             self.terminate_element_instance(log, instance_key, eik, &element_id);
             terminated_any = true;
-            self.terminate_drained_flow_scopes(log, instance_key, parent, &required);
+            self.terminate_drained_flow_scopes(
+                log,
+                instance_key,
+                parent,
+                &required,
+                &mut ended_paths,
+            );
+        }
+        if let Some(event) =
+            self.adhoc_terminated_paths_compensation_cleared(instance_key, &ended_paths)
+        {
+            self.emit(log, event);
         }
 
         // The terminations drained the last token and nothing replaces it: the
@@ -1254,6 +1267,22 @@ impl Engine {
         }
     }
 
+    /// Records the execution path of `eik`, about to be terminated, when it is
+    /// an ad-hoc inner instance (#633).
+    fn note_ended_adhoc_path(
+        &self,
+        instance_key: Key,
+        eik: Key,
+        ended_paths: &mut BTreeMap<Key, BTreeSet<(Key, Key)>>,
+    ) {
+        if let Some((container, root)) = self.adhoc_path_of(instance_key, eik) {
+            ended_paths
+                .entry(container)
+                .or_default()
+                .insert((root, eik));
+        }
+    }
+
     /// Zeebe `terminateFlowScopes`: starting at `scope`, terminate each flow
     /// scope instance left without active children (and not `required` by an
     /// activation of this command), walking up to — but excluding — the root.
@@ -1263,6 +1292,7 @@ impl Engine {
         instance_key: Key,
         mut scope: Key,
         required: &[Key],
+        ended_paths: &mut BTreeMap<Key, BTreeSet<(Key, Key)>>,
     ) {
         while scope != 0 && !required.contains(&scope) {
             let Some(instance) = self.state.instances.get(&instance_key) else {
@@ -1280,6 +1310,7 @@ impl Engine {
             };
             let parent = self.scope_of(instance_key, scope);
             self.release_mi_child(log, instance_key, scope, parent);
+            self.note_ended_adhoc_path(instance_key, scope, ended_paths);
             self.terminate_element_instance(log, instance_key, scope, &element_id);
             scope = parent;
         }

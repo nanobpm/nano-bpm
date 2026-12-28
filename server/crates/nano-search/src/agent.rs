@@ -157,12 +157,19 @@ pub fn agent_instance_page(
         |row| row.agent_instance_key,
     );
 
-    let sorted: Vec<(u64, Key)> = matched
+    let sorted: Vec<(u64, &readstore::AgentInstanceRow)> = matched
         .into_iter()
-        .map(|row| (row.agent_instance_key, row.agent_instance_key))
+        .map(|row| (row.agent_instance_key, row))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
-    Ok((page.response, page.items))
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "agentInstanceKey",
+        |r, f| agent_instance_sort_val(r, f),
+    )?;
+    let keys = page.items.iter().map(|r| r.agent_instance_key).collect();
+    Ok((page.response, keys))
 }
 
 /// The commit statuses an agent's history search selects: the request's
