@@ -4,7 +4,8 @@
 //! it. `support/ports.rs` leases ports that nothing else is given.
 //!
 //! The check reads the source text: it knows the shapes such a helper takes, and
-//! a listener that stays bound (a mock server) passes.
+//! a listener that stays bound (a mock server), is returned or is moved into
+//! another value passes. It does not follow a listener into its new owner.
 
 #![allow(
     clippy::unwrap_used,
@@ -52,20 +53,89 @@ fn argument(text: &str) -> &str {
     &text[..end.unwrap_or(text.len())]
 }
 
+/// Splits `after`, the text behind a value, where the statement or block the
+/// value is in ends. Returns what follows the value in its own expression,
+/// without nested blocks, and the text from the `;` or `}` on.
+fn split_statement(after: &str) -> (String, &str) {
+    let mut chain = String::new();
+    let mut in_chain = true;
+    let (mut braces, mut parens) = (0, 0);
+    for (at, c) in after.char_indices() {
+        match c {
+            ';' | '}' if braces == 0 => return (chain, &after[at..]),
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                let next = &after[at + 1..];
+                // `match value { .. } next()`: the block ended the statement.
+                if braces == 0 && next.starts_with(is_word) && !next.starts_with("else") {
+                    return (chain, next);
+                }
+            }
+            _ if braces > 0 => {}
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            // The next argument, field or element is another value.
+            ',' if parens <= 0 => in_chain = false,
+            _ => {}
+        }
+        if in_chain && braces == 0 {
+            chain.push(c);
+        }
+    }
+    (chain, "")
+}
+
+/// The text before the `{` of the block that is open at the end of `before`.
+fn before_block(before: &str) -> Option<&str> {
+    let mut depth = 1;
+    let open = before.rfind(|c| {
+        depth += i32::from(c == '}') - i32::from(c == '{');
+        depth == 0
+    })?;
+    Some(&before[..open])
+}
+
+/// The variable a statement that starts with `statement` binds, if it is one
+/// plain name: `let l=`, `let mut l:T=` or `let Ok(l)=`.
+fn bound_name(statement: &str) -> Option<&str> {
+    let pattern = statement.strip_prefix("let ")?;
+    let pattern = pattern.strip_prefix("Ok(").unwrap_or(pattern);
+    let pattern = pattern.strip_prefix("mut ").unwrap_or(pattern);
+    let end = pattern.find(|c| !is_word(c))?;
+    (end > 0 && pattern[end..].starts_with(['=', ':', ')'])).then_some(&pattern[..end])
+}
+
+/// What follows `value.local_addr()`, or the same for each listener of a
+/// collection, if `text` is what follows `value`.
+fn after_local_addr(text: &str) -> Option<&str> {
+    let text = match text.strip_prefix(".iter().map(|") {
+        Some(closure) => closure.split_once('|')?.1.trim_start_matches(is_word),
+        None => text,
+    };
+    text.strip_prefix(".local_addr()")
+}
+
 /// Why the listener bound to port 0 between `before` and `after` does not stay
-/// bound while its port number is in use, or `None` if it does.
-fn released(before: &str, after: &str) -> Option<&'static str> {
-    let start = before.rfind([';', '{', '}']).map_or(0, |at| at + 1);
-    let name = before[start..]
-        .trim_end_matches("std::net::")
-        .trim_end_matches("tokio::net::")
-        .strip_prefix("let ")
-        .and_then(|binding| binding.strip_suffix('='))
-        .map(|name| name.trim_start_matches("mut "))
-        .filter(|name| name.chars().all(is_word));
-    let (statement, rest) = after.split_once(';').unwrap_or((after, ""));
-    let Some(name) = name.filter(|_| !statement.contains("local_addr")) else {
-        return Some("the listener is not kept in a variable");
+/// bound while its port number is in use, or `None` if it does. A listener that
+/// is returned or moved into another value has an owner and passes.
+fn released(mut before: &str, mut after: &str) -> Option<&'static str> {
+    // Follow the value out of the blocks it is the result of, to its variable.
+    let (name, rest) = loop {
+        let (chain, rest) = split_statement(after);
+        if chain.contains("local_addr") {
+            return Some("only the address of a temporary listener is kept");
+        }
+        let statement = &before[before.rfind([';', '{', '}']).map_or(0, |at| at + 1)..];
+        if let Some(name) = bound_name(statement) {
+            break (name, rest);
+        }
+        after = rest.strip_prefix('}')?;
+        before = before_block(before)?;
+        let head = &before[before.rfind([';', '{', '}']).map_or(0, |at| at + 1)..];
+        if word_offsets(head, "fn").next().is_some() {
+            return None; // Returned to the caller.
+        }
     };
 
     // The rest of the function that binds it.
@@ -74,10 +144,12 @@ fn released(before: &str, after: &str) -> Option<&'static str> {
         return Some("the listener is dropped");
     }
     let mut used = false;
+    let mut extracted = false;
     let mut returned = false;
     for at in word_offsets(body, name) {
-        match body[at + name.len()..].strip_prefix(".local_addr()") {
+        match after_local_addr(&body[at + name.len()..]) {
             Some(tail) => {
+                extracted = true;
                 let ends_block = tail
                     .find([';', '{', '}'])
                     .is_some_and(|end| tail[end..].starts_with('}'));
@@ -92,7 +164,8 @@ fn released(before: &str, after: &str) -> Option<&'static str> {
         let item = &before[..at];
         item[item.rfind([';', '}']).map_or(0, |end| end + 1)..].contains("test]")
     });
-    (!used && (returned || !in_test)).then_some("only the port number outlives the listener")
+    (extracted && !used && (returned || !in_test))
+        .then_some("only the port number outlives the listener")
 }
 
 /// The reason for each `bind` to port 0 in `source` that releases its port.
@@ -149,6 +222,29 @@ fn a_released_port_is_found() {
             drop(l);
             boot(port);
         }",
+        // Held in a block, a typed `let` or a `let`-`else`, then released.
+        "fn f() -> u16 {
+            let l = { TcpListener::bind(\"127.0.0.1:0\").unwrap() };
+            l.local_addr().unwrap().port()
+        }",
+        "fn f() -> u16 {
+            let port = { TcpListener::bind(\"127.0.0.1:0\").unwrap() }
+                .local_addr().unwrap().port();
+            port
+        }",
+        "fn f() -> u16 {
+            let l: TcpListener = TcpListener::bind(\"127.0.0.1:0\").unwrap();
+            l.local_addr().unwrap().port()
+        }",
+        "fn f() -> u16 {
+            let Ok(l) = TcpListener::bind(\"127.0.0.1:0\") else { panic!() };
+            l.local_addr().unwrap().port()
+        }",
+        "fn f() -> u16 {
+            TcpListener::bind(\"127.0.0.1:0\")
+                .unwrap_or_else(|e| { panic!(\"{e}\") })
+                .local_addr().unwrap().port()
+        }",
     ] {
         assert_eq!(releases(source).len(), 1, "{source}");
     }
@@ -168,6 +264,47 @@ fn a_listener_that_stays_bound_passes() {
             let upstream = TcpListener::bind(\"127.0.0.1:0\").unwrap();
             let proxy = Proxy::start(upstream.local_addr().unwrap().port());
             proxy.check();
+        }",
+        // Returned to the caller, still bound.
+        "fn listener() -> TcpListener { TcpListener::bind(\"127.0.0.1:0\").unwrap() }
+        fn port(l: &TcpListener) -> u16 { l.local_addr().unwrap().port() }",
+        "fn listener() -> TcpListener {
+            prepare();
+            if v6() { bind_v6() } else { TcpListener::bind(\"127.0.0.1:0\").unwrap() }
+        }",
+        "fn new() -> Mock {
+            Mock { listener: TcpListener::bind(\"127.0.0.1:0\").unwrap(), hits: 0 }
+        }",
+        // Bound in a block, then moved into a server.
+        "fn start() -> u16 {
+            let listener = { TcpListener::bind(\"127.0.0.1:0\").unwrap() };
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || serve(listener));
+            port
+        }",
+        "fn start() -> u16 {
+            let listener: TcpListener = TcpListener::bind(\"127.0.0.1:0\").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || serve(listener));
+            port
+        }",
+        // Moved straight into its owner.
+        "fn start() -> Mock { Mock::serve(TcpListener::bind(\"127.0.0.1:0\").unwrap()) }",
+        "fn start(other: &TcpListener) {
+            let _mock = Mock::serve(
+                TcpListener::bind(\"127.0.0.1:0\").unwrap(),
+                other.local_addr().unwrap(),
+            );
+        }",
+        "fn start() {
+            for s in TcpListener::bind(\"127.0.0.1:0\").unwrap().incoming() { serve(s); }
+            log(other.local_addr());
+        }",
+        "fn start() -> Vec<Mock> {
+            let held: Vec<_> = (0..3)
+                .map(|_| TcpListener::bind(\"127.0.0.1:0\").unwrap())
+                .collect();
+            held.into_iter().map(Mock::serve).collect()
         }",
         "fn on(port: u16) { drop(TcpListener::bind((\"127.0.0.1\", port))); }",
     ] {
