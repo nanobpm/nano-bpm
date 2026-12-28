@@ -23,7 +23,7 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ClusterLayout, LayoutConfig, LayoutEntry};
+use super::{ClusterLayout, Genesis, LayoutConfig, LayoutEntry};
 use crate::raft::NodeId;
 
 /// The layout file in a member's data directory.
@@ -39,7 +39,7 @@ struct Doc {
     format: u32,
     /// What this member agreed to form the group with. Written once, never
     /// replaced: that is what keeps a second group from forming.
-    record: Option<ClusterLayout>,
+    record: Option<Genesis>,
     vote: Option<Vote<NodeId>>,
     log: Vec<Entry<LayoutConfig>>,
     purged: Option<LogId<NodeId>>,
@@ -195,12 +195,12 @@ impl LayoutStore {
     }
 
     /// What this member agreed to form the group with.
-    pub fn record(&self) -> Option<ClusterLayout> {
+    pub fn record(&self) -> Option<Genesis> {
         self.doc().record.clone()
     }
 
     /// Agrees to `record`, durably. Keeps an earlier record if there is one.
-    pub async fn agree(&self, record: ClusterLayout) -> std::io::Result<()> {
+    pub async fn agree(&self, record: Genesis) -> std::io::Result<()> {
         self.update(move |doc| {
             if doc.record.is_some() {
                 return false;
@@ -364,26 +364,43 @@ impl RaftStateMachine<LayoutConfig> for LayoutStore {
         Ok((doc.applied, doc.membership.clone()))
     }
 
+    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
     async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<()>>
     where
         I: IntoIterator<Item = Entry<LayoutConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
+        // Every member computes the same layout. One that is impossible stops the
+        // group on this member before anything is applied.
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let layout = match &entry.payload {
+                    EntryPayload::Normal(LayoutEntry::Genesis(genesis)) => {
+                        Some(genesis.layout().ok_or_else(|| {
+                            StorageError::from_io_error(
+                                ErrorSubject::Apply(entry.log_id),
+                                ErrorVerb::Write,
+                                std::io::Error::other("the entry describes no cluster layout"),
+                            )
+                        })?)
+                    }
+                    EntryPayload::Blank | EntryPayload::Membership(_) => None,
+                };
+                Ok((entry, layout))
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
         let results = vec![(); entries.len()];
         self.write(ErrorSubject::StateMachine, move |doc| {
-            for entry in entries {
+            for (entry, layout) in entries {
                 doc.applied = Some(entry.log_id);
-                match entry.payload {
-                    EntryPayload::Blank => {}
-                    EntryPayload::Membership(m) => {
-                        doc.membership = StoredMembership::new(Some(entry.log_id), m);
-                    }
-                    // Only the first one counts: a new leader may commit it
-                    // again when it cannot know that the last one did.
-                    EntryPayload::Normal(LayoutEntry::Genesis(layout)) => {
-                        doc.layout.get_or_insert(layout);
-                    }
+                if let EntryPayload::Membership(m) = entry.payload {
+                    doc.membership = StoredMembership::new(Some(entry.log_id), m);
+                }
+                // Only the first one counts: a new leader may commit it again
+                // when it cannot know that the last one did.
+                if doc.layout.is_none() {
+                    doc.layout = layout;
                 }
             }
             true

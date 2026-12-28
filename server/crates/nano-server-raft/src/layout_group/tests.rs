@@ -23,13 +23,14 @@ fn directories(nodes: u32) -> Vec<String> {
     (0..nodes).map(|i| format!("dir-{i}")).collect()
 }
 
-pub(super) fn record(nodes: u32) -> ClusterLayout {
+pub(super) fn record(nodes: u32) -> Genesis {
     settings(nodes, &[], 0)
         .genesis(&directories(nodes), |_| true)
         .unwrap()
 }
 
-/// The members of one process. A member that is not in the map is down.
+/// The members of one process. A member that is not in the map is down. Like a
+/// WebSocket link with the smallest size limit, it drops a larger message.
 #[derive(Default)]
 struct Wire(Mutex<BTreeMap<u32, Arc<LayoutGroup>>>);
 
@@ -45,9 +46,18 @@ impl LayoutTransport for From {
         let group = self.0.0.lock().unwrap().get(&target).cloned();
         Box::pin(async move {
             let group = group.ok_or("down")?;
+            let fits = |message: &Value| message.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES;
+            if !fits(&request) {
+                return Err("the request is too large".into());
+            }
             tokio::time::timeout(timeout, group.handle(request))
                 .await
                 .map_err(|e| e.to_string())?
+                .and_then(|a| {
+                    fits(&a)
+                        .then_some(a)
+                        .ok_or("the answer is too large".into())
+                })
         })
     }
 }
@@ -156,6 +166,7 @@ impl Cluster {
 fn the_record_is_genesis_with_at_most_five_voters() {
     let r = settings(8, &[1, 7], 0)
         .genesis(&directories(8), |_| true)
+        .and_then(|r| r.layout())
         .unwrap();
     assert_eq!((r.generation, r.version), (1, 1));
     assert_eq!(r.layout_voters, [0, 2, 3, 4, 5]);
@@ -207,10 +218,67 @@ async fn every_member_stores_the_same_first_layout() {
         s["voters"] == json!([0, 2, 3, 4, 5]) && s["learners"] == json!([1, 6])
     })
     .await;
-    let expected = settings(7, &[1], 0).genesis(&directories(7), |_| true);
+    let expected = settings(7, &[1], 0)
+        .genesis(&directories(7), |_| true)
+        .and_then(|r| r.layout());
+    assert!(expected.is_some());
     for m in all {
         assert_eq!(c.group(m).store.layout(), expected, "member {m}");
     }
+}
+
+/// A layout much larger than one message still reaches every member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_larger_than_a_message_is_stored() {
+    let mut c = Cluster::new(3, &[]);
+    for m in 0..3 {
+        let mut s = settings(3, &[], m);
+        s.topology.num_partitions = 10_000;
+        c.start_with(s);
+    }
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
+    let layout = c.group(2).store.layout().unwrap();
+    assert_eq!(layout.partitions.len(), 10_000);
+    assert!(serde_json::to_string(&layout).unwrap().len() > MIN_CLUSTER_WS_MESSAGE_BYTES);
+}
+
+/// Entries that are too large together are sent in smaller parts, and a message
+/// that cannot be made smaller is not sent.
+#[tokio::test]
+async fn no_message_is_over_the_limit() {
+    let connection = |nodes| Connection {
+        transport: Arc::new(From(Arc::default())),
+        group: record(nodes).group_id(),
+        target: 1,
+    };
+    let append = |nodes, entries: u64| AppendEntriesRequest {
+        vote: openraft::Vote::new(1, 0),
+        prev_log_id: None,
+        entries: (0..entries)
+            .map(|index| openraft::Entry {
+                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 0), index),
+                payload: openraft::EntryPayload::Normal(LayoutEntry::Genesis(record(nodes))),
+            })
+            .collect(),
+        leader_commit: None,
+    };
+    let option = || RPCOption::new(Duration::from_secs(1));
+    let sent = connection(100)
+        .append_entries(append(100, 2), option())
+        .await;
+    assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("down")));
+    let sent = connection(100)
+        .append_entries(append(100, 100), option())
+        .await;
+    let Err(RPCError::PayloadTooLarge(fewer)) = sent else {
+        panic!("{sent:?}");
+    };
+    assert!((1..100).contains(&fewer.entries_hint()));
+    let sent = connection(10_000)
+        .append_entries(append(10_000, 1), option())
+        .await;
+    assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("limit")));
 }
 
 /// No group before every member answered: the record needs their directories.

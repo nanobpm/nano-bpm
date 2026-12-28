@@ -13,9 +13,10 @@
 //! # How a fresh cluster forms it
 //!
 //! Members exchange [`Hello`]s until the group is complete. Each has the member's
-//! data directory id, the layout its own settings describe, and the *record* it
-//! agreed to: version 1 of the layout, with the directory id of every member and
-//! the first voters.
+//! data directory id, and either the *record* it agreed to or, before that, what
+//! its own settings give. A record is a [`Genesis`]: all that version 1 of the
+//! layout is computed from, with the directory id of every member and the first
+//! voters.
 //!
 //! 1. The lowest voting member makes the record, once **every** member has
 //!    answered and none holds one. It needs all of them for their directory ids.
@@ -33,6 +34,13 @@
 //! Two majorities share a member, and a member agrees once, so two groups
 //! cannot form (V1). A member whose directory was emptied is not in the record,
 //! so it starts no Raft node and never votes. Replacing it is a later slice.
+//!
+//! # Message size
+//!
+//! A receiver drops the link that brings a message over its size limit, and the
+//! partitions use that link too. So no message has a part per partition: each
+//! member computes the placement from the [`Genesis`]. And no message is sent over
+//! [`MAX_MESSAGE_BYTES`], which every configuration accepts.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -44,7 +52,7 @@ use nano_server_runtime::cluster_layout::{
     LayoutStance, MAX_LAYOUT_VOTERS, MemberRole, MemberState, PartitionPlacement,
     first_layout_voters, genesis_placement, is_majority,
 };
-use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
+use openraft::error::{InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -57,7 +65,10 @@ use tokio::sync::OnceCell;
 
 use crate::peer::PeerSet;
 use crate::raft::NodeId;
-use crate::raft_net::{BoxFuture, TransportError};
+use crate::raft_net::{
+    BoxFuture, MIN_CLUSTER_WS_MESSAGE_BYTES, MIN_RPC_PAYLOAD_BYTES, TransportError,
+    append_entries_split_hint, snapshot_chunk_bytes_for_cap,
+};
 
 mod store;
 
@@ -80,13 +91,94 @@ const PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The pause between two steps while the group is not complete, and after.
 const FORMING_PAUSE: Duration = Duration::from_secs(1);
 const SETTLED_PAUSE: Duration = Duration::from_secs(5);
+/// The largest request or answer: the smallest limit a member can have, less room
+/// for the frame around it.
+const MAX_MESSAGE_BYTES: usize = MIN_CLUSTER_WS_MESSAGE_BYTES - 1024;
 
 /// One entry of the layout log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LayoutEntry {
     /// Version 1 of a fresh cluster.
-    Genesis(ClusterLayout),
+    Genesis(Genesis),
+}
+
+/// All that version 1 is computed from. Its size does not depend on the number of
+/// partitions, so it fits in one message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Genesis {
+    pub cluster_id: String,
+    pub replication_mode: String,
+    pub replication_factor: u32,
+    pub num_partitions: u32,
+    /// Indexed by member id.
+    pub members: Vec<GenesisMember>,
+    pub layout_voters: Vec<u32>,
+}
+
+/// One member of a [`Genesis`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenesisMember {
+    pub address: String,
+    pub role: MemberRole,
+    pub directory_id: String,
+}
+
+impl Genesis {
+    /// Version 1. `None` when no layout can describe it.
+    pub fn layout(&self) -> Option<ClusterLayout> {
+        let is_observer: Vec<bool> = self
+            .members
+            .iter()
+            .map(|m| m.role == MemberRole::Observer)
+            .collect();
+        let layout = genesis_placement(&is_observer, self.num_partitions, self.replication_factor)?;
+        Some(ClusterLayout {
+            cluster_id: self.cluster_id.clone(),
+            generation: layout.generation,
+            version: layout.version,
+            replication_mode: self.replication_mode.clone(),
+            replication_factor: self.replication_factor,
+            members: layout
+                .members
+                .into_iter()
+                .zip(&self.members)
+                .map(|(m, member)| ClusterMember {
+                    id: m.id,
+                    address: member.address.clone(),
+                    role: m.role,
+                    state: m.state,
+                    directory_id: member.directory_id.clone(),
+                })
+                .collect(),
+            partitions: layout.partitions,
+            layout_voters: self.layout_voters.clone(),
+        })
+    }
+
+    /// The members with their ids.
+    fn by_id(&self) -> impl Iterator<Item = (u32, &GenesisMember)> + Clone {
+        (0u32..).zip(&self.members)
+    }
+
+    fn directory_of(&self, member: u32) -> Option<&str> {
+        self.members
+            .get(usize::try_from(member).ok()?)
+            .map(|m| m.directory_id.as_str())
+    }
+
+    /// Names this group on the wire. An emptied directory changes the id of its
+    /// member, so a message meant for the old one is refused.
+    fn group_id(&self) -> String {
+        let mut id = self.cluster_id.clone();
+        for m in &self.members {
+            id.push('/');
+            id.push_str(&m.directory_id);
+        }
+        id
+    }
 }
 
 /// One member of the stored layout.
@@ -119,25 +211,6 @@ pub struct ClusterLayout {
     pub layout_voters: Vec<u32>,
 }
 
-impl ClusterLayout {
-    fn directory_of(&self, member: u32) -> Option<&str> {
-        self.members
-            .get(usize::try_from(member).ok()?)
-            .map(|m| m.directory_id.as_str())
-    }
-
-    /// Names this group on the wire. An emptied directory changes the id of its
-    /// member, so a message meant for the old one is refused.
-    fn group_id(&self) -> String {
-        let mut id = self.cluster_id.clone();
-        for m in &self.members {
-            id.push('/');
-            id.push_str(&m.directory_id);
-        }
-        id
-    }
-}
-
 /// This member and the settings version 1 is computed from.
 #[derive(Clone, Debug)]
 pub struct LayoutSettings {
@@ -148,63 +221,51 @@ pub struct LayoutSettings {
 }
 
 impl LayoutSettings {
-    /// Version 1 for these settings, given the directory id of every member and
+    /// The record for these settings, given the directory id of every member and
     /// which voting members agree. `None` when they are no majority.
-    fn genesis(
-        &self,
-        directories: &[String],
-        agrees: impl Fn(u32) -> bool,
-    ) -> Option<ClusterLayout> {
+    fn genesis(&self, directories: &[String], agrees: impl Fn(u32) -> bool) -> Option<Genesis> {
         let t = &self.topology;
-        let is_observer: Vec<bool> = (0u32..)
-            .take(t.peers.len())
-            .map(|id| t.observers.contains(&id))
-            .collect();
-        let rf = t.replication_factor;
-        let layout = genesis_placement(&is_observer, u32::try_from(t.num_partitions).ok()?, rf)?;
-        let stances: Vec<LayoutStance> = (0u32..)
-            .zip(&is_observer)
-            .map(|(id, &observer)| match observer {
-                true => LayoutStance::Observer,
-                false if agrees(id) => LayoutStance::Agreed,
-                false => LayoutStance::Silent,
-            })
-            .collect();
-        if directories.len() != t.peers.len() {
+        let num_partitions = u32::try_from(t.num_partitions).ok()?;
+        if num_partitions == 0 || directories.len() != t.peers.len() {
             return None;
         }
-        Some(ClusterLayout {
+        let members: Vec<GenesisMember> = (0u32..)
+            .zip(t.peers.iter().zip(directories))
+            .map(|(id, (address, directory))| GenesisMember {
+                address: address.clone(),
+                role: match t.observers.contains(&id) {
+                    true => MemberRole::Observer,
+                    false => MemberRole::Voting,
+                },
+                directory_id: directory.clone(),
+            })
+            .collect();
+        let stances: Vec<LayoutStance> = (0u32..)
+            .zip(&members)
+            .map(|(id, m)| match m.role {
+                MemberRole::Observer => LayoutStance::Observer,
+                MemberRole::Voting if agrees(id) => LayoutStance::Agreed,
+                MemberRole::Voting => LayoutStance::Silent,
+            })
+            .collect();
+        Some(Genesis {
             cluster_id: self.cluster_id.clone(),
-            generation: layout.generation,
-            version: layout.version,
             replication_mode: self.replication_mode.clone(),
-            replication_factor: rf,
-            members: layout
-                .members
-                .into_iter()
-                .zip(&t.peers)
-                .zip(directories)
-                .map(|((m, address), directory)| ClusterMember {
-                    id: m.id,
-                    address: address.clone(),
-                    role: m.role,
-                    state: m.state,
-                    directory_id: directory.clone(),
-                })
-                .collect(),
-            partitions: layout.partitions,
+            replication_factor: t.replication_factor,
+            num_partitions,
+            members,
             layout_voters: first_layout_voters(&stances)?.as_slice().to_vec(),
         })
     }
 
     /// Everything version 1 takes from the settings alone. Members with an equal
     /// draft agree to the same record.
-    fn draft(&self) -> Option<ClusterLayout> {
+    fn draft(&self) -> Option<Genesis> {
         self.genesis(&vec![String::new(); self.topology.peers.len()], |_| true)
     }
 
     /// Why this member cannot agree to `record`, if it cannot.
-    fn objection(&self, record: &ClusterLayout) -> Option<&'static str> {
+    fn objection(&self, record: &Genesis) -> Option<&'static str> {
         let directories: Vec<String> = record
             .members
             .iter()
@@ -232,14 +293,14 @@ impl LayoutSettings {
 pub struct Hello {
     pub member: u32,
     pub directory_id: String,
-    /// The [`LayoutSettings::draft`] of its settings.
-    pub draft: Option<ClusterLayout>,
-    pub record: Option<ClusterLayout>,
+    /// The [`LayoutSettings::draft`] of its settings, until it has a record.
+    pub draft: Option<Genesis>,
+    pub record: Option<Genesis>,
 }
 
 impl Hello {
     /// Whether this member agreed to `record`, from the directory it names.
-    fn holds(&self, record: &ClusterLayout) -> bool {
+    fn holds(&self, record: &Genesis) -> bool {
         self.record.as_ref() == Some(record)
             && record.directory_of(self.member) == Some(self.directory_id.as_str())
     }
@@ -249,7 +310,7 @@ impl Hello {
 #[serde(rename_all = "camelCase", bound = "")]
 enum LayoutRequest {
     Hello(Hello),
-    /// A Raft message for the group with this [`ClusterLayout::group_id`].
+    /// A Raft message for the group with this [`Genesis::group_id`].
     Raft {
         group: String,
         message: RaftMessage,
@@ -262,6 +323,17 @@ enum RaftMessage {
     Append(AppendEntriesRequest<LayoutConfig>),
     Vote(VoteRequest<NodeId>),
     Snapshot(InstallSnapshotRequest<LayoutConfig>),
+}
+
+/// A request or an answer in its wire form, or why it is too large to send.
+fn to_wire<T: Serialize>(message: &T) -> Result<Value, String> {
+    let value = serde_json::to_value(message).map_err(|e| e.to_string())?;
+    match value.to_string().len() {
+        ..=MAX_MESSAGE_BYTES => Ok(value),
+        len => Err(format!(
+            "a layout message of {len} bytes is over the limit of {MAX_MESSAGE_BYTES}"
+        )),
+    }
 }
 
 /// Carries a request to member `target` and returns its answer.
@@ -350,7 +422,7 @@ impl Connection {
                 group: self.group.clone(),
                 message,
             };
-            let request = serde_json::to_value(request).map_err(|e| e.to_string())?;
+            let request = to_wire(&request)?;
             let answer = self
                 .transport
                 .request(target, request, option.hard_ttl())
@@ -370,6 +442,16 @@ impl RaftNetwork<LayoutConfig> for Connection {
         rpc: AppendEntriesRequest<LayoutConfig>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RpcError> {
+        // The learners' entries can be too large together.
+        let entries = u64::try_from(rpc.entries.len()).unwrap_or(u64::MAX);
+        let len = serde_json::to_string(&rpc).map_or(0, |json| json.len());
+        let room = MAX_MESSAGE_BYTES.saturating_sub(self.group.len() + 1024);
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        if let Some(fewer) = append_entries_split_hint(len, room, entries) {
+            return Err(RPCError::PayloadTooLarge(
+                PayloadTooLarge::new_entries_hint(fewer),
+            ));
+        }
         self.send(RaftMessage::Append(rpc), &option).await
     }
 
@@ -449,17 +531,21 @@ impl LayoutGroup {
     }
 
     fn hello(&self) -> Hello {
+        let record = self.store.record();
         Hello {
             member: self.member(),
             directory_id: self.settings.directory_id.clone(),
-            draft: self.settings.draft(),
-            record: self.store.record(),
+            draft: match record {
+                Some(_) => None,
+                None => self.settings.draft(),
+            },
+            record,
         }
     }
 
     /// Does what is possible now. `Err` says what the group still waits for.
     async fn step(&self) -> Result<(), String> {
-        let hellos = self.exchange_hellos().await;
+        let hellos = self.exchange_hellos().await?;
         if self.store.record().is_none() {
             for record in hellos.iter().filter_map(|h| h.record.as_ref()) {
                 self.agree(record).await?;
@@ -487,10 +573,8 @@ impl LayoutGroup {
     }
 
     /// Asks every member not known to hold the record, at the same time.
-    async fn exchange_hellos(&self) -> Vec<Hello> {
-        let Ok(request) = serde_json::to_value(LayoutRequest::Hello(self.hello())) else {
-            return Vec::new();
-        };
+    async fn exchange_hellos(&self) -> Result<Vec<Hello>, String> {
+        let request = to_wire(&LayoutRequest::Hello(self.hello()))?;
         let known = self
             .holders
             .lock()
@@ -511,15 +595,12 @@ impl LayoutGroup {
                     (hello.member == id).then_some(hello)
                 }
             });
-        futures_util::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        let hellos = futures_util::future::join_all(asks).await;
+        Ok(hellos.into_iter().flatten().collect())
     }
 
     /// Agrees to another member's record, unless this member has one.
-    async fn agree(&self, record: &ClusterLayout) -> Result<(), String> {
+    async fn agree(&self, record: &Genesis) -> Result<(), String> {
         if self.store.record().is_some() {
             return Ok(());
         }
@@ -577,7 +658,7 @@ impl LayoutGroup {
     }
 
     /// Remembers who holds `record`, and returns the members that do not.
-    fn note_holders(&self, record: &ClusterLayout, hellos: &[Hello]) -> Vec<u32> {
+    fn note_holders(&self, record: &Genesis, hellos: &[Hello]) -> Vec<u32> {
         let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
         let own = self.hello();
         holders.extend(
@@ -588,9 +669,8 @@ impl LayoutGroup {
                 .map(|h| h.member),
         );
         record
-            .members
-            .iter()
-            .map(|m| m.id)
+            .by_id()
+            .map(|(id, _)| id)
             .filter(|id| !holders.contains(id))
             .collect()
     }
@@ -599,7 +679,7 @@ impl LayoutGroup {
     /// record names, so an emptied member never votes. The first membership is on
     /// disk before it runs: openraft counts a member with a vote but no membership
     /// as initialized, and such a member could never start an election.
-    async fn raft(&self, record: &ClusterLayout) -> Result<&LayoutRaft, String> {
+    async fn raft(&self, record: &Genesis) -> Result<&LayoutRaft, String> {
         if record.directory_of(self.member()) != Some(self.settings.directory_id.as_str()) {
             return Err("the cluster layout knows another data directory for this member".into());
         }
@@ -618,6 +698,7 @@ impl LayoutGroup {
                     election_timeout_max: 6_000,
                     // The log has a few entries per change. Keep all of them.
                     snapshot_policy: SnapshotPolicy::Never,
+                    snapshot_max_chunk_size: snapshot_chunk_bytes_for_cap(MIN_RPC_PAYLOAD_BYTES),
                     ..Config::default()
                 }
                 .validate()
@@ -640,13 +721,13 @@ impl LayoutGroup {
     }
 
     /// Whether a majority of the voting members is known to hold `record`.
-    fn majority_holds(&self, record: &ClusterLayout) -> bool {
+    fn majority_holds(&self, record: &Genesis) -> bool {
         let holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
-        let voting = record
-            .members
-            .iter()
-            .filter(|m| m.role == MemberRole::Voting);
-        let holding = voting.clone().filter(|m| holders.contains(&m.id)).count();
+        let voting = record.by_id().filter(|(_, m)| m.role == MemberRole::Voting);
+        let holding = voting
+            .clone()
+            .filter(|(id, _)| holders.contains(id))
+            .count();
         is_majority(holding, voting.count())
     }
 
@@ -654,7 +735,7 @@ impl LayoutGroup {
     ///
     /// Each proposal is made once. One that timed out is still in the Raft log and
     /// commits when the quorum is back, so repeating it would only grow the log.
-    async fn lead(&self, raft: &LayoutRaft, record: &ClusterLayout) -> Result<(), String> {
+    async fn lead(&self, raft: &LayoutRaft, record: &Genesis) -> Result<(), String> {
         let me = NodeId::from(self.member());
         if raft.metrics().borrow().current_leader != Some(me) {
             return Ok(());
@@ -680,7 +761,7 @@ impl LayoutGroup {
                 .map_err(late)?
                 .map_err(|e| e.to_string())?;
         }
-        for id in record.members.iter().map(|m| NodeId::from(m.id)) {
+        for id in record.by_id().map(|(id, _)| NodeId::from(id)) {
             if !present.contains(&id) {
                 let add = raft.add_learner(id, BasicNode::default(), false);
                 tokio::time::timeout(PROPOSE_TIMEOUT, add)
@@ -702,7 +783,7 @@ impl LayoutGroup {
                 if let Some(record) = &hello.record {
                     let _ = self.agree(record).await;
                 }
-                return serde_json::to_value(self.hello()).map_err(|e| e.to_string());
+                return to_wire(&self.hello());
             }
             LayoutRequest::Raft { group, message } => (group, message),
         };
@@ -755,7 +836,7 @@ impl LayoutGroup {
 }
 
 fn answer<T: Serialize, E: std::fmt::Display>(result: Result<T, E>) -> Result<Value, String> {
-    serde_json::to_value(result.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    to_wire(&result.map_err(|e| e.to_string())?)
 }
 
 #[cfg(test)]
