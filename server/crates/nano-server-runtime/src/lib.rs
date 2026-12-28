@@ -14,8 +14,8 @@
 //! (`pub(crate) use nano_server_runtime::deepthi;` etc.) so existing
 //! `crate::deepthi::…` paths there keep resolving.
 //!
-//! Dependency direction inside the crate is acyclic: `recovery_throttle`,
-//! `cluster`, `placement`, `runtime_config` and `cmd_profile` are leaves;
+//! Dependency direction inside the crate is acyclic: `backlog_cap`,
+//! `recovery_throttle`, `cluster`, `placement`, `runtime_config` and `cmd_profile` are leaves;
 //! `backpressure` builds on `recovery_throttle`; `deepthi` on `backpressure`
 //! (and the storage `journal`); `drain_guard` on `backpressure`/`deepthi`; and
 //! `partition` on `cluster`/`deepthi` (and the storage `journal`). Storage
@@ -30,6 +30,7 @@
 pub(crate) use nano_server_storage::{journal, metrics};
 
 pub mod activation;
+pub mod backlog_cap;
 pub mod backpressure;
 pub mod cluster;
 pub mod cmd_profile;
