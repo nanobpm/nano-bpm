@@ -29490,6 +29490,74 @@ mod definition_xml_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #4571: one batch deletes in several holds, each its own transaction. A
+    /// failure in a later hold must report the evictions of the earlier ones:
+    /// their rows are gone for good.
+    #[test]
+    fn a_failed_eviction_hold_reports_the_holds_already_committed() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        const INSTANCES: u64 = 2 * HOLD + 1;
+        for archived in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rm-4571-partial-{archived}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+            for k in 1..=INSTANCES {
+                seed_terminal_with_children(&store, k);
+            }
+            // Seeds the counter, so the prune has to reconcile it.
+            assert_eq!(store.instance_count(), INSTANCES as usize);
+            let mut conn = store.prune_connection().unwrap().expect("file-backed");
+            // Fails the DELETE of an instance in the middle of the second hold.
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_evict BEFORE DELETE ON main.process_instances \
+                 WHEN OLD.key = {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                HOLD + HOLD / 2
+            ))
+            .unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> { Ok(()) };
+            let hook: Option<super::ArchiveHook<'_, '_>> =
+                if archived { Some(&mut hook) } else { None };
+            let batch = INSTANCES as usize;
+            let err = store
+                .adaptive_prune_once(&mut conn, 1, 1, batch, batch, hook)
+                .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(err.committed.count, HOLD as usize, "archived: {archived}");
+            assert_eq!((err.committed.min_key, err.committed.max_key), (1, HOLD));
+
+            // The failed hold rolled back whole, and the third never ran.
+            let left: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), MIN(key), MAX(key) FROM process_instances",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let kept = (INSTANCES - HOLD) as i64;
+            assert_eq!(left, (kept, HOLD as i64 + 1, INSTANCES as i64));
+            assert!(rows_left_for(&store, HOLD).is_empty());
+            assert!(rows_left_for(&store, HOLD + 1).contains(&"variables"));
+            let counted: (i64, i64) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT n, t FROM temp.nano_active_count", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(counted, (0, kept), "archived: {archived}");
+            assert_eq!(store.instance_count(), kept as usize);
+            drop(conn);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn archive_records_stream_in_byte_capped_sub_batches() {
         // #1781: an eviction batch must not materialise all its records at
