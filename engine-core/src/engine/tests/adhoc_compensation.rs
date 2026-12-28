@@ -8,7 +8,7 @@ use super::*;
 /// `s -> host (ad-hoc) -> next -> undo (compensation throw) -> e`. `adhoc` is
 /// the container's extension elements, `inner` its content, `outer` is added at
 /// process level.
-fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> ProcessDefinition {
+pub(super) fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> ProcessDefinition {
     let xml = format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -35,7 +35,7 @@ fn model(process: &str, adhoc: &str, inner: &str, outer: &str) -> ProcessDefinit
 }
 
 /// A service task whose job type is its id.
-fn task(id: &str, attrs: &str) -> String {
+pub(super) fn task(id: &str, attrs: &str) -> String {
     format!(
         r#"<bpmn:serviceTask id="{id}" {attrs}><bpmn:extensionElements><zeebe:taskDefinition type="{id}" /></bpmn:extensionElements></bpmn:serviceTask>"#
     )
@@ -51,21 +51,21 @@ fn compensable_task(id: &str) -> String {
     )
 }
 
-fn activating(tools: &str) -> String {
+pub(super) fn activating(tools: &str) -> String {
     format!(
         r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='={tools}' /></bpmn:extensionElements>"#
     )
 }
 
 /// An engine that journals everything, to check replay against.
-struct Run {
-    engine: Engine,
+pub(super) struct Run {
+    pub(super) engine: Engine,
     log: Vec<Event>,
-    inst: Key,
+    pub(super) inst: Key,
 }
 
 impl Run {
-    fn start(def: ProcessDefinition) -> Self {
+    pub(super) fn start(def: ProcessDefinition) -> Self {
         let mut run = Run {
             engine: Engine::new(),
             log: Vec::new(),
@@ -81,7 +81,7 @@ impl Run {
         run
     }
 
-    fn apply(&mut self, command: Command) -> Vec<Event> {
+    pub(super) fn apply(&mut self, command: Command) -> Vec<Event> {
         let events = self.engine.apply_command(command).unwrap();
         self.log.extend(events.clone());
         assert_eq!(
@@ -93,7 +93,7 @@ impl Run {
     }
 
     /// Completes the one open job of `job_type`.
-    fn complete(&mut self, job_type: &str) -> Vec<Event> {
+    pub(super) fn complete(&mut self, job_type: &str) -> Vec<Event> {
         let jobs = self.open(job_type);
         assert_eq!(jobs.len(), 1, "exactly one open {job_type} job");
         let activated = self.engine.activate_jobs(job_type, "w", 1, 60_000, 0);
@@ -101,7 +101,7 @@ impl Run {
         self.apply(Command::complete_job(jobs[0]))
     }
 
-    fn open(&self, job_type: &str) -> Vec<Key> {
+    pub(super) fn open(&self, job_type: &str) -> Vec<Key> {
         self.engine
             .state()
             .jobs
@@ -117,7 +117,7 @@ impl Run {
         self.engine.instance(self.inst).unwrap().compensable.len()
     }
 
-    fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.engine.is_completed(self.inst)
     }
 }

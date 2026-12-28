@@ -219,6 +219,26 @@ impl Engine {
             .min()
     }
 
+    /// The member of `container_key`'s active set that runs, or ran, in the
+    /// `#innerInstance` `inner_key`. A tool child is minted immediately before
+    /// its own inner instance, so only the newest member older than it can be.
+    pub(super) fn adhoc_member_of_inner(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        inner_key: Key,
+    ) -> Option<Key> {
+        let instance = self.state.instances.get(&instance_key)?;
+        let adhoc = instance.adhoc_instances.get(&container_key)?;
+        let member = *adhoc.active.range(..inner_key).next_back()?;
+        let inner = if instance.active.contains_key(&member) {
+            Some(self.scope_of(instance_key, member))
+        } else {
+            self.adhoc_dead_member_inner(instance_key, container_key, member)
+        };
+        (inner == Some(inner_key)).then_some(member)
+    }
+
     /// The element instances whose flow scope is directly `scope`.
     fn direct_scope_children(&self, instance_key: Key, scope: Key) -> Vec<Key> {
         self.state
@@ -1048,6 +1068,39 @@ impl Engine {
         }
     }
 
+    /// Opens the embedded sub-process tool `element_id` of `container_key` as
+    /// `child_key` without running its body: a modification activates an
+    /// element inside it (#4761). It starts an execution path like any tool.
+    pub(super) fn adhoc_tool_scope_events(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        child_key: Key,
+        element_id: &str,
+    ) -> Vec<Event> {
+        let inner_key = self.mint_key();
+        let container_id = self
+            .element_id_of_instance(instance_key, container_key)
+            .unwrap_or_default();
+        let path_root = self
+            .adhoc_def_ref(instance_key, &container_id)
+            .is_some_and(|d| d.compensation)
+            .then_some(inner_key);
+        adhoc_tool_activation_events(
+            instance_key,
+            (inner_key, adhoc_inner_instance_id(&container_id)),
+            element_id,
+            Event::AdHocToolActivated {
+                instance_key,
+                container_key,
+                child_key,
+                local_variables: BTreeMap::new(),
+                path_seed: BTreeMap::new(),
+                path_root,
+            },
+        )
+    }
+
     /// Activates one ad-hoc "tool" child (ADR 0023 seam 2): instantiates
     /// `element_id` inside the container scope, seeding the agent's
     /// activate-element `variables` as the child's local overlay, and marks it
@@ -1351,33 +1404,10 @@ impl Engine {
             .and_then(|cid| self.adhoc_def_ref(instance_key, cid))
             .is_some_and(|d| d.compensation)
             .then(|| path_root.unwrap_or(inner_key));
-        let mut events = vec![
-            Event::ElementActivating {
-                instance_key,
-                element_instance_key: inner_key,
-                element_id: inner_element_id.clone(),
-                scope: container_key,
-                race: None,
-            },
-            Event::ElementActivated {
-                instance_key,
-                element_instance_key: inner_key,
-                element_id: inner_element_id,
-                scope: container_key,
-            },
-            Event::ElementActivating {
-                instance_key,
-                element_instance_key: child_key,
-                element_id: element_id.clone(),
-                scope: inner_key,
-                race: None,
-            },
-            Event::ElementActivated {
-                instance_key,
-                element_instance_key: child_key,
-                element_id: element_id.clone(),
-                scope: inner_key,
-            },
+        let mut events = adhoc_tool_activation_events(
+            instance_key,
+            (inner_key, inner_element_id),
+            &element_id,
             Event::AdHocToolActivated {
                 instance_key,
                 container_key,
@@ -1392,7 +1422,7 @@ impl Engine {
                 },
                 path_root: compensation_root,
             },
-        ];
+        );
         if let Some(variables) = script_local_write {
             events.push(Event::ScopedVariablesUpdated {
                 instance_key,
@@ -4354,6 +4384,45 @@ pub(super) enum AdHocPostTool {
     Defer { fulfilled_event: Option<Box<Event>> },
     /// The completion condition did not trigger — continue normally.
     Continue,
+}
+
+/// The records activating an ad-hoc tool: its `#innerInstance` `(key, id)`,
+/// the tool beneath it, and `activated`, its [`Event::AdHocToolActivated`].
+fn adhoc_tool_activation_events(
+    instance_key: Key,
+    (inner_key, inner_element_id): (Key, String),
+    element_id: &str,
+    activated: Event,
+) -> Vec<Event> {
+    let Event::AdHocToolActivated {
+        container_key,
+        child_key,
+        ..
+    } = activated
+    else {
+        return vec![activated];
+    };
+    let mut events = Vec::with_capacity(5);
+    for (key, id, scope) in [
+        (inner_key, inner_element_id, container_key),
+        (child_key, element_id.to_string(), inner_key),
+    ] {
+        events.push(Event::ElementActivating {
+            instance_key,
+            element_instance_key: key,
+            element_id: id.clone(),
+            scope,
+            race: None,
+        });
+        events.push(Event::ElementActivated {
+            instance_key,
+            element_instance_key: key,
+            element_id: id,
+            scope,
+        });
+    }
+    events.push(activated);
+    events
 }
 
 /// The postfix Zeebe appends to an ad-hoc sub-process id to form its
