@@ -413,7 +413,7 @@ fn ask(
     stream.write_all(req.as_bytes()).map_err(broken)?;
     let mut raw = Vec::new();
     let read = stream.read_to_end(&mut raw);
-    let missing = missing_body(&raw);
+    let missing = missing_part(&raw);
     // On an error, `raw` still holds what came before it.
     let raw = String::from_utf8_lossy(&raw).into_owned();
     read.map_err(|e| match e.kind() {
@@ -421,9 +421,8 @@ fn ask(
         WouldBlock | TimedOut => NoAnswer::Stalled(wait, raw.clone()),
         _ => NoAnswer::Broken(format!("{e} after {raw:?}")),
     })?;
-    if let Some((got, length)) = missing {
-        let why = format!("{got} of {length} body bytes: {raw:?}");
-        return Err(NoAnswer::Broken(why));
+    if let Some(missing) = missing {
+        return Err(NoAnswer::Broken(format!("{missing}: {raw:?}")));
     }
     let status = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok());
     match status {
@@ -432,16 +431,19 @@ fn ask(
     }
 }
 
-/// The body bytes in `raw` and its `Content-Length`, when the body is shorter.
-fn missing_body(raw: &[u8]) -> Option<(usize, usize)> {
-    let head = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+/// What `raw` lacks to be a whole answer: the end of its headers, or some of
+/// the body its `Content-Length` announces.
+fn missing_part(raw: &[u8]) -> Option<String> {
+    let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Some("no end of the headers".to_string());
+    };
     let got = raw.len() - (head + 4);
-    let length = String::from_utf8_lossy(&raw[..head])
+    let length: usize = String::from_utf8_lossy(&raw[..head])
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.trim().parse().ok())?;
-    (got < length).then_some((got, length))
+    (got < length).then(|| format!("{got} of {length} body bytes"))
 }
 
 fn json(raw: &str) -> serde_json::Value {
@@ -643,22 +645,38 @@ fn a_request_without_an_answer_says_why() {
     );
     drop(done);
     staller.join().unwrap();
-    // The same part, then a clean close: a status line, but no whole answer.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let cutter = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        // Closing with the request unread would reset the connection instead.
-        let _ = stream.read(&mut [0; 1024]);
-        let part = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart";
-        stream.write_all(part).unwrap();
-    });
-    let cut = ask(port, "GET", "/", "", BUDGET);
-    assert!(
-        matches!(&cut, Err(NoAnswer::Broken(why)) if why.contains("4 of 9")),
-        "{cut:?}"
-    );
-    cutter.join().unwrap();
+    // A clean close before the end of an answer, wherever it cuts: in the status
+    // line, in the headers, before the blank line that ends them, in the body.
+    for (part, reason) in [
+        ("HTTP/1.1 200", "no end of the headers"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9",
+            "no end of the headers",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n",
+            "no end of the headers",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart",
+            "4 of 9 body bytes",
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cutter = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Closing with the request unread would reset the connection instead.
+            let _ = stream.read(&mut [0; 1024]);
+            stream.write_all(part.as_bytes()).unwrap();
+        });
+        let cut = ask(port, "GET", "/", "", BUDGET);
+        assert!(
+            matches!(&cut, Err(NoAnswer::Broken(why)) if why.contains(reason)),
+            "{part:?}: {cut:?}"
+        );
+        cutter.join().unwrap();
+    }
     let [free] = ports::reserve_ports::<1>();
     let refused = ask(free, "GET", "/", "", BUDGET);
     assert!(matches!(refused, Err(NoAnswer::Refused(_))), "{refused:?}");
