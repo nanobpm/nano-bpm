@@ -1371,8 +1371,26 @@ fn write_head(path: &Path, active_start: u64) -> io::Result<()> {
     write_boundary(path, &active_start.to_string())
 }
 
-fn read_head(path: &Path) -> Option<u64> {
-    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+fn read_head(path: &Path) -> io::Result<Option<u64>> {
+    Ok(read_boundary(path)?.and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// Reads a [`write_boundary`] file: `None` when it is missing or not text. A
+/// failed read is an error (#4610): taken as a missing file, it would make
+/// recovery number the journal's events from the wrong one.
+fn read_boundary(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Serializes a per-partition count vector as a compact comma-separated line.
@@ -1403,8 +1421,8 @@ pub(crate) fn pp_meta_name(start: u64) -> String {
     format!("{SEG_PREFIX}{start:020}{SEG_SUFFIX}{PP_META_SUFFIX}")
 }
 
-pub(crate) fn read_pp_meta(path: &Path) -> Option<Vec<u64>> {
-    decode_counts(&fs::read_to_string(path).ok()?)
+pub(crate) fn read_pp_meta(path: &Path) -> io::Result<Option<Vec<u64>>> {
+    Ok(read_boundary(path)?.and_then(|s| decode_counts(&s)))
 }
 
 /// Writes the active segment's per-partition start counts ([`write_boundary`]),
@@ -1413,8 +1431,8 @@ fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<(
     write_boundary(path, &encode_counts(per_partition_active_start))
 }
 
-pub(crate) fn read_pphead(path: &Path) -> Option<Vec<u64>> {
-    decode_counts(&fs::read_to_string(path).ok()?)
+pub(crate) fn read_pphead(path: &Path) -> io::Result<Option<Vec<u64>>> {
+    Ok(read_boundary(path)?.and_then(|s| decode_counts(&s)))
 }
 
 /// A persisted snapshot: the engine's compact state plus the absolute event
@@ -2621,7 +2639,8 @@ fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
 /// A fallback is used only when the current file is missing or is a typed,
 /// migratable [`SnapshotLoadError`], and only if `usable` accepts it: it must
 /// hold the published rebase floor, and the journal must still have every event
-/// after it. So the rebuilt state is complete, never a rewind (#1065). With no
+/// after it. So the rebuilt state is complete, never a rewind (#1065). Any other
+/// error on a fallback is returned, as it is for the current file. With no
 /// usable fallback the current file's own result is returned, and the replay
 /// migration or the fail-closed refusal decides as before.
 ///
@@ -2650,10 +2669,12 @@ fn resolve_checkpoint<T>(
         let loaded = match load(path) {
             Ok(Some(loaded)) => loaded,
             Ok(None) => continue,
-            Err(e) => {
+            Err(e) if is_migratable_snapshot_error(&e) => {
                 tracing::warn!("fallback checkpoint {} is unusable: {e}", path.display());
                 continue;
             }
+            // As for the current file: nobody could judge this one.
+            Err(e) => return Err(e),
         };
         if !usable(&loaded)? {
             tracing::warn!(
@@ -2713,6 +2734,23 @@ fn recover_latest_snapshot(
     )
 }
 
+/// Types the error of a snapshot stream that is present but did not decode:
+/// `Corrupt`, unless it is typed already. A failed read stays what it is
+/// (#4610): the file may be intact, so recovery must not replace it.
+fn unreadable_stream(what: &str, e: io::Error) -> io::Error {
+    let typed = e
+        .get_ref()
+        .is_some_and(|r| r.downcast_ref::<SnapshotLoadError>().is_some());
+    // The decoders report every content error as `InvalidData`.
+    if typed || e.raw_os_error().is_some() || e.kind() != io::ErrorKind::InvalidData {
+        return e;
+    }
+    SnapshotLoadError::Corrupt {
+        reason: format!("{what} read failed: {e}"),
+    }
+    .into()
+}
+
 /// Reads one single-partition snapshot file.
 fn load_snapshot_file(path: &Path) -> io::Result<(EngineSnapshot, u64, Option<u64>)> {
     // A file we selected by name is PRESENT: from here on, every failure is fatal.
@@ -2751,21 +2789,7 @@ fn load_snapshot_file(path: &Path) -> io::Result<(EngineSnapshot, u64, Option<u6
                 }
             },
         )
-        .map_err(|e| {
-            // Preserve an already-typed snapshot error; wrap anything else as
-            // Corrupt so a present-but-unreadable v3 stream is fatal, never a
-            // silent `None`.
-            match e
-                .get_ref()
-                .and_then(|r| r.downcast_ref::<SnapshotLoadError>())
-            {
-                Some(_) => e,
-                None => SnapshotLoadError::Corrupt {
-                    reason: format!("streaming snapshot read failed: {e}"),
-                }
-                .into(),
-            }
-        })?;
+        .map_err(|e| unreadable_stream("streaming snapshot", e))?;
         let (engine, covered) = acc.into_inner().ok_or_else(|| SnapshotLoadError::Corrupt {
             reason: "streaming snapshot had no control frame".to_string(),
         })?;
@@ -2931,7 +2955,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
     // The active segment begins where the last sealed segment ended; if there
     // are no sealed segments, fall back to the persisted head (covers the case
     // where every sealed segment was compacted away), else 0.
-    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
+    let head = read_head(&dir.join(HEAD_NAME))?.unwrap_or(0);
     let active_start = if sealed.is_empty() {
         head
     } else if head > cursor {
@@ -4805,19 +4829,8 @@ fn load_multi_snapshot_file(
         .into());
     }
     if version >= STREAMING_SNAPSHOT_FORMAT_VERSION {
-        let (map, marks) =
-            crate::snapstream::read_multi_streaming_snapshot_based(path).map_err(|e| {
-                match e
-                    .get_ref()
-                    .and_then(|r| r.downcast_ref::<SnapshotLoadError>())
-                {
-                    Some(_) => e,
-                    None => SnapshotLoadError::Corrupt {
-                        reason: format!("streaming multi snapshot read failed: {e}"),
-                    }
-                    .into(),
-                }
-            })?;
+        let (map, marks) = crate::snapstream::read_multi_streaming_snapshot_based(path)
+            .map_err(|e| unreadable_stream("streaming multi snapshot", e))?;
         refuse_legacy_event_gateway_races(map.values().map(|(_, s)| s))?;
         refuse_missing_root_completion_evidence(version, map.values().map(|(_, s)| s))?;
         return Ok(Some((map, marks)));
@@ -5003,7 +5016,7 @@ fn recover_multi_scoped_unchecked(
 
     // The active segment begins where the last sealed segment ended; with none,
     // fall back to the persisted head (every sealed segment compacted), else 0.
-    let head = read_head(&dir.join(HEAD_NAME)).unwrap_or(0);
+    let head = read_head(&dir.join(HEAD_NAME))?.unwrap_or(0);
     let active_start = if sealed.is_empty() {
         head
     } else if head > cursor {
@@ -5023,9 +5036,9 @@ fn recover_multi_scoped_unchecked(
     // lost its own to an interrupted compaction.
     let first_index = sealed.get(run).map_or(active_start, |seg| seg.start);
     let saved = if run < sealed.len() {
-        read_pp_meta(&dir.join(pp_meta_name(first_index)))
+        read_pp_meta(&dir.join(pp_meta_name(first_index)))?
     } else {
-        read_pphead(&dir.join(PPHEAD_NAME))
+        read_pphead(&dir.join(PPHEAD_NAME))?
     };
     let pp_base = partition_counts_at(saved, num_partitions, first_index)?;
 
@@ -16620,6 +16633,156 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every file in `dir` with its contents.
+    #[cfg(unix)]
+    fn dir_contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), fs::read(&p).unwrap()))
+            .collect()
+    }
+
+    /// #4610: a checkpoint, current or fallback, that the OS fails to open or
+    /// to read to its end is not an unusable one: it may be intact. Recovery
+    /// reports the OS error and changes nothing, even with a staged base ready
+    /// to be published. Once the file can be read again, recovery succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_checkpoint_read_is_reported_and_changes_nothing() {
+        use crate::snapstream::read_fault;
+
+        /// What happens to the current file; the fallback fails when it does not.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Current {
+            Missing,
+            Corrupt,
+            FailsToRead,
+        }
+        let boot = |dir: &Path, multi: bool| {
+            if multi {
+                recover_multi(dir, &[0, 1], 2, None).map(drop)
+            } else {
+                recover(dir).map(drop)
+            }
+        };
+        for (multi, current, opens) in [
+            (false, Current::Missing, false),
+            (false, Current::Missing, true),
+            (false, Current::Corrupt, false),
+            (false, Current::Corrupt, true),
+            (false, Current::FailsToRead, true),
+            (true, Current::Missing, false),
+            (true, Current::Missing, true),
+            (true, Current::Corrupt, false),
+            (true, Current::Corrupt, true),
+            (true, Current::FailsToRead, true),
+        ] {
+            let case = format!("multi={multi} current={current:?} opens={opens}");
+            let dir = temp_dir("checkpoint-read-fails");
+            boot(&dir, multi).expect("init");
+            let path = if multi {
+                write_multi_snapshot(&dir, vec![(0, 0, demo_snapshot()), (1, 0, demo_snapshot())])
+                    .unwrap();
+                dir.join(MULTI_SNAP_NAME)
+            } else {
+                write_snapshot(&dir, demo_snapshot(), 0).unwrap();
+                snap_path(&dir, 0)
+            };
+            let previous = crate::snapstream::previous_checkpoint_path(&path);
+            fs::copy(&path, &previous).unwrap();
+            // An adoption that was interrupted before its base was published.
+            let partition = multi.then_some(0);
+            let base = StagedBase::new(0, false, demo_snapshot(), None);
+            stage_base(&dir, partition, &base).unwrap();
+            publish_rebase_floor(&dir, partition, 0, base.id).unwrap();
+            let failing = match current {
+                Current::FailsToRead => &path,
+                Current::Missing | Current::Corrupt => {
+                    damage(&path, current == Current::Missing);
+                    &previous
+                }
+            };
+            let before = dir_contents(&dir);
+
+            if opens {
+                read_fault::arm(Some(failing));
+            } else {
+                fs::set_permissions(failing, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            let booted = boot(&dir, multi);
+            read_fault::arm(None);
+            if !opens {
+                fs::set_permissions(failing, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let err = booted.expect_err(&case);
+            if opens {
+                assert_eq!(err.raw_os_error(), Some(read_fault::OS_ERROR), "{case}");
+            } else {
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{case}");
+            }
+            assert!(dir_contents(&dir) == before, "{case}: files changed");
+
+            boot(&dir, multi).unwrap_or_else(|e| panic!("{case}: next boot: {e}"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: a fallback holding a legacy event-gateway race is refused with
+    /// its own guidance, as a current file is, not skipped for a full replay.
+    #[test]
+    fn a_fallback_with_a_legacy_race_is_refused_like_a_current_file() {
+        for missing in [false, true] {
+            let dir = temp_dir("fallback-legacy-race");
+            let _ = journal_with_snapshot_at(&dir, "evt", SNAPSHOT_FORMAT_VERSION);
+            let path = snapshot_file(&dir);
+            fs::copy(&path, crate::snapstream::previous_checkpoint_path(&path)).unwrap();
+            damage(&path, missing);
+            let err = recover(&dir).err().expect("the race is fatal");
+            assert!(
+                matches!(
+                    typed_err(&err),
+                    SnapshotLoadError::LegacyEventGatewayRace { .. }
+                ),
+                "missing={missing}: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4610: a boundary file the OS fails to read is not a missing one, which
+    /// would make recovery number the events after it from the wrong one.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_boundary_read_is_reported() {
+        for (multi, name) in [
+            (false, HEAD_NAME.to_string()),
+            (true, HEAD_NAME.to_string()),
+            (true, PPHEAD_NAME.to_string()),
+            (true, pp_meta_name(0)),
+        ] {
+            let dir = temp_dir("boundary-read-fails");
+            fs::create_dir_all(&dir).unwrap();
+            if name == pp_meta_name(0) {
+                fs::write(dir.join(format!("{SEG_PREFIX}{:020}{SEG_SUFFIX}", 0)), b"").unwrap();
+            }
+            let path = dir.join(&name);
+            fs::write(&path, if name == HEAD_NAME { "0" } else { "0,0" }).unwrap();
+            let boot = || {
+                if multi {
+                    recover_multi(&dir, &[0, 1], 2, None).map(drop)
+                } else {
+                    recover(&dir).map(drop)
+                }
+            };
+            boot().unwrap_or_else(|e| panic!("{name}: readable: {e}"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = boot().expect_err(&name);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #4610: a fallback checkpoint from before a compaction is refused: the
     /// journal no longer has the events after it.
     #[test]
@@ -16689,7 +16852,7 @@ pub(crate) mod tests {
             let sealed = list_sealed(&dir).unwrap();
             assert_eq!(sealed.len(), 3);
             assert_eq!(snap_files(&dir).len(), 2);
-            let head = read_head(&dir.join(HEAD_NAME)).unwrap();
+            let head = read_head(&dir.join(HEAD_NAME)).unwrap().unwrap();
             let ends: Vec<u64> = sealed[1..].iter().map(|s| s.0).chain([head]).collect();
             let newest = dir.join(format!("{SNAP_PREFIX}{head:020}{SNAP_SUFFIX}"));
             let good = fs::read(&newest).unwrap();
@@ -16995,9 +17158,10 @@ pub(crate) mod tests {
 
             let case = format!("{lost_after:?}");
             let recovery = recover_all(&dir, &keys, &case);
-            let expected = sealed
-                .get(lost_after.end)
-                .map_or_else(|| read_head(&dir.join(HEAD_NAME)).unwrap(), |s| s.0);
+            let expected = sealed.get(lost_after.end).map_or_else(
+                || read_head(&dir.join(HEAD_NAME)).unwrap().unwrap(),
+                |s| s.0,
+            );
             assert_eq!(recovery.first_index, expected, "{case}");
             assert_eq!(recovery.pp_base.iter().sum::<u64>(), expected, "{case}");
             for from in 0..recovery.pp_base[0] {

@@ -891,8 +891,54 @@ pub fn read_streaming_snapshot_based<R>(
 where
     R: FnMut(InstanceSnapshot),
 {
-    let file = File::open(path)?;
+    let file = open_frames(path)?;
     read_streaming_snapshot_based_from(file, restore_control, restore)
+}
+
+/// Opens a journal snapshot to read its frames.
+fn open_frames(path: &Path) -> std::io::Result<impl Read> {
+    let file = File::open(path)?;
+    #[cfg(test)]
+    let file = read_fault::wrap(path, file)?;
+    Ok(file)
+}
+
+/// Test-only fault injection for [`open_frames`] (#4610): this thread's reads
+/// of an armed file fail with an OS error halfway through.
+#[cfg(test)]
+pub(crate) mod read_fault {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io::{Error, Read, Result};
+    use std::path::{Path, PathBuf};
+
+    /// The raw OS error of an injected failure (`EIO` on Unix).
+    pub(crate) const OS_ERROR: i32 = 5;
+
+    thread_local! {
+        static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `path`, or disarms the thread.
+    pub(crate) fn arm(path: Option<&Path>) {
+        ARMED.with(|a| *a.borrow_mut() = path.map(Path::to_path_buf));
+    }
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize> {
+            Err(Error::from_raw_os_error(OS_ERROR))
+        }
+    }
+
+    pub(super) fn wrap(path: &Path, file: File) -> Result<Box<dyn Read>> {
+        if ARMED.with(|a| a.borrow().as_deref() != Some(path)) {
+            return Ok(Box::new(file));
+        }
+        let half = file.metadata()?.len() / 2;
+        Ok(Box::new(file.take(half).chain(Failing)))
+    }
 }
 
 fn read_streaming_snapshot_based_from<RD, R>(
@@ -1549,8 +1595,7 @@ pub fn read_multi_streaming_snapshot_based(
     MultiMarks,
 )> {
     let mut marks = MultiMarks::default();
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(open_frames(path)?);
 
     // Line 1: envelope header (validated by the caller).
     let mut header_line = String::new();
