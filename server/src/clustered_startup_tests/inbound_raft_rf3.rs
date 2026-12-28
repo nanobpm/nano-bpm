@@ -228,6 +228,9 @@ async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
 /// unknown at the bound, so a `/cluster` join answers its retryable 503 and a
 /// recovering Raft group goes on. Red before the fix: both waited for as long
 /// as the engine stalled.
+///
+/// The clock is paused until the engine has signalled from inside the probe, so
+/// the bound cannot elapse while the probe is still queued.
 #[tokio::test]
 async fn a_feature_probe_that_stalls_while_running_is_unknown() {
     let topology = cluster::Topology {
@@ -241,20 +244,29 @@ async fn a_feature_probe_that_stalls_while_running_is_unknown() {
         observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
-    let stall = server.feature_probe_stall.lock().await;
-    let answer = tokio::time::timeout(
-        crate::ENGINE_HEALTH_PROBE_BOUND * 3,
-        server.required_cluster_features(),
-    )
-    .await;
-    let depth = server
-        .engine_handle_for(0)
-        .expect("partition 0 hosted")
-        .stats()
-        .hi_depth
-        .load(std::sync::atomic::Ordering::Relaxed);
-    drop(stall);
-    assert_eq!(depth, 0, "precondition: the engine started the probe");
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+    *server
+        .feature_probe_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+        let _ = in_tx.send(());
+        let _ = gate_rx.recv();
+    }));
+
+    tokio::time::pause();
+    let mut probe = Box::pin(server.required_cluster_features());
+    let queued = futures_util::FutureExt::now_or_never(probe.as_mut());
+    assert_eq!(queued, None, "the probe is queued");
+    // Blocks the runtime's only thread, so the paused clock stands still.
+    in_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the engine started the probe");
+    // Awaiting with nothing else to do advances the clock to the next timer.
+    let answer = tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND * 3, probe).await;
+    gate_tx.send(()).expect("release the engine");
+    // A paused clock would run ahead of the engine thread's answer.
+    tokio::time::resume();
     assert_eq!(answer, Ok(None), "a stalled probe is unknown at the bound");
     assert_eq!(
         server.required_cluster_features().await,

@@ -2621,10 +2621,10 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
-    /// Test seam (#4706 review): while held, a feature probe an engine started
-    /// ([`Self::required_cluster_features`]) does not finish.
+    /// Test seam (#4706 review): runs once, on the engine thread, inside the next
+    /// feature probe an engine starts ([`Self::required_cluster_features`]).
     #[cfg(test)]
-    feature_probe_stall: Arc<tokio::sync::Mutex<()>>,
+    feature_probe_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.
@@ -3711,7 +3711,7 @@ impl ServerImpl {
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
-            feature_probe_stall: Arc::default(),
+            feature_probe_hook: Arc::default(),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -29488,11 +29488,16 @@ impl ServerImpl {
                 continue;
             }
             #[cfg(test)]
-            let stall = Arc::clone(&self.feature_probe_stall);
+            let hook = Arc::clone(&self.feature_probe_hook);
             match handle
                 .try_probe_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
                     #[cfg(test)]
-                    drop(stall.blocking_lock());
+                    {
+                        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let engine = journal.engine();
                     let flags = [
                         engine.replicated_lenient_completion(),

@@ -1378,23 +1378,34 @@ mod tests {
     /// #4706 review: a probe the actor started but does not finish is given up
     /// at the bound, and holds its place in the cap until the actor is through
     /// with it. Red before the fix: the caller waited for the running probe.
-    #[tokio::test]
+    ///
+    /// The clock is paused until the actor has signalled from inside the probe,
+    /// so the bound cannot elapse while the probe is still queued.
+    #[tokio::test(start_paused = true)]
     async fn try_probe_within_gives_up_on_a_probe_that_stalls_while_running() {
+        use futures_util::FutureExt;
         let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-        let (in_tx, in_rx) = oneshot::channel::<()>();
-        let probe = h.try_probe_within(Duration::from_millis(500), move |_j| {
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        let bound = Duration::from_millis(500);
+        let mut probe = std::pin::pin!(h.try_probe_within(bound, move |_j| {
             let _ = in_tx.send(());
             let _ = gate_rx.recv();
-        });
-        let answer = tokio::time::timeout(Duration::from_secs(10), probe).await;
-        let started = in_rx.await.is_ok();
+        }));
+        assert_eq!(probe.as_mut().now_or_never(), None, "the probe is queued");
+        // Blocks the runtime's only thread, so the paused clock stands still.
+        in_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the actor started the probe");
+        // Awaiting with nothing else to do advances the clock to the next timer.
+        let answer = tokio::time::timeout(bound * 3, probe).await;
         let free = h.mb.bounded_jobs.available_permits();
         gate_tx.send(()).expect("release the probe");
-        assert!(started, "precondition: the actor started the probe");
         assert_eq!(answer, Ok(None), "given up at the bound");
         assert_eq!(free, MAX_QUEUED_BOUNDED_JOBS - 1, "it still holds its slot");
         wait_until(|| h.mb.bounded_jobs.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
+        // A paused clock would run ahead of the actor thread's answer.
+        tokio::time::resume();
         assert_eq!(
             h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
