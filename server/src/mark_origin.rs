@@ -47,15 +47,18 @@ pub(crate) struct MarkOriginReader {
     raft: Arc<crate::raft::RaftRegistry>,
     promotion_epoch: Arc<std::sync::Mutex<PromotionRegister>>,
     adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+    staged_observer_lineages: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 impl MarkOriginReader {
     /// The log partition `p`'s member currently follows, or `None` without a
     /// hosted, seeded, live member that knows its leader, or while an adopted
     /// promotion is not installed yet: the register then already names the new
-    /// log while the member is still on the old one. Read under the register's
-    /// lock, which every adoption and self-promotion takes, so the member and
-    /// its lineage belong together.
+    /// log while the member is still on the old one. The same holds for a manual
+    /// observer promotion, which stages the partition before it reserves the
+    /// register and unstages it only once published or rolled back. Read under
+    /// the register's lock, which every adoption and promotion takes, so the
+    /// member and its lineage belong together.
     pub(crate) fn read(&self, p: u64) -> Option<MarkOrigin> {
         let register = self
             .promotion_epoch
@@ -66,6 +69,11 @@ impl MarkOriginReader {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&p)
+            || self
+                .staged_observer_lineages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&p)
         {
             return None;
         }
@@ -102,6 +110,7 @@ impl ServerImpl {
             raft: Arc::clone(&self.raft),
             promotion_epoch: Arc::clone(&self.promotion_epoch),
             adoption_pending: Arc::clone(&self.promotion_adoption_pending),
+            staged_observer_lineages: Arc::clone(&self.staged_observer_lineages),
         }
     }
 }

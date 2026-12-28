@@ -5851,6 +5851,114 @@ async fn a_handoff_after_a_timed_out_retirement_completes_on_retry() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4517 review: a manual re-promotion reserves the new epoch while the old
+/// log's member still leads. A mark sent in that window would carry the old
+/// log's index under the new lineage; delivered once the replica follows the
+/// new log, it would reap an instance that ended there unprojected. So no mark
+/// leaves a partition whose observer lineage is only staged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_repromotion_sends_no_retirement_mark() {
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    let (a, b) = (&nodes[3], &nodes[4]);
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let leader = &nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize];
+    deploy_obs(leader).await;
+    assert!(await_observer_learner(leader, 0).await, "A learns");
+    create_obs_on(leader, 0).await;
+    applies_leader_log(a, leader).await;
+    // Every voter dies; the observers keep their link to each other.
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+    }
+    shutdown_partitions(&[&nodes[0], &nodes[1], &nodes[2]]).await;
+
+    let stride = crate::fence::RECOVERY_EPOCH_STRIDE;
+    a.promote_observer(1).await.expect("promoted");
+    let old_log = a.raft_registry().get(0).expect("promoted p0");
+    for _ in 0..12 {
+        create_obs_instance(&old_log, 0).await;
+    }
+    let old = a.mark_origins().read(0).expect("A leads the old log");
+    assert_eq!(old.lineage.epoch, stride);
+    let old_index = applied_index(old_log.sm_engine()).await;
+
+    // A dead core on another partition makes the promotion repeatable; p0's
+    // rebuild waits, so its old member leads under the reserved epoch.
+    let dead = a.raft_registry().get(2).expect("promoted p2");
+    dead.raft.shutdown().await.expect("clean shutdown");
+    let held = a.partition_rebuild_lock(0).lock_owned().await;
+    let promoting = {
+        let a = a.clone();
+        tokio::spawn(async move { a.promote_observer(2).await })
+    };
+    assert!(
+        eventually(|| a.promotion_epoch_is(0, 2 * stride, 3)).await,
+        "the re-promotion reserved p0"
+    );
+    assert!(a.observer_lineage_staged(0));
+    assert!(
+        a.projects_promoted_partition(0),
+        "the old member still leads and projects p0"
+    );
+    let delayed = a.mark_origins().read(0).map(|o| o.mark(old_index));
+    drop(held);
+    promoting
+        .await
+        .expect("the promotion task does not panic")
+        .expect("re-promoted");
+
+    // End an instance on the new log, below the delayed mark's index.
+    let new_log = a.raft_registry().get(0).expect("re-promoted p0");
+    let new = a.mark_origins().read(0).expect("published: marks resume");
+    assert_eq!(new.lineage.epoch, 2 * stride);
+    assert_eq!((new.term, new.leader), (old.term, old.leader));
+    let key = new_log
+        .sm_engine()
+        .with(|j| j.state().instances.keys().copied().next_back())
+        .await
+        .expect("an instance is resident");
+    let item = new_log
+        .propose_result(Command::cancel_instance(key), now_millis())
+        .await
+        .expect("the cancel commits");
+    assert!(item.error.is_none(), "{:?}", item.error);
+    assert!(applied_index(new_log.sm_engine()).await <= old_index);
+    while applied_index(new_log.sm_engine()).await < old_index {
+        create_obs_instance(&new_log, 0).await;
+    }
+    assert!(
+        eventually(|| b.mark_origins().read(0) == Some(new)).await,
+        "B follows the new log"
+    );
+    applies_leader_log(b, a).await;
+    let replica = b.engine_handle_for(0).expect("B replicates p0");
+    let ended = replica
+        .with(move |j| {
+            j.instance(key)
+                .is_some_and(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active)
+        })
+        .await;
+    assert!(ended, "B keeps the ended instance");
+
+    b.apply_retirement_watermark(0, u64::MAX, delayed);
+    assert!(
+        replica.with(move |j| j.instance(key).is_some()).await,
+        "a mark sent during the re-promotion must not reap an unprojected end"
+    );
+    assert_eq!(delayed, None, "a staged partition sends no mark");
+    shutdown_partitions(&[a, b]).await;
+}
+
 #[path = "observer_rf3_handoff_crash_matrix.rs"]
 mod handoff_crash_matrix;
 
