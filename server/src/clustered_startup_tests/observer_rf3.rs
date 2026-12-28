@@ -3350,11 +3350,12 @@ async fn await_own_log_applied(part: &crate::raft::RaftPartition, p: u64) {
 }
 
 /// Restarts `observer` over `root`: it resumes exactly the lineage `marker`
-/// names, with both acknowledged instances of every partition.
+/// names, with the `jobs` acknowledged instances of every partition.
 async fn assert_restart_resumes(
     observer: &ServerImpl,
     root: &std::path::Path,
     marker: &crate::promoted_lineage::PromotionMarker,
+    jobs: usize,
 ) {
     crash_members(observer).await;
     let restarted = build_server_in_memory(Vec::new(), observer.engine.topology().clone());
@@ -3382,7 +3383,7 @@ async fn assert_restart_resumes(
         await_own_log_applied(&part, p).await;
         assert_eq!(
             obs_jobs(&restarted, p).await,
-            2,
+            jobs,
             "p{p}'s acknowledged writes survive the restart"
         );
     }
@@ -3444,7 +3445,7 @@ async fn a_failed_higher_promotion_never_leaves_a_watermark_above_the_lower_mark
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
     }
 
-    assert_restart_resumes(observer, root.path(), &marker).await;
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
 }
 
 /// #4231 review: when the rollback cannot restore the watermark (an I/O
@@ -3503,7 +3504,102 @@ async fn a_lower_promotion_is_refused_while_a_failed_restore_retains_the_waterma
         let part = observer.raft_registry().get(p).expect("promoted group");
         create_obs_instance(&part, p).await;
     }
-    assert_restart_resumes(observer, root.path(), &marker).await;
+    assert_restart_resumes(observer, root.path(), &marker, 2).await;
+}
+
+/// The formed-epoch watermark of `p` as `(in memory, on disk)`.
+fn formed_watermark(node: &ServerImpl, p: u64) -> (Option<u64>, Option<u64>) {
+    let mem = node
+        .promotion_formed_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&p)
+        .copied();
+    let path = node.formed_epoch_marker(p).expect("marker path");
+    let disk = path.exists().then(|| {
+        std::fs::read_to_string(&path)
+            .expect("readable watermark")
+            .trim()
+            .parse()
+            .expect("numeric watermark")
+    });
+    (mem, disk)
+}
+
+/// Promotes a ready observer at generation 5 while the marker's rename lands
+/// but its directory sync fails, so the commit fails and is rolled back, with
+/// `extra` armed on the marker too. p0 has an earlier watermark, p1 and p2
+/// have none.
+async fn fail_the_marker_sync(
+    extra: Option<crate::promoted_lineage::faults::Op>,
+) -> ([ServerImpl; 4], tempfile::TempDir) {
+    use crate::promoted_lineage::faults;
+    let (nodes, root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let watermark = observer.formed_epoch_marker(0).expect("marker path");
+    std::fs::create_dir_all(watermark.parent().expect("parent")).expect("raft dir");
+    std::fs::write(
+        &watermark,
+        format!("{}\n", crate::fence::RECOVERY_EPOCH_STRIDE),
+    )
+    .expect("earlier watermark");
+    let marker = crate::promoted_lineage::marker_path(root.path());
+    faults::arm(&marker, faults::Op::SyncAfterRename);
+    if let Some(op) = extra {
+        faults::arm(&marker, op);
+    }
+    let result = observer.promote_observer(5).await;
+    faults::clear(&marker);
+    assert_eq!(
+        result.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 2,
+            rolled_back: vec![0, 1, 2],
+        })
+    );
+    (nodes, root)
+}
+
+/// #4231 review: the marker's rename lands, its directory sync fails and the
+/// rollback cannot remove the marker. The marker and the lineage it names
+/// survive intact, so the raised watermarks must survive too: the next boot
+/// resumes that lineage. Red before the fix: the rollback lowered the
+/// watermarks and the next boot refused to start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marker_the_rollback_cannot_remove_keeps_its_watermarks_and_resumes() {
+    let (nodes, root) =
+        fail_the_marker_sync(Some(crate::promoted_lineage::faults::Op::Remove)).await;
+    let observer = &nodes[OBSERVER as usize];
+    let marker = crate::promoted_lineage::read_marker(root.path())
+        .expect("readable marker")
+        .expect("the marker survives the rollback");
+    for p in 0..3u64 {
+        let marked = marker.epoch_of(p);
+        assert!(marked.is_some(), "p{p} is marked");
+        assert_eq!(
+            formed_watermark(observer, p),
+            (marked, marked),
+            "p{p}: the watermark still matches the surviving marker"
+        );
+    }
+    assert_restart_resumes(observer, root.path(), &marker, 1).await;
+}
+
+/// #4231 review: the same failed commit, but the rollback removes the marker
+/// durably: every watermark returns to its value before the promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_that_removes_the_marker_restores_the_watermarks() {
+    let (nodes, root) = fail_the_marker_sync(None).await;
+    let observer = &nodes[OBSERVER as usize];
+    assert_eq!(crate::promoted_lineage::read_marker(root.path()), Ok(None));
+    assert_eq!(
+        formed_watermark(observer, 0),
+        (None, Some(crate::fence::RECOVERY_EPOCH_STRIDE)),
+        "p0 returns to its earlier watermark"
+    );
+    for p in 1..3u64 {
+        assert_eq!(formed_watermark(observer, p), (None, None), "p{p}");
+    }
 }
 
 /// Builds a fresh process for `node` over the same topology: empty in-memory

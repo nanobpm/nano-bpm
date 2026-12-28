@@ -562,7 +562,8 @@ impl ServerImpl {
     /// partitions `0..locks.len()`) and that still holds this promotion's
     /// reservation is rebuilt as a leaderless receiver, every reservation is
     /// released, and a staged durable lineage under `root` is discarded
-    /// (#3703). Returns the partitions rebuilt.
+    /// (#3703). Only when that discard succeeded are the formed-epoch
+    /// watermarks lowered again (#4231). Returns the partitions rebuilt.
     ///
     /// The reservation is read under the lock that also covers the rebuild
     /// (#3772): a superseding announcement either installed its receiver
@@ -593,12 +594,21 @@ impl ServerImpl {
             self.release_recovery_epoch(q, epoch, prev);
         }
         // The receivers replicate onto volatile logs again, so the staged
-        // directories are unused; a failure leaves them to the boot-time
-        // cleanup (no marker was committed).
+        // directories are unused. The marker may already be published (its
+        // rename landed, its directory sync failed), and the next boot
+        // resumes the lineage it names only at a matching watermark. So the
+        // watermarks are lowered only once the marker's removal is durable
+        // (#4231 review); on a failure they stay raised.
         if let Some(root) = root
             && let Err(e) = promoted_lineage::abort_staging(root)
         {
-            tracing::warn!("observer promotion: cannot discard the staged lineage: {e}");
+            tracing::error!(
+                "observer promotion: cannot discard the staged lineage: {e}; keeping the raised \
+                 formed epochs. If its marker survived, the next boot resumes that lineage; \
+                 otherwise the next boot discards it, and a retry needs a generation at or above \
+                 this one"
+            );
+            return rolled_back;
         }
         for (q, &epoch_q) in (0u64..).zip(&undo.epochs) {
             if let Some(&prior) = undo.priors.get(&q) {

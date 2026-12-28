@@ -137,7 +137,50 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    #[cfg(test)]
+    faults::check(path, faults::Op::SyncAfterRename)?;
     sync_dir(dir)
+}
+
+/// Injected I/O faults, keyed by path so parallel tests never affect each
+/// other. They stand in for a disk that accepts a rename and then fails the
+/// directory sync or the unlink, which file permissions cannot reproduce.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Op {
+        /// [`super::write_atomic`]: the rename lands, the directory sync fails.
+        SyncAfterRename,
+        /// [`super::remove_file_if_present`]: the file cannot be removed.
+        Remove,
+    }
+
+    static ARMED: std::sync::Mutex<Vec<(PathBuf, Op)>> = std::sync::Mutex::new(Vec::new());
+
+    fn armed() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Op)>> {
+        ARMED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fails `op` on `path` until [`clear`].
+    pub(crate) fn arm(path: &Path, op: Op) {
+        armed().push((path.to_path_buf(), op));
+    }
+
+    pub(crate) fn clear(path: &Path) {
+        armed().retain(|(p, _)| p != path);
+    }
+
+    pub(super) fn check(path: &Path, op: Op) -> std::io::Result<()> {
+        if armed().iter().any(|(p, o)| p == path && *o == op) {
+            return Err(std::io::Error::other(format!(
+                "injected {op:?} fault on {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Syncs `dir` when it exists; a never-created directory has nothing to
@@ -155,6 +198,8 @@ pub(crate) fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    faults::check(path, faults::Op::Remove)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
