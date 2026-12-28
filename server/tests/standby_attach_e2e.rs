@@ -23,6 +23,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/standby_attach.rs"]
+mod standby_attach;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nano_server_storage::{basecopy, basecopy_transfer, seglog};
 use nanobpmn_engine_core::Engine;
+use standby_attach::{LAST_POINT, RECOVERY_POINTS, ZERO_TRANSFER};
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SECRET: &str = "standby-e2e-secret-0123456789abcdef";
@@ -473,27 +476,6 @@ const BACKFILL_KEYS: [&str; 3] = [
     "message_start_subscriptions_backfill_pending",
 ];
 
-/// The crash points of `standby attach` once the pull has every byte, in
-/// the order it passes them: the end of the pull, the adoption of the copy
-/// (with its history archive), the recovery (snapshot format migration
-/// included), opening the read model (its migrations), each backfill, and
-/// removing the recovery record.
-const RECOVERY_POINTS: [&str; 13] = [
-    "recovery record",
-    "pull state removed",
-    "pull marker removed",
-    "adoption marker staged",
-    "adoption marker",
-    "manifest retired",
-    "archive provenance translated",
-    "adoption marker removed",
-    "copy recovered",
-    "read model opened",
-    "definition versions backfilled",
-    "event waits backfilled",
-    "recovery record removed",
-];
-
 /// The `meta` key of the history archive a read model's rows were archived
 /// to; adopting a copy translates it to the standby's own archive (#4329).
 const ARCHIVE_ID_KEY: &str = "instance_history_tombstone_archive_id";
@@ -750,7 +732,7 @@ fn an_attach_killed_during_its_recovery_resumes() {
             stderr.contains(&format!("NANOBPMN_DEBUG_HANDOVER_CRASH={point}")),
             "{point}: killed at the point: {stderr}"
         );
-        if point == "recovery record removed" {
+        if point == LAST_POINT {
             // The last durable step: the attach is done, nothing resumes.
             assert!(!dest.join(basecopy::RECOVERING_NAME).exists(), "{point}");
         } else {
@@ -761,7 +743,7 @@ fn an_attach_killed_during_its_recovery_resumes() {
             let (code, stdout, stderr) = attach(&dest, "");
             assert_eq!(code, 0, "{point}: the attach again: {stderr}");
             assert!(
-                stderr.contains("pulled (0 bytes this run"),
+                stderr.contains(ZERO_TRANSFER),
                 "{point}: no byte moves again: {stderr}"
             );
             assert_eq!(base_position(&stdout), b, "{point}");
@@ -919,6 +901,30 @@ fn bad_attaches_are_refused_with_a_clear_error() {
         "{stderr}"
     );
     assert!(!dest.exists());
+}
+
+/// When the newest finished snapshot of a data directory was written, if any.
+/// `snapshot.<position>.tmp` is one still being written, so it does not count.
+fn newest_snapshot(dir: &Path) -> Option<SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("snapshot.") && n.ends_with(".bin")
+        })
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max()
+}
+
+#[test]
+fn an_unfinished_snapshot_is_not_the_newest_snapshot() {
+    let scratch = Scratch::new("newest-snapshot");
+    std::fs::create_dir_all(&scratch.0).unwrap();
+    std::fs::write(scratch.0.join("snapshot.7.tmp"), b"partial").unwrap();
+    assert_eq!(newest_snapshot(&scratch.0), None);
+    std::fs::write(scratch.0.join("snapshot.7.bin"), b"whole").unwrap();
+    assert!(newest_snapshot(&scratch.0).is_some());
 }
 
 /// Every sealed and active journal segment of a data directory, in bytes.
@@ -1246,6 +1252,263 @@ fn a_source_restarted_on_another_directory_refuses_the_old_standby() {
     assert_eq!(code, 3, "told to take a new base copy: {stderr}");
     assert!(stderr.contains("different source journal"), "{stderr}");
     assert_eq!(journal_bytes(&old), before, "nothing appended");
+}
+
+/// #4543: a source that crashed and restarted on the same data directory
+/// keeps its journal identity and reinstalls the standby's segment hold at
+/// boot, before its first compaction. The standby attached before the crash
+/// follows it to caught-up without a new base copy, although the restarted
+/// source compacts aggressively, and ends with the source's records.
+#[test]
+fn a_standby_follows_a_source_restarted_on_the_same_directory() {
+    let scratch = Scratch::new("source-restart");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let compacting = [
+        ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
+        ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
+    ];
+    let mut source = Source::boot(&data, &outbox, &compacting);
+    load(source.port, 10, 5);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow before the crash: {stderr}");
+    let copy = std::fs::metadata(outbox.join(basecopy::MANIFEST_NAME))
+        .and_then(|m| m.modified())
+        .unwrap();
+
+    // The standby stays away while the source moves on, crashes, restarts
+    // on the same directory and moves on further, compacting all along.
+    load(source.port, 20, 10);
+    let url = source.standby_url.clone();
+    source.kill();
+    let addr = url.trim_start_matches("http://").to_string();
+    let mut env = compacting.to_vec();
+    env.push(("NANOBPMN_INTERNAL_ADDR", addr.as_str()));
+    let source = Source::boot(&data, &outbox, &env);
+    assert_eq!(source.standby_url, url, "the same URL");
+    // Wait for two snapshots written after the restart, with writes before
+    // each: the tick of the first one compacted before the second began,
+    // so the restored hold was really tested by a compaction.
+    let mut since = SystemTime::now();
+    for _ in 0..2 {
+        load(source.port, 20, 10);
+        let started = Instant::now();
+        let newest = loop {
+            if let Some(t) = newest_snapshot(&data).filter(|t| *t > since) {
+                break t;
+            }
+            assert!(started.elapsed() < BUDGET, "no snapshot after the restart");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        since = newest;
+    }
+
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 0, "follow after the source restarted: {stderr}");
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("STANDBY_LAG "))
+        .expect("lag reported");
+    assert!(last.contains(" events=0 "), "caught up: {last}");
+    assert_eq!(
+        std::fs::metadata(outbox.join(basecopy::MANIFEST_NAME))
+            .and_then(|m| m.modified())
+            .unwrap(),
+        copy,
+        "no new base copy was taken"
+    );
+    drop(source);
+    let (_, src) = seglog::recover(&data).unwrap();
+    let (_, sb) = seglog::recover(&dest).unwrap();
+    assert_eq!(sb.total_events, src.total_events, "same position");
+}
+
+/// #4543 review: a standby attached to a source with only its boot records
+/// is refused after the source restarts on the same directory with another
+/// durability setting. (A served position of 0 is pinned by the
+/// `source_state` unit test: a booted server always has boot records.)
+#[test]
+fn an_empty_source_restarted_with_another_durability_refuses_the_standby() {
+    let scratch = Scratch::new("empty-restart");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let before = journal_bytes(&dest);
+    let url = source.standby_url.clone();
+    source.kill();
+    let addr = url.trim_start_matches("http://").to_string();
+    let env = [
+        ("NANOBPMN_INTERNAL_ADDR", addr.as_str()),
+        ("NANOBPMN_DURABILITY", "async"),
+    ];
+    let source = Source::boot(&data, &outbox, &env);
+    assert_eq!(source.standby_url, url, "the same URL");
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 3, "told to take a new base copy: {stdout}{stderr}");
+    assert!(
+        stderr.contains("attached to a different source journal"),
+        "{stderr}"
+    );
+    assert_eq!(journal_bytes(&dest), before, "nothing appended");
+    drop(source);
+}
+
+/// The files of `from` whose names start with one of `prefixes`, copied to
+/// `to` in place of the ones there.
+fn restore_files(from: &Path, to: &Path, prefixes: &[&str]) {
+    let named = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                p.is_file() && prefixes.iter().any(|x| name.starts_with(x))
+            })
+            .collect()
+    };
+    std::fs::create_dir_all(to).unwrap();
+    for p in named(to) {
+        std::fs::remove_file(p).unwrap();
+    }
+    let files = named(from);
+    assert!(!files.is_empty(), "nothing to restore for {prefixes:?}");
+    for p in files {
+        std::fs::copy(&p, to.join(p.file_name().unwrap())).unwrap();
+    }
+}
+
+/// A source crashes after its standby caught up, and the crash takes back the
+/// files named by `lost` to an earlier point, as a power loss does to writes
+/// that were not synced. The restarted source moves on past the standby's
+/// position before the standby returns; it must not follow.
+fn a_loss_of_served_state_needs_a_new_base_copy(tag: &str, lost: &[&str]) {
+    let scratch = Scratch::new(tag);
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    let synced = scratch.0.join("synced");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    let url = source.standby_url.clone();
+    let addr = url.trim_start_matches("http://").to_string();
+    let env = [("NANOBPMN_INTERNAL_ADDR", addr.as_str())];
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let (code, _, stderr) = run(standby(&url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    source.kill();
+    restore_files(&data, &synced, lost);
+
+    let mut source = Source::boot(&data, &outbox, &env);
+    load(source.port, 5, 2);
+    let (code, _, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 0, "follow after a clean crash: {stderr}");
+    let before = journal_bytes(&dest);
+    source.kill();
+    restore_files(&synced, &data, lost);
+
+    // Boot twice: the loss shows only to the first one.
+    let mut source = Source::boot(&data, &outbox, &env);
+    load(source.port, 20, 10);
+    source.kill();
+    let source = Source::boot(&data, &outbox, &env);
+    let (code, _, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &[]));
+    assert_eq!(code, 3, "told to take a new base copy: {stderr}");
+    assert!(
+        stderr.contains("attached to a different source journal"),
+        "{stderr}"
+    );
+    assert_eq!(journal_bytes(&dest), before, "nothing appended");
+    drop(source);
+}
+
+/// #4543 review: records served before their fsync (`async` durability) and
+/// lost with the source's power are replaced by others.
+#[test]
+fn a_source_that_lost_served_records_refuses_the_standby() {
+    a_loss_of_served_state_needs_a_new_base_copy(
+        "lost-records",
+        &["journal", "snapshot", "read-model.sqlite"],
+    );
+}
+
+/// #4543 review: only the read model's last commits are lost, so the source
+/// projects records it already served again, with new times.
+#[test]
+fn a_source_that_lost_served_projection_times_refuses_the_standby() {
+    a_loss_of_served_state_needs_a_new_base_copy("lost-times", &["read-model.sqlite"]);
+}
+
+/// #4543 review: a standby whose projection was interrupted asks from its
+/// read model's cursor, below its journal's end. A source that ends between
+/// the two has other records than the standby kept, and must not be reported
+/// as caught up with.
+#[test]
+fn a_source_behind_the_standby_journal_is_refused_after_an_interrupted_projection() {
+    let scratch = Scratch::new("behind");
+    let data = scratch.0.join("source");
+    let outbox = scratch.0.join("outbox");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut source = Source::boot(&data, &outbox, &[]);
+    load(source.port, 5, 2);
+    let dest = scratch.0.join("standby");
+    let (code, stdout, stderr) = run(standby(&source.standby_url, &dest, &[], &[]));
+    assert_eq!(code, 0, "standby attach: {stderr}");
+    let b = base_position(&stdout);
+    let projected = scratch.0.join("projected");
+    restore_files(&dest, &projected, &["read-model.sqlite"]);
+    load(source.port, 5, 2);
+    let (code, _, stderr) = run(follow(
+        &source.standby_url,
+        &dest,
+        &["--until-caught-up"],
+        &[],
+    ));
+    assert_eq!(code, 0, "follow: {stderr}");
+    let url = source.standby_url.clone();
+    source.kill();
+    restore_files(&projected, &dest, &["read-model.sqlite"]);
+
+    // A source at the same address whose journal ends at the cursor.
+    let listener = std::net::TcpListener::bind(url.trim_start_matches("http://")).unwrap();
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        let body = format!(r#"{{"head":{b},"lag_bytes":0,"batches":[],"records":[]}}"#);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        first
+    });
+    // In plaintext, so the stand-in needs no cluster certificate.
+    let plain = [("NANOBPMN_CLUSTER_TLS", "off")];
+    let (code, stdout, stderr) = run(follow(&url, &dest, &["--until-caught-up"], &plain));
+    let asked = asked.join().unwrap();
+    assert!(asked.contains(&format!("after={b}&")), "{asked}");
+    assert_eq!(code, 3, "told to take a new base copy: {stdout}{stderr}");
 }
 
 /// Uploads `content` as document `id` (#4454).

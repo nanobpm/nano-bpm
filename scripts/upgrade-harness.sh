@@ -28,8 +28,11 @@
 #   scripts/upgrade-harness.sh tls-run OUTDIR [REF]   # build-old + /cluster TLS interop
 #                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
-#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF] # build REF + downgrade refusal
-#                                                     # (server/tests/downgrade_refusal_e2e.rs, #4005)
+#   scripts/upgrade-harness.sh adoption-ref           # newest v* tag without staged bases (#4563)
+#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF [ADOPTION_REF]]
+#                                                     # build both + downgrade refusal
+#                                                     # (server/tests/downgrade_refusal_e2e.rs,
+#                                                     # #4005, #4563)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -364,22 +367,56 @@ cmd_downgrade_ref() {
   return 1
 }
 
+# The previous release for the interrupted-adoption scenario (#4563): the newest
+# v* release tag in HEAD's history whose storage does not know the staged base
+# of a Raft snapshot adoption, so only the rebase floor can stop it.
+STAGED_BASE_SRC=server/crates/nano-server-storage/src/seglog.rs
+STAGED_BASE_MARK='const STAGED_BASE_PREFIX'
+cmd_adoption_ref() {
+  local tag src
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  # The mark must exist at HEAD, else its absence in a release proves nothing.
+  src=$(git -C "$ROOT" show "HEAD:$STAGED_BASE_SRC") || return 1
+  if ! grep -qF "$STAGED_BASE_MARK" <<<"$src"; then
+    echo "::error::no '$STAGED_BASE_MARK' in $STAGED_BASE_SRC at HEAD" >&2
+    return 1
+  fi
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    if ! src=$(git -C "$ROOT" show "$tag:$STAGED_BASE_SRC" 2>/dev/null); then
+      echo "::error::cannot read $STAGED_BASE_SRC at $tag" >&2
+      return 1
+    fi
+    if ! grep -qF "$STAGED_BASE_MARK" <<<"$src"; then
+      echo "$tag"
+      return 0
+    fi
+  done
+  echo "::error::no release in HEAD's history predates the staged base" >&2
+  return 1
+}
+
 cmd_downgrade_run() {
-  local out="$1" tag="${2:-}"
+  local out="$1" tag="${2:-}" adoption_tag="${3:-}"
   [ -n "$tag" ] || tag=$(cmd_downgrade_ref "$DOWNGRADE_VARIANT")
   echo "previous release for downgrade refusal ($DOWNGRADE_VARIANT): $tag" >&2
+  [ -n "$adoption_tag" ] || adoption_tag=$(cmd_adoption_ref)
+  echo "previous release for the interrupted adoption: $adoption_tag" >&2
   local old; old=$(build_ref "$out" "$tag")
+  local adoption_old; adoption_old=$(build_ref "$out" "$adoption_tag")
   (cd "$ROOT/server" && NANO_DOWNGRADE_OLD_BIN="$old" NANO_DOWNGRADE_OLD_TAG="$tag" \
+    NANO_ADOPTION_OLD_BIN="$adoption_old" NANO_ADOPTION_OLD_TAG="$adoption_tag" \
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
 case "${1:-}" in
   downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
+  adoption-ref) cmd_adoption_ref ;;
   downgrade-run) shift; cmd_downgrade_run "$@" ;;
   tls-ref) cmd_tls_ref ;;
   tls-run) shift; cmd_tls_run "$@" ;;
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,48p' "$0"; exit 2 ;;
+  *) sed -n '2,51p' "$0"; exit 2 ;;
 esac

@@ -1,6 +1,8 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
 
+#[cfg(feature = "console")]
+mod console_incident_resolution_rf3;
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
@@ -30438,4 +30440,146 @@ fn enforcement_policy_fence_proposal_gate() {
             }
         }
     }
+}
+
+/// Arms `node`'s active-backlog rail as `NANOBPMN_ADMISSION_MAX_BACKLOG=<cap>`
+/// would, with the memory signals in MiB.
+fn arm_fixed_backlog_cap(node: &mut ServerImpl, cap: usize, watermark_mib: u64, resident_mib: u64) {
+    node.sla_mode.set(crate::backpressure::SlaMode::Latency);
+    node.backlog_gov = None;
+    node.backlog_cap = Arc::new(AtomicUsize::new(cap));
+    node.backlog_cap_floor = MIN_BACKLOG_GOVERNOR_CAP.min(cap);
+    node.backlog_cap_ceiling = cap;
+    node.mem_watermark_bytes = watermark_mib << 20;
+    node.mem_pressure_bytes
+        .store(resident_mib << 20, Ordering::Relaxed);
+}
+
+/// #4353: the memory backstop added the free headroom to the *in-flight* count
+/// but was compared against the *runnable-job* count, so a large runnable
+/// backlog shed with gigabytes free. The numbers are the reported ones.
+#[test]
+fn memory_backstop_does_not_shed_a_runnable_backlog_with_memory_free() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.inflight.store(14_000, Ordering::Relaxed);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    node.refresh_effective_backlog_cap(node.active_backlog());
+    assert_eq!(
+        node.admission_shed_probe(ShedProbe::Observe),
+        None,
+        "below the fixed cap and gigabytes below the watermark: nothing may shed"
+    );
+}
+
+/// Trips the runnable-backlog rail once as a load probe and returns the message,
+/// asserting the trip is counted under `term`.
+fn backlog_shed_message(node: &ServerImpl, term: &str) -> String {
+    let count = || crate::metrics::admission_backlog_shed_count("active_backlog", term, "observe");
+    let before = count();
+    let message = node
+        .admission_shed_probe(ShedProbe::Observe)
+        .expect("the backlog rail sheds");
+    assert!(count() > before, "the shed is counted under term={term}");
+    message
+}
+
+#[test]
+fn a_shed_at_the_fixed_cap_names_the_fixed_cap() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.runnable_backlog.store(800_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "fixed");
+    assert!(message.contains("cap of 800000."), "{message}");
+    assert!(message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_auto_cap_names_the_governor() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 60_000, 27_287, 15_900);
+    let (gov, cap, _obs) = BacklogGovernor::new(2_000, 60_000, 0.9, 0.05, 0.7, 1.1, 3.0);
+    node.backlog_gov = Some(gov);
+    node.backlog_cap = cap;
+    node.runnable_backlog.store(60_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "auto");
+    assert!(message.contains("cap of 60000."), "{message}");
+    assert!(message.contains("auto-tuned"), "{message}");
+    assert!(message.contains("ceiling 60000"), "{message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_memory_watermark_names_the_memory_backstop() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 27_300);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "memory");
+    assert!(message.contains("memory backstop"), "{message}");
+    assert!(message.contains("27300 MiB"), "resident: {message}");
+    assert!(message.contains("27287 MiB"), "watermark: {message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+/// The recovery clamp paces the credit servo and never rejects a create, so it
+/// is named where it binds: on the setpoint.
+#[test]
+fn a_recovery_clamped_setpoint_names_the_recovery_clamp() {
+    use crate::backlog_cap::{BacklogCap, BacklogCapTerm};
+
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.recovery_backlog_cap.store(5_000, Ordering::Relaxed);
+    let clamped = Some(BacklogCap {
+        cap: 5_000,
+        term: BacklogCapTerm::Recovery,
+    });
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.effective_backlog_cap.load(Ordering::Relaxed), 5_000);
+    let message = node.backlog_cap_explainer(BacklogCapTerm::Recovery, 0);
+    assert!(message.contains("recovery clamp"), "{message}");
+
+    // Honoured with the general cap off, which still sheds nothing.
+    arm_fixed_backlog_cap(&mut node, 0, 27_287, 15_900);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.admission_shed_probe(ShedProbe::Observe), None);
+}
+
+/// #4353: in admission SLA mode the backlog shed rail is disarmed, so the
+/// published shed cap must be `None` rather than a threshold admission never
+/// enforces; in latency mode it is the enforced cap.
+#[test]
+fn published_shed_cap_is_none_when_the_backlog_rail_is_disarmed() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    assert!(node.published_backlog_shed_cap(10, 15_900 << 20).is_some());
+    node.sla_mode.set(crate::backpressure::SlaMode::Admission);
+    assert!(!node.backlog_rail_armed());
+    assert_eq!(node.published_backlog_shed_cap(10, 15_900 << 20), None);
+}
+
+/// #4353: the memory backstop depends on the count it bounds, so runnable jobs
+/// and queued creates are published as separate caps, each from its own count:
+/// a single gauge would name a threshold that did not reject the other backlog.
+#[test]
+fn published_shed_caps_derive_each_cap_from_its_own_count() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 2_000, 15_900);
+    let resident = 4_513u64 << 20;
+    let [
+        (runnable_cap, runnable_limit, runnable),
+        (create_cap, create_limit, create),
+    ] = node.published_backlog_shed_caps(1_000, 800_000, resident);
+    assert_eq!((runnable_cap, runnable_limit), ("shed", "backlog_shed"));
+    assert_eq!(
+        (create_cap, create_limit),
+        ("create_shed", "create_backlog_shed")
+    );
+    assert_eq!(runnable, node.backlog_shed_cap(1_000, resident));
+    assert_eq!(create, node.backlog_shed_cap(800_000, resident));
+    assert_ne!(
+        runnable, create,
+        "the two counts must yield distinct caps here"
+    );
 }

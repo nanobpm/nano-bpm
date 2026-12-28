@@ -289,8 +289,19 @@ What each side does after a crash, by the state it finds in its own file:
 - **Source crashes before S3** (file says `Tailing` or `Draining`, no fence): it starts as a normal
   leader. Draining is not durable on purpose, so a crash returns the source to service. The standby
   sees the connection drop and goes back to `Tailing` when the source returns.
-  **As built:** a source keeps segments for a standby only while its process lives, so a restarted
-  source tells the standby to take a new base copy (exit code 3) instead of letting it tail again.
+  **As built:** the source keeps its journal identity and the hold's acknowledged position in
+  `standby-source.json` in its data directory (issue https://github.com/nanobpm/nano-bpm/issues/4543)
+  and installs the hold again at boot, before its first compaction, so the standby tails again
+  without a new base copy. A source started on another data directory has another identity and
+  refuses the standby; a hold released past its budget, compacted records, or document changes
+  (still held only in memory) tell the standby to take a new base copy (exit code 3). The outbox
+  copy itself is never handed out again after a restart: a new attach takes a new one.
+  The file also holds the highest position served to any standby, durable before the records leave
+  the source. A power loss can take back records served before their fsync (`async` durability) or
+  the read model's last commits, and what replaces them differs. So every boot compares that
+  position with the recovered journal and read model before it writes anything, and gives the
+  journal a new identity when either ends below it: the standby is then told to take a new base
+  copy, however far the source has moved on since.
 - **Source crashes after S3** (file says `Fenced`): it refuses to start as a leader and starts in a
   read-only "fenced" mode that only reports where the new leader is. To serve again, the operator must
   run an explicit command, or delete the data directory.
@@ -555,6 +566,32 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   started on the standby's directory needs
   `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
+- **Documents at go-live.** (https://github.com/nanobpm/nano-bpm/issues/4548)
+  The drain also stops uploads, deletions and the expiry sweep (503;
+  downloads go on). It waits for the change under way before it reads `F`,
+  so no document change is later than `F`, and the ticket names the last one
+  (`documents`). The standby applies every change up to it, syncs the
+  directory, and sends an inventory digest (each document's id, metadata,
+  which holds the content hash, and content size) with its engine digest;
+  the source fences only when both match its own. Content is hashed before
+  the drain, not during the pause: the standby checks every document once
+  while it tails, and each later change as it applies it. An aborted drain
+  lifts the pause. `go-live`, and every start of a node that took over,
+  refuse a document store other than `<data-dir>/external/documents` when
+  that directory exists. An attach creates it, also for an empty store.
+  From then on `follow`, `go-live` (also with `--source-unreachable`) and
+  a server start fail when it is missing, and never create it again. The new leader notes its first stored, deleted or
+  expired document in `handover.json` (`documents_changed`) before it makes
+  the change, and a rollback is then refused. It sets `activated` with it,
+  which a release from before `documents_changed` honours, so that release
+  refuses too. The source counts the document changes the standby lacks,
+  with the events, before it pauses anything. An upload or deletion is
+  answered only once it is durable, and the attach syncs the documents
+  stored before it, so a rollback after a power loss finds them all. The
+  standby applies only the last change of a batch to each document and
+  keeps the old content until the new one is on disk: a follower cut off
+  there leaves the document whole, or visibly incomplete, which
+  `--source-unreachable` refuses.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's
