@@ -1,4 +1,5 @@
 use super::*;
+use crate::mark_origin::MarkOrigin;
 
 #[cfg(feature = "console")]
 mod console_incident_resolution_rf3;
@@ -16228,7 +16229,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16242,7 +16242,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -16364,7 +16363,6 @@ async fn a_shutdown_rf1_in_memory_partition_on_a_multi_node_cluster_is_not_recov
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16471,7 +16469,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16484,7 +16481,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -18833,6 +18829,26 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
         lagging.raft_registry().get(1).and_then(|p| p.divergence())
     );
 
+    // Replicas keep the ended instance until its owner (node 1) reports it
+    // projected (#4517); the retirement round then reaps it on all of them.
+    let mut resident = usize::MAX;
+    for _ in 0..500 {
+        nodes[1].run_retirement_digest().await;
+        resident = 0;
+        for node in &nodes {
+            resident += node
+                .engine_handle_for(1)
+                .expect("RF3 hosts p1 everywhere")
+                .with(|j| j.engine().state().instances.len())
+                .await;
+        }
+        if resident == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(resident, 0, "the projected instance is reaped everywhere");
+
     // Every replica of partition 1 ends byte-identical, holding the
     // tombstone, with no divergence latched.
     let mut images = Vec::new();
@@ -19664,6 +19680,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
             nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
             nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY,
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
         ])
     );
     assert!(
@@ -23885,6 +23902,209 @@ async fn the_retirement_watermark_never_reaps_a_live_instance_from_a_lagging_fol
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_keeps_an_ended_instance_until_the_owner_projected_it() {
+    // #4517: the follower may lead next and serve the snapshot the owner
+    // catches up from, so it reaps only what the owner reports projected, and
+    // ignores a report from a member that follows another term or leader (its
+    // Raft indices count other entries).
+    let (node0, node1, node2) = boot_rf3_leader_durable_cluster().await;
+    let key = create_on_partition0(&node0).await;
+    let _ = node0
+        .propose_partition_command(
+            key,
+            nanobpmn_engine_core::Command::cancel_instance(key),
+            false,
+        )
+        .await
+        .expect("the owner ends it");
+    let follower = node1.engine_handle_for(0).expect("node 1 replicates p0");
+    let mut ended = false;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        ended = follower
+            .with(move |j| {
+                j.instance(key)
+                    .is_some_and(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active)
+            })
+            .await;
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ended, "the follower applies the end and keeps the instance");
+
+    let origin = node1.mark_origins().read(0).expect("follows node 0");
+    let applied = follower
+        .with(|j| j.engine().raft_applied().map(|(index, _)| *index))
+        .await
+        .expect("the follower applied the end");
+    let usable = origin.mark(applied);
+    let lineage = origin.lineage;
+    let marks = |lineage| nano_falcon_protocol::ProjectedThrough { lineage, ..usable };
+    // A mark from another term, leader or promotion lineage, without a lineage,
+    // or beyond what this member applied, counts entries it cannot place
+    // (#4517 review).
+    for unusable in [
+        None,
+        Some(nano_falcon_protocol::ProjectedThrough {
+            term: usable.term + 1,
+            ..usable
+        }),
+        Some(nano_falcon_protocol::ProjectedThrough {
+            leader: usable.leader + 1,
+            ..usable
+        }),
+        Some(marks(None)),
+        Some(marks(Some(nano_falcon_protocol::PromotionLineage {
+            epoch: lineage.epoch + 1,
+            ..lineage
+        }))),
+        Some(marks(Some(nano_falcon_protocol::PromotionLineage {
+            promoter: lineage.promoter + 1,
+            ..lineage
+        }))),
+        Some(origin.mark(u64::MAX)),
+    ] {
+        node1.apply_retirement_watermark(0, u64::MAX, unusable);
+        assert!(
+            follower.with(move |j| j.instance(key).is_some()).await,
+            "kept: nothing says the owner projected it"
+        );
+    }
+    // Nor while an adopted promotion is not installed: the register then names
+    // a log this member is not on yet.
+    node1
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 1);
+    node1.apply_retirement_watermark(0, u64::MAX, Some(usable));
+    assert!(
+        follower.with(move |j| j.instance(key).is_some()).await,
+        "kept while a promotion is being adopted"
+    );
+    node1.promotion_adoption_pending.lock().unwrap().remove(&0);
+    node1.apply_retirement_watermark(0, u64::MAX, Some(usable));
+    await_reaped(&follower, key).await;
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// Waits until `node` follows partition 0 on the lineage node 0 formed at
+/// `epoch`, and returns the log it is on.
+async fn await_partition0_lineage(node: &ServerImpl, epoch: u64) -> MarkOrigin {
+    let wanted = nano_falcon_protocol::PromotionLineage { epoch, promoter: 0 };
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        if let Some(origin) = node.mark_origins().read(0)
+            && origin.leader == 0
+            && origin.lineage == wanted
+        {
+            return origin;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the member never followed node 0's epoch-{epoch} lineage");
+}
+
+/// The last Raft index `handle`'s engine applied.
+async fn applied_index(handle: &DeepthiHandle) -> u64 {
+    handle
+        .with(|j| j.engine().raft_applied().map_or(0, |(index, _)| *index))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_from_before_a_repeated_self_promotion_reaps_nothing() {
+    // #4517 review: a repeated self-promotion forms a fresh log under the same
+    // term and leader, so a mark of the previous log can carry an index the new
+    // log has already passed. It must not reap an instance that ended on the new
+    // log and still awaits projection.
+    let (node0, node1, node2) = boot_rf3_leader_durable_cluster().await;
+    node0.promote_partition(0, 1).await;
+    let old = await_partition0_lineage(&node1, 1).await;
+    for _ in 0..8 {
+        create_on_partition0(&node0).await;
+    }
+    let owner = node0.engine_handle_for(0).expect("node 0 owns p0");
+    let stale = old.mark(applied_index(&owner).await);
+
+    node0.promote_partition(0, 1).await;
+    let new = await_partition0_lineage(&node1, 2).await;
+    assert_eq!(
+        (new.term, new.leader),
+        (old.term, old.leader),
+        "only the lineage tells the two logs apart"
+    );
+
+    let key = create_on_partition0(&node0).await;
+    let _ = node0
+        .propose_partition_command(
+            key,
+            nanobpmn_engine_core::Command::cancel_instance(key),
+            false,
+        )
+        .await
+        .expect("the owner ends it on the new log");
+    let ended_at = applied_index(&owner).await;
+    assert!(
+        ended_at <= stale.index,
+        "the stale mark must cover the end: ended at {ended_at}, mark {}",
+        stale.index
+    );
+    while applied_index(&owner).await < stale.index {
+        create_on_partition0(&node0).await;
+    }
+    let follower = node1.engine_handle_for(0).expect("node 1 replicates p0");
+    let mut caught_up = false;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        caught_up = applied_index(&follower).await >= stale.index
+            && follower
+                .with(move |j| {
+                    j.instance(key).is_some_and(|i| {
+                        i.state != nanobpmn_engine_core::ProcessInstanceState::Active
+                    })
+                })
+                .await;
+        if caught_up {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(caught_up, "the follower applies past the stale index");
+
+    node1.apply_retirement_watermark(0, u64::MAX, Some(stale));
+    assert!(
+        follower.with(move |j| j.instance(key).is_some()).await,
+        "a mark of the previous log must not reap an unprojected end"
+    );
+
+    // Once the owner projected it, a mark of the current log reaps it. The
+    // in-memory owner has no exporter: evict as the exporter would.
+    owner
+        .with(move |j| {
+            j.evict_instances(&[key]);
+        })
+        .await;
+    node0.pending_retirements.lock().unwrap().clear();
+    node0.run_retirement_digest().await;
+    await_reaped(&follower, key).await;
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_durable_recovery_tick_reconciles_a_dropped_learner() {
     // Leader-durable's contract is that every replica tails the leader's log as
     // a learner. The initial `raft_bootstrap` `add_learner` is best-effort (on a
@@ -26039,7 +26259,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
     // it) but NEVER form the group — its owner (node 1) is absent, exactly as
     // in a staggered cold start. Its `current_leader` therefore stays `None`.
     let engine = node0.replica_engine_for(1).await.expect("replica engine");
-    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None, false)
+    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None)
         .await
         .expect("host a replica member for partition 1");
     node0.raft_registry().insert(Arc::new(part));
@@ -26189,7 +26409,7 @@ fn followed_partition_hosts_fresh_only_in_leader_durable() {
         !followed_partition_hosts_fresh(true, false),
         "quorum-mode follower is a voter — must resume its durable (quorum) log, never fresh"
     );
-    // Owned partition (evict_terminal == false): never hosted fresh here,
+    // Owned partition (follows == false): never hosted fresh here,
     // regardless of mode (it has no other snapshot source in this loop).
     assert!(
         !followed_partition_hosts_fresh(false, true),

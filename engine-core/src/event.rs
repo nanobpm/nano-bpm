@@ -3545,10 +3545,8 @@ impl Event {
     }
 
     /// The process-instance key of a **terminal** transition (completed or
-    /// terminated), if this event is one. Used by the follower-replica apply
-    /// path to reclaim the hot-state shell of an instance the moment it reaches
-    /// a terminal state — a replica has no read-model exporter to drive that
-    /// eviction, so without this its terminal shells would accumulate unbounded.
+    /// terminated), if this event is one. Used by the Raft apply path to record
+    /// which ended instances still await projection into the read model.
     pub fn terminal_instance_key(&self) -> Option<Key> {
         match self {
             Event::ProcessInstanceCompleted { instance_key }

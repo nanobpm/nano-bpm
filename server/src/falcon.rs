@@ -3775,12 +3775,13 @@ async fn handle_client_frame_body(
         ClientFrame::RetirementWatermark {
             partition,
             low_water,
+            projected,
         } => {
             // Loss-tolerant reconciliation backstop: drop every resident replica
-            // instance below the owner's authoritative low-water mark, converging
+            // instance the owner's authoritative marks cover, converging
             // our replica engine even if best-effort per-key digest frames were
             // dropped under load. Fire-and-forget.
-            server.apply_retirement_watermark(partition, low_water);
+            server.apply_retirement_watermark(partition, low_water, projected);
         }
         ClientFrame::Promote {
             partition,
