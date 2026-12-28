@@ -1104,18 +1104,16 @@ pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
     if !log_dir.try_exists()? {
         return Ok(false);
     }
-    let sole = |m: &openraft::Membership<NodeId, BasicNode>| {
-        let configs = m.get_joint_config();
+    let sole = |m: &StoredMembership<NodeId, BasicNode>| {
+        let configs = m.membership().get_joint_config();
         configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
     };
-    // The log keeps entries the snapshot already covers, never older
-    // membership than the snapshot's unless they were installed over.
+    // An installed snapshot may be newer than the membership the log retains.
     let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
     let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
     Ok(match (log, snapshot) {
-        (Some((id, m)), Some(s)) if Some(id) >= *s.log_id() => sole(&m),
-        (_, Some(s)) => sole(s.membership()),
-        (Some((_, m)), None) => sole(&m),
+        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
+        (Some(m), None) | (None, Some(m)) => sole(&m),
         (None, None) => false,
     })
 }

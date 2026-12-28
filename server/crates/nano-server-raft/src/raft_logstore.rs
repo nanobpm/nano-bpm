@@ -55,8 +55,8 @@ use std::time::Duration;
 
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{
-    BasicNode, Entry, EntryPayload, LogId, Membership, OptionalSend, StorageError, StorageIOError,
-    Vote,
+    BasicNode, Entry, EntryPayload, LogId, OptionalSend, StorageError, StorageIOError,
+    StoredMembership, Vote,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1312,7 +1312,7 @@ impl RaftLogStore {
     /// when no retained entry is one: the snapshot then carries it.
     pub(crate) fn last_membership(
         &self,
-    ) -> io::Result<Option<(LogId<NodeId>, Membership<NodeId, BasicNode>)>> {
+    ) -> io::Result<Option<StoredMembership<NodeId, BasicNode>>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for s in inner.log.values().rev() {
             let read;
@@ -1324,7 +1324,7 @@ impl RaftLogStore {
                 }
             };
             if let EntryPayload::Membership(m) = &entry.payload {
-                return Ok(Some((s.log_id, m.clone())));
+                return Ok(Some(StoredMembership::new(Some(s.log_id), m.clone())));
             }
         }
         Ok(None)
