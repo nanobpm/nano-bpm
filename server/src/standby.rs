@@ -353,7 +353,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             // gets as far as a deletion (#4330 review).
             outbox_clear_preflight(&outbox, crate::base_copy_trigger::cleanup_preflight())?;
             if outbox.exists()
-                && let Err(e) = std::fs::remove_dir_all(&outbox)
+                && let Err(e) = basecopy::remove_base_copy(&outbox)
             {
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
