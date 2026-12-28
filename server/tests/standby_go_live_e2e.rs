@@ -3846,8 +3846,11 @@ fn a_rehearsal_may_take_longer_than_a_test() {
     assert!(MANUAL_ATTACH.of(None) > Duration::from_secs(45 * 60));
     assert_eq!(MANUAL_ATTACH.of(Some("7200")), Duration::from_secs(7200));
 
-    // The attach runs under the budget it is given, not the one of a test.
+    // The attach runs under the budget it is given, not the one of a test. The
+    // source takes its connection and never answers, so it cannot end by itself.
     let pair = Pair::new("attach-budget");
+    // port-owner: the test, to its end. The port is leased to `pair`.
+    let _silent = std::net::TcpListener::bind(("127.0.0.1", pair.internal)).unwrap();
     let attach = std::panic::AssertUnwindSafe(|| pair.attach_within(Duration::ZERO));
     let why = std::panic::catch_unwind(attach).unwrap_err();
     let why = why.downcast_ref::<String>().unwrap();
