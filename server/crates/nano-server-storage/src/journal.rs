@@ -7383,12 +7383,14 @@ impl Journal {
     /// replicated, before every apply, so a restored or replaced engine and a
     /// journal turned replicated never keep a stale one.
     fn arm_apply_semantics(&mut self, command: &Command) {
-        // The latch-only capabilities (#4055 incremental stage cleanup, #4761
-        // terminated ad-hoc tools): a local journal has no leader to activate
-        // them through the log and no peer to agree with, so it always runs
-        // them; a replicated one only once the latch is applied.
+        // The latch-only capabilities (#4055 incremental stage cleanup, #4779
+        // ad-hoc completion wait, #4761 terminated ad-hoc tools): a local
+        // journal has no leader to activate them through the log and no peer
+        // to agree with, so it always runs them; a replicated one only once
+        // the latch is applied.
         let local = !(self.replicated_apply || self.raft_entry.is_some());
         self.engine.set_scope_teardown_stage_cleanup(local);
+        self.engine.set_adhoc_completion_waits(local);
         self.engine.set_adhoc_terminated_tool_release(local);
         self.arm_local_start_admission(command);
     }
@@ -9228,6 +9230,80 @@ mod tests {
             clears.iter().any(|n| *n > 10),
             "unactivated, a replicated journal clears in bulk: {clears:?}"
         );
+    }
+
+    /// #4779: a local journal makes a container wait for a tool activated
+    /// while its `end` listeners run. A replicated one keeps the previous
+    /// release's completion until the partition activated the capability.
+    #[test]
+    fn local_journals_make_adhoc_containers_wait_for_running_tools() {
+        const XML: &str = r#"
+          <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                            xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:adHocSubProcess id="host">
+                <bpmn:extensionElements>
+                  <zeebe:adHoc activeElementsCollection='=["A"]' />
+                  <zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners>
+                </bpmn:extensionElements>
+                <bpmn:serviceTask id="A"><bpmn:extensionElements><zeebe:taskDefinition type="A" /></bpmn:extensionElements></bpmn:serviceTask>
+                <bpmn:serviceTask id="B"><bpmn:extensionElements><zeebe:taskDefinition type="B" /></bpmn:extensionElements></bpmn:serviceTask>
+              </bpmn:adHocSubProcess>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="host" />
+              <bpmn:sequenceFlow id="f2" sourceRef="host" targetRef="e" />
+            </bpmn:process>
+          </bpmn:definitions>"#;
+        fn apply(journal: &mut Journal, command: Command) {
+            let (_, commit) = journal.apply_command_at(command, 1).expect("applies");
+            commit.detach();
+        }
+        fn complete(journal: &mut Journal, job_type: &str) {
+            let key = journal
+                .activate_jobs(job_type, "w", 1, 60_000, 1)
+                .first()
+                .expect("an open job")
+                .key;
+            apply(journal, Command::complete_job(key));
+        }
+        for replicated in [false, true] {
+            let mut journal = Journal::in_memory();
+            journal.set_replicated_apply(replicated);
+            let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+                .expect("valid model")
+                .remove(0);
+            apply(&mut journal, Command::DeployProcess(def));
+            apply(&mut journal, Command::create_instance("p"));
+            complete(&mut journal, "A");
+            let container = *journal
+                .engine()
+                .state()
+                .instances
+                .values()
+                .flat_map(|i| i.adhoc_instances.keys())
+                .next()
+                .expect("a live container");
+            apply(
+                &mut journal,
+                Command::ActivateAdHocActivities {
+                    ad_hoc_instance_key: container,
+                    activate_elements: vec![nanobpmn_engine_core::AdHocActivateElement {
+                        element_id: "B".into(),
+                        variables: BTreeMap::new(),
+                    }],
+                    cancel_remaining: false,
+                },
+            );
+            complete(&mut journal, "audit");
+            let running = journal
+                .engine()
+                .state()
+                .instances
+                .values()
+                .any(|i| i.adhoc_instances.contains_key(&container));
+            assert_eq!(running, !replicated);
+        }
     }
 
     /// #4761: a local journal releases an ad-hoc tool a modification

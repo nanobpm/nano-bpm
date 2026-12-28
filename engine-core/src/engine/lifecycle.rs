@@ -1835,13 +1835,11 @@ impl Engine {
                     .map(|a| a.active.contains(&element_instance_key))
                     .unwrap_or(false)
             {
-                // A nested container re-driven from a deferred completion. One
-                // that takes part in compensation completes as a container, so
-                // its paths are sealed (#633), or waits for a tool activated
-                // meanwhile. Other containers keep the previous release's events.
-                if self
-                    .adhoc_def_ref(instance_key, &element_id)
-                    .is_some_and(|d| d.compensation)
+                // A nested container re-driven from a deferred completion
+                // completes as a container: it waits for a tool activated
+                // meanwhile (#4779), and its paths are sealed (#633). While
+                // that is off it keeps the previous release's events.
+                if self.adhoc_tracks_completion(instance_key, element_instance_key)
                     && self
                         .state
                         .instances
