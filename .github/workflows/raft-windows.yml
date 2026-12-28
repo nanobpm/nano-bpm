@@ -67,6 +67,8 @@ jobs:
             seglog::tests::recovery_falls_back_to_the_older_single_checkpoint
             seglog::tests::recovery_falls_back_to_the_preserved_multi_checkpoint_unless_the_floor_forbids_it
             seglog::tests::repeated_dir_sync_failures_do_not_accumulate_checkpoints
+            seglog::tests::an_overwrite_then_an_advance_keep_at_most_two_checkpoints
+            snapstream::tests::an_unidentifiable_staging_file_is_removed_before_it_has_a_body
         run: |
           set -euo pipefail
           read -ra raft <<<"$TESTS"

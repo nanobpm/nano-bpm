@@ -14,9 +14,7 @@ use std::path::Path;
 /// (MS-FSA Appendix A); a caller that must not rely on anything less uses
 /// [`sync_dir_proven`].
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(any(test, feature = "test-hooks"))]
-    sync_fault::check(dir)?;
-    crate::seglog::sync_file(&open_dir_for_sync(dir)?)
+    check_and_sync_dir(dir, |_| Ok(()), crate::seglog::sync_file)
 }
 
 /// [`sync_dir`], refusing a Windows filesystem not known to persist directory
@@ -24,8 +22,24 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// filesystems honouring directory `fsync`, and NTFS on Windows.
 pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
-    ensure_directory_persisting_fs(&open_dir_for_sync(dir)?, dir)?;
-    sync_dir(dir)
+    let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
+    #[cfg(not(windows))]
+    let check = |_: &std::fs::File| Ok(());
+    check_and_sync_dir(dir, check, crate::seglog::sync_file)
+}
+
+/// Opens `dir` once and runs `check`, then `sync`, on that one handle: a path
+/// retargeted in between cannot get an unchecked directory synced.
+fn check_and_sync_dir(
+    dir: &Path,
+    check: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    sync_fault::check(dir)?;
+    let handle = open_dir_for_sync(dir)?;
+    check(&handle)?;
+    sync(&handle)
 }
 
 #[cfg(unix)]
@@ -215,8 +229,9 @@ pub mod sync_fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    /// Armed directories, each with the number of syncs still let through.
-    static ARMED: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    /// Armed directories, each with the number of syncs still let through and
+    /// the number that then fail.
+    static ARMED: Mutex<Vec<(PathBuf, usize, usize)>> = Mutex::new(Vec::new());
 
     /// Fails every [`super::sync_dir`] of `dir` until the guard drops.
     pub fn arm(dir: &Path) -> Guard {
@@ -225,24 +240,37 @@ pub mod sync_fault {
 
     /// [`arm`], letting the first `passes` syncs of `dir` succeed.
     pub fn arm_after(dir: &Path, passes: usize) -> Guard {
+        arm_range(dir, passes, usize::MAX)
+    }
+
+    /// Fails only the next [`super::sync_dir`] of `dir`.
+    pub fn arm_once(dir: &Path) -> Guard {
+        arm_range(dir, 0, 1)
+    }
+
+    fn arm_range(dir: &Path, passes: usize, failures: usize) -> Guard {
         ARMED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((dir.to_path_buf(), passes));
+            .push((dir.to_path_buf(), passes, failures));
         Guard(dir.to_path_buf())
     }
 
     pub(super) fn check(dir: &Path) -> std::io::Result<()> {
         let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-        match armed.iter_mut().find(|(d, _)| d == dir) {
+        match armed.iter_mut().find(|(d, ..)| d == dir) {
             None => Ok(()),
-            Some((_, passes)) if *passes > 0 => {
+            Some((_, passes, _)) if *passes > 0 => {
                 *passes -= 1;
                 Ok(())
             }
-            Some(_) => Err(std::io::Error::other(format!(
-                "injected directory sync failure for {dir:?}"
-            ))),
+            Some((_, _, 0)) => Ok(()),
+            Some((_, _, failures)) => {
+                *failures -= 1;
+                Err(std::io::Error::other(format!(
+                    "injected directory sync failure for {dir:?}"
+                )))
+            }
         }
     }
 
@@ -253,7 +281,47 @@ pub mod sync_fault {
             ARMED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(d, _)| d != &self.0);
+                .retain(|(d, ..)| d != &self.0);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "non-production target (unit tests)"
+)]
+mod tests {
+    use super::{FileIdentity, check_and_sync_dir};
+
+    /// #4610: the directory that was checked is the one that is synced, even
+    /// when the path is retargeted between the two.
+    #[test]
+    fn a_retargeted_path_never_syncs_an_unchecked_directory() {
+        let root = std::env::temp_dir().join(format!("nanobpmn-durable-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (checked, other, link) = (root.join("a"), root.join("b"), root.join("link"));
+        std::fs::create_dir_all(&checked).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&checked, &link).unwrap();
+        let mut seen = None;
+        let mut synced = None;
+        check_and_sync_dir(
+            &link,
+            |handle| {
+                seen = Some(FileIdentity::of(handle)?);
+                std::fs::remove_file(&link)?;
+                std::os::unix::fs::symlink(&other, &link)
+            },
+            |handle| {
+                synced = Some(FileIdentity::of(handle)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(seen.is_some());
+        assert_eq!(seen, synced);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
