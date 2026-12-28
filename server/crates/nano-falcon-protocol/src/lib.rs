@@ -2627,6 +2627,7 @@ impl ClientFrame {
             | F::GetByKey { .. }
             | F::AwaitPendingOpens { .. }
             | F::RaftReadIndex { .. }
+            | F::ReplicaLineage { .. }
             | F::ConfirmLeaderQuorum { .. }
             // The cluster control plane.
             | F::Raft { .. }
