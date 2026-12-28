@@ -59,8 +59,8 @@ impl ServerImpl {
         for p in wanted {
             if self.i_lead_raft(p) {
                 led.push(p);
-            } else if self.holds_promoted_shard(p) {
-                self.retire_promoted_shard(p).await;
+            } else {
+                self.retire_promoted_projection(p).await;
             }
         }
         let _ = self.try_project_promoted_partitions(&led).await;
@@ -69,9 +69,13 @@ impl ServerImpl {
     /// Removes partition `p`'s promoted shard from the read model (reads
     /// route to the partition's current owner again) and fences its exporter
     /// out of the in-flight gauge, releasing exactly what it contributed.
-    async fn retire_promoted_shard(&self, p: u64) {
+    /// Also detaches the exporter from the engine (#4517 review), so this
+    /// member keeps and reaps ended instances like any other replica again.
+    /// Idempotent: the supervisor repeats it, which retries a detach that a
+    /// busy engine refused.
+    async fn retire_promoted_projection(&self, p: u64) {
         let _guard = self.promoted.projecting().lock().await;
-        if !self.holds_promoted_shard(p) || self.i_lead_raft(p) {
+        if self.engine.local_for_partition(p).is_some() || self.i_lead_raft(p) {
             return;
         }
         if self.store.remove_shard(p).is_some() {
@@ -82,6 +86,17 @@ impl ServerImpl {
                 "observer promotion: partition {p} is no longer led here; its promoted \
                  projection is retired (#3732)"
             );
+        }
+        if let Some(part) = self.raft.get(p) {
+            let handle = part.sm_engine().clone();
+            if let Err(e) =
+                crate::replica_read::bounded_engine_turn(&handle, Journal::clear_exporter).await
+            {
+                tracing::warn!(
+                    "observer promotion: partition {p}'s exporter is not detached yet, \
+                     retrying: {e}"
+                );
+            }
         }
     }
 
@@ -148,6 +163,11 @@ impl ServerImpl {
                     "the partition's journal is fenced or its cold tier is unreadable".to_string()
                 })?;
                 seed_promoted_shard(&seeded, &snap.state)?;
+                // The backfill projected every ended instance it seeded, whose
+                // ends are never exported again: acknowledge them (#4517 review)
+                // so they do not pin the projected mark this member broadcasts. Their
+                // shells stay: this shard is in memory and is rebuilt from the engine.
+                j.acknowledge_backfill();
                 // A gate that starts paused acknowledges that pause at the
                 // engine's revision, captured in this same turn (#3732
                 // review), exactly like the boot path's `boot_pause_revisions`.
