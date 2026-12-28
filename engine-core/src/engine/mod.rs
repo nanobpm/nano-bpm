@@ -132,6 +132,7 @@ pub use memory::{
     PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
+pub use modify::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
@@ -549,6 +550,12 @@ pub struct Engine {
     /// turns it off, so its replicas switch only on the generic latch.
     /// Host-set, never persisted.
     adhoc_completion_waits: bool,
+    /// Whether a modification releases the ad-hoc tools it terminates (#4761)
+    /// although the partition did not activate
+    /// [`ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    adhoc_terminated_tool_release: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by

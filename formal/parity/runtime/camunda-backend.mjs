@@ -38,8 +38,7 @@ import {
  * phase on this, not record one more `camunda:error` divergence and continue
  * (#1246 review). `exhaustive.mjs`'s runtimePhase rethrows on `instanceof
  * BackendCleanupError` instead of swallowing it as a per-scenario divergence;
- * run.mjs's per-scenario loop has no such catch, so a cleanup failure already
- * propagates out of `runScenario` and aborts the run there.
+ * run.mjs's `runScenarios` records it, stops and lists the scenarios not run.
  */
 export class BackendCleanupError extends Error {
   constructor(message, options) {
@@ -91,6 +90,10 @@ const REQUEST_TIMEOUT_MARGIN_MS = 15_000;
 // broker-side outcome is already decided by the time the steps have run.
 const QUERY_SETTLE_TIMEOUT_MS = 30_000;
 const QUERY_SETTLE_POLL_MS = 100;
+// How long `reset()` waits for the create response of a failed scenario when no
+// cancellation proved its instance gone. If the instance finished, or the create
+// was refused, that response is already on its way.
+const CREATE_SETTLE_TIMEOUT_MS = 1_000;
 
 /** A non-2xx Camunda REST response, carrying its status and parsed body. */
 export class CamundaHttpError extends Error {
@@ -122,6 +125,16 @@ export function isAwaitCompletionTimeout(err) {
     err instanceof CamundaHttpError &&
     err.status === 504 &&
     err.body?.title === "DEADLINE_EXCEEDED"
+  );
+}
+
+/**
+ * Whether the broker refused the request, so it had no effect. A 408, a 5xx or a
+ * transport failure does not say whether the request was carried out.
+ */
+function isRefused(err) {
+  return (
+    err instanceof CamundaHttpError && err.status >= 400 && err.status < 500 && err.status !== 408
   );
 }
 
@@ -159,8 +172,10 @@ export class CamundaBackend {
    * @param {number} [opts.requestTimeoutMs] deadline for ordinary (non-long-poll)
    *   REST calls (default DEFAULT_REQUEST_TIMEOUT_MS); long-poll calls extend it
    *   by REQUEST_TIMEOUT_MARGIN_MS over their server-side window.
+   * @param {number} [opts.querySettleTimeoutMs] how long to wait for the query
+   *   API to catch up with the broker (default QUERY_SETTLE_TIMEOUT_MS).
    */
-  constructor({ address, token, basicAuth, pingTimeoutMs, requestTimeoutMs } = {}) {
+  constructor({ address, token, basicAuth, pingTimeoutMs, requestTimeoutMs, querySettleTimeoutMs } = {}) {
     if (!address) throw new Error("CamundaBackend requires a REST address");
     // `CAMUNDA_REST_ADDRESS` is documented repo-wide as the full REST base ending
     // in `/v2` (e.g. `http://localhost:8080/v2`, agent_brief.rs / USERGUIDE), but
@@ -173,6 +188,7 @@ export class CamundaBackend {
     this.basicAuth = basicAuth;
     this.pingTimeoutMs = pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS;
     this.requestTimeoutMs = requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.querySettleTimeoutMs = querySettleTimeoutMs ?? QUERY_SETTLE_TIMEOUT_MS;
     // Only the fields a bare gateway (no secondary storage) authoritatively
     // exposes via the v2 REST API.
     this.provides = new Set(["completed", "variables"]);
@@ -198,11 +214,9 @@ export class CamundaBackend {
   // until `reset()` confirms the cancellation: dropping it on rejection would
   // orphan a still-running instance whose leftover jobs (generated graphs reuse
   // job types like `T1`) a later scenario could activate, contaminating results
-  // (#1246 review). An instance that never yielded a job has no known key (the
-  // bare gateway exposes no instance search); it is parked before its first
-  // job, which the next run's first activation of that type would complete
-  // along with its own (the activation cap leaves room), so the residue is
-  // bounded and never silent.
+  // (#1246 review). `reset()` fails when it cannot confirm that a failed
+  // scenario left nothing running, e.g. because no job was activated and so no
+  // key is known (the bare gateway exposes no instance search) (#4815).
   #inflight = new Set();
 
   async #json(method, path, body, what, { timeoutMs, signal } = {}) {
@@ -327,7 +341,7 @@ export class CamundaBackend {
     //     `completed: false` (#1988) — a loud differential mismatch against a
     //     completing nano run, never a bogus match. Adding such a scenario is
     //     gated on wiring the query-API barrier above (#1260 review).
-    const handle = { processId, abort: new AbortController(), instanceKeys: new Set() };
+    const handle = { processId, abort: new AbortController(), instanceKeys: new Set(), roots: new Map() };
     this.#inflight.add(handle);
     const pending = this.#json(
       "POST",
@@ -344,13 +358,16 @@ export class CamundaBackend {
         signal: handle.abort.signal,
       },
     );
-    // A create that SETTLED (completed instance) leaves nothing to cancel —
-    // drop it. A REJECTED create (awaitCompletion timeout on a stuck scenario,
-    // a transport failure) may still have a running instance: keep the handle
-    // in #inflight so `reset()` cancels every key it learned (#1246 review).
+    // A create that SETTLED (completed instance) or was REFUSED (no instance)
+    // leaves nothing to cancel — drop it. Any other REJECTED create
+    // (awaitCompletion timeout on a stuck scenario, a transport failure) may
+    // still have a running instance: keep the handle in #inflight so `reset()`
+    // cancels every key it learned (#1246 review).
     pending.then(
       () => this.#inflight.delete(handle),
-      () => {},
+      (err) => {
+        if (isRefused(err)) this.#inflight.delete(handle);
+      },
     );
     // Surface a create-time rejection eagerly rather than as an unhandled
     // rejection; the stored promise is still awaited in `observe`.
@@ -373,6 +390,7 @@ export class CamundaBackend {
       byMessage: true,
       abort: new AbortController(),
       instanceKeys: new Set(),
+      roots: new Map(),
       // Readiness witness for `#observeByQuery` (#2366): every variable name
       // the harness itself wrote into this run — the start publication's
       // variables (always set in the message-started root's scope) plus
@@ -392,7 +410,12 @@ export class CamundaBackend {
       variables: start.variables ?? {},
     };
     if (start.messageId != null) body.messageId = start.messageId;
-    await this.#json("POST", "/messages/publication", body, "publish start message");
+    try {
+      await this.#json("POST", "/messages/publication", body, "publish start message");
+    } catch (err) {
+      if (isRefused(err)) this.#inflight.delete(handle);
+      throw err;
+    }
     return handle;
   }
 
@@ -418,6 +441,35 @@ export class CamundaBackend {
     return items;
   }
 
+  /**
+   * Read the ROOT of the learned instance `key`, which may be a called child:
+   * `{ key, pi }`, or undefined while part of the chain is not exported (404).
+   * Only a root's state tells whether the run finished, and only a root can be
+   * cancelled, so the result is kept in `handle.roots` for `reset()`.
+   */
+  async #readRoot(handle, key) {
+    let cur = String(key);
+    for (let hops = 0; hops < 64; hops += 1) {
+      let pi;
+      try {
+        pi = await this.#json("GET", `/process-instances/${cur}`, undefined, "get process instance");
+      } catch (err) {
+        if (err instanceof CamundaHttpError && err.status === 404) return undefined;
+        throw err;
+      }
+      if (pi == null) return undefined;
+      const up = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey;
+      if (up == null || String(up) === cur) {
+        handle.roots.set(String(key), cur);
+        handle.instanceKeys.add(cur);
+        handle.roots.set(cur, cur);
+        return { key: cur, pi };
+      }
+      cur = String(up);
+    }
+    return undefined;
+  }
+
   // The end state of a message-start instance (#1971), read from the query
   // API. The observed instance is the FIRST one the scenario learned a key for
   // (its first activated job), which is the first instance the start
@@ -434,38 +486,19 @@ export class CamundaBackend {
     // A learned key may belong to a called CHILD (its job activated first), so
     // resolve the observed instance by metadata: the root instance of the
     // started process (no parent, processDefinitionId === handle.processId).
-    const deadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
-    const fetchPi = async (k) => {
-      try {
-        return await this.#json("GET", `/process-instances/${k}`, undefined, "get process instance");
-      } catch (err) {
-        // 404: not exported yet. Anything else fails loudly.
-        if (!(err instanceof CamundaHttpError && err.status === 404)) throw err;
-        return undefined;
-      }
-    };
+    const deadline = Date.now() + this.querySettleTimeoutMs;
     // Observe ONLY the first learned key's root (#1971 review): a later
     // publication may start further instances whose keys stay in
     // `instanceKeys` for cleanup, but they are not the observed instance.
-    let cur = [...handle.instanceKeys][0];
+    const learned = [...handle.instanceKeys];
     let key;
     let state;
-    for (let hops = 0; ; ) {
-      const pi = await fetchPi(cur);
-      if (pi != null) {
-        // A child names its root/parent; resolve the root key from it.
-        const rootKey = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey;
-        if (rootKey != null && String(rootKey) !== String(cur) && hops < 64) {
-          cur = String(rootKey);
-          handle.instanceKeys.add(cur); // retained so reset() cancels it
-          hops += 1;
-          continue;
-        }
-        if (pi.processDefinitionId === handle.processId) {
-          key = cur;
-          state = pi.state;
-          if (state != null && state !== "ACTIVE") break;
-        }
+    for (;;) {
+      const root = await this.#readRoot(handle, learned[0]);
+      if (root?.pi.processDefinitionId === handle.processId) {
+        key = root.key;
+        state = root.pi.state;
+        if (state != null && state !== "ACTIVE") break;
       }
       if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
@@ -475,6 +508,18 @@ export class CamundaBackend {
         `message-start instance: no root instance of '${handle.processId}' among the ` +
           `learned keys — refusing to report an unverifiable run`,
       );
+    }
+    // Release the handle only when the root of EVERY learned instance is
+    // finished: a still-running sibling must stay cancellable by `reset()`.
+    let allDone = true;
+    const rootsDeadline = Date.now() + this.querySettleTimeoutMs;
+    for (const k of learned) {
+      let root = await this.#readRoot(handle, k);
+      while (root == null && Date.now() < rootsDeadline) {
+        await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
+        root = await this.#readRoot(handle, k);
+      }
+      if (root == null || root.pi.state === "ACTIVE") allDone = false;
     }
     if (state === "ACTIVE") {
       // Still running: an observation, like an awaitCompletion timeout (#1988).
@@ -502,7 +547,7 @@ export class CamundaBackend {
     // harness cannot name. The wait has its own bounded deadline (not the
     // state poll's); a timeout fails loudly rather than reporting a partial
     // read.
-    const varDeadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
+    const varDeadline = Date.now() + this.querySettleTimeoutMs;
     let items;
     let prevSig = null;
     for (;;) {
@@ -530,7 +575,7 @@ export class CamundaBackend {
         throw new Error(
           `message-start instance ${key}: COMPLETED but its variables did not settle ` +
             `(missing or stale written variables ${JSON.stringify(missing)}) within ` +
-            `${QUERY_SETTLE_TIMEOUT_MS} ms — refusing to report an unverifiable run`,
+            `${this.querySettleTimeoutMs} ms — refusing to report an unverifiable run`,
         );
       }
       await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
@@ -546,13 +591,6 @@ export class CamundaBackend {
     obs.variables = variablesFromSearchItems(items);
     for (const k of Object.keys(obs.variables)) {
       if (k.startsWith("route_")) delete obs.variables[k];
-    }
-    // Release the handle only when EVERY learned instance is finished: a
-    // still-running sibling/child must stay cancellable by `reset()`/`close()`.
-    let allDone = true;
-    for (const k of handle.instanceKeys) {
-      const pi = await fetchPi(k);
-      if (pi == null || pi.state === "ACTIVE") allDone = false;
     }
     if (allDone) this.#inflight.delete(handle);
     return obs;
@@ -580,8 +618,12 @@ export class CamundaBackend {
           `serialisation defect, not a transient (do not retry)`,
       );
     }
+    // Learn every key first: a failing completion must not hide the instances of
+    // the remaining jobs from `reset()`.
     for (const job of jobs) {
       if (job.processInstanceKey != null) handle.instanceKeys.add(String(job.processInstanceKey));
+    }
+    for (const job of jobs) {
       const jobKey = job.jobKey ?? job.key;
       await this.#json(
         "POST",
@@ -832,7 +874,14 @@ export class CamundaBackend {
   }
 
   async observe(handle) {
-    if (handle.byMessage) return this.#observeByQuery(handle);
+    const obs = await (handle.byMessage
+      ? this.#observeByQuery(handle)
+      : this.#observeByCreate(handle));
+    handle.observed = true;
+    return obs;
+  }
+
+  async #observeByCreate(handle) {
     const obs = emptyObservation();
     let result;
     try {
@@ -860,10 +909,9 @@ export class CamundaBackend {
       }
       obs.unobserved = ["variables"];
       const states = [];
-      for (const key of handle.instanceKeys) {
+      for (const key of [...handle.instanceKeys]) {
         try {
-          const pi = await this.#json("GET", `/process-instances/${key}`, undefined, "get process instance");
-          states.push(pi?.state);
+          states.push((await this.#readRoot(handle, key))?.pi.state);
         } catch {
           states.push(undefined);
         }
@@ -904,35 +952,80 @@ export class CamundaBackend {
     return obs;
   }
 
-  async reset() {
-    // Abort any create still in flight (a scenario that failed before
-    // `observe()`); otherwise it holds the process open until its deadline.
-    const unfinished = [...this.#inflight];
-    this.#inflight.clear();
-    for (const handle of unfinished) {
-      handle.abort.abort();
-      for (const key of handle.instanceKeys) {
-        try {
-          await this.#json(
-            "POST",
-            `/process-instances/${key}/cancellation`,
-            {},
-            "cancel process instance",
-          );
-        } catch (err) {
-          // 404: the instance finished in the meantime — nothing left to cancel.
-          // Any other failure means the instance may STILL be live: its reused
-          // job types stay activatable and would corrupt later scenarios, so
-          // surface it as a cleanup failure the runner aborts on (#1246 review).
-          if (!/HTTP 404/.test(String(err?.message))) {
-            throw new BackendCleanupError(
-              `cancel process instance ${key} failed: ${err?.message ?? err}`,
-              { cause: err },
-            );
-          }
+  /**
+   * Cancel every instance `handle` may have left running and abort its create.
+   * Whatever could not be confirmed is added to `problems`.
+   */
+  async #stopInstances(handle, problems) {
+    let cancelled = false;
+    let failed = false;
+    // Whether every learned key leads to a root that is now gone.
+    let rootsGone = handle.instanceKeys.size > 0;
+    const known = new Set(handle.roots.values());
+    // Only a root can be cancelled (409 for a running child), and that ends its
+    // children too.
+    const targets = new Set([...handle.instanceKeys].map((k) => handle.roots.get(k) ?? k));
+    for (const key of targets) {
+      try {
+        await this.#json(
+          "POST",
+          `/process-instances/${key}/cancellation`,
+          {},
+          "cancel process instance",
+        );
+        cancelled = true;
+      } catch (err) {
+        // 404: the instance finished in the meantime — nothing left to cancel.
+        // Unless it is a known root, it may be a child whose root still runs.
+        // Any other failure means the instance may STILL be live: its reused
+        // job types stay activatable and would corrupt later scenarios, so
+        // surface it as a cleanup failure the runner aborts on (#1246 review).
+        if (err instanceof CamundaHttpError && err.status === 404) {
+          if (!known.has(key)) rootsGone = false;
+          continue;
         }
+        failed = true;
+        problems.push(
+          new BackendCleanupError(`cancel process instance ${key} failed: ${err?.message ?? err}`, {
+            cause: err,
+          }),
+        );
       }
     }
+    // Are the learned keys enough? A create starts one root instance, and only a
+    // root can be cancelled, so one cancellation proves it gone; so does a 404 for
+    // a key known to be the root. A message start proves nothing before it was
+    // observed, since each publication can start another instance, and a buffered
+    // one can do so when we cancel the first.
+    let confirmed = handle.byMessage ? handle.observed && rootsGone : cancelled || rootsGone;
+    if (!confirmed && !failed) {
+      let timer;
+      await Promise.race([
+        Promise.resolve(handle.pending).catch(() => {}),
+        new Promise((r) => (timer = setTimeout(r, CREATE_SETTLE_TIMEOUT_MS))),
+      ]);
+      clearTimeout(timer);
+      // Dropped once its create completed or was refused.
+      confirmed = !this.#inflight.has(handle);
+    }
+    // Abort a create still in flight (a scenario that failed before `observe()`);
+    // otherwise it holds the process open until its deadline.
+    handle.abort.abort();
+    if (!confirmed && !failed) {
+      problems.push(
+        new BackendCleanupError(
+          `an instance of '${handle.processId}' may still be running after its scenario failed, ` +
+            "and it cannot be cancelled because its key is not known for certain",
+        ),
+      );
+    }
+  }
+
+  async reset() {
+    const unfinished = [...this.#inflight];
+    const problems = [];
+    for (const handle of unfinished) await this.#stopInstances(handle, problems);
+    this.#inflight.clear();
     // A clock reset is the correct — and sufficient — per-scenario reset for this
     // backend's execution model, NOT a papered-over engine wipe:
     //   * Scenarios are SERIALISED and run to completion-or-throw: `start` fires
@@ -945,9 +1038,10 @@ export class CamundaBackend {
     //     job of a shared type survives into the next scenario.
     //   * An INCOMPLETE scenario cannot silently contaminate the next: a create
     //     that can't complete (e.g. more same-type jobs than the activation cap,
-    //     or a stuck token) times out and THROWS, failing the run loudly instead
-    //     of proceeding to the next scenario. Isolation failures are loud here,
-    //     never silent.
+    //     or a stuck token) times out and THROWS, which fails the run. The runner
+    //     plays the later scenarios (#4815) only if the cancellation above is
+    //     confirmed; otherwise this reset fails.
+    //     Isolation failures are loud here, never silent.
     // The only sticky global mutation a completed scenario leaves is the PINNED
     // clock — which is exactly what we rewind. That failure must be loud too: a
     // swallowed `/clock/reset` (401/500/503) could leave the global clock pinned
@@ -958,9 +1052,15 @@ export class CamundaBackend {
     try {
       await this.#json("POST", "/clock/reset", undefined, "reset clock");
     } catch (err) {
-      throw new BackendCleanupError(`reset clock failed: ${err?.message ?? err}`, {
-        cause: err,
-      });
+      problems.push(
+        new BackendCleanupError(`reset clock failed: ${err?.message ?? err}`, { cause: err }),
+      );
+    }
+    // Only now: a failed cancellation must not leave the clock pinned.
+    if (problems.length > 0) {
+      throw problems.length === 1
+        ? problems[0]
+        : new BackendCleanupError(problems.map((p) => p.message).join("; "), { cause: problems[0] });
     }
     this.pinnedClockMs = null;
   }

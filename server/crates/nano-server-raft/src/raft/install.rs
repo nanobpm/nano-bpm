@@ -553,6 +553,18 @@ pub(super) fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64,
     } else {
         0
     });
+    // #4730: likewise the cluster version of a stamped model shape.
+    let shapes = nanobpmn_engine_core::model_capability::event_model_capabilities(
+        event,
+        nanobpmn_engine_core::model_capability::element_kind_capability,
+    );
+    let stamp = stamp.saturating_add(
+        if model_shape_cluster_version(&shapes) == CLUSTER_VERSION_BASE {
+            0
+        } else {
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        },
+    );
     (exact.saturating_add(stamp), approx.saturating_add(stamp))
 }
 

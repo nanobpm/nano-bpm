@@ -91,6 +91,7 @@ mod falcon_rest_field_guard;
 mod free_text_input_tests;
 mod mark_origin;
 mod mcp;
+mod node_identity;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
@@ -6368,6 +6369,29 @@ fn spawn_exporter(
             let record_stage = |stage, took| {
                 crate::metrics::record_projection_stage(partition, stage, took);
             };
+            // One turn of fixed-count retention: continues the running sweep,
+            // or starts one once enough instances completed. Completions during
+            // a sweep count toward the next, so a restart never discards the
+            // progress of a sweep that load has spread over many batches.
+            let mut sweep = None;
+            let mut fixed_retention = |gate: &mut exporting_gate::ExportingGate,
+                                       carried: bool,
+                                       since_prune: &mut usize| {
+                let ShardRetention::Fixed(cap) = retention else {
+                    return;
+                };
+                if sweep.is_none() && *since_prune >= prune_threshold {
+                    *since_prune = 0;
+                    sweep = Some(nanobpmn_read_model::RetentionSweep::new(PRUNE_SWEEP_MAX));
+                }
+                if sweep.is_none() {
+                    return;
+                }
+                let before_prune = std::time::Instant::now();
+                let evicted = gate.pace_prune(&rx, store.as_ref(), carried, cap, &mut sweep);
+                record_history_eviction(partition, &evicted, false);
+                record_stage(ProjectionStage::Prune, before_prune.elapsed());
+            };
             // A sink whose target acknowledges later (remote) only queues a
             // batch in `export_at`: its return says nothing about when the
             // events are searchable. Fixed per sink, so read once.
@@ -6384,6 +6408,8 @@ fn spawn_exporter(
                                 boot_guard = false;
                                 store.boot_redelivered();
                             }
+                            // A sweep may have paused for this segment.
+                            fixed_retention(&mut gate, false, &mut since_prune);
                             continue;
                         }
                         None => break,
@@ -6622,26 +6648,14 @@ fn spawn_exporter(
                 let before_capture = std::time::Instant::now();
                 gate.pace_capture(&rx, store.as_ref(), carried.is_some());
                 record_stage(ProjectionStage::Capture, before_capture.elapsed());
-                // History retention: for the count-capped `Fixed` policy this
-                // runs inline (low volume, small cap, cheap). The disk-pressure
-                // `Adaptive` policy is pruned by a dedicated per-shard thread
-                // (see `spawn_adaptive_pruner`) so its eviction never competes for
-                // CPU with projection inside this saturated writer thread.
-                if since_prune >= prune_threshold {
-                    since_prune = 0;
-                    let target_keep = match retention {
-                        ShardRetention::Off | ShardRetention::Adaptive { .. } => 0,
-                        ShardRetention::Fixed(cap) => cap,
-                    };
-                    if target_keep != 0 {
-                        let before_prune = std::time::Instant::now();
-                        match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
-                            Ok(summary) => record_history_eviction(partition, &summary, false),
-                            Err(e) => tracing::warn!("history retention prune failed: {e}"),
-                        }
-                        record_stage(ProjectionStage::Prune, before_prune.elapsed());
-                    }
-                }
+                // History retention: the count-capped `Fixed` policy runs here,
+                // in bounded steps with projection between them (#4618): a
+                // sweep that finds batches waiting continues after the next
+                // one. The disk-pressure `Adaptive` policy is pruned by a
+                // dedicated per-shard thread (see `spawn_adaptive_pruner`) so
+                // its eviction never competes for CPU with projection inside
+                // this saturated writer thread.
+                fixed_retention(&mut gate, carried.is_some(), &mut since_prune);
                 if profile {
                     p_busy += before_batch.elapsed();
                     let window = p_window.elapsed();
@@ -9230,13 +9244,12 @@ enum ShardRetention {
     Adaptive { high_bytes: u64 },
 }
 
-/// Upper bound on terminal instances evicted per prune sweep (per shard). Keeps
-/// each prune transaction small and quick so the exporter thread never blocks
-/// long enough for its unbounded event channel to back up (which manifested as a
-/// multi-gigabyte RSS spike when a store first crossed budget with a large
-/// backlog). A backlog is worked down across successive sweeps; steady-state
-/// sweeps delete far fewer than this cap.
-const PRUNE_BATCH_MAX: usize = 16_384;
+/// Upper bound on terminal instances one fixed-count retention sweep visits
+/// (per shard). A larger backlog is worked down across successive sweeps. It
+/// does not bound how long projection waits: the exporter runs a sweep in steps
+/// of at most `nanobpmn_read_model::EVICT_HOLD_INSTANCES` instances and
+/// projects between them (#4618).
+const PRUNE_SWEEP_MAX: usize = 16_384;
 
 /// Resolves the read-model retention policy from the environment (#1781).
 ///
@@ -42679,6 +42692,13 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Another member's directory (ADR 0076), the read model's included, is
+    // refused before anything below opens or changes a file in it.
+    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
+        let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
+        node_identity::check_or_record(root, &data_dirs, &topology)
+            .unwrap_or_else(|e| refuse_to_start(&e));
+    }
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
         tracing::error!("{e}");

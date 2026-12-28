@@ -63,7 +63,9 @@ Resolved by https://github.com/nanobpm/nano-bpm/pull/4256 (cluster version
   the engine keeps the previous release's behaviour until the partition
   activates them through the same latch, so they never fall back once
   activated. A non-replicated journal has no peer to agree with and always
-  runs them, without the latch.
+  runs them, without the latch. `adhoc-terminated-tool-release-v1`
+  (https://github.com/nanobpm/nano-bpm/issues/4761: a modification releases
+  the ad-hoc tools it terminates and registers those it activates) works the same way.
 - **The dedicated latches** (MESSAGE_CORRELATION_ACK, EVENT_GATEWAY_RUNTIME,
   BOUNDARY_CANCELING_LISTENERS, SUBSCRIPTION_PROCESS_ID_ENVELOPE,
   MESSAGE_CORRELATION_ACK_V2, START_DISPATCH_ACK, ADHOC_CONTAINER_OUTPUTS)

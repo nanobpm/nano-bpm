@@ -1083,3 +1083,94 @@ fn a_container_waits_for_a_failed_activation_when_its_end_listeners_finish() {
     run.complete("undo-A");
     assert!(run.done());
 }
+
+/// The `ProcessDeployed` record of a container with a compensable tool and no
+/// compensation throw, or of the same container without compensation.
+#[cfg(feature = "serde")]
+fn deployed_record(compensating: bool) -> serde_json::Value {
+    let inner = if compensating {
+        compensable_task("a")
+    } else {
+        task("a", "")
+    };
+    let def = model("p", &activating(r#"["a"]"#), &inner, "");
+    assert_eq!(def.adhoc[0].compensation, compensating);
+    let events = Engine::new()
+        .apply_command(Command::DeployProcess(def))
+        .unwrap();
+    let record = events
+        .iter()
+        .find(|e| matches!(e, Event::ProcessDeployed { .. }))
+        .unwrap();
+    serde_json::to_value(record).unwrap()
+}
+
+#[cfg(feature = "serde")]
+fn adhoc_of(record: &mut serde_json::Value) -> &mut serde_json::Value {
+    &mut record["ProcessDeployed"]["process"]["adhoc"][0]
+}
+
+/// #4730: a release before #633 ignores unknown fields, so a definition with
+/// ad-hoc compensation is persisted with an `impl_type` variant it does not
+/// know and refuses. Without compensation, the form is unchanged.
+#[cfg(feature = "serde")]
+#[test]
+fn a_previous_release_cannot_decode_a_compensating_container() {
+    /// `AdHocImplementationType` as every release up to v0.30.1 decodes it.
+    #[derive(Debug, serde::Deserialize)]
+    enum ReleasedImplType {
+        JobWorker,
+        BpmnTask,
+    }
+    let decode = |mut record: serde_json::Value| {
+        serde_json::from_value::<ReleasedImplType>(adhoc_of(&mut record)["impl_type"].take())
+    };
+    let err = decode(deployed_record(true)).unwrap_err().to_string();
+    assert!(err.contains("unknown variant `Compensating`"), "{err}");
+    let mut plain = deployed_record(false);
+    assert!(adhoc_of(&mut plain).get("compensation").is_none());
+    assert!(matches!(
+        decode(plain),
+        Ok(ReleasedImplType::BpmnTask | ReleasedImplType::JobWorker)
+    ));
+}
+
+/// #4730: the fenced form round-trips through the journal decoder, and the
+/// plain flag `main` builds wrote before it is still read.
+#[cfg(feature = "serde")]
+#[test]
+fn the_compensation_fence_round_trips_and_reads_the_unreleased_form() {
+    for compensating in [true, false] {
+        let record = deployed_record(compensating);
+        let event = crate::decode_event_json(&record.to_string()).unwrap();
+        let Event::ProcessDeployed { process, .. } = &event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(process.adhoc[0].compensation, compensating);
+        assert_eq!(serde_json::to_value(&event).unwrap(), record);
+    }
+    let mut unreleased = deployed_record(true);
+    let adhoc = adhoc_of(&mut unreleased);
+    adhoc["impl_type"] = adhoc["impl_type"]["Compensating"].take();
+    adhoc["compensation"] = true.into();
+    assert_eq!(
+        crate::decode_event_json(&unreleased.to_string()).unwrap(),
+        crate::decode_event_json(&deployed_record(true).to_string()).unwrap()
+    );
+}
+
+/// #4730: engine state (the snapshot payload) carries the fence too, and
+/// restores with compensation still on.
+#[cfg(feature = "serde")]
+#[test]
+fn a_snapshot_of_a_compensating_container_carries_the_fence() {
+    for compensating in [true, false] {
+        let event = crate::decode_event_json(&deployed_record(compensating).to_string()).unwrap();
+        let mut state = crate::state::State::default();
+        crate::state::apply(&mut state, &event);
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(json.contains(r#"{"Compensating":"#), compensating);
+        let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), json);
+    }
+}

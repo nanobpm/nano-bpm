@@ -307,6 +307,14 @@ pub const FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP: &str =
 /// waits.
 pub const FEATURE_ADHOC_COMPLETION_WAIT: &str =
     nanobpmn_engine_core::ADHOC_COMPLETION_WAIT_CAPABILITY;
+/// A modification releases the ad-hoc tools it terminates from their container
+/// and registers the ones it activates (#4761), where a previous release
+/// leaves the container waiting for the former and unaware of the latter, so
+/// replicas would journal different events. Activated like
+/// [`FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP`]: only through the generic one-way
+/// latch; a non-replicated journal always releases them.
+pub const FEATURE_ADHOC_TERMINATED_TOOL_RELEASE: &str =
+    nanobpmn_engine_core::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY;
 /// Staged signal recipient output (#3611, #4052): a byte-bounded broadcast
 /// stages an oversized recipient's output-mapping writes across commands as
 /// `SignalOutputStaged` / `SignalOutputCommitted` /
@@ -826,6 +834,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
     FEATURE_ADHOC_COMPLETION_WAIT,
+    FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
