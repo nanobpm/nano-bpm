@@ -11138,7 +11138,8 @@ impl ReadStore {
             params![JOB_PRIORITY_BACKFILL_KEY],
         )? > 0;
         if priority_pending {
-            for job in state.jobs.values() {
+            // A running instance keeps its ended jobs too; those stay unknown.
+            for job in state.jobs.values().filter(|j| j.state.is_live()) {
                 tx.cexecute(
                     "UPDATE jobs SET priority = ?2 WHERE key = ?1 AND priority IS NULL",
                     params![job.key as i64, job.priority],

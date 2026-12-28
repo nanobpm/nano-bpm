@@ -5,6 +5,9 @@
 //! carries enough data to rebuild state, the event stream is a replayable log —
 //! persist it however you like and replay to recover.
 
+#[cfg(feature = "serde")]
+mod listener_job_wire;
+
 use std::collections::BTreeMap;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
@@ -1166,6 +1169,7 @@ pub enum Event {
     /// the element's enclosing scope (carried so completing the job can drive the
     /// next listener or resume the lifecycle transition). The token rests until
     /// the job completes.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::execution"))]
     ExecutionListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1175,19 +1179,11 @@ pub enum Event {
         event_type: crate::model::ListenerEventType,
         listener_index: usize,
         scope: Key,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
         /// Activation priority (#4663). A record written before the field
-        /// existed has the default of its time.
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_priority")
-        )]
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
         priority: i32,
     },
     /// A job was activated by a worker and locked until `deadline` (a logical
@@ -1559,6 +1555,7 @@ pub enum Event {
     /// transition. Only emitted for user tasks that declare task listeners, so
     /// listener-free user tasks are byte-identical to the pre-task-listener
     /// engine.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::task"))]
     TaskListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1568,19 +1565,11 @@ pub enum Event {
         job_type: String,
         event_type: crate::model::TaskListenerEventType,
         listener_index: usize,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
         /// Activation priority (#4663). A record written before the field
-        /// existed has the default of its time.
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_priority")
-        )]
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
         priority: i32,
     },
     /// A user task began deferring a lifecycle transition behind its task
@@ -4691,6 +4680,37 @@ pub fn may_be_loss_lifecycle_json(line: &str) -> bool {
             decode_event_json(&format!("{{\"{tag}\":null}}")),
             Err(EventDecodeError::UnknownVariant { .. })
         )
+}
+
+/// The JSON of `event` for an API consumer: the persisted form, but with a
+/// listener job's `event_type` and `priority` written plainly, not in the
+/// downgrade fence of the stored record (#4663). [`decode_event_json`] reads
+/// both.
+#[cfg(feature = "serde")]
+pub fn event_api_json(event: &Event) -> serde_json::Result<serde_json::Value> {
+    let mut json = serde_json::to_value(event)?;
+    let (event_type, priority) = match event {
+        Event::ExecutionListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        Event::TaskListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        _ => return Ok(json),
+    };
+    let fields = json.as_object_mut().and_then(|tagged| {
+        let (_, body) = tagged.iter_mut().next()?;
+        body.as_object_mut()
+    });
+    if let Some(fields) = fields {
+        fields.insert("event_type".into(), event_type);
+        fields.insert("priority".into(), priority.into());
+    }
+    Ok(json)
 }
 
 /// Decode a single persisted journal line into an [`Event`] under the current

@@ -52,3 +52,13 @@ tool that declares a job priority are affected.
   not know, so a load fails with ``unknown variant `PrioritizedTool` ``. If the
   container also needs the fence of [cluster version 24](cluster-version-24.md)
   or [25](cluster-version-25.md), the error names that one.
+
+**Downgrade with a listener job in the journal**
+
+The previous release gives every execution and task listener job priority 50. It
+would move such a job in the activation order when it replays one that this
+release created with priority 0, so it refuses the journal instead, with
+``unknown variant `Prioritized` ``. This also holds on a single node, for every
+listener job in the part of the journal it replays. Take a backup before you
+upgrade if you may need to go back; [downgrades are not
+supported](../upgrading.md).

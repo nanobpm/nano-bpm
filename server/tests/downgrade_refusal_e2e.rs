@@ -40,7 +40,8 @@
 //! top-level container, and a leaf tool in a nested one.
 //!
 //! A fifth (#4663) does the same with an ad-hoc tool that declares a job
-//! priority, which that release would drop.
+//! priority, which that release would drop. A sixth has it replay a waiting
+//! execution or task listener job, whose priority 0 it would read as 50.
 //!
 //! The old binaries are built from their tags by
 //! `scripts/upgrade-harness.sh downgrade-run`, which CI runs nightly
@@ -968,18 +969,23 @@ fn service_task(id: &str) -> String {
 
 /// The process `p`, whose ad-hoc sub-process `host` holds `content`.
 fn adhoc_bpmn(content: &str) -> String {
+    let host = format!("<bpmn:adHocSubProcess id=\"host\">\n{content}</bpmn:adHocSubProcess>");
+    process_bpmn(&host, "host")
+}
+
+/// The process `p`, which starts at `element`, whose id is `id`.
+fn process_bpmn(element: &str, id: &str) -> String {
     format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="http://example.com">
-<bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
-{content}</bpmn:adHocSubProcess>
-<bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+<bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s" />{element}
+<bpmn:sequenceFlow id="f" sourceRef="s" targetRef="{id}" /></bpmn:process></bpmn:definitions>"#
     )
 }
 
 /// Runs this build over the fresh directory `root/data`, deploys `bpmn` and
 /// stops it. With `snapshot`, the storage is then snapshotted and compacted.
-/// Returns the data directory.
-fn write_adhoc_storage(root: &Path, bpmn: &str, snapshot: bool) -> PathBuf {
+/// With `start`, one instance is created first. Returns the data directory.
+fn write_model_storage(root: &Path, bpmn: &str, start: bool, snapshot: bool) -> PathBuf {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     let log = root.join("new.log");
@@ -1002,6 +1008,17 @@ fn write_adhoc_storage(root: &Path, bpmn: &str, snapshot: bool) -> PathBuf {
         matches!(answer, Some((200, _))),
         "deployment failed: {answer:?}"
     );
+    if start {
+        let answer = post(
+            port,
+            "/v2/process-instances",
+            r#"{"processDefinitionId":"p"}"#,
+        );
+        assert!(
+            matches!(answer, Some((200, _))),
+            "creation failed: {answer:?}"
+        );
+    }
     new.kill();
     drop(new);
     if snapshot {
@@ -1037,40 +1054,90 @@ fn previous_release_binary_refuses_an_adhoc_tool_priority() {
     assert_adhoc_shape_refused(tool_priority_bpmn, "PrioritizedTool");
 }
 
+/// #4663: the previous release refuses to replay a waiting listener job, whose
+/// priority 0 it would read as 50, moving the job in the activation order; it
+/// serves an ordinary job, whose record always carried the priority. A snapshot
+/// stores the priority of every job, so only the journal is at stake.
+#[test]
+#[ignore = "needs NANO_ADHOC_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_a_listener_job_it_would_reorder() {
+    let root = scratch();
+    let listener = |kind: &str, event: &str| {
+        format!(
+            r#"<zeebe:{kind}Listeners><zeebe:{kind}Listener eventType="{event}" type="l" /></zeebe:{kind}Listeners>"#
+        )
+    };
+    let user_task = format!(
+        r#"<bpmn:userTask id="t"><bpmn:extensionElements><zeebe:userTask />{}</bpmn:extensionElements></bpmn:userTask>"#,
+        listener("task", "creating")
+    );
+    let execution = service_task("t").replace(
+        "</bpmn:extensionElements>",
+        &format!(
+            "{}</bpmn:extensionElements>",
+            listener("execution", "start")
+        ),
+    );
+    for (name, task, record) in [
+        ("execution", execution, Some("ExecutionListenerJobCreated")),
+        ("task", user_task, Some("TaskListenerJobCreated")),
+        ("none", service_task("t"), None),
+    ] {
+        let dir = root.join(name);
+        let bpmn = process_bpmn(&task, "t");
+        let data = write_model_storage(&dir, &bpmn, true, false);
+        let expected = record.unwrap_or("JobCreated");
+        assert!(
+            inventory(&journal_dir(&data))
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes)
+                    .contains(&format!("{{\"{expected}\":"))),
+            "no {expected} in the journal ({name})"
+        );
+        assert_adhoc_release(&dir, &data, record.map(|_| "Prioritized"), name);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Runs `NANO_ADHOC_OLD_BIN` over this build's storage of `bpmn(true)`, which
 /// it must refuse naming the variant `fence`, and of `bpmn(false)`, which it
 /// must serve; each from the journal and past a snapshot.
 fn assert_adhoc_shape_refused(bpmn: fn(bool) -> String, fence: &str) {
-    let old_bin = PathBuf::from(
-        std::env::var("NANO_ADHOC_OLD_BIN")
-            .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary"),
-    );
-    let old_tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
     let root = scratch();
     for snapshot in [false, true] {
         for gated in [true, false] {
             let case = format!("snapshot: {snapshot}, {fence}: {gated}");
             let dir = root.join(format!("{snapshot}-{gated}"));
-            let data = write_adhoc_storage(&dir, &bpmn(gated), snapshot);
-            let before = inventory(&data);
-            let old_log = dir.join("old.log");
-            let (exit, served) =
-                run_to_refusal(common::server_command_for(&old_bin), &data, &old_log, false);
-            let log = fs::read_to_string(&old_log).unwrap_or_default();
-            if gated {
-                let named = format!("unknown variant `{fence}`");
-                if let Err(why) =
-                    fail_closed_verdict(exit, served, &log, &named, &before, &inventory(&data))
-                {
-                    panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
-                }
-            } else {
-                assert!(served, "{old_tag} did not serve ({case}): {exit:?}\n{log}");
-            }
-            eprintln!("[downgrade] {old_tag} behaved as expected ({case})");
+            let data = write_model_storage(&dir, &bpmn(gated), false, snapshot);
+            assert_adhoc_release(&dir, &data, gated.then_some(fence), &case);
         }
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Runs `NANO_ADHOC_OLD_BIN` over `data`, logging to `dir`. It must refuse it
+/// naming the variant `fence`, or serve it when there is none.
+fn assert_adhoc_release(dir: &Path, data: &Path, fence: Option<&str>, case: &str) {
+    let old_bin = PathBuf::from(
+        std::env::var("NANO_ADHOC_OLD_BIN")
+            .expect("NANO_ADHOC_OLD_BIN must name the previous release's server binary"),
+    );
+    let old_tag = std::env::var("NANO_ADHOC_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    let before = inventory(data);
+    let old_log = dir.join("old.log");
+    let (exit, served) =
+        run_to_refusal(common::server_command_for(&old_bin), data, &old_log, false);
+    let log = fs::read_to_string(&old_log).unwrap_or_default();
+    if let Some(fence) = fence {
+        let named = format!("unknown variant `{fence}`");
+        if let Err(why) = fail_closed_verdict(exit, served, &log, &named, &before, &inventory(data))
+        {
+            panic!("{old_tag} did not refuse fail closed ({case}): {why}\n{log}");
+        }
+    } else {
+        assert!(served, "{old_tag} did not serve ({case}): {exit:?}\n{log}");
+    }
+    eprintln!("[downgrade] {old_tag} behaved as expected ({case})");
 }
 
 #[test]

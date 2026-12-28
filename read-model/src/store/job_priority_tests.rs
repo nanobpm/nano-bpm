@@ -164,7 +164,13 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
     ));
     let store = ReadStore::open(Some(&path)).unwrap();
     store
-        .export(&[&created(1, 5), &created(2, 5), &completed(2)])
+        .export(&[
+            &created(1, 5),
+            &created(2, 5),
+            &completed(2),
+            &created(3, 5),
+            &created(4, 5),
+        ])
         .unwrap();
     // Wind it back to the version before the column existed.
     store
@@ -181,10 +187,22 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
 
     let store = ReadStore::open(Some(&path)).unwrap();
     let mut state = State::default();
-    state.jobs.insert(1, job(1, 50));
+    // The running instance retains its ended jobs, 4 in a journal tail this
+    // store has not projected yet.
+    for (key, job_state) in [
+        (1, JobState::Created),
+        (2, JobState::Completed),
+        (3, JobState::Failed),
+        (4, JobState::Canceled),
+    ] {
+        let mut job = job(key, 50);
+        job.state = job_state;
+        state.jobs.insert(key, job);
+    }
     assert!(store.backfill_pending_event_waits(&state).unwrap());
-    assert_eq!(job_row(&store, 1).priority, Some(50));
-    assert_eq!(job_row(&store, 2).priority, None);
+    for (key, want) in [(1, Some(50)), (2, None), (3, Some(50)), (4, None)] {
+        assert_eq!(job_row(&store, key).priority, want, "job {key}");
+    }
     assert!(!store.backfill_pending_event_waits(&state).unwrap(), "once");
     drop(store);
     for suffix in ["", "-wal", "-shm"] {

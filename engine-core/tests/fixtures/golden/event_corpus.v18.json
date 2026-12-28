@@ -5173,7 +5173,9 @@
       "created_at": 1700000000026,
       "element_id": "esp",
       "element_instance_key": 135,
-      "event_type": "Start",
+      "event_type": {
+        "Prioritized": "Start"
+      },
       "instance_key": 129,
       "job_key": 136,
       "job_type": "esp-gate",
@@ -6011,7 +6013,9 @@
       "created_at": 1700000000032,
       "element_id": "gw",
       "element_instance_key": 154,
-      "event_type": "End",
+      "event_type": {
+        "Prioritized": "End"
+      },
       "instance_key": 152,
       "job_key": 159,
       "job_type": "gw-end-audit",
