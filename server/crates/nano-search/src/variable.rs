@@ -51,7 +51,13 @@ pub fn search_variables_visible<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::VariableRow)> =
         matched.into_iter().map(|v| (v.key, v)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "variableKey",
+        |r, f| variable_sort_val(r, f),
+    )?;
     let items: Vec<models::VariableSearchResult> = page
         .items
         .into_iter()

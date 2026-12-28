@@ -19,6 +19,10 @@
 //!   adopts (the server's own crash hook kills it there), then restarted. Once it has adopted, a further kill and restart never
 //!   brings its superseded lineage back: it never leads again, and every write
 //!   the newer lineage acknowledged is served on both observers.
+//! - [`an_observer_killed_before_its_marker_commit_promotes_at_a_lower_generation_and_resumes`]:
+//!   the observer is killed after a promotion raised its formed-epoch
+//!   watermarks and before the marker commit (#4622). The restart restores
+//!   them, so a lower generation promotes, and the next restart resumes it.
 
 #![allow(
     clippy::unwrap_used,
@@ -109,6 +113,13 @@ impl Cluster {
     /// Starts `id` so that it SIGKILLs itself at the crash point `at`, waits
     /// until it did, and reaps it.
     fn crash_at(&mut self, id: usize, at: &str) {
+        self.start_armed(id, at);
+        self.reap_crash(id, at);
+    }
+
+    /// Starts `id` so that it SIGKILLs itself once it reaches the crash point
+    /// `at`.
+    fn start_armed(&mut self, id: usize, at: &str) {
         self.start_with(
             id,
             &[
@@ -116,6 +127,11 @@ impl Cluster {
                 ("NANOBPMN_DEBUG_HANDOVER_CRASH", at),
             ],
         );
+    }
+
+    /// Waits until `id`, started by [`Self::start_armed`], died at `at`, and
+    /// reaps it.
+    fn reap_crash(&mut self, id: usize, at: &str) {
         let guard = self.members[id].guard.as_mut().unwrap();
         let mut status = None;
         wait_for(
@@ -209,6 +225,24 @@ impl Cluster {
             .data
             .join("raft")
             .join("observer-promotion.json")
+    }
+
+    /// The persisted formed-epoch watermark of every partition of `id`
+    /// (`<data>/raft/p<N>.promotion-formed-epoch`), indexed by partition.
+    fn watermarks(&self, id: usize) -> Vec<Option<u64>> {
+        (0..PARTITIONS)
+            .map(|p| {
+                let path = self.members[id]
+                    .data
+                    .join("raft")
+                    .join(format!("p{p}.promotion-formed-epoch"));
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text.trim().parse().expect("a whole watermark")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{}: {e}", path.display()),
+                }
+            })
+            .collect()
     }
 
     /// The partitions the marker of `id` still covers, sorted.
@@ -571,12 +605,17 @@ impl LeaderWatch {
     }
 }
 
-/// Boots the whole cluster, deploys `demo`, acknowledges creates on every
-/// partition through the voters and waits until every observer applied them.
+/// Boots the whole cluster, then [`seed`]s it.
 fn boot_and_seed(c: &mut Cluster, keys: &mut Vec<u64>) {
     for id in 0..c.len() {
         c.start(id);
     }
+    seed(c, keys);
+}
+
+/// Deploys `demo` on the running cluster, acknowledges creates on every
+/// partition through the voters and waits until every observer applied them.
+fn seed(c: &mut Cluster, keys: &mut Vec<u64>) {
     let leaders = wait_leaders(
         c,
         None,
@@ -763,4 +802,76 @@ fn a_superseded_promoted_observer_killed_around_its_adoption_never_resumes_its_l
     assert!(views.iter().all(|v| v.leading), "{views:?}");
     assert!(second.iter().all(|&e| e > 0));
     assert_visible_everywhere(&c, "after the adoption crashes", &keys);
+}
+
+/// #4622. Red before the fix: the raised watermarks survived the restart, so
+/// generation 3 would be refused.
+#[test]
+fn an_observer_killed_before_its_marker_commit_promotes_at_a_lower_generation_and_resumes() {
+    const OBS: usize = VOTERS;
+    const COMMITTING: &str = "promotion-marker-committing";
+    let mut c = Cluster::new::<4>();
+    let mut keys = Vec::new();
+    for id in 0..VOTERS {
+        c.start(id);
+    }
+    c.start_armed(OBS, COMMITTING);
+    seed(&mut c, &mut keys);
+
+    // The operator promotes at generation 5; the observer dies once every
+    // watermark is raised, before the marker is written.
+    kill_every_voter(&mut c);
+    wait_for(
+        "the promotion at generation 5 to kill the observer",
+        Duration::from_secs(60),
+        || {
+            let path = "/debug/cluster/promote-observer?generation=5";
+            let answer = request(c.port(OBS), "POST", path, None);
+            assert!(
+                !matches!(answer, Some((200, _))),
+                "nothing may be acknowledged before the marker: {answer:?}"
+            );
+            c.members[OBS].guard.as_mut().unwrap().exited().is_some()
+        },
+    );
+    c.reap_crash(OBS, COMMITTING);
+    assert!(!c.marker(OBS).exists(), "the promotion never committed");
+    let raised = c.watermarks(OBS);
+    assert!(raised.iter().all(Option::is_some), "{raised:?}");
+
+    // The restarted observer discards the promotion and its watermarks. Its
+    // volatile replicas are empty, so the voters return and seed them again.
+    for id in 0..c.len() {
+        c.start(id);
+    }
+    let leaders = wait_leaders(
+        &c,
+        None,
+        "the returned voters to lead every partition",
+        Duration::from_secs(60),
+    );
+    assert!(leaders.iter().all(|&l| l < VOTERS), "{leaders:?}");
+    assert_eq!(c.watermarks(OBS), vec![None; PARTITIONS as usize]);
+    ack_creates(&c, 0, 1, "after the crash", &mut keys);
+    wait_caught_up(&c, &leaders, "after the crash");
+
+    // A LOWER generation now commits, at the epoch its watermarks name.
+    kill_every_voter(&mut c);
+    let epochs = promote(&c, OBS, 3);
+    let formed: Vec<_> = epochs.iter().copied().map(Some).collect();
+    assert_eq!(c.watermarks(OBS), formed);
+    assert!(formed < raised, "{formed:?} is below {raised:?}");
+    ack_creates(&c, OBS, 1, "lower generation", &mut keys);
+
+    // And the next boot resumes it with every acknowledged write.
+    c.kill(OBS);
+    c.start(OBS);
+    wait_leaders(
+        &c,
+        Some(OBS),
+        "the restarted observer to resume the lower generation",
+        Duration::from_secs(60),
+    );
+    c.assert_running();
+    assert_visible_everywhere(&c, "after the restart", &keys);
 }
