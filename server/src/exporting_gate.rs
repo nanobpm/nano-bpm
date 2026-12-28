@@ -554,6 +554,9 @@ impl ExportingGate {
         run.bytes -= u64::from(charge);
         let mut batch = ExportBatch::events(Arc::new(events), charge);
         batch.position = Some(run.from);
+        // Its original queue time is gone, and a deliberate pause is not
+        // projection lag (#4571).
+        batch.queued_at = None;
         if run.from >= run.to && run.bytes == 0 {
             self.ready.pop_front();
             self.popped = self.popped.saturating_add(1);
