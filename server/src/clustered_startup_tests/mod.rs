@@ -27293,6 +27293,30 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
         );
     }
 
+    // A job without a stored priority sorts last in both directions (#4663,
+    // `spec/jobs.yaml`), also behind the 0 it is returned with.
+    let rows: Vec<readstore::JobRow> = [None, Some(-5), Some(0), Some(5)]
+        .into_iter()
+        .zip(400..)
+        .map(|(priority, key)| readstore::JobRow {
+            priority,
+            ..job_row_with_def_key(key, "1")
+        })
+        .collect();
+    for (descending, want) in [(false, [401, 402, 403, 400]), (true, [403, 402, 401, 400])] {
+        let mut rows: Vec<&readstore::JobRow> = rows.iter().collect();
+        query::sort_items(
+            &mut rows,
+            &[query::SortKey {
+                field: "priority".to_string(),
+                descending,
+            }],
+            |job, field| job_sort_val(job, field),
+            |job| job.key,
+        );
+        assert_eq!(rows.iter().map(|j| j.key).collect::<Vec<_>>(), want);
+    }
+
     let two = job_row_with_def_key(100, "2");
     let ten = job_row_with_def_key(200, "10");
 

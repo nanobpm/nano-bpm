@@ -126,7 +126,8 @@ event) — are rejected at deploy.
 - A job created before the upgrade without a declared priority keeps the old
   default, 50, so it is served before new jobs that declare none.
 - A job that ended before the upgrade has no stored priority. `searchJobs` returns
-  0 for it, and a `priority` filter does not match it.
+  0 for it, sorts it last by `priority` in both directions, and a `priority`
+  filter does not match it.
 
 The same scenario runs on the Nano server (`server/tests/job_priority_e2e.rs`) and
 on live Camunda (`formal/parity/runtime/job-priority.live.test.mjs`).

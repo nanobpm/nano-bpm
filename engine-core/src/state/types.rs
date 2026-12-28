@@ -802,7 +802,7 @@ pub fn default_true() -> bool {
 /// [`restore_instance_snapshot`]), never persisted, so widening the stored key
 /// is replay-safe.
 #[inline]
-pub(crate) fn activation_order(priority: i32, key: Key) -> (i64, Key) {
+pub fn activation_order(priority: i32, key: Key) -> (i64, Key) {
     (-i64::from(priority), key)
 }
 

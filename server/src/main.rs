@@ -38063,9 +38063,11 @@ fn job_sort_val(job: &readstore::JobRow, field: &str) -> query::SortVal {
         }
         "kind" => query::SortVal::Str(job_kind_enums(&job.kind).0.to_string()),
         "listenerEventType" => query::SortVal::Str(job_kind_enums(&job.kind).1.to_string()),
-        // The projected response value: a job that ended before priorities
-        // were stored (#4663) reads, and sorts, as 0.
-        "priority" => query::SortVal::Num(i128::from(job.priority.unwrap_or(0))),
+        // A job that ended before priorities were stored (#4663) reads as 0 but
+        // sorts last in both directions (`spec/jobs.yaml`).
+        "priority" => job
+            .priority
+            .map_or(query::SortVal::Last, |p| query::SortVal::Num(i128::from(p))),
         // Constant in Nano: `job_search_result` always projects null
         // `isDenied` / `deniedReason`, so every row ties and the
         // job-key tiebreak orders them.

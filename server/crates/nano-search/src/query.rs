@@ -1364,14 +1364,30 @@ pub enum SortVal {
     Null,
     Num(i128),
     Str(String),
+    /// An absent value that sorts after every present one in BOTH directions
+    /// (#4663), where the API contract asks for that. Compare with
+    /// [`SortVal::cmp_directed`], never by reversing [`Ord`].
+    Last,
 }
 
 impl SortVal {
+    /// The order of two rows' values under a sort direction: the one place a
+    /// descending sort reverses the ascending order.
+    pub fn cmp_directed(&self, other: &Self, descending: bool) -> std::cmp::Ordering {
+        let ord = self.cmp(other);
+        if descending && *self != SortVal::Last && *other != SortVal::Last {
+            ord.reverse()
+        } else {
+            ord
+        }
+    }
+
     fn rank(&self) -> u8 {
         match self {
             SortVal::Null => 0,
             SortVal::Num(_) => 1,
             SortVal::Str(_) => 2,
+            SortVal::Last => 3,
         }
     }
 }
@@ -1431,8 +1447,7 @@ pub fn sort_items<T, K: Ord>(
 ) {
     items.sort_by(|a, b| {
         for sk in keys {
-            let ord = project(a, &sk.field).cmp(&project(b, &sk.field));
-            let ord = if sk.descending { ord.reverse() } else { ord };
+            let ord = project(a, &sk.field).cmp_directed(&project(b, &sk.field), sk.descending);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -1686,9 +1701,9 @@ pub fn paginate_pinned<T>(
     let pinned = pinned_sort_value(page, field).map(|v| sort_val_of(&v));
     // Orders a row against the pinned position as `sort_items` orders rows.
     let cmp_to = |(k, t): &(u64, T), (pv, pk): (&SortVal, u64)| {
-        let ord = project(t, field).cmp(pv);
-        let ord = if sk.descending { ord.reverse() } else { ord };
-        ord.then(k.cmp(&pk))
+        project(t, field)
+            .cmp_directed(pv, sk.descending)
+            .then(k.cmp(&pk))
     };
     let position = |k: u64, field: &'static str| {
         sorted
@@ -1758,13 +1773,15 @@ fn sort_val_of(v: &nanobpmn_read_model::query::field::Value) -> SortVal {
     }
 }
 
-/// The pinnable value of a [`SortVal`]; `None` for a number beyond `i64`.
+/// The pinnable value of a [`SortVal`]; `None` for a number beyond `i64` and
+/// for [`SortVal::Last`], which no stored value orders as.
 fn value_of_sort_val(v: &SortVal) -> Option<nanobpmn_read_model::query::field::Value> {
     use nanobpmn_read_model::query::field::Value;
     Some(match v {
         SortVal::Null => Value::Null,
         SortVal::Num(n) => Value::Int(i64::try_from(*n).ok()?),
         SortVal::Str(s) => Value::Text(s.clone()),
+        SortVal::Last => return None,
     })
 }
 
@@ -1809,6 +1826,7 @@ impl SeekCursor {
                     out.push(2);
                     push_bytes(&mut out, s.as_bytes());
                 }
+                SortVal::Last => out.push(3),
             }
         }
         push_bytes(&mut out, self.id.as_bytes());
@@ -1856,6 +1874,7 @@ impl SeekCursor {
                     SortVal::Num(i128::from_be_bytes(n))
                 }
                 2 => SortVal::Str(read_str(&mut pos)?),
+                3 => SortVal::Last,
                 _ => return None,
             };
             vals.push(v);
@@ -1871,8 +1890,10 @@ impl SeekCursor {
     /// Orders two cursors exactly as [`sort_items`] orders their rows.
     fn cmp_in(&self, other: &Self, keys: &[SortKey]) -> std::cmp::Ordering {
         for (i, sk) in keys.iter().enumerate() {
-            let ord = self.vals.get(i).cmp(&other.vals.get(i));
-            let ord = if sk.descending { ord.reverse() } else { ord };
+            let ord = match (self.vals.get(i), other.vals.get(i)) {
+                (Some(a), Some(b)) => a.cmp_directed(b, sk.descending),
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            };
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -2428,6 +2449,58 @@ mod tests {
         .encode();
         assert_eq!(PinnedCursor::decode(&seek), None);
         assert_eq!(decode_cursor(&seek), None);
+    }
+
+    /// #4663 (review): `SortVal::Last` ends the list in both directions, and
+    /// every cursor kind pages through it without a skip or a repeat.
+    #[test]
+    fn last_sorts_after_every_value_in_both_directions_and_pages() {
+        let value = |k: &u64, _: &str| match k {
+            1 | 4 => SortVal::Last,
+            2 => SortVal::Num(-5),
+            _ => SortVal::Num(5),
+        };
+        for (descending, want) in [(false, [2, 3, 1, 4]), (true, [3, 2, 1, 4])] {
+            let keys = [SortKey {
+                field: "priority".into(),
+                descending,
+            }];
+            let mut rows = vec![4u64, 3, 2, 1];
+            sort_items(&mut rows, &keys, value, |k| *k);
+            assert_eq!(rows, want);
+
+            let walk = |page: &dyn Fn(&models::SearchQueryPageRequest) -> Page<u64>| {
+                let mut seen = Vec::new();
+                let mut after = None::<String>;
+                for _ in 0..want.len() {
+                    let mut req = serde_json::json!({ "limit": 1 });
+                    if let Some(c) = &after {
+                        req["after"] = serde_json::json!(c);
+                    }
+                    let req = serde_json::from_value(req).expect("page request");
+                    let out = page(&req);
+                    seen.extend(out.items);
+                    after = match out.response.end_cursor {
+                        crate::types::Nullable::Present(c) => Some(c),
+                        crate::types::Nullable::Null => None,
+                    };
+                }
+                seen
+            };
+            let keyed = || rows.iter().map(|k| (*k, *k)).collect::<Vec<_>>();
+            assert_eq!(walk(&|p| paginate(keyed(), Some(p)).expect("page")), want);
+            assert_eq!(
+                walk(&|p| paginate_pinned(keyed(), Some(p), &keys, "key", value).expect("page")),
+                want
+            );
+            assert_eq!(
+                walk(&|p| {
+                    paginate_seek(rows.clone(), Some(p), &keys, value, |k| k.to_string())
+                        .expect("page")
+                }),
+                want
+            );
+        }
     }
 
     #[test]
