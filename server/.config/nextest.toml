@@ -57,7 +57,7 @@ experimental = ["wrapper-scripts"]
 # SIGKILLs and restarts a hand-off receiver (#4405).
 # `binary(promoted_observer_crash_e2e)` boots a real 5-process cluster (three
 # voters, two observers) and SIGKILLs a promoted observer around its marker
-# commit, its Raft snapshots and a superseding adoption (#4231).
+# commit (#4231, #4622), its Raft snapshots and a superseding adoption (#4231).
 # `binary(lineage_gate_e2e)` boots a real 3-process RF=3 cluster and kills,
 # wipes and restarts its members (#4684).
 #

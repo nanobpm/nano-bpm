@@ -5260,25 +5260,7 @@ fn rebuild_read_model_legacy(
     }
 }
 
-/// Sibling shard db path for partition `pid`: `read-model.sqlite` becomes
-/// `read-model.p<pid>.sqlite`. For the single-partition path (`single`) the base
-/// path is used unchanged to preserve the existing on-disk file and its warm
-/// restart. `None` (in-memory) stays `None`.
-fn shard_db_path(db_path: Option<&Path>, pid: u64, single: bool) -> Option<std::path::PathBuf> {
-    let base = db_path?;
-    if single {
-        return Some(base.to_path_buf());
-    }
-    let stem = base
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "read-model".into());
-    let name = match base.extension() {
-        Some(ext) => format!("{stem}.p{pid}.{}", ext.to_string_lossy()),
-        None => format!("{stem}.p{pid}"),
-    };
-    Some(base.with_file_name(name))
-}
+use nano_server_storage::readstore::shard_db_path;
 
 /// Opens one read-store shard per owned partition (file-backed when `db_path` is
 /// set, else in-memory) and wraps them in a [`ReadModel`]. Returns the model plus
@@ -27111,7 +27093,7 @@ impl ServerImpl {
             reserved: Vec::new(),
         };
         // #3703: stage the durable lineage before any lineage changes.
-        let root = self.stage_promoted_lineage(n)?;
+        let root = self.stage_promoted_lineage(&undo.priors)?;
         // Phase 1, LOCAL only: promote every partition without telling any
         // peer. If one fails, roll back every partition touched so far, so no
         // partition is left promoted and writable next to an unpromoted one.
@@ -43093,6 +43075,7 @@ async fn main() {
                 }
             }
 
+            let single_node = topology.is_single_node();
             let server = build_server(journals, store, topology);
 
             // The read model now has every completed instance, so shed them from
@@ -43259,6 +43242,11 @@ async fn main() {
             }
 
             if let Some((shared, _)) = multi_seg.clone() {
+                // A cluster node's copy would hold only its own partitions.
+                if single_node && let Some(engine) = server.engine.all().first().cloned() {
+                    let store = server.store.clone();
+                    base_copy_trigger::register_partitions(Arc::clone(&shared), store, engine);
+                }
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
