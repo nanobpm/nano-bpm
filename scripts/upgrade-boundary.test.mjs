@@ -537,6 +537,10 @@ test("CI caches the old binary by commit, not by a tag that can move (#4568)", (
   const yml = readFileSync(resolve(root, ".github/workflows/upgrade-harness.yml"), "utf8");
   const keys = yml.match(/key: upgrade-harness-old-bin-.*/g);
   assert.ok(keys?.length >= 4);
-  for (const key of keys) assert.match(key, /steps\.old\.outputs\.commit \}\}$/);
+  for (const key of keys) {
+    assert.match(key, /steps\.old\.outputs\.commit \}\}$/);
+    // The downgrade job caches a second binary: its part is a commit too.
+    for (const [, part] of key.matchAll(/steps\.old\.outputs\.(\w+)/g)) assert.match(part, /^(adoption_)?commit$/);
+  }
   assert.equal(yml.match(/echo "commit=\$commit" >> "\$GITHUB_OUTPUT"/g)?.length, keys.length, "each job sets it");
 });
