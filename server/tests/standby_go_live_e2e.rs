@@ -2258,7 +2258,7 @@ fn history_the_source_evicted_does_not_stop_the_go_live() {
     };
     let work = |n: usize| {
         create_n(source.port, n);
-        for job in activate(source.port, n, 600_000) {
+        for (job, _) in activate(source.port, n, 600_000) {
             assert_eq!(complete(source.port, &job), 204);
         }
     };
@@ -2289,7 +2289,7 @@ fn retention_waits_through_the_write_pause() {
     ];
     let source = pair.source(&keep);
     create_n(source.port, 5);
-    for job in activate(source.port, 5, 600_000) {
+    for (job, _) in activate(source.port, 5, 600_000) {
         assert_eq!(complete(source.port, &job), 204);
     }
     pair.attach();
