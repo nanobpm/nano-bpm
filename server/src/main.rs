@@ -6385,6 +6385,10 @@ fn spawn_exporter(
             let record_stage = |stage, took| {
                 crate::metrics::record_projection_stage(partition, stage, took);
             };
+            // A sink whose target acknowledges later (remote) only queues a
+            // batch in `export_at`: its return says nothing about when the
+            // events are searchable. Fixed per sink, so read once.
+            let projects_synchronously = store.acknowledged_watermark().is_none();
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
@@ -6574,11 +6578,13 @@ fn spawn_exporter(
                     },
                     std::thread::sleep,
                 );
-                // #4571: the events are searchable from here on.
-                crate::metrics::record_projection_latency(
-                    partition,
-                    batch.iter().filter_map(|b| b.queued_at),
-                );
+                if projects_synchronously {
+                    // #4571: the events are searchable from here on.
+                    crate::metrics::record_projection_latency(
+                        partition,
+                        batch.iter().filter_map(|b| b.queued_at),
+                    );
+                }
                 crate::metrics::record_projection_batch_events(partition, refs.len());
                 if let Some(stages) = store.last_export_stages() {
                     record_stage(ProjectionStage::LockWait, stages.lock_wait);

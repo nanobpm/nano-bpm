@@ -1063,6 +1063,23 @@ impl ProjectionSink for TeeSink {
         self.local.capture_when_idle()
     }
 
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        self.local.last_export_stages()
+    }
+
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        self.local.wal_bytes()
+    }
+
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        // The local sink owns the watermark; the mirror never moves it.
+        self.local.acknowledged_watermark()
+    }
+
+    fn outcome_published(&self) {
+        self.local.outcome_published()
+    }
+
     fn prune_terminal(
         &self,
         max_keep: usize,
@@ -1954,6 +1971,55 @@ mod tests {
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #4619 review: a tee projects into the same local store as the default
+    /// sink, so it reports that store's export stages and WAL sizes.
+    #[test]
+    fn tee_reports_the_local_stages_and_wal() {
+        let dir = std::env::temp_dir().join(format!("nano-4619-tee-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            Arc::new(NullTransport::default()),
+        );
+        let evs = [created(5), created(6)];
+        tee.export_at(None, &evs.iter().collect::<Vec<_>>())
+            .expect("tee export");
+        assert_eq!(tee.last_export_stages().map(|s| s.events), Some(2));
+        assert!(tee.wal_bytes().is_some_and(|w| w.read_model > 0));
+        drop(tee);
+        drop(local);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4619 review, the defect class: a defaulted [`ProjectionSink`] method
+    /// the tee does not define silently answers for the local store. So the
+    /// tee must define every method of the trait.
+    #[test]
+    fn tee_defines_every_projection_sink_method() {
+        // The names of the methods directly inside the block opened by `head`.
+        fn methods<'a>(source: &'a str, head: &str) -> Vec<&'a str> {
+            let (_, body) = source.split_once(head).expect("the block exists");
+            let (body, _) = body.split_once("\n}\n").expect("the block ends");
+            body.lines()
+                .filter_map(|l| l.strip_prefix("    fn ")?.split('(').next())
+                .collect()
+        }
+        let declared = methods(
+            include_str!("readstore.rs"),
+            "\npub trait ProjectionSink: Send + Sync {",
+        );
+        let defined = methods(
+            include_str!("remote_sink.rs"),
+            "\nimpl ProjectionSink for TeeSink {",
+        );
+        assert!(declared.contains(&"export_at") && declared.contains(&"wal_bytes"));
+        let missing: Vec<_> = declared.iter().filter(|m| !defined.contains(m)).collect();
+        assert!(missing.is_empty(), "TeeSink does not forward {missing:?}");
     }
 
     /// #3611: the tee hands the batch's journal position to its local store,

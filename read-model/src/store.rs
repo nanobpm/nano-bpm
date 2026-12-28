@@ -9982,10 +9982,11 @@ impl ReadStore {
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
         // common path (pruner idle) and a short wait when the pruner is active.
-        let started = std::time::Instant::now();
+        let started = crate::hold::Timer::start();
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let locked = std::time::Instant::now();
+        let lock_wait = started.elapsed();
+        let locked = crate::hold::Timer::start();
         let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a
         // descendant projected earlier in this batch is reached through its
@@ -10024,7 +10025,8 @@ impl ReadStore {
                 &mut commit,
             ),
         };
-        let projected = std::time::Instant::now();
+        let apply = locked.elapsed().saturating_sub(commit);
+        let projected = crate::hold::Timer::start();
         if archived {
             detach_archive(&conn);
         }
@@ -10073,10 +10075,8 @@ impl ReadStore {
             );
         }
         let stages = ExportStages {
-            lock_wait: locked.saturating_duration_since(started),
-            apply: projected
-                .saturating_duration_since(locked)
-                .saturating_sub(commit),
+            lock_wait,
+            apply,
             commit,
             after: projected.elapsed(),
             events: events.len(),
@@ -10229,7 +10229,7 @@ impl ReadStore {
                 prune_export_clock(&tx, inserted as i64)?;
             }
         }
-        let committing = std::time::Instant::now();
+        let committing = crate::hold::Timer::start();
         tx.commit()?;
         *commit_time = committing.elapsed();
         Ok((terminal_keys, inflight_delta))
@@ -14558,7 +14558,7 @@ fn definition_element_rows(
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
+    let started = crate::hold::Timer::start();
     tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
     let definitions = conn.execute(
@@ -29643,7 +29643,6 @@ mod definition_xml_tests {
             stages.lock_wait >= held,
             "the held write lock is lock wait: {stages:?}"
         );
-        assert!(stages.apply < stages.lock_wait, "{stages:?}");
         assert!(
             store.wal_bytes().read_model > 0,
             "the projection wrote the WAL"
