@@ -593,8 +593,10 @@ fn a_cut_off_answer_acknowledges_nothing() {
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Some(200)),
         ("HTTP/1.1 204 No Content\r\n\r\n", Some(204)),
     ] {
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
+        let [port] = ports::reserve_ports();
+        // port-owner: the `served` thread, until it answered. The port is leased,
+        // so no other test answers on it afterwards.
+        let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let served = std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
             // The whole request, so the close is not a reset.
@@ -2780,6 +2782,7 @@ impl Load {
 /// Answers each request with what `answer` returns for its path (nothing for
 /// `None`), one thread per connection, until dropped.
 fn stub_node(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> StubNode {
+    // port-owner: the accept thread, until the `StubNode` is dropped.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
     let port = server.local_addr().unwrap().port();
