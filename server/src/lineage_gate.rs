@@ -36,7 +36,8 @@ pub(crate) struct History {
 pub(crate) enum PeerLineage {
     /// No answer, or an answer this node cannot interpret.
     Unknown,
-    /// Reachable, but it has not read its own disk yet.
+    /// Reachable, but it has not read its own disk yet, does not know how much
+    /// it received, or leads a promotion that is not durable yet.
     Pending,
     /// Reachable and holds nothing.
     Empty,

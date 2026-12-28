@@ -65,6 +65,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct ReportedReplica {
     leads: bool,
+    /// It leads a promoted lineage that a restart would still undo: nobody may
+    /// follow it yet, and nobody may lead beside it.
+    #[serde(default)]
+    forming: bool,
     /// What it received, applied or not. Absent while it does not know.
     history: Option<History>,
 }
@@ -130,6 +134,7 @@ impl LineageView {
             return PeerLineage::Unknown;
         };
         match replica.history {
+            _ if replica.forming => PeerLineage::Pending,
             None => PeerLineage::Pending,
             Some(history) if replica.leads => PeerLineage::Leads(history),
             Some(history) if history.entries == 0 => PeerLineage::Empty,
@@ -357,8 +362,11 @@ impl ServerImpl {
                 .into_iter()
                 .filter(|&p| !unreadable(p))
                 .map(|p| async move {
+                    let leads = self.i_lead_raft(p) && !self.promotion_adoption_pending(p);
+                    let forming = leads && self.lineage_forming(p);
                     let replica = ReportedReplica {
-                        leads: self.i_lead_raft(p) && !self.promotion_adoption_pending(p),
+                        leads: leads && !forming,
+                        forming,
                         history: self.local_history(p).await.ok(),
                     };
                     (p, replica)
@@ -1140,7 +1148,13 @@ impl ServerImpl {
             {
                 disk.history = live;
             }
-            self.settle_durable_lineage(p).await;
+            // The promotion could not tell the peers while it was not durable.
+            if self.settle_durable_lineage(p).await
+                && let Some(part) = self.raft.get(p)
+            {
+                let epoch = self.current_app_epoch(p);
+                self.announce_promoted_partition(&part, p, epoch).await;
+            }
             return;
         }
         let Some(PeerLineage::Leads(theirs)) =
@@ -1261,6 +1275,12 @@ impl ServerImpl {
         }
     }
 
+    /// Whether a promotion of `p` on this node is not durable yet: a restart
+    /// would go back to the copy it started from.
+    pub(crate) fn lineage_forming(&self, p: u64) -> bool {
+        locked(&self.lineage.forming).contains_key(&p)
+    }
+
     /// Promotion, once the predecessor is closed: the empty directory the new
     /// lineage forms in. `None` when the gate is off (a volatile log).
     pub(crate) async fn begin_durable_promotion(
@@ -1281,30 +1301,41 @@ impl ServerImpl {
 
     /// Makes the lineage this node leads at its promotion epoch survive a
     /// restart, then lets it accept writes. Cheap once done; retried by every
-    /// recovery tick until then.
-    pub(crate) async fn settle_durable_lineage(&self, p: u64) {
+    /// recovery tick until then. `true`: this call made a promotion durable, so
+    /// the peers may hear of it now.
+    pub(crate) async fn settle_durable_lineage(&self, p: u64) -> bool {
         let epoch = self.current_app_epoch(p);
         if epoch == 0
             || !self.lineage_gated()
             || !self.i_lead_raft(p)
             || locked(&self.lineage.stamped).get(&p) == Some(&epoch)
         {
-            return;
+            return false;
         }
         let _guard = self.partition_rebuild_lock(p).lock_owned().await;
         let (Some(part), Some(dir)) = (self.raft.get(p), self.raft_member_dir(p)) else {
-            return;
+            return false;
         };
         if self.current_app_epoch(p) != epoch
             || self.promotion_adoption_pending(p)
             || !self.ensure_promotion_seed_snapshot(&part, p).await
         {
-            return;
+            return false;
         }
         // The snapshot must be this member's: a member on a volatile log has
         // none of its own in the directory.
         let live = part.raft.metrics().borrow().snapshot.map(|id| id.index);
+        #[cfg(test)]
+        let injected = self
+            .rebuild_depth_probe
+            .fail_lineage_commit
+            .load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let injected = false;
         let committed = tokio::task::spawn_blocking(move || {
+            if injected {
+                return Err(std::io::Error::other("injected commit failure"));
+            }
             if live.is_none() || crate::raft::durable_snapshot_index(&dir) < live {
                 return Ok(false);
             }
@@ -1314,14 +1345,14 @@ impl ServerImpl {
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
         match committed {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return false,
             Err(e) => {
                 tracing::error!(
                     partition = p,
                     "leader-durable: the promoted lineage is not durable yet, writes stay \
-                     refused: {e}"
+                     refused and no peer follows it: {e}"
                 );
-                return;
+                return false;
             }
         }
         let history = self.applied_history(p).unwrap_or_default();
@@ -1333,9 +1364,11 @@ impl ServerImpl {
             },
         );
         locked(&self.lineage.stamped).insert(p, epoch);
-        if locked(&self.lineage.forming).remove(&p).is_some() {
+        let formed = locked(&self.lineage.forming).remove(&p).is_some();
+        if formed {
             part.release_proposals();
         }
+        formed
     }
 
     /// A hand-off receiver replaced the local copy of `p`. Its directory is
@@ -1519,6 +1552,15 @@ mod tests {
             serde_json::json!({ "partitions": { "0": { "leads": false, "history": null } }}),
         );
         assert_eq!(unsure.of(1, 0), PeerLineage::Pending);
+        // Neither followed nor passed over, however long it takes.
+        let forming = view(
+            1,
+            serde_json::json!({ "partitions": {
+                "0": { "leads": false, "forming": true, "history": history(5) },
+            }}),
+        );
+        assert_eq!(forming.of(1, 0), PeerLineage::Pending);
+        assert!(!forming.still_leads(1, 0) && !forming.reports[&1].unsure());
         // It is not waited for forever.
         let mut waited_out = unsure.reports[&1].clone();
         assert!(waited_out.unsure());

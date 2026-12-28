@@ -8,7 +8,8 @@
 //! 2. The new group is built in the empty directory. It accepts no write.
 //! 3. [`commit`] stamps the directory (`lineage.json`, the promotion epoch)
 //!    once a snapshot of its baseline is durable, then removes what step 1
-//!    kept. Only now are writes accepted.
+//!    kept. Only now are writes accepted and the other replicas told, which
+//!    makes them replace their copies.
 //!
 //! [`inspect`] settles whatever a crash left behind: a stamped directory is
 //! the partition's lineage, an unstamped one is discarded.

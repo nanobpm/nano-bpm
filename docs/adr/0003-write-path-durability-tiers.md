@@ -294,7 +294,9 @@ promoted survivor's log was in memory only. Both lost replicated work.
   as silent.
 - **Durable promotion.** A promoted lineage forms on the member's own `raft/p<N>`.
   It accepts writes only once its seed snapshot and its epoch stamp are on disk.
-  The directory it replaces is kept until then.
+  The directory it replaces is kept until then. No peer hears of the promotion
+  before that either: an announcement makes the others replace their copies. Until
+  then they wait, and neither follow it nor lead beside it.
 - **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
   `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
 

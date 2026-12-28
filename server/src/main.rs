@@ -8091,6 +8091,8 @@ pub(crate) struct RebuildDepthProbe {
     /// (#4443): its dispatcher cannot decode the frame and answers the way an
     /// older binary does, with an uncorrelated `malformed frame` 400.
     pub(crate) pre_promotion_lineages_peer: Arc<std::sync::atomic::AtomicBool>,
+    /// The disk refuses to commit a promoted lineage (#4684).
+    pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -26365,7 +26367,7 @@ impl ServerImpl {
             // actually absent.
             if self.replication_mode == ReplicationMode::LeaderDurable
                 && leader == Some(me)
-                && !self.observer_lineage_staged(p)
+                && !self.lineage_unpublished(p)
             {
                 // Dispatch by promotion epoch, not ownership: a reclaimed owner
                 // leads a FRESH lineage (epoch > 0) just like a failover leader,
@@ -26701,6 +26703,14 @@ impl ServerImpl {
             .contains(&p)
     }
 
+    /// Whether no peer may hear of the lineage this node leads for `p`, or be
+    /// added to it: its promotion can still be undone, by a rollback (staged)
+    /// or by a restart (not durable yet, #4684). Everything that tells a peer
+    /// about a promotion asks this.
+    fn lineage_unpublished(&self, p: u64) -> bool {
+        self.observer_lineage_staged(p) || self.lineage_forming(p)
+    }
+
     /// Whether a completed observer promotion `report` still describes this
     /// node's live lineages (#3590 review): it leads every partition at the
     /// reported epoch. A promoted core that shut down, or a lineage a newer
@@ -26738,7 +26748,12 @@ impl ServerImpl {
             .await
         {
             self.settle_durable_lineage(p).await;
-            self.announce_promoted_partition(&part, p, epoch).await;
+            // The announcement makes every other replica replace its copy: not
+            // before this one survives a restart (#4684). The recovery tick
+            // retries ([`Self::track_lineage`]).
+            if !self.lineage_unpublished(p) {
+                self.announce_promoted_partition(&part, p, epoch).await;
+            }
         }
     }
 
@@ -27482,7 +27497,9 @@ impl ServerImpl {
         // Only re-announce partitions we STILL raft-lead (a demoted learner must
         // not advertise itself as leader).
         // A lineage a manual observer promotion only staged (#3590) is not
-        // advertised: a later partition's failure would roll it back. Nor a
+        // advertised: a later partition's failure would roll it back. Nor one
+        // that is not durable yet (#4684): the solicitor would replace its
+        // copy. Nor a
         // reserved self-promotion whose fresh log is not installed yet
         // (#3479 review): the group we lead is still the OLD lineage, and a
         // survivor adopting the new identity from it would later ignore the
@@ -27491,7 +27508,7 @@ impl ServerImpl {
             .into_iter()
             .filter(|(p, _)| {
                 self.i_lead_raft(*p)
-                    && !self.observer_lineage_staged(*p)
+                    && !self.lineage_unpublished(*p)
                     && !self.promotion_adoption_pending(*p)
             })
             .collect();
@@ -27519,8 +27536,9 @@ impl ServerImpl {
         requester_node: u64,
         requester_addr: String,
     ) {
-        // Must genuinely lead the group to hand it off.
-        if !self.i_lead_raft(partition) {
+        // Must genuinely lead the group to hand it off, on a durable lineage
+        // (#4684): the requester empties its directory to receive it.
+        if !self.i_lead_raft(partition) || self.lineage_forming(partition) {
             self.reply_handoff_ack(requester_node, partition, 0, false)
                 .await;
             return;
