@@ -898,6 +898,39 @@ impl ProcessAcc {
             .filter(|n| n.is_adhoc)
             .map(|n| n.id.clone())
             .collect();
+        // Compensation handlers wired to a compensation boundary (#633). One
+        // that sits in an ad-hoc container is not a tool: it is retained in the
+        // executable graph and only ever activated by a compensation throw.
+        // (An `isForCompensation` activity no boundary references stays an
+        // ordinary tool.)
+        let wired_handler_ids: std::collections::BTreeSet<String> = {
+            let comp_boundaries: std::collections::BTreeSet<&str> = self
+                .boundaries
+                .iter()
+                .filter(|b| b.compensation)
+                .map(|b| b.id.as_str())
+                .collect();
+            let linked: std::collections::BTreeSet<&str> = self
+                .associations
+                .iter()
+                .filter_map(|(a, b)| {
+                    if comp_boundaries.contains(a.as_str()) {
+                        Some(b.as_str())
+                    } else if comp_boundaries.contains(b.as_str()) {
+                        Some(a.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.nodes
+                .iter()
+                .filter(|n| {
+                    n.is_for_compensation && n.kind.is_activity() && linked.contains(n.id.as_str())
+                })
+                .map(|n| n.id.clone())
+                .collect()
+        };
         // Reject an execution listener declared on a *tool* of an ad-hoc
         // sub-process — a node whose direct parent is an ad-hoc container (#1197).
         // A leaf tool is pruned below (flattened into the non-executable
@@ -913,6 +946,7 @@ impl ProcessAcc {
         // are left alone. Document order keeps the error deterministic.
         if let Some(bad) = self.nodes.iter().find(|n| {
             (!n.start_listeners.is_empty() || !n.end_listeners.is_empty())
+                && !wired_handler_ids.contains(&n.id)
                 && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
         }) {
             return Err(ParseError::UnsupportedExecutionListener {
@@ -939,6 +973,7 @@ impl ProcessAcc {
         // error deterministic.
         if let Some(bad) = self.nodes.iter().find(|n| {
             !n.task_listeners.is_empty()
+                && !wired_handler_ids.contains(&n.id)
                 && n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))
         }) {
             return Err(ParseError::UnsupportedTaskListener {
@@ -1044,6 +1079,7 @@ impl ProcessAcc {
                     matches!(n.kind, NodeKind::SubProcess)
                         && !n.is_adhoc
                         && !n.is_event_subprocess
+                        && !wired_handler_ids.contains(&n.id)
                         && n.parent
                             .as_deref()
                             .map(|p| adhoc_ids.contains(p))
@@ -1051,18 +1087,18 @@ impl ProcessAcc {
                 })
                 .map(|n| n.id.clone())
                 .collect();
-            // Is `id` the subProcess tool itself or one of its body descendants?
-            // Walk ancestor-or-self: a subProcess-tool ancestor means retained; an
-            // ad-hoc ancestor reached first (e.g. a nested ad-hoc container's own
-            // tool) means it is pruned by the ad-hoc rule, not retained.
+            // Is `id` a retained element: a subProcess tool or a wired
+            // compensation handler (#633), or part of the body of one? The
+            // nearest enclosing ad-hoc container decides first: its content is
+            // its tool catalog, also when the container is itself a handler.
             let in_subprocess_tool = |id: &str| -> bool {
                 let mut cur = Some(id);
                 while let Some(c) = cur {
-                    if subprocess_tool_ids.contains(c) {
-                        return true;
-                    }
-                    if adhoc_ids.contains(c) {
+                    if c != id && adhoc_ids.contains(c) {
                         return false;
+                    }
+                    if subprocess_tool_ids.contains(c) || wired_handler_ids.contains(c) {
+                        return true;
                     }
                     cur = parent_of.get(c).copied();
                 }
@@ -1075,35 +1111,59 @@ impl ProcessAcc {
                 .map(|n| n.id.clone())
                 .collect();
 
-            // A pruned inner element is flattened into an `AdHocTool` whose
-            // `AdHocToolKind` is `Other` for any node kind the catalog doesn't
-            // model as an executable tool (only Service/User/Call/SubProcess are).
-            // Activating an `Other` tool completes it directly, which is harmless
-            // for a plain none-throw but SILENTLY DROPS the runtime side-effect of
-            // an escalation/compensation *throw*: the escalation is never raised
-            // (its boundary handler never fires) and the compensation is never
-            // triggered. Executing these as ad-hoc tools is a larger runtime
-            // feature nano does not yet support, so — rather than let the model
-            // misbehave at runtime — reject the placement at deploy naming the
-            // construct (mirrors the start/end-event rejections below and the
-            // "reject, don't silently drop" contract). Iterate `self.nodes` in
-            // document order so the error is deterministic.
+            // A pruned inner element is flattened into an `AdHocTool`, and one
+            // of kind `Other` completes on activation. That would SILENTLY DROP
+            // an escalation throw's side effect (its boundary handler would
+            // never fire), so reject the placement at deploy. A compensation
+            // throw directly in the container is a real tool
+            // (`AdHocToolKind::CompensationThrow`, #633); one nested in a
+            // pruned event sub-process never runs, so it is rejected as well.
+            // Document order keeps the error deterministic.
             if let Some(bad) = self.nodes.iter().find(|n| {
-                pruned.contains(&n.id) && (n.is_escalation_throw || n.is_compensation_throw)
+                pruned.contains(&n.id)
+                    && (n.is_escalation_throw
+                        || (n.is_compensation_throw
+                            && !n.parent.as_deref().is_some_and(|p| adhoc_ids.contains(p))))
             }) {
                 let construct = if bad.is_escalation_throw {
                     "escalation throw event"
                 } else {
-                    "compensation throw event"
+                    "compensation throw event nested in an event sub-process"
                 };
                 return Err(ParseError::InvalidProcess {
                     process_id: self.id.clone(),
                     reason: format!(
                         "ad-hoc sub-process must not contain a {construct} ({}); \
-                         nano cannot execute a throw event as an ad-hoc tool, so its \
-                         escalation/compensation would be silently dropped",
+                         nano cannot execute it as an ad-hoc tool, so it would be \
+                         silently dropped",
                         bad.id
                     ),
+                });
+            }
+
+            // Compensation boundaries and handlers are never part of token
+            // flow. The general check runs after pruning, when a flow between
+            // one of them and a pruned tool is already gone (#633).
+            if let Some(bad) = self.flows.iter().find_map(|f| {
+                [f.source.as_deref(), f.target.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|id| {
+                        wired_handler_ids.contains(*id)
+                            || self
+                                .boundaries
+                                .iter()
+                                .any(|b| b.compensation && b.id == **id)
+                    })
+            }) {
+                let what = if wired_handler_ids.contains(bad) {
+                    format!("compensation handler activity {bad} (isForCompensation)")
+                } else {
+                    format!("compensation boundary event {bad}")
+                };
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!("{what} must not be the source or target of a sequenceFlow"),
                 });
             }
 
@@ -1256,6 +1316,33 @@ impl ProcessAcc {
                 }
             }
 
+            // The containers that take part in compensation (#633): every
+            // ad-hoc ancestor of a compensation boundary, throw or handler, and
+            // a container carrying a compensation boundary itself.
+            let mut compensating: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            {
+                let throws = self
+                    .nodes
+                    .iter()
+                    .filter(|n| n.is_compensation_throw || wired_handler_ids.contains(&n.id))
+                    .map(|n| n.id.as_str());
+                let attached = self
+                    .boundaries
+                    .iter()
+                    .filter(|b| b.compensation)
+                    .filter_map(|b| b.attached_to.as_deref());
+                for id in throws.chain(attached) {
+                    let mut cur = Some(id);
+                    while let Some(c) = cur {
+                        if adhoc_ids.contains(c) {
+                            compensating.insert(c);
+                        }
+                        cur = parent_of.get(c).copied();
+                    }
+                }
+            }
+
             // One catalog entry per ad-hoc container, in document order.
             let mut index: BTreeMap<String, usize> = BTreeMap::new();
             for n in self.nodes.iter().filter(|n| n.is_adhoc) {
@@ -1278,6 +1365,7 @@ impl ProcessAcc {
                     cancel_remaining_instances: n.adhoc_cancel_remaining_instances,
                     tools: Vec::new(),
                     inner_flows: Vec::new(),
+                    compensation: compensating.contains(n.id.as_str()),
                 });
             }
             // Assign each pruned tool — and each retained embedded-subProcess
@@ -1341,6 +1429,11 @@ impl ProcessAcc {
                                 .propagate_all_child_variables
                                 .unwrap_or(true),
                         },
+                        _ if n.is_compensation_throw => {
+                            crate::model::AdHocToolKind::CompensationThrow {
+                                activity_ref: n.compensation_activity_ref.clone(),
+                            }
+                        }
                         _ => crate::model::AdHocToolKind::Other,
                     }
                 };
@@ -1424,6 +1517,29 @@ impl ProcessAcc {
             // otherwise minimal, avoiding a modeler cascade over arbitrary inner
             // leaf activities.
             if !pruned.is_empty() {
+                // A nested ad-hoc container is itself pruned, so a compensation
+                // handler inside it is contained in the nearest ancestor that
+                // stays in the graph (#633).
+                let handler_parents: BTreeMap<String, Option<String>> = wired_handler_ids
+                    .iter()
+                    .filter(|h| {
+                        parent_of
+                            .get(h.as_str())
+                            .is_some_and(|p| pruned.contains(*p))
+                    })
+                    .map(|h| {
+                        let mut cur = parent_of.get(h.as_str()).copied();
+                        while let Some(p) = cur.filter(|p| pruned.contains(*p)) {
+                            cur = parent_of.get(p).copied();
+                        }
+                        (h.clone(), cur.map(str::to_string))
+                    })
+                    .collect();
+                for n in &mut self.nodes {
+                    if let Some(parent) = handler_parents.get(&n.id) {
+                        n.parent = parent.clone();
+                    }
+                }
                 self.nodes.retain(|n| !pruned.contains(&n.id));
                 self.flows.retain(|f| {
                     let keep = |o: &Option<String>| {
@@ -1454,7 +1570,13 @@ impl ProcessAcc {
                 self.boundaries.retain(|b| {
                     b.attached_to
                         .as_ref()
-                        .map(|a| !pruned.contains(a) || armable_tools.contains(a.as_str()))
+                        .map(|a| {
+                            // A compensation boundary is never armed, only
+                            // consulted when its tool completes (#633).
+                            b.compensation
+                                || !pruned.contains(a)
+                                || armable_tools.contains(a.as_str())
+                        })
                         .unwrap_or(true)
                 });
             }
@@ -2568,6 +2690,9 @@ impl ProcessAcc {
                 builder = builder.flow_id(id);
             }
         }
+        // Set before `build`, whose compensation-reference validation covers the
+        // pruned tools through the catalog (#633).
+        builder = builder.adhoc(adhoc_catalog);
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,
             reason: match e {
@@ -2576,7 +2701,6 @@ impl ProcessAcc {
                 other => other.to_string(),
             },
         })?;
-        def.adhoc = adhoc_catalog;
         def.start_form_id = start_form_id;
         Ok(def)
     }

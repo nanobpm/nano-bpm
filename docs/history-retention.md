@@ -154,6 +154,9 @@ leaves the search results once it has moved.
 - Back up and restore the read model, its history files and its ownership record
   (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
   a read model that is older than its ownership record.
+- Neither the source nor the standby of a go-live can have the split on. The two
+  nodes could not compare their history, so the standby refuses to take over and
+  the source keeps serving.
 - There is no way back in place. A build or a configuration without the split
   refuses a read model that has been split, and also refuses to start when only
   its history files are left. Remove those files only to give that history up.
@@ -428,10 +431,24 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
+| `nanobpm_projection_latency_seconds{partition}` | Histogram: time from a command's events being queued for projection to being searchable in the partition's read model. Compare partitions; a higher tail on one means its projection is held up, for example by eviction (#4571). A stall shows once the delayed batch is projected. Not reported with `NANOBPMN_READ_EXPORTER=remote`, where the node does not see when the target makes events searchable. |
+| `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (paced archive capture) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
+| `nanobpm_projection_batch_events{partition}` | Histogram: events per projected batch |
+| `nanobpm_read_model_wal_bytes{partition,file}` | Size of the partition's read-model (`file="read_model"`) and terminal-archive (`file="archive"`) WAL after the last batch. A WAL that only grows means readers keep it from being reset. |
 | `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
 | `nanobpm_history_archive_uploaded_bytes_total` | Compressed bytes acknowledged by object storage |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
+
+### Projection memory per shard
+
+The projection connection of each open read-model shard has a page cache of up
+to 64 MiB (`NANOBPMN_READ_CACHE_KIB`, in KiB). SQLite fills it as pages are
+used, so a small store does not use the maximum. The connection that captures
+completed instances adds up to 16 MiB for the terminal archive. Statement
+journals of both connections stay in memory. If the cache is much smaller than
+the index pages the projection keeps touching, each event re-reads pages and
+costs more as the store grows (#4571).
 
 ### Reading the archive back
 

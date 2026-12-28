@@ -140,11 +140,17 @@ fn sources(shards: &[Shard]) -> Result<BaseCopySources, String> {
             .push((basecopy::HISTORY_ARCHIVE_LABEL.into(), archive.dir.clone()));
         sources.history_archive_id = Some(archive.id);
     }
-    sources.wal_budget_bytes = std::env::var(WAL_BUDGET_ENV)
+    sources.wal_budget_bytes = wal_budget_bytes();
+    Ok(sources)
+}
+
+/// How large a pinned store's WAL may grow before its reader gives up.
+pub(crate) fn wal_budget_bytes() -> u64 {
+    std::env::var(WAL_BUDGET_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
-    Ok(sources)
+        .filter(|b| *b > 0)
+        .unwrap_or(basecopy::DEFAULT_WAL_BUDGET_BYTES)
 }
 
 /// The copy's eligibility check plus every path it reads (journal, read

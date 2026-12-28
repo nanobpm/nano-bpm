@@ -558,7 +558,10 @@ impl Engine {
         element_id: &str,
         scope: Key,
     ) -> Option<Event> {
-        if !self.is_subprocess(instance_key, element_id) {
+        let adhoc = self
+            .adhoc_def_ref(instance_key, element_id)
+            .is_some_and(|d| d.compensation);
+        if !adhoc && !self.is_subprocess(instance_key, element_id) {
             return None;
         }
         // A sub-process with its OWN compensation handler (an explicit
@@ -576,7 +579,14 @@ impl Engine {
         let instance = self.state.instances.get(&instance_key)?;
         // O(1) via the derived per-scope index: every completing sub-process
         // and multi-instance child asks this, so a scan would be quadratic.
-        if instance.compensable.has_scope(element_instance_key) {
+        // An ad-hoc container's paths record their scope subscriptions in the
+        // same batch as its completion (#633), so they may still be pending.
+        if instance.compensable.has_scope(element_instance_key)
+            || (adhoc
+                && !self
+                    .adhoc_path_seal_events(instance_key, element_instance_key)
+                    .is_empty())
+        {
             Some(Event::CompensationSubscriptionCreated {
                 instance_key,
                 element_instance_key,
@@ -1208,22 +1218,41 @@ impl Engine {
         // event so replay reproduces the removal without recomputing the (by then
         // torn-down) scope tree.
         if let Some(instance) = self.state.instances.get(&instance_key) {
-            let mut scopes: Vec<Key> = self.scope_descendants(instance_key, scope_eik);
-            scopes.push(scope_eik);
-            let scope_set: std::collections::BTreeSet<Key> = scopes.iter().copied().collect();
-            let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
-                || instance
-                    .compensation_waits
-                    .values()
-                    .any(|w| scope_set.contains(&w.scope));
-            if clears_any {
-                scopes.sort_unstable();
-                events.push(Event::ScopedCompensationCleared {
-                    instance_key,
-                    scopes,
-                });
-            }
+            let mut scopes: std::collections::BTreeSet<Key> = self
+                .scope_descendants(instance_key, scope_eik)
+                .into_iter()
+                .collect();
+            scopes.insert(scope_eik);
+            events.extend(Self::compensation_cleared_event(instance, scopes));
         }
+    }
+
+    /// The [`Event::ScopedCompensationCleared`] dropping all compensation state
+    /// of `scopes`, or `None` when they hold none. The live scope tree does not
+    /// reach the scopes nested in `scopes` that already completed (an embedded
+    /// sub-process, an ad-hoc container and its execution paths, #633), so the
+    /// set is closed over them here, for every teardown.
+    pub(super) fn compensation_cleared_event(
+        instance: &state::ProcessInstance,
+        mut scopes: std::collections::BTreeSet<Key>,
+    ) -> Option<Event> {
+        // A running container has recorded no subscription for its paths yet.
+        let paths: Vec<Key> = scopes
+            .iter()
+            .filter_map(|s| instance.adhoc_instances.get(s))
+            .flat_map(|a| a.path_roots.values().chain(&a.path_ends).copied())
+            .collect();
+        scopes.extend(paths);
+        instance.compensable.close_scopes(&mut scopes);
+        let clears_any = scopes.iter().any(|s| instance.compensable.has_scope(*s))
+            || instance
+                .compensation_waits
+                .values()
+                .any(|w| scopes.contains(&w.scope));
+        clears_any.then(|| Event::ScopedCompensationCleared {
+            instance_key: instance.key,
+            scopes: scopes.into_iter().collect(),
+        })
     }
 
     /// Root-record teardown events for an activity interrupted at its boundary —

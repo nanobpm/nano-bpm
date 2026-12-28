@@ -143,6 +143,18 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
+    /// Where the last [`Self::export_at`] spent its time (#4571), for the
+    /// per-stage projection metrics. `None` for sinks that do not measure it.
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        None
+    }
+
+    /// The sizes of the sink's write-ahead logs (#4571). `None` for sinks
+    /// without local files.
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        None
+    }
+
     /// Called while the exporter has nothing to export: runs one bounded step
     /// of the queued archiving, whatever its size (#4534). Returns whether
     /// work is left. A no-op for sinks without a local archive.
@@ -279,6 +291,14 @@ impl ProjectionSink for ReadStore {
 
     fn capture_when_idle(&self) -> bool {
         capture_step(self.drain_terminal_captures(1))
+    }
+
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        Some(ReadStore::last_export_stages(self))
+    }
+
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        Some(ReadStore::wal_bytes(self))
     }
 
     fn prune_terminal(

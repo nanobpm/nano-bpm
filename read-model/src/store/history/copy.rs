@@ -15,7 +15,9 @@ use rusqlite::Connection;
 use super::split::is_visible;
 use super::sqlite::{SqliteHistory, held};
 use super::{HeldUnit, HistoryError, HistoryStore, UnitId, codec, hot, incomplete};
-use crate::digest::{DigestPlan, HistoryDigest, Projection, RowSum, digest_with, open_for_digest};
+use crate::digest::{
+    DigestPlan, HistoryDigest, PlannedTable, RowSum, digest_with, open_for_digest,
+};
 use crate::store::{
     CopyBarrier, PROCESS_INSTANCE_HISTORY_TABLES, ReadStore, archive_present, create_fresh_schema,
 };
@@ -140,19 +142,21 @@ impl<'a> SegmentRows<'a> {
         })
     }
 
-    fn sum(&self, projection: Projection<'_>) -> rusqlite::Result<RowSum> {
+    fn sum(&self, wanted: &PlannedTable<'_>, plan: &DigestPlan) -> rusqlite::Result<RowSum> {
         let mut out = RowSum::default();
         for (table, _) in PROCESS_INSTANCE_HISTORY_TABLES {
-            if projection.covers(table) {
-                out.add(projection.sum(self.conn, table, "", &[])?);
-                out.add(projection.sum(&self.replaced, table, "", &[])?);
+            if wanted.covers(table) {
+                for conn in [self.conn, &self.replaced] {
+                    out = out.merge(wanted.sum_where(conn, plan, table, "", &[], None)?);
+                }
             }
         }
         for id in &self.void {
             for (table, filter, params) in codec::parts_of(*id) {
-                if projection.covers(table) {
+                if wanted.covers(table) {
                     let filter = format!("WHERE {filter}");
-                    out.remove(projection.sum(self.conn, table, &filter, &params)?);
+                    out = out
+                        .without(wanted.sum_where(self.conn, plan, table, &filter, &params, None)?);
                 }
             }
         }
@@ -182,10 +186,10 @@ pub fn digest_in_snapshot(
             parts.push(SegmentRows::new(hot, &own, conn)?);
         }
     }
-    Ok(digest_with(hot, plan, &mut |projection| {
+    Ok(digest_with(hot, plan, &mut |table| {
         let mut out = RowSum::default();
         for p in &parts {
-            out.add(p.sum(projection)?);
+            out = out.merge(p.sum(table, plan)?);
         }
         Ok(out)
     })?)

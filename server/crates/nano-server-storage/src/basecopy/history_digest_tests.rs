@@ -254,3 +254,20 @@ fn a_manifest_without_hashing_rules_reads_as_rules_1() {
     let back: CopyDigest = serde_json::from_value(raw).unwrap();
     assert_eq!(back.digest_rules, 1);
 }
+
+/// A long read of a history file stops too, not only one of the hot store.
+#[test]
+fn a_scan_of_another_file_is_interrupted() {
+    let mut hot = Connection::open_in_memory().unwrap();
+    let mut file = Connection::open_in_memory().unwrap();
+    let count = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) \
+                 SELECT COUNT(*) FROM n";
+    let read = |_: &Connection, files: &[&Connection]| {
+        files[0].query_row(count, [], |r| r.get::<_, i64>(0))
+    };
+    let stop = || Some("over budget".to_string());
+    let stopped = rm_digest::interruptible_all(&mut hot, &mut [&mut file], stop, read);
+    assert_eq!(stopped.unwrap_err(), "over budget");
+    // The connection is not left with the handler.
+    assert_eq!(read(&hot, &[&file]).unwrap(), 100_000);
+}
