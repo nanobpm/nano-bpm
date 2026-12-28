@@ -83,7 +83,21 @@ because the configuration has no log, and we already run one.
   be dropped or copied again while the engine copy keeps voting. Each new attempt to copy them gets a new store id. An
   id contains the layout generation, so a forced recovery cannot hand one out twice.
 - The data directory identity stops an emptied disk from voting under its old id. Such a voter has forgotten the writes
-  it acknowledged, and could help elect a leader without them.
+  it acknowledged, and could help elect a leader without them. This happens today, see below.
+
+**What an emptied voter does today** (tested with real processes, three nodes, RF=3, `quorum`:
+`server/tests/emptied_voter_e2e.rs`, https://github.com/nanobpm/nano-bpm/issues/4713). Nothing stops it from voting.
+
+| When it returns | What happens |
+|---|---|
+| Both other voters are up and lead every partition | It copies the current state and follows. Nothing is lost |
+| One other voter is up, and that one missed acknowledged writes | The two elect leaders **without those writes**. They are lost, and new instances get the lost keys again |
+| After that, the voter with the only good copy returns | It is outvoted. In a manual run, Raft stopped on it for two of three partitions, with a failed assertion (`Some(log_id) <= self.committed()`) |
+
+**What the identity check covers.** The file (`node-identity.json`) holds the cluster id, the member id and a random
+directory id. At startup it catches only a directory used under **another member id**. An emptied directory holds no
+file, so the start looks like a first one and writes a new directory id. `may_vote` catches it by comparing that id with
+the one the layout knows. Until the layout stores it and voting asks `may_vote`, the second row stays possible.
 
 In `leader-durable` mode the group has one Raft voter and the other replicas are learners (ADR 0003). There, "voters" in
 the layout means the replicas allowed to take over.
@@ -662,8 +676,6 @@ An existing cluster upgrades one node at a time, and no partition moves.
 
 - Whether and when a release turns full per-node history on by default, after
   https://github.com/nanobpm/nano-bpm/issues/4603 has reported its cost.
-- What a quorum voter with an emptied data directory does today when it returns under its old id. Slice 1 must test it
-  before it relies on the identity check.
 - How a restored, older data directory with the right identity is recognised (slice 4).
 - Whether G1 can run without a restart, and how long the write pause is on a large data directory (slice 2).
 - How many events a target keeps while it waits for its stores (slice 2).

@@ -1,11 +1,12 @@
-# Native Windows evidence for the Raft snapshot install path (#4059).
+# Native Windows evidence for the Raft snapshot install path (#4059) and the
+# journal checkpoint promotion and recovery it shares its barrier with (#4610).
 #
 # `cargo xwin clippy` (ci.yml) only type-checks the Windows code: it cannot show
 # that NTFS accepts FlushFileBuffers on a directory handle, that FILE_ID_INFO
 # identity works, or that an installed snapshot is read back after a restart.
-# This job runs exactly those tests on a real NTFS volume, and the two that
-# create and take over the read model's history files (#4593), which need a
-# handle opened for writing to flush. Nothing else.
+# This job runs exactly those tests on a real NTFS volume, and two that create
+# and take over the read model's history files (#4593): NTFS flushes a file only
+# through a handle that may write. Nothing else.
 #
 # NOT a required gate (see `optionalChecks` in AGENTS.md). No retries.
 
@@ -20,6 +21,9 @@ on:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
       - 'read-model/src/store/history/**'
+      - 'server/crates/nano-server-storage/src/durable_fs.rs'
+      - 'server/crates/nano-server-storage/src/seglog.rs'
+      - 'server/crates/nano-server-storage/src/snapstream.rs'
 
 permissions:
   contents: read
@@ -58,15 +62,32 @@ jobs:
             snapshot_captures_compact_state_and_installs_into_a_fresh_replica
             an_installed_snapshot_is_read_back_after_a_restart
             durable_log_survives_restart_and_replays
+          STORAGE_TESTS: >-
+            snapstream::tests::sync_dir_of_maps_bare_filename_to_current_dir
+            snapstream::tests::swapped_staging_path_is_not_promoted
+            snapstream::tests::failed_dir_barrier_keeps_the_promoted_file
+            snapstream::tests::a_durable_checkpoint_survives_every_barrier_failure_sequence
+            seglog::tests::recovery_falls_back_to_the_older_single_checkpoint
+            seglog::tests::recovery_falls_back_to_the_preserved_multi_checkpoint_unless_the_floor_forbids_it
+            seglog::tests::repeated_dir_sync_failures_do_not_accumulate_checkpoints
+            seglog::tests::an_overwrite_then_an_advance_keep_at_most_two_checkpoints
+            snapstream::tests::an_unidentifiable_staging_file_is_removed_before_it_has_a_body
         run: |
           set -euo pipefail
-          read -ra names <<<"$TESTS"
-          # nano-server-raft needs no generated code: stub it (no Java / uv).
-          scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
-            -p nano-server-raft --lib -- --exact "${names[@]/#/raft::tests::}" 2>&1 | tee "$RUNNER_TEMP/raft.log"
-          # A renamed test matches nothing and libtest still exits 0: count them.
-          grep -qF "test result: ok. ${#names[@]} passed; 0 failed" "$RUNNER_TEMP/raft.log" ||
-            { echo "::error::expected exactly ${#names[@]} tests to run and pass"; exit 1; }
+          read -ra raft <<<"$TESTS"
+          read -ra storage <<<"$STORAGE_TESTS"
+          # Neither crate needs generated code: stub it (no Java / uv).
+          run() {
+            local pkg=$1 log="$RUNNER_TEMP/$1.log"
+            shift
+            scripts/with-codegen-stubs.sh cargo test --manifest-path server/Cargo.toml \
+              -p "$pkg" --lib -- --exact "$@" 2>&1 | tee "$log"
+            # A renamed test matches nothing and libtest still exits 0: count them.
+            grep -qF "test result: ok. $# passed; 0 failed" "$log" ||
+              { echo "::error::expected exactly $# $pkg tests to run and pass"; exit 1; }
+          }
+          run nano-server-storage "${storage[@]}"
+          run nano-server-raft "${raft[@]/#/raft::tests::}"
 
       - name: Run the history file tests on NTFS
         if: ${{ !cancelled() }}

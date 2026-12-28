@@ -1788,6 +1788,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

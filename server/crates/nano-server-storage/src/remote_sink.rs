@@ -1003,7 +1003,7 @@ impl ProjectionSink for RemoteSink {
         Ok(outcome)
     }
 
-    // `prune_terminal` keeps the default no-op: the remote target owns retention
+    // `prune_terminal_step` keeps the default no-op: the remote target owns retention
     // of its own store; this node holds no projected history to prune.
 }
 
@@ -1080,14 +1080,14 @@ impl ProjectionSink for TeeSink {
         self.local.outcome_published()
     }
 
-    fn prune_terminal(
+    fn prune_terminal_step(
         &self,
         max_keep: usize,
-        max_delete: usize,
-    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
-        self.local.prune_terminal(max_keep, max_delete)
+        self.local.prune_terminal_step(max_keep, sweep)
     }
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {

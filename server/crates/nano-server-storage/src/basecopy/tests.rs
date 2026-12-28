@@ -791,6 +791,33 @@ fn a_wal_past_the_budget_aborts_the_copy() {
     ));
 }
 
+/// #4537: the budget is for what a WAL grows while the copy pins it. SQLite
+/// keeps a WAL file at its largest size, so an old burst must not refuse
+/// every later copy.
+#[test]
+fn a_wal_that_was_large_before_the_copy_does_not_abort_it() {
+    let node = Node::loaded("wal-old", 0);
+    let spill = node.dir.join("var-spill.sqlite");
+    let writer = Connection::open(&spill).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v BLOB);")
+        .unwrap();
+    for _ in 0..64 {
+        writer
+            .execute("INSERT INTO t VALUES (zeroblob(16384))", [])
+            .unwrap();
+    }
+    let dest = temp_dir("wal-old-dest");
+    let sources = BaseCopySources {
+        sqlite: vec![("var-spill.sqlite".into(), spill.clone())],
+        wal_budget_bytes: 256 * 1024,
+        ..node.sources()
+    };
+    assert!(fs::metadata(wal_path(&spill)).unwrap().len() > sources.wal_budget_bytes);
+    node.copy_with(&dest, &sources, &|_| {}).unwrap();
+    verify_base_copy(&dest).unwrap();
+}
+
 /// ADR 0074 (a), (d): the history archive is copied as it stood at the
 /// barrier: bytes appended after it are not in the copy.
 #[test]
