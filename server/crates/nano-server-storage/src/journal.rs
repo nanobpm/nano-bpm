@@ -2011,7 +2011,7 @@ impl AuditedRejection<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
     /// after this durable step (#1405).
@@ -2054,16 +2054,21 @@ pub(crate) enum BaseStep {
     Snapshot,
 }
 
-/// Fails after `step` when a test armed the injection there.
-#[cfg(test)]
-pub(crate) fn injected_base_crash(step: BaseStep) -> io::Result<()> {
+/// Fails after `step` of the adoption in `dir` when a test armed the injection
+/// there.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn injected_base_crash(dir: &Path, step: BaseStep) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    crate::powerloss::step(dir, &format!("{step:?}"));
+    #[cfg(not(all(test, unix)))]
+    let _ = dir;
     if FAIL_AFTER_BASE_STEP.with(|f| f.get()) == Some(step) {
         return Err(io::Error::other(format!("injected crash after {step:?}")));
     }
     Ok(())
 }
-#[cfg(not(test))]
-pub(crate) fn injected_base_crash(_step: BaseStep) -> io::Result<()> {
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub(crate) fn injected_base_crash(_dir: &Path, _step: BaseStep) -> io::Result<()> {
     Ok(())
 }
 
@@ -2464,6 +2469,22 @@ impl Journal {
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
         self.adopt_snapshot(snapshot, permit, None)
+    }
+
+    /// Test hook: [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base),
+    /// interrupted right after the rebase floor is durable. Returns the
+    /// injected error; the directory then holds what a crash there leaves
+    /// (#4563).
+    #[cfg(feature = "test-hooks")]
+    pub fn adopt_snapshot_interrupted_after_floor_for_test(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+        permit: &crate::seglog::CheckpointPermit,
+    ) -> io::Result<()> {
+        FAIL_AFTER_BASE_STEP.with(|f| f.set(Some(BaseStep::Floor)));
+        let adopted = self.adopt_snapshot_as_base(snapshot, Some(permit));
+        FAIL_AFTER_BASE_STEP.with(|f| f.set(None));
+        adopted
     }
 
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) under the
@@ -8621,9 +8642,9 @@ impl Journal {
         // snapshot satisfies, so recovery never mixes newly adopted variables
         // with the old control state (#1405) but finishes the staged base.
         crate::seglog::stage_base(&seg.dir, floor_partition, &base)?;
-        injected_base_crash(BaseStep::Staged)?;
+        injected_base_crash(&seg.dir, BaseStep::Staged)?;
         crate::seglog::publish_rebase_floor(&seg.dir, floor_partition, covered, base.id())?;
-        injected_base_crash(BaseStep::Floor)?;
+        injected_base_crash(&seg.dir, BaseStep::Floor)?;
         crate::seglog::publish_base(&seg.dir, floor_partition, base, varstore.as_deref())
     }
 
@@ -9712,9 +9733,11 @@ mod tests {
                 attempt: "a".into(),
                 position: 1,
                 standby_id: "s".into(),
+                documents: None,
             },
             source_unreachable: false,
             activated,
+            documents_changed: false,
         };
         store(&dir, &leading(false)).unwrap();
         assert!(journal.activate_jobs("other", "w", 1, 10, 0).is_empty());
@@ -9740,9 +9763,11 @@ mod tests {
                 attempt: "a".into(),
                 position: 1,
                 standby_id: "s".into(),
+                documents: None,
             },
             source_unreachable: false,
             activated: true,
+            documents_changed: false,
         };
         store(&dir, &marked).unwrap();
         // No record can be written while its temporary name is a directory.

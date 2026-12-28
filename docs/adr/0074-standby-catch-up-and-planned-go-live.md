@@ -567,6 +567,32 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   started on the standby's directory needs
   `NANOBPM_DOCUMENT_STORE=local` and
   `NANOBPM_DOCUMENT_STORE_PATH=<data-dir>/external/documents`.
+- **Documents at go-live.** (https://github.com/nanobpm/nano-bpm/issues/4548)
+  The drain also stops uploads, deletions and the expiry sweep (503;
+  downloads go on). It waits for the change under way before it reads `F`,
+  so no document change is later than `F`, and the ticket names the last one
+  (`documents`). The standby applies every change up to it, syncs the
+  directory, and sends an inventory digest (each document's id, metadata,
+  which holds the content hash, and content size) with its engine digest;
+  the source fences only when both match its own. Content is hashed before
+  the drain, not during the pause: the standby checks every document once
+  while it tails, and each later change as it applies it. An aborted drain
+  lifts the pause. `go-live`, and every start of a node that took over,
+  refuse a document store other than `<data-dir>/external/documents` when
+  that directory exists. An attach creates it, also for an empty store.
+  From then on `follow`, `go-live` (also with `--source-unreachable`) and
+  a server start fail when it is missing, and never create it again. The new leader notes its first stored, deleted or
+  expired document in `handover.json` (`documents_changed`) before it makes
+  the change, and a rollback is then refused. It sets `activated` with it,
+  which a release from before `documents_changed` honours, so that release
+  refuses too. The source counts the document changes the standby lacks,
+  with the events, before it pauses anything. An upload or deletion is
+  answered only once it is durable, and the attach syncs the documents
+  stored before it, so a rollback after a power loss finds them all. The
+  standby applies only the last change of a batch to each document and
+  keeps the old content until the new one is on disk: a follower cut off
+  there leaves the document whole, or visibly incomplete, which
+  `--source-unreachable` refuses.
 - **Unknown events.** A record this release cannot decode stops `follow`
   with the typed `TailError::UnknownVariant` and exit code 4. Nothing after
   it is journaled or applied, so the standby cannot reach the source's
