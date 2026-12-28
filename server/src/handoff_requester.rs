@@ -182,6 +182,12 @@ impl ServerImpl {
                 );
                 return;
             }
+            // The vote never moves to a log stamped below its own epoch.
+            if let Some(core) = self.raft.get(partition)
+                && !self.stamp_transferred_epoch(partition, &core)
+            {
+                return;
+            }
             let offer = (incumbent, offer.offered);
             if !self.complete_handoff_preparation(partition, offer) {
                 return;
@@ -292,6 +298,15 @@ impl ServerImpl {
             );
             return false;
         };
+        // #4684: this node's own newer copy is never lost to the receiver.
+        let followed = expected
+            .map(|(epoch, _)| epoch)
+            .or(handoff.map(|o| o.offered));
+        if let Some(epoch) = followed
+            && !self.keep_newer_copy(p, epoch).await
+        {
+            return false;
+        }
         let transport = self.raft_transport_for_start().await;
         // A fresh receiver: empty log, vote and committed state, so the new leader
         // never meets a divergent committed prefix (issue #1454).

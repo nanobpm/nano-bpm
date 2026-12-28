@@ -94,8 +94,11 @@ pub(crate) fn stamped_epoch(dir: &Path) -> Result<Option<u64>> {
     Ok(read_json::<Stamp>(&stamp_path(dir))?.map(|s| s.epoch))
 }
 
-/// Durably records that the log in `dir` belongs to promotion `epoch`.
+/// Durably records that the log in `dir` belongs to promotion `epoch`. Never
+/// lowers a stamp: one log only ever moves to newer epochs, and a new lineage
+/// starts in an empty directory.
 pub(crate) fn stamp(dir: &Path, epoch: u64) -> Result<()> {
+    let epoch = stamped_epoch(dir)?.map_or(epoch, |seen| seen.max(epoch));
     let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
     write_atomic(&stamp_path(dir), &bytes)
 }
@@ -154,8 +157,17 @@ pub(crate) fn discard(dir: &Path) -> Result<()> {
 }
 
 /// Moves a resumable lineage aside for the operator, because another node
-/// already leads a different one. Returns where it went.
-pub(crate) fn set_aside(dir: &Path, epoch: u64) -> Result<PathBuf> {
+/// already leads a different one. Returns where it went, `None` when there
+/// was nothing to keep. While a promotion is still forming, the directory it
+/// moved aside holds the history, not `dir`.
+pub(crate) fn set_aside(dir: &Path, epoch: u64) -> Result<Option<PathBuf>> {
+    let kept = superseded_dir(dir);
+    let forming = stamped_epoch(dir)?.is_none() && kept.try_exists()?;
+    let source = if forming { kept.as_path() } else { dir };
+    if !source.try_exists()? {
+        discard(dir)?;
+        return Ok(None);
+    }
     let mut n = 0u32;
     let target = loop {
         let candidate = sibling(dir, &format!(".diverged-{epoch}-{n}"));
@@ -164,9 +176,10 @@ pub(crate) fn set_aside(dir: &Path, epoch: u64) -> Result<PathBuf> {
         }
         n += 1;
     };
-    std::fs::rename(dir, &target)?;
+    std::fs::rename(source, &target)?;
     sync_parent(dir)?;
-    Ok(target)
+    discard(dir)?;
+    Ok(Some(target))
 }
 
 fn tip(dir: &Path, epoch: u64) -> Result<History> {
@@ -320,6 +333,36 @@ mod tests {
         let found = inspect(&dir, true).unwrap();
         assert_eq!(found.kind, LocalKind::Forming);
         assert_eq!(found.history, history(2, 9));
+    }
+
+    /// #4773 review: a hand-off reserved at a higher epoch than it was
+    /// offered must not fall back to the offer when its receiver is rebuilt.
+    #[test]
+    fn a_stamp_is_never_lowered() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "log");
+        stamp(&dir, 11).unwrap();
+        stamp(&dir, 2).unwrap();
+        assert_eq!(stamped_epoch(&dir).unwrap(), Some(11));
+    }
+
+    /// #4773 review: the copy of an interrupted promotion is what it moved
+    /// aside, and nothing of the attempt is left to be formed again.
+    #[test]
+    fn setting_a_forming_lineage_aside_keeps_the_old_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "old");
+        begin(&dir, 3, history(2, 9)).unwrap();
+        dir_with(root.path(), "partial");
+        let kept = set_aside(&dir, 2).unwrap().expect("a copy");
+        assert_eq!(content(&kept).as_deref(), Some("old"));
+        assert_no_leftovers(&dir);
+        let left = inspect(&dir, true).unwrap();
+        assert_eq!(
+            (left.kind, left.history),
+            (LocalKind::Original, History::default())
+        );
+        assert_eq!(set_aside(&dir, 2).unwrap(), None, "nothing left to keep");
     }
 
     #[test]

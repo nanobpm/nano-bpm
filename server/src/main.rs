@@ -25264,8 +25264,7 @@ impl ServerImpl {
             // #4684: what this node may lead waits for its peers' answers.
             server
                 .read_lineages_at_boot(|p| {
-                    adopted.contains_key(&p)
-                        || promoted.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
+                    promoted.as_ref().is_some_and(|m| m.epoch_of(p).is_some())
                 })
                 .await;
 

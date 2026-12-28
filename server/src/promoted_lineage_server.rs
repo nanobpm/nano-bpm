@@ -1402,6 +1402,9 @@ impl ServerImpl {
                 false
             }
             PinRelease::RetireThenRelease => {
+                if !self.stamp_transferred_epoch(p, part) {
+                    return false;
+                }
                 if !self.supersede_adoption_before_leading(p, None) {
                     return false;
                 }
@@ -1508,11 +1511,24 @@ impl ServerImpl {
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
     ) {
-        let me = u64::from(self.engine.topology().node_id);
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
         if self.raft_registry().get(p).is_some() {
             return;
         }
+        self.host_adopted_receiver_locked(p, adopted, engine, transport)
+            .await;
+    }
+
+    /// [`Self::host_adopted_receiver`] under `p`'s rebuild lock, with no live
+    /// member of `p`.
+    pub(crate) async fn host_adopted_receiver_locked(
+        &self,
+        p: u64,
+        adopted: adopted_lineage::AdoptedPartition,
+        engine: DeepthiHandle,
+        transport: Arc<dyn crate::raft_net::RaftTransport>,
+    ) {
+        let me = u64::from(self.engine.topology().node_id);
         // #4303: a reserved hand-off's member directory holds the lineage the
         // incumbent transferred (or was transferring) onto this node's durable
         // receiver log, possibly with this node already its sole voter:

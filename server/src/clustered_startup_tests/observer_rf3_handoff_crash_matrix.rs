@@ -297,3 +297,156 @@ async fn concurrent_promotions_host_one_receiver_that_completes_the_handoff() {
     );
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// An owned partition of node 1, its data directory, and the cluster.
+async fn owned_with_root() -> (
+    Vec<ServerImpl>,
+    Vec<tokio::task::JoinHandle<()>>,
+    u64,
+    tempfile::TempDir,
+) {
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::LeaderDurable).await;
+    let node = &nodes[1];
+    let topology = node.engine.topology();
+    let p = (0..3u64)
+        .find(|p| topology.leader_of(*p) == topology.node_id)
+        .expect("an owned partition");
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(node, root.path());
+    (nodes, handles, p, root)
+}
+
+/// Stops node 1's member of `p` and forgets its process state.
+async fn restart_member(node: &ServerImpl, p: u64) {
+    let core = node.raft_registry().get(p).expect("core");
+    core.raft.shutdown().await.ok();
+    drop(core);
+    node.raft_registry().remove_for_test(p);
+    node.handoff_reservation
+        .lock()
+        .expect("reservations")
+        .remove(&p);
+    node.restart_lineage_gate();
+}
+
+/// #4773 review: a restarted hand-off target that may be the sole voter waits
+/// for its peers like every other copy, and reports what it holds, under the
+/// epoch the reservation assigned rather than the lower one it was offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserved_voter_is_gated_under_its_transferred_epoch_after_a_restart() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    // An older lineage of this member raises the reservation above the offer.
+    let marker = node.formed_epoch_marker(p).expect("marker path");
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("dir");
+    std::fs::write(&marker, "500").expect("marker");
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    let committed = drive_to(node, p, 99, CrashPoint::Confirmation)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    // A real transfer starts from the incumbent's snapshot.
+    let core = node.raft_registry().get(p).expect("core");
+    core.raft.trigger().snapshot().await.expect("snapshot");
+    assert!(
+        eventually(|| matches!(
+            crate::raft::probe_handoff_target_dir(&dir),
+            Ok(crate::raft::HandoffTargetDir::Seeded(_))
+        ))
+        .await,
+        "the snapshot is published"
+    );
+    drop(core);
+    let stamped = crate::self_promotion::stamped_epoch(&dir).expect("stamp");
+    assert!(
+        stamped.is_some_and(|e| e > 500),
+        "stamped with the transferred epoch before the vote moves: {stamped:?}"
+    );
+
+    restart_member(node, p).await;
+    node.read_lineages_at_boot(|_| false).await;
+    assert!(node.lineage_held(p), "it waits for its peers");
+    let (epoch, entries) = node.known_disk_copy(p).expect("its copy is reported");
+    assert_eq!(Some(epoch), stamped);
+    assert!(entries > committed, "every committed entry is counted");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: proposals stay held when the transferred epoch cannot be
+/// made durable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unstampable_handoff_is_not_released() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    assert!(
+        node.handle_promotion(p, 99, u64::from(OBSERVER)).await,
+        "adopted"
+    );
+    drive_to(node, p, 99, CrashPoint::Confirmation)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    let stamp = dir.join("lineage.json");
+    std::fs::remove_file(&stamp).expect("the receiver was stamped");
+    std::fs::create_dir(&stamp).expect("block the stamp");
+    assert!(!node.release_adoption_after_handoff(p).await, "refused");
+    std::fs::remove_dir(&stamp).expect("unblock");
+    assert!(node.release_adoption_after_handoff(p).await, "retried");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: boot inspection waits for a rebuild of the partition, and a
+/// promotion that comes first keeps this node's newer copy before any
+/// hand-off can discard it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_during_boot_keeps_the_newer_copy_on_disk() {
+    let (nodes, handles, p, root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    drive_to(node, p, 99, CrashPoint::Released)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    restart_member(node, p).await;
+    // What this process remembers of the hand-off is gone too.
+    node.promotion_epoch.lock().expect("register").remove(&p);
+
+    let guard = node.partition_rebuild_lock(p).lock_owned().await;
+    {
+        let mut boot = Box::pin(node.read_lineages_at_boot(|_| false));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut boot)
+                .await
+                .is_err(),
+            "boot does not touch a directory a rebuild owns"
+        );
+    }
+    drop(guard);
+
+    assert!(node.handle_promotion(p, 200, observer).await, "adopted");
+    let kept = || {
+        let raft = dir.parent().expect("raft dir");
+        std::fs::read_dir(raft)
+            .expect("listing")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".diverged-900-"))
+            .count()
+    };
+    assert_eq!(kept(), 1, "the newer copy is kept under {:?}", root.path());
+    assert_eq!(
+        node.known_disk_copy(p),
+        Some((0, 0)),
+        "an empty directory is left on record, so hosting can be retried"
+    );
+    node.read_lineages_at_boot(|_| false).await;
+    assert!(
+        !node.lineage_held(p),
+        "a member already hosted is not inspected again"
+    );
+    assert!(node.keep_newer_copy(p, 200).await);
+    assert_eq!(kept(), 1, "a retry does not archive again");
+    shutdown_cluster(&nodes, handles).await;
+}

@@ -39,6 +39,8 @@ pub(crate) struct LineageState {
     forming: Mutex<HashMap<u64, History>>,
     /// The epoch each led lineage is durably stamped with.
     stamped: Mutex<HashMap<u64, u64>>,
+    /// Partitions whose disk was read before their first member was hosted.
+    read: Mutex<HashSet<u64>>,
     disk_read: AtomicBool,
     peers_settled: AtomicBool,
 }
@@ -94,6 +96,29 @@ impl LineageView {
             .get(&node)
             .and_then(|r| r.partitions.as_ref())
             .is_none_or(|parts| parts.get(&p).is_some_and(|r| r.leads))
+    }
+}
+
+#[cfg(test)]
+impl ServerImpl {
+    /// Forgets what a process restart forgets of the lineage gate.
+    pub(crate) fn restart_lineage_gate(&self) {
+        let l = &self.lineage;
+        locked(&l.disk).clear();
+        locked(&l.held).clear();
+        locked(&l.declined).clear();
+        locked(&l.followed).clear();
+        locked(&l.forming).clear();
+        locked(&l.stamped).clear();
+        locked(&l.read).clear();
+        l.disk_read.store(false, Ordering::SeqCst);
+    }
+
+    /// The epoch and length of the copy of `p` the gate knows of.
+    pub(crate) fn known_disk_copy(&self, p: u64) -> Option<(u64, u64)> {
+        locked(&self.lineage.disk)
+            .get(&p)
+            .map(|l| (l.history.epoch, l.history.entries))
     }
 }
 
@@ -340,27 +365,143 @@ impl ServerImpl {
         if !self.lineage_gated() {
             return;
         }
-        let topology = self.engine.topology().clone();
-        for p in topology.replica_partitions() {
-            let Some(dir) = self.raft_member_dir(p).filter(|_| !skip(p)) else {
+        for p in self.engine.topology().clone().replica_partitions() {
+            if skip(p) {
                 continue;
-            };
-            let owned = topology.is_local(p);
-            let read =
-                tokio::task::spawn_blocking(move || self_promotion::inspect(&dir, owned)).await;
-            let read = read.unwrap_or_else(|e| Err(std::io::Error::other(e)));
-            match read {
-                // Another member's first lineage: this node only ever held an
-                // in-memory copy of it.
-                Ok(found) if !owned && found.kind != LocalKind::Stamped => {}
-                Ok(found) => {
-                    locked(&self.lineage.disk).insert(p, found);
-                    locked(&self.lineage.held).insert(p, "starting".to_string());
-                }
-                Err(e) => self.hold_lineage(p, format!("its data cannot be read: {e}")),
+            }
+            // An inbound promotion may already be rebuilding `p`: it reads the
+            // disk itself, under the same lock, before it installs a member.
+            let _guard = self.partition_rebuild_lock(p).lock_owned().await;
+            if let Err(e) = self.read_lineage_once(p).await {
+                self.hold_lineage(p, format!("its data cannot be read: {e}"));
+            } else if self.raft.get(p).is_none() && locked(&self.lineage.disk).contains_key(&p) {
+                locked(&self.lineage.held).insert(p, "starting".to_string());
             }
         }
         self.lineage.disk_read.store(true, Ordering::SeqCst);
+    }
+
+    /// The hand-off of `p` that may have made this node its sole voter: it is
+    /// reserved, and its directory holds only the transferred lineage.
+    fn reserved_handoff(
+        &self,
+        p: u64,
+    ) -> std::io::Result<Option<crate::adopted_lineage::AdoptedPartition>> {
+        let Some(root) = self.observer_promotion_root() else {
+            return Ok(None);
+        };
+        let record = crate::adopted_lineage::read_record(&root).map_err(std::io::Error::other)?;
+        Ok(record
+            .and_then(|r| r.of(p))
+            .filter(|e| e.handoff_reserved && !e.handoff_preparing))
+    }
+
+    /// Reads this node's copy of `p`. The caller holds the rebuild lock, and
+    /// no live member uses the directory.
+    async fn read_lineage(&self, p: u64, dir: PathBuf) -> std::io::Result<LocalLineage> {
+        let reserved = self.reserved_handoff(p)?;
+        let owned = self.engine.topology().is_local(p);
+        let mut found = tokio::task::spawn_blocking(move || self_promotion::inspect(&dir, owned))
+            .await
+            .map_err(std::io::Error::other)??;
+        if let Some(entry) = reserved
+            && found.kind != LocalKind::Forming
+        {
+            // A crash may have come before the receiver's stamp.
+            found.kind = LocalKind::Stamped;
+            found.history.epoch = found.history.epoch.max(entry.offered_handoff_epoch());
+        }
+        Ok(found)
+    }
+
+    /// Reads what the disk held of `p` before this process hosts its first
+    /// member, once. A copy that could not be read is tried again.
+    async fn read_lineage_once(&self, p: u64) -> std::io::Result<()> {
+        let unread = if self.lineage.disk_read.load(Ordering::SeqCst) {
+            self.lineage_held(p) && !locked(&self.lineage.disk).contains_key(&p)
+        } else {
+            !locked(&self.lineage.read).contains(&p)
+        };
+        let Some(dir) = self.raft_member_dir(p).filter(|_| unread) else {
+            return Ok(());
+        };
+        let reserved = self.reserved_handoff(p)?;
+        let resumable = match &reserved {
+            // An unseeded target never held the vote: it starts afresh.
+            Some(_) => matches!(
+                crate::raft::probe_handoff_target_dir(&dir)?,
+                crate::raft::HandoffTargetDir::Seeded(_)
+            ),
+            // A plain adoption never resumes its old directory (#3704).
+            None => self.receiver_adopted_for(p).is_none(),
+        };
+        if resumable {
+            let found = self.read_lineage(p, dir).await?;
+            // Another member's first lineage: this node only ever held an
+            // in-memory copy of it.
+            if self.engine.topology().is_local(p) || found.kind == LocalKind::Stamped {
+                locked(&self.lineage.disk).insert(p, found);
+            }
+        }
+        locked(&self.lineage.read).insert(p);
+        Ok(())
+    }
+
+    /// Before a receiver of the lineage at `epoch` replaces the retired member
+    /// of `p`: a copy on disk of a newer lineage is kept for the operator.
+    /// `false`: it could not be read or kept, so nothing may replace it. The
+    /// caller holds the rebuild lock.
+    pub(crate) async fn keep_newer_copy(&self, p: u64, epoch: u64) -> bool {
+        if !self.lineage_gated() {
+            return true;
+        }
+        if let Err(e) = self.read_lineage_once(p).await {
+            self.hold_lineage(p, format!("its data cannot be read: {e}"));
+            return false;
+        }
+        let copy = locked(&self.lineage.disk).get(&p).copied();
+        match copy {
+            Some(l) if l.history.entries > 0 && l.history.epoch > epoch => {
+                self.set_copy_aside(p, l).await
+            }
+            _ => true,
+        }
+    }
+
+    /// Moves this node's diverged copy of `p` aside. What is left is an empty
+    /// directory, and recorded as one: hosting a receiver can be retried.
+    async fn set_copy_aside(&self, p: u64, local: LocalLineage) -> bool {
+        let Some(dir) = self.raft_member_dir(p) else {
+            return true;
+        };
+        let epoch = local.history.epoch;
+        let kept = tokio::task::spawn_blocking(move || self_promotion::set_aside(&dir, epoch))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        match kept {
+            Ok(kept) => {
+                if let Some(kept) = kept {
+                    tracing::error!(
+                        partition = p,
+                        "leader-durable: the live leader holds less than this node's own copy; \
+                         the two diverged and the leader's wins. This node's copy is kept in {} \
+                         (#4684)",
+                        kept.display()
+                    );
+                }
+                let empty = LocalLineage {
+                    history: History::default(),
+                    kind: LocalKind::Original,
+                };
+                locked(&self.lineage.disk).insert(p, empty);
+                locked(&self.lineage.stamped).remove(&p);
+                true
+            }
+            Err(e) => {
+                self.hold_lineage(p, format!("its diverged copy cannot be kept: {e}"));
+                false
+            }
+        }
     }
 
     /// Boot, once the peers had their time to come up: hosts what this node
@@ -416,10 +557,7 @@ impl ServerImpl {
             && let Some(dir) = self.raft_member_dir(p)
         {
             // A member that ran since boot left more than what was read then.
-            let owned = self.engine.topology().is_local(p);
-            let read =
-                tokio::task::spawn_blocking(move || self_promotion::inspect(&dir, owned)).await;
-            match read.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+            match self.read_lineage(p, dir).await {
                 Ok(found) => {
                     locked(&self.lineage.disk).insert(p, found);
                     local = found;
@@ -430,7 +568,31 @@ impl ServerImpl {
                 }
             }
         }
+        let reserved = match self.reserved_handoff(p) {
+            Ok(entry) => entry.filter(|_| local.history.entries > 0),
+            Err(e) => {
+                self.hold_lineage(p, format!("its adoption record cannot be read: {e}"));
+                return None;
+            }
+        };
         let (verdict, peer, reason) = self.lineage_verdict(p, local.history, view, false);
+        if let Some(entry) = reserved {
+            // The incumbent still leading the lineage it was transferring
+            // means the vote never moved: its receiver goes on from here.
+            let resumes = match (verdict, peer) {
+                (LineageVerdict::Lead, _) => true,
+                (LineageVerdict::Yield(i), Some(PeerLineage::Leads(theirs))) => {
+                    theirs.epoch == entry.epoch
+                        && self.lineage_peers(p).0.get(i).map(|&n| u64::from(n))
+                            == Some(entry.leader)
+                }
+                _ => false,
+            };
+            if resumes {
+                self.resume_reserved_handoff(p, entry, local).await;
+                return Some(verdict);
+            }
+        }
         match verdict {
             LineageVerdict::Lead if local.kind == LocalKind::Forming => {
                 drop(guard);
@@ -465,25 +627,37 @@ impl ServerImpl {
         Some(verdict)
     }
 
+    /// Resumes the durable receiver of a reserved hand-off once the gate let
+    /// it: as the voter it may have become, with proposals held until the
+    /// reservation is retired. The caller holds the rebuild lock.
+    async fn resume_reserved_handoff(
+        &self,
+        p: u64,
+        entry: crate::adopted_lineage::AdoptedPartition,
+        local: LocalLineage,
+    ) {
+        let Some(engine) = self
+            .retire_and_resolve_engine(p, RebuildEngineMode::Receiver)
+            .await
+        else {
+            return self.hold_lineage(p, "it has no healthy engine".to_string());
+        };
+        // The register still names the lineage the hand-off came from.
+        locked(&self.lineage.followed).insert(p, local.history.epoch);
+        let transport = self.raft_transport_for_start().await;
+        self.host_adopted_receiver_locked(p, entry, engine, transport)
+            .await;
+        self.unhold_lineage(p);
+    }
+
     /// Another node leads `p`: joins it with an empty log. A local copy that
     /// reaches further than the leader's is kept for the operator.
     async fn follow_live_leader(&self, p: u64, local: LocalLineage, theirs: History) {
         if local.history > theirs
-            && let Some(dir) = self.raft_member_dir(p)
+            && local.history.entries > 0
+            && !self.set_copy_aside(p, local).await
         {
-            match self_promotion::set_aside(&dir, local.history.epoch) {
-                Ok(kept) => tracing::error!(
-                    partition = p,
-                    "leader-durable: the live leader holds less than this node's own copy; the \
-                     two diverged and the leader's wins. This node's copy is kept in {} (#4684)",
-                    kept.display()
-                ),
-                Err(e) => {
-                    self.hold_lineage(p, format!("its diverged copy cannot be kept: {e}"));
-                    return;
-                }
-            }
-            locked(&self.lineage.disk).remove(&p);
+            return;
         }
         if self.raft.get(p).is_none() {
             let me = u64::from(self.engine.topology().node_id);
@@ -785,7 +959,7 @@ impl ServerImpl {
     }
 
     /// A hand-off receiver replaced the local copy of `p`. Its directory is
-    /// stamped with the incumbent's `epoch`, so a restart knows which lineage
+    /// stamped with the transferred `epoch`, so a restart knows which lineage
     /// it holds.
     pub(crate) fn stamp_handoff_receiver(&self, p: u64, epoch: Option<u64>) {
         let Some(dir) = self.raft_member_dir(p).filter(|_| self.lineage_gated()) else {
@@ -800,6 +974,32 @@ impl ServerImpl {
         locked(&self.lineage.disk).remove(&p);
         locked(&self.lineage.stamped).remove(&p);
         locked(&self.lineage.forming).remove(&p);
+    }
+
+    /// Stamps the durable hand-off target `part` of `p` with the epoch its
+    /// reservation assigned, which can be above the offered one. Required
+    /// before the vote moves and before proposals are released: work
+    /// acknowledged under a lower stamp would lose to a superseded copy after
+    /// a restart. `false`: not durable, do neither.
+    pub(crate) fn stamp_transferred_epoch(&self, p: u64, part: &RaftPartition) -> bool {
+        let reserved = locked(&self.handoff_reservation).get(&p).map(|h| h.epoch);
+        let (Some(epoch), Some(dir)) = (reserved, self.raft_member_dir(p)) else {
+            return true;
+        };
+        if !self.lineage_gated() || !part.has_durable_log() {
+            return true;
+        }
+        match self_promotion::stamp(&dir, epoch) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "hand-off: the transferred epoch {epoch} is not durable; writes stay \
+                     refused: {e} (#4684)"
+                );
+                false
+            }
+        }
     }
 }
 
