@@ -28,10 +28,9 @@ async fn boot_group(tag: &str) -> Group {
         let dir = unique_log_dir(&format!("{tag}-{id}"));
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         let log_dir = Some(dir.clone());
-        let part =
-            RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), log_dir, false)
-                .await
-                .expect("boot member");
+        let part = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), log_dir)
+            .await
+            .expect("boot member");
         cluster.register(0, id, part.raft.clone());
         parts.push(Arc::new(part));
         dirs.push(dir);
