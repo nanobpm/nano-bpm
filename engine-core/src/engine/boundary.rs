@@ -2815,6 +2815,9 @@ impl Engine {
         {
             self.terminate_subprocess_scope(log, instance_key, element_instance_key);
         }
+        for event in self.adhoc_inner_scope_teardown(instance_key, element_instance_key) {
+            self.emit(log, event);
+        }
         if let Some(child) = self.call_activity_child_of(element_instance_key) {
             for event in self.discard_instance_events(child) {
                 self.emit(log, event);

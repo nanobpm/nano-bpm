@@ -27,6 +27,18 @@ use super::*;
 use crate::command::{ActivateElementInstruction, MoveInstruction, VariableInstruction};
 use crate::model_capability::adhoc_container_capabilities;
 
+/// The capability name (#4761) of a modification releasing the ad-hoc tools it
+/// terminates from their container, where a previous release left the container
+/// waiting for them. It also covers the two cases that would strand such a
+/// container: a tool the modification activates in it joins its active set,
+/// and terminating an `#innerInstance` ends the tool inside. A replicated partition activates it only through the
+/// generic one-way latch (#4237), so every replica switches at the same applied
+/// entry, and a release that does not know the name fails closed on the
+/// `CapabilitiesActivated` record (the replay fence). A host no other binary
+/// replicates runs it without the latch
+/// ([`Engine::set_adhoc_terminated_tool_release`]).
+pub const ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY: &str = "adhoc-terminated-tool-release-v1";
+
 /// One validated activation: where it lands and which variables go where.
 struct PlannedActivation {
     element_id: ElementId,
@@ -933,7 +945,29 @@ impl Engine {
                 }
             }
 
-            if on_element.is_empty() {
+            let as_tool = self.activates_as_adhoc_tool(instance_key, scope, &planned.element_id);
+            if as_tool
+                && self
+                    .multi_instance_of(instance_key, &planned.element_id)
+                    .is_some()
+            {
+                self.open_multi_instance_adhoc_tool(
+                    log,
+                    queue,
+                    instance_key,
+                    planned.element_id,
+                    scope,
+                    on_element,
+                );
+            } else if as_tool {
+                queue.push_back(Step::ActivateAdHocTool {
+                    instance_key,
+                    container_key: scope,
+                    element_id: planned.element_id,
+                    variables: on_element.into_iter().flatten().collect(),
+                    path_root: None,
+                });
+            } else if on_element.is_empty() {
                 queue.push_back(Step::Activate {
                     instance_key,
                     element_id: planned.element_id,
@@ -960,6 +994,7 @@ impl Engine {
             };
             let parent = self.scope_of(instance_key, eik);
             self.release_mi_child(log, instance_key, eik, parent);
+            self.release_terminated_adhoc_tool(log, instance_key, eik, parent);
             self.note_ended_adhoc_path(instance_key, eik, &mut ended_paths);
             self.terminate_element_instance(log, instance_key, eik, &element_id);
             terminated_any = true;
@@ -1003,6 +1038,12 @@ impl Engine {
     ) -> Key {
         let key = self.mint_key();
         let element_id = scope_id.to_string();
+        if self.activates_as_adhoc_tool(instance_key, parent, scope_id) {
+            for event in self.adhoc_tool_scope_events(instance_key, parent, key, scope_id) {
+                self.emit(log, event);
+            }
+            return key;
+        }
         for event in [
             Event::ElementActivating {
                 instance_key,
@@ -1204,6 +1245,32 @@ impl Engine {
         }
     }
 
+    /// Activates the multi-instance sub-process tool `element_id` of the ad-hoc
+    /// container `container_key` (#4761): its body is the tool the container
+    /// waits for, seeded with `locals`, and then fans out one child per item.
+    fn open_multi_instance_adhoc_tool(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        instance_key: Key,
+        element_id: ElementId,
+        container_key: Key,
+        locals: Vec<BTreeMap<String, Value>>,
+    ) {
+        let body_key = self.open_flow_scope(log, instance_key, &element_id, container_key);
+        for variables in locals {
+            for event in self.propagated_updates(instance_key, body_key, variables, true, &[]) {
+                self.emit(log, event);
+            }
+        }
+        queue.push_back(Step::RetryMiBodyActivation {
+            instance_key,
+            element_id,
+            body_key,
+            scope: self.scope_of(instance_key, body_key),
+        });
+    }
+
     /// [`Step::ActivateSeededJoin`]: seed the join instance a modification's
     /// activation takes over, then run the guarded activation. The waiting
     /// instance (or, if none waits, a freshly opened one) gets its variable
@@ -1296,6 +1363,98 @@ impl Engine {
         }
     }
 
+    /// The ad-hoc counterpart of [`Self::release_mi_child`] (#4761): when
+    /// `inner_key`, about to be terminated, is the `#innerInstance` of a tool
+    /// of `container_key`, that tool leaves the container's active set without
+    /// output, so the container drains once its other tools finish. Terminating
+    /// a tool ends its inner instance too, unless a parked boundary still needs
+    /// it: then the path is outstanding and the tool stays counted.
+    fn release_terminated_adhoc_tool(
+        &mut self,
+        log: &mut Vec<Event>,
+        instance_key: Key,
+        inner_key: Key,
+        container_key: Key,
+    ) {
+        if !self.releases_terminated_adhoc_tools() {
+            return;
+        }
+        if let Some(tool) = self.adhoc_member_of_inner(instance_key, container_key, inner_key) {
+            for event in self.release_adhoc_tool(instance_key, container_key, tool) {
+                self.emit(log, event);
+            }
+        }
+    }
+
+    /// What terminating `inner_key` ends inside it when it is an ad-hoc
+    /// `#innerInstance` (#4761): like any flow scope it takes its tool with it,
+    /// and with that the compensation of what completed inside the tool. One the
+    /// cascade reached is already empty. Compensation recorded on `inner_key`
+    /// itself belongs to its execution path, which another branch may still be
+    /// running: [`Self::adhoc_terminated_paths_compensation_cleared`] decides it.
+    pub(super) fn adhoc_inner_scope_teardown(
+        &mut self,
+        instance_key: Key,
+        inner_key: Key,
+    ) -> Vec<Event> {
+        if !self.releases_terminated_adhoc_tools()
+            || !self.adhoc_path_scope(
+                instance_key,
+                self.scope_of(instance_key, inner_key),
+                inner_key,
+            )
+        {
+            return Vec::new();
+        }
+        let members = self.scope_descendants(instance_key, inner_key);
+        if members.is_empty() {
+            return Vec::new();
+        }
+        self.torn_down_scopes.insert(inner_key);
+        let mut events = self.element_teardown_events(instance_key, &members, None);
+        if let Some(instance) = self.state.instances.get(&instance_key) {
+            events.extend(Self::compensation_cleared_event(
+                instance,
+                members.into_iter().collect(),
+            ));
+        }
+        events
+    }
+
+    /// Whether `eik` is an `#innerInstance` of the ad-hoc container `scope`.
+    fn adhoc_path_scope(&self, instance_key: Key, scope: Key, eik: Key) -> bool {
+        self.is_adhoc_container(instance_key, scope)
+            && self
+                .element_id_of_instance(instance_key, eik)
+                .is_some_and(|id| id.ends_with(ADHOC_INNER_INSTANCE_ID_POSTFIX))
+    }
+
+    /// Whether `element_id`, activated by a modification in flow scope `scope`,
+    /// is a tool of the ad-hoc container `scope` (#4761). It then joins the
+    /// container's active set: a container whose other tools were terminated
+    /// is kept alive by it, and drains when it finishes.
+    fn activates_as_adhoc_tool(&self, instance_key: Key, scope: Key, element_id: &str) -> bool {
+        self.releases_terminated_adhoc_tools()
+            && self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&scope))
+                .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+                .is_some_and(|def| def.tools.iter().any(|t| t.element_id == element_id))
+    }
+
+    /// Whether a modification releases the ad-hoc tools it terminates (#4761):
+    /// the host setting ([`Self::set_adhoc_terminated_tool_release`]) or the
+    /// durable activation of [`ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`].
+    fn releases_terminated_adhoc_tools(&self) -> bool {
+        self.adhoc_terminated_tool_release
+            || self
+                .state
+                .activated_capabilities
+                .contains(ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY)
+    }
+
     /// Records the execution path of `eik`, about to be terminated, when it is
     /// an ad-hoc inner instance (#633).
     fn note_ended_adhoc_path(
@@ -1339,6 +1498,7 @@ impl Engine {
             };
             let parent = self.scope_of(instance_key, scope);
             self.release_mi_child(log, instance_key, scope, parent);
+            self.release_terminated_adhoc_tool(log, instance_key, scope, parent);
             self.note_ended_adhoc_path(instance_key, scope, ended_paths);
             self.terminate_element_instance(log, instance_key, scope, &element_id);
             scope = parent;
