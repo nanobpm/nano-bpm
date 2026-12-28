@@ -730,3 +730,97 @@ fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
         assert_eq!(written, seen.map(Value::Int).as_ref());
     }
 }
+
+fn adhoc_key(run: &Run, container: &str) -> Key {
+    run.engine
+        .instance(run.inst)
+        .unwrap()
+        .adhoc_instances
+        .iter()
+        .find(|(_, a)| a.element_id == container)
+        .map(|(key, _)| *key)
+        .unwrap()
+}
+
+fn activate_tool(run: &mut Run, container: &str, tool: &str) {
+    let ad_hoc_instance_key = adhoc_key(run, container);
+    run.apply(Command::ActivateAdHocActivities {
+        ad_hoc_instance_key,
+        activate_elements: vec![activate_element(tool)],
+        cancel_remaining: false,
+    });
+}
+
+/// A nested container whose completion is deferred (its parent's output
+/// collection is mis-typed) keeps running and can take another tool. Every path
+/// that finishes before it really completes is compensable, not only those
+/// finished by the first attempt.
+#[test]
+fn a_tool_activated_after_a_deferred_completion_is_compensated() {
+    let inner = format!(
+        r#"<bpmn:adHocSubProcess id="in">{}{}{}</bpmn:adHocSubProcess>"#,
+        activating(r#"["A"]"#),
+        compensable_task("A"),
+        compensable_task("B"),
+    );
+    let host = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["in"]' outputCollection="results" outputElement="=1" /></bpmn:extensionElements>"#;
+    // B finishes before the incident is resolved, is still running then, or was
+    // never activated.
+    for late in [Some(true), Some(false), None] {
+        let mut run = Run::start(model("p", host, &inner, ""));
+        let set_results = |run: &mut Run, value: Value| {
+            let scope_key = adhoc_key(run, "host");
+            run.apply(Command::SetVariables {
+                scope_key,
+                variables: vars(&[("results", value)]),
+                local: true,
+            });
+        };
+        set_results(&mut run, Value::Str("broken".into()));
+        run.complete("A");
+        if late.is_some() {
+            activate_tool(&mut run, "in", "B");
+        }
+        set_results(&mut run, Value::List(Vec::new()));
+        if late == Some(true) {
+            run.complete("B");
+        }
+        let incident_key = *run
+            .engine
+            .instance(run.inst)
+            .unwrap()
+            .incidents
+            .first()
+            .unwrap();
+        run.apply(Command::ResolveIncident { incident_key });
+        if late == Some(false) {
+            assert!(run.open("next").is_empty(), "B keeps the container running");
+            run.complete("B");
+        }
+        let host = run.engine.instance(run.inst).unwrap();
+        assert!(host.adhoc_instances.is_empty(), "both containers are gone");
+        run.complete("next");
+        if late.is_some() {
+            run.complete("undo-B");
+        }
+        run.complete("undo-A");
+        assert!(run.done(), "{late:?}");
+    }
+}
+
+/// The same window opens while a container waits on its `end` listeners.
+#[test]
+fn a_tool_activated_while_end_listeners_run_is_compensated() {
+    let host = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' /><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    let inner = compensable_task("A") + &compensable_task("B");
+    let mut run = Run::start(model("p", host, &inner, ""));
+    run.complete("A");
+    activate_tool(&mut run, "host", "B");
+    run.complete("B");
+    let audits = run.engine.activate_jobs("audit", "w", 5, 60_000, 0);
+    run.apply(Command::complete_job(audits[0].key));
+    run.complete("next");
+    run.complete("undo-B");
+    run.complete("undo-A");
+    assert!(run.done());
+}

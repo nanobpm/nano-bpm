@@ -3480,7 +3480,6 @@ impl Engine {
             events.extend(self.resolve_incidents_on(instance_key, container_key));
             events.extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
         }
-        events.extend(self.adhoc_path_seal_events(instance_key, container_key));
         // The output collection propagates OUT of the container to its enclosing
         // (flow) scope — for a top-level container that is the root, collapsing to
         // the flat `VariablesUpdated`. Its value is read from the container-scope
@@ -3564,6 +3563,11 @@ impl Engine {
             let completed = tool_events
                 .iter()
                 .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
+            // A deferred container still takes new tools, so its paths are not
+            // sealed until it really completes (#633).
+            if completed {
+                events.extend(self.adhoc_path_seal_events(instance_key, container_key));
+            }
             events.extend(tool_events);
             if completed {
                 events.push(Event::AdHocCompleted {
@@ -3644,6 +3648,7 @@ impl Engine {
             }
         }
 
+        events.extend(self.adhoc_path_seal_events(instance_key, container_key));
         events.push(Event::ElementCompleted {
             instance_key,
             element_instance_key: container_key,
@@ -3787,7 +3792,10 @@ impl Engine {
     /// `createCompensationSubscription`): one per path that completed a
     /// compensable activity, in the order the paths finished. Nothing can
     /// trigger them before the container completes, so they are recorded only
-    /// then, all at once. An unfinished path is being cancelled and records
+    /// then, all at once: call this only for the batch that emits the
+    /// container's `AdHocCompleted`, which removes the record read here. While
+    /// that is deferred (an incident, `end` listeners) the container can still
+    /// take new tools. An unfinished path is being cancelled and records
     /// none. The cost is the container's own paths, not the instance's
     /// compensation history.
     pub(super) fn adhoc_path_seal_events(
@@ -3801,9 +3809,7 @@ impl Engine {
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return Vec::new();
         };
-        // Only these events record in the container's own scope: once there,
-        // they are done (the container then waited on its `end` listeners).
-        if adhoc.path_ends.is_empty() || instance.compensable.has_scope(container_key) {
+        if adhoc.path_ends.is_empty() {
             return Vec::new();
         }
         let unfinished = self.adhoc_unfinished_paths(instance, adhoc, container_key);
@@ -3910,7 +3916,8 @@ impl Engine {
             None => return (Vec::new(), Vec::new()),
         };
         let scope = self.scope_of(instance_key, container_key);
-        let mut events = vec![
+        let mut events = self.adhoc_path_seal_events(instance_key, container_key);
+        events.extend([
             Event::ElementCompleted {
                 instance_key,
                 element_instance_key: container_key,
@@ -3921,7 +3928,7 @@ impl Engine {
                 container_key,
                 cancelled,
             },
-        ];
+        ]);
         let (more, followups) =
             self.leave_adhoc_container(instance_key, container_key, &element_id, scope);
         events.extend(more);
