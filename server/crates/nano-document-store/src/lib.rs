@@ -80,12 +80,26 @@ pub enum DocumentError {
     AlreadyExists(String),
     NotFound(String),
     HashMismatch(String),
-    TooLarge { size: u64, max: u64 },
+    TooLarge {
+        size: u64,
+        max: u64,
+    },
     StoreNotFound(String),
     Io(String),
+    /// The store takes no changes for now: its node hands over to another one.
+    Paused,
 }
 
 impl DocumentError {
+    /// The HTTP status and title when the server, not the request, is at fault.
+    pub fn server_failure(&self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::Io(_) => Some((500, "Internal Server Error")),
+            Self::Paused => Some((503, "Service Unavailable")),
+            _ => None,
+        }
+    }
+
     /// The problem detail both transports answer for this failure.
     pub fn detail(&self) -> String {
         match self {
@@ -100,6 +114,9 @@ impl DocumentError {
             ),
             Self::StoreNotFound(s) => format!("Document store with id '{s}' does not exist."),
             Self::Io(e) => format!("The document store failed: {e}."),
+            Self::Paused => {
+                "The document store takes no changes while this node hands over; retry.".to_string()
+            }
         }
     }
 
