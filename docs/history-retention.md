@@ -127,7 +127,8 @@ leaves the search results once it has moved.
 | `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` | Lets a node start although it cannot prove which history it owns. Set it only after you accept that loss. |
 
 - The modes above keep their meaning, but retention is less precise: it drops
-  one whole sealed file at a time.
+  one whole sealed file at a time. A file it cannot delete is an error in the
+  log; it tries again, and drops no other file until that one is gone.
 - The byte budget covers the read model and its history files together, and the
   default budget credits both as the current read-model size. Free pages in the
   read model's file are not credited. The old terminal archive

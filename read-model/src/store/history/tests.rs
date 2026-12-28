@@ -2586,3 +2586,88 @@ fn an_exchange_opens_the_history_once() {
     let taken = messages.query("SELECT COUNT(*) FROM split_answers_in");
     assert_eq!(taken, 20);
 }
+
+/// A file that cannot be deleted at first is deleted by a later pass, not only
+/// at the next start. Until then it counts, and no other file goes for it.
+#[test]
+fn a_dropped_file_that_could_not_be_deleted_is_deleted_later() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        max_instances: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=3);
+    rig.drain();
+    let files = rig.files("segment");
+    assert_eq!(files.len(), 3);
+    let taken =
+        |files: &[PathBuf]| -> u64 { files.iter().map(|f| f.metadata().unwrap().len()).sum() };
+    // Nothing deletes a directory where a file is expected.
+    let obstacle = PathBuf::from(format!("{}-wal", files[0].display()));
+    let place = obstacle.clone();
+    rig.on_step(move |name| {
+        if name == "segment unlisted, file left" && !place.is_dir() {
+            let _ = std::fs::remove_file(&place);
+            std::fs::create_dir(&place).unwrap();
+        }
+    });
+    assert!(rig.store().enforce_retention(None).is_err());
+    rig.no_hook();
+    for _ in 0..2 {
+        assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(rig.files("segment"), files);
+        assert!(rig.store().split_history_bytes() >= taken(&files));
+        assert!(rig.store().enforce_retention(None).is_err());
+    }
+    std::fs::remove_dir(&obstacle).unwrap();
+    assert_eq!(rig.store().enforce_retention(None).unwrap().segments, 1);
+    assert_eq!(rig.files("segment"), files[2..]);
+    assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
+}
+
+/// So is a file whose creation failed before it was listed.
+#[test]
+fn a_file_that_was_never_listed_is_deleted_without_a_restart() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    *rig.store().split.as_ref().unwrap().on_step.lock().unwrap() = Some(Box::new(|name| {
+        if name == "segment created, not listed" {
+            return Err(HistoryError::Database("failed".into()));
+        }
+        Ok(())
+    }));
+    assert!(rig.store().move_completed().is_err());
+    rig.no_hook();
+    assert_eq!(rig.files("segment").len(), 1);
+    rig.store().enforce_retention(None).unwrap();
+    assert!(rig.files("segment").is_empty());
+    rig.drain();
+    rig.check("moved into a new file");
+}
+
+/// Every attempt takes a new number, so what a failed one leaves unfinished
+/// must not be kept per number.
+#[test]
+fn failed_creations_leave_at_most_one_unfinished_file() {
+    let rig = Rig::new();
+    let store = &rig.store().split_on().unwrap().0.store;
+    let unfinished = || {
+        std::fs::read_dir(&rig.dir)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".new")
+            })
+            .count()
+    };
+    for id in [901, 902] {
+        // The finished file cannot get its name.
+        let name = rig.dir.join(format!("shard.history.{id}.sqlite"));
+        std::fs::create_dir(name).unwrap();
+        assert!(store.create_segment(id, 0).is_err());
+        assert_eq!(unfinished(), 1);
+    }
+    store.create_segment(903, 0).unwrap();
+    assert_eq!(unfinished(), 0);
+}

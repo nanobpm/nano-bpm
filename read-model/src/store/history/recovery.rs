@@ -159,7 +159,18 @@ impl ReadStore {
                 Ok(())
             })?;
         }
-        // Finish a creation or removal of a file that a crash interrupted.
+        self.sweep_unlisted(split)?;
+        // Only listed ones are left. Brings their schema up to this build's.
+        for id in split.store.existing_segments()? {
+            split.store.describe_segment(id)?;
+        }
+        self.confirm_split(split)?;
+        Ok(())
+    }
+
+    /// Finishes every creation or removal of a file that a crash or an error
+    /// interrupted.
+    pub(super) fn sweep_unlisted(&self, split: &Split) -> Result<(), HistoryError> {
         let (own_id, listed): (i64, Vec<u64>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -169,9 +180,9 @@ impl ReadStore {
         };
         for id in split.store.existing_segments()? {
             if listed.contains(&id) {
-                // Brings its schema up to this build's.
-                split.store.describe_segment(id)?;
-            } else if split.store.segment_owner(id)? == own_id {
+                continue;
+            }
+            if split.store.segment_owner(id)? == own_id {
                 split.store.drop_segment(id)?;
             } else {
                 // Not a leftover of this pair, so not this pair's to delete.
@@ -180,7 +191,6 @@ impl ReadStore {
                 )));
             }
         }
-        self.confirm_split(split)?;
         Ok(())
     }
 

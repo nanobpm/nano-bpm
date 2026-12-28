@@ -433,7 +433,9 @@ impl HistoryStore for SqliteHistory {
         let store_id = self.owner.load(Ordering::Acquire);
         let path = self.segment_path(id);
         // Built under another name, so a file with a segment's name is whole.
-        let tmp = path.with_extension("new");
+        // Always the same one (no segment is 0): what a failed attempt left is
+        // replaced by the next, which has another number.
+        let tmp = self.segment_path(0).with_extension("new");
         self.remove_files(&tmp)?;
         let conn = Connection::open(&tmp)?;
         // Each of the hundreds of schema statements commits. The finished file

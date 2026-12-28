@@ -89,20 +89,17 @@ impl Split {
 }
 
 impl ReadStore {
-    /// The bytes the history files take, `0` without the split. A file whose
-    /// size cannot be read counts as nothing: retention stops with an error on
-    /// it, so a budget that is too small then deletes nothing.
+    /// The bytes the history files take, `0` without the split. A dropped file
+    /// counts until it is deleted. A file whose size cannot be read counts as
+    /// nothing: retention stops with an error on it, so a budget that is too
+    /// small then deletes nothing.
     pub fn split_history_bytes(&self) -> u64 {
         let Some(split) = &self.split else {
             return 0;
         };
-        let segments = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::segments(&conn).unwrap_or_default()
-        };
-        segments
-            .iter()
-            .map(|s| split.store.segment_bytes(s.id).unwrap_or(0))
+        let ids = split.store.existing_segments().unwrap_or_default();
+        ids.iter()
+            .map(|id| split.store.segment_bytes(*id).unwrap_or(0))
             .fold(0, u64::saturating_add)
     }
 
@@ -118,6 +115,9 @@ impl ReadStore {
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = RetentionSummary::default();
         let config = split.limits();
+        // What an earlier pass could not delete still takes space. While that
+        // stays so, dropping more would lose history and free nothing.
+        self.sweep_unlisted(split)?;
         loop {
             if self.split_rebuilding()? {
                 return Ok(out);
