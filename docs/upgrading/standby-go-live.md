@@ -47,21 +47,27 @@ nanobpm-gateway-rest-server standby go-live --source <source URL> --data-dir <di
 
 `<source URL>` is the source's internal listener. `go-live` follows the source until its lag has been
 under 1,000 events and document changes for 2 seconds (`--max-lag-events`, `--ready-ms`). Before that it reads
-every document once and checks its content hash. Then the source stops writes, uploads and deletions
-(they answer 503; downloads go on), the standby applies the rest, and the source compares four things
-with its own: the engine state, what the engine goes on from (key allocator, timers, buffered
-messages), the job locks and the documents. If they agree, the source fences itself durably and the
-standby leads. If not, the source serves on and the message names what differs: remove `<dir>`, attach
-and go live again.
+every document once and checks its content hash, and both nodes read their whole history once. Then the
+source stops writes, uploads and deletions (they answer 503; downloads go on), the standby applies the
+rest, and the source compares five things with its own: the engine state, what the engine goes on from
+(key allocator, timers, buffered messages), the job locks, the documents and the history. If they agree,
+the source fences itself durably and the standby leads. Without `--serve`, start the server on `<dir>`
+yourself. Then move the client address.
 
 On 15.9 GB of data the pause was 2.6 s, without the change of the client address
 ([measurement](../adr/0074-standby-catch-up-and-planned-go-live.md#implementation-notes-measured-write-pause-4537)).
 The attach before it took 45 minutes, while the source kept serving. Go live at a quiet time: the source
 refuses to stop writes while its own read model is more than `--max-lag-events` behind.
 
-Without `--serve`, start the server on `<dir>` yourself. Then move the client address.
-
 The old source answers every request with 503 and an `x-nano-new-leader` header, also after a restart.
+Reading the history takes longer on a large data directory, but the source serves meanwhile. It
+deletes no old history until the go-live ends, so leave some free disk space. If anything
+differs, the message names it, nothing is fenced, and the source serves on:
+remove `<dir>`, attach and go live again. If it differs again, restart the source first, so that it
+takes a new base copy.
+
+Audit log entries of commands the source rejected after the base copy stay on the source.
+
 Writes paused on the source for up to `NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS` (30 s) resume if the
 go-live does not finish.
 

@@ -678,6 +678,13 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Compensation inside an ad-hoc sub-process (#633): this binary decodes a
+/// compensation-throw ad-hoc tool and replays the execution paths of a
+/// container that takes part in compensation. Deploy admission, replication
+/// and join gating follow from the model-capability registry (#2750).
+pub const FEATURE_ADHOC_COMPENSATION: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
+
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
 /// `ListDecisionEvaluations` frame carrying a `page` request with one
@@ -811,6 +818,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
+    FEATURE_ADHOC_COMPENSATION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
