@@ -4216,7 +4216,6 @@ async fn shutdown_recovery_never_resumes_an_unrecorded_adoptions_old_log() {
             volatile.sm_engine().clone(),
             node.raft_transport_for_start().await,
             Some(dir.clone()),
-            true,
         )
         .await
         .expect("durable member"),
@@ -4305,7 +4304,6 @@ async fn write_leader_log(me: u64, p: u64, dir: &std::path::Path, snapshot: bool
         DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
         Arc::new(crate::raft_net::LocalCluster::default()),
         Some(dir.to_path_buf()),
-        false,
     )
     .await
     .expect("durable member");
@@ -4355,7 +4353,6 @@ async fn a_legacy_owner_core_replicates_only_once_published() {
                 DeepthiHandle::spawn(Journal::in_memory_partition(p), 0, None),
                 Arc::new(crate::raft_net::LocalCluster::default()),
                 dir,
-                false,
                 None,
             )
             .await
@@ -4516,7 +4513,7 @@ async fn a_recorded_adoption_is_not_hosted_under_a_newer_pending_one() {
         assert!(node.peer_adoption_pending(p), "{case}");
         let engine = node.replica_engine_for(p).await.expect("replica engine");
         let transport = Arc::new(crate::raft_net::LocalCluster::default());
-        node.host_adopted_receiver(p, adopted, engine, transport, true)
+        node.host_adopted_receiver(p, adopted, engine, transport)
             .await;
 
         if newer {

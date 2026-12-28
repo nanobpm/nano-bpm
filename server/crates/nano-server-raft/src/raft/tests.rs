@@ -14243,7 +14243,7 @@ async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspensio
     });
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let candidate = Arc::new(
-        RaftPartition::bootstrap_member(0, 0, engine, transport.clone(), None, false)
+        RaftPartition::bootstrap_member(0, 0, engine, transport.clone(), None)
             .await
             .expect("boot candidate"),
     );
