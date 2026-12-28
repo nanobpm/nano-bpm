@@ -3753,7 +3753,6 @@ impl Engine {
         let running = adhoc
             .path_roots
             .iter()
-            .filter(|(inner, _)| instance.active.contains_key(inner))
             .flat_map(|(inner, root)| [*inner, *root]);
         running
             .chain(self.adhoc_parked_path_roots(instance, container_key))
@@ -3837,31 +3836,41 @@ impl Engine {
             .collect()
     }
 
-    /// Drops the compensation state of an execution path whose last running
-    /// inner instance `inner_key` is being terminated by a modification (#633):
-    /// Zeebe terminates the path's inner instance then, which deletes its
-    /// subscriptions. `None` while the path has other work, because it can
-    /// still finish, and for any other element instance.
-    pub(super) fn adhoc_terminated_path_compensation_cleared(
+    /// The container and execution path of the live inner instance `inner_key`
+    /// (#633), or `None` for any other element instance.
+    pub(super) fn adhoc_path_of(&self, instance_key: Key, inner_key: Key) -> Option<(Key, Key)> {
+        let container_key = self.scope_of(instance_key, inner_key);
+        let root = self.adhoc_path_root(instance_key, container_key, inner_key)?;
+        Some((container_key, root))
+    }
+
+    /// Drops the compensation state of the execution paths a modification
+    /// terminated (#633): Zeebe terminates a path's inner instance then, which
+    /// deletes its subscriptions. `ended` holds, per container, the `(path,
+    /// inner instance)` pairs it terminated. A path with other work keeps its
+    /// state, because it can still finish. Called once per modification, after
+    /// its terminations: one pass and one event, however many paths it ended. A
+    /// container terminated along the way already dropped its own.
+    pub(super) fn adhoc_terminated_paths_compensation_cleared(
         &self,
         instance_key: Key,
-        inner_key: Key,
+        ended: &BTreeMap<Key, BTreeSet<(Key, Key)>>,
     ) -> Option<Event> {
         let instance = self.state.instances.get(&instance_key)?;
-        let container_key = *instance.scopes.get(&inner_key)?;
-        let adhoc = instance.adhoc_instances.get(&container_key)?;
-        let root = *adhoc.path_roots.get(&inner_key)?;
-        let running_elsewhere = adhoc.path_roots.iter().any(|(inner, r)| {
-            *r == root && *inner != inner_key && instance.active.contains_key(inner)
-        });
-        if running_elsewhere
-            || self
-                .adhoc_parked_path_roots(instance, container_key)
-                .any(|r| r == root)
-        {
-            return None;
+        let mut scopes = BTreeSet::new();
+        for (container_key, paths) in ended {
+            let Some(adhoc) = instance.adhoc_instances.get(container_key) else {
+                continue;
+            };
+            let unfinished = self.adhoc_unfinished_paths(instance, adhoc, *container_key);
+            scopes.extend(
+                paths
+                    .iter()
+                    .filter(|(root, _)| !unfinished.contains(root))
+                    .flat_map(|(root, inner)| [*root, *inner]),
+            );
         }
-        Self::compensation_cleared_event(instance, BTreeSet::from([root, inner_key]))
+        Self::compensation_cleared_event(instance, scopes)
     }
 
     /// Drops the compensation state of the paths a cancelling container cuts

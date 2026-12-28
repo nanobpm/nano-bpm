@@ -577,6 +577,68 @@ fn a_path_terminated_by_a_modification_is_not_compensated() {
     }
 }
 
+/// Terminating many paths costs one pass, not one per path: ended inner
+/// instances leave the live path map, and one modification clears all the paths
+/// it ended with one event.
+#[test]
+fn terminating_many_paths_does_not_rescan_the_container_history() {
+    const PATHS: usize = 8;
+    let inner = format!(
+        r#"{}{}{}<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />
+           <bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#,
+        compensable_task("A"),
+        compensable_task("B"),
+        task("C", ""),
+    );
+    let mut tools = vec![r#""A""#; PATHS];
+    tools.push(r#""B""#);
+    let tools = format!("[{}]", tools.join(","));
+    let mut run = Run::start(model("p", &activating(&tools), &inner, ""));
+    let live_paths = |run: &Run| {
+        let host = run.engine.instance(run.inst).unwrap();
+        host.adhoc_instances
+            .values()
+            .next()
+            .unwrap()
+            .path_roots
+            .len()
+    };
+    for job in run.engine.activate_jobs("A", "w", PATHS, 60_000, 0) {
+        run.apply(Command::complete_job(job.key));
+    }
+    assert_eq!(run.open("C").len(), PATHS);
+    assert_eq!(run.compensable(), PATHS);
+    assert_eq!(
+        live_paths(&run),
+        PATHS + 1,
+        "the ended A instances are gone"
+    );
+
+    let events = run.apply(Command::ModifyInstance {
+        instance_key: run.inst,
+        activate_instructions: vec![],
+        terminate_instructions: vec![],
+        terminate_element_ids: vec!["C".into()],
+        move_instructions: vec![],
+    });
+    let clears = events
+        .iter()
+        .filter(|e| matches!(e, Event::ScopedCompensationCleared { .. }))
+        .count();
+    assert_eq!(clears, 1, "one clear for the whole modification");
+    assert_eq!(run.compensable(), 0);
+    assert_eq!(live_paths(&run), 1, "only B is left");
+    run.apply(Command::SetVariables {
+        scope_key: run.inst,
+        variables: vars(&[("stop", Value::Bool(true))]),
+        local: false,
+    });
+    run.complete("B");
+    run.complete("next");
+    run.complete("undo-B");
+    assert!(run.done());
+}
+
 /// An ad-hoc container keeps its own tools, whether it is a compensation handler
 /// itself or sits in the body of a handler or of a sub-process tool.
 #[test]

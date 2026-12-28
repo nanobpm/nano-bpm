@@ -1240,7 +1240,7 @@ impl Engine {
         let paths: Vec<Key> = scopes
             .iter()
             .filter_map(|s| instance.adhoc_instances.get(s))
-            .flat_map(|a| a.path_roots.values().copied())
+            .flat_map(|a| a.path_roots.values().chain(&a.path_ends).copied())
             .collect();
         scopes.extend(paths);
         instance.compensable.close_scopes(&mut scopes);
@@ -2875,11 +2875,6 @@ impl Engine {
             );
         }
 
-        if let Some(event) =
-            self.adhoc_terminated_path_compensation_cleared(instance_key, element_instance_key)
-        {
-            self.emit(log, event);
-        }
         self.emit(log, terminated);
     }
 }

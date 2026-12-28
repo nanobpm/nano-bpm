@@ -1882,10 +1882,11 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
-    /// The execution path of each tool activated so far, as `#innerInstance` ->
-    /// the inner instance that started the path (#633). Compensation
-    /// subscriptions are recorded in the latter. Kept until the container ends;
-    /// empty unless the container takes part in compensation.
+    /// The execution path of each LIVE tool, as `#innerInstance` -> the inner
+    /// instance that started the path (#633). Compensation subscriptions are
+    /// recorded in the latter. An entry moves to `path_ends` when its inner
+    /// instance ends, so earlier turns cost nothing here; empty unless the
+    /// container takes part in compensation.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
