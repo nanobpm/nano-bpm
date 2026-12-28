@@ -453,7 +453,7 @@ pub(super) fn refuse_unreplicable_retained_log(
 /// `approx_bytes`): `approx_bytes` ignores some variants' payloads (deploys
 /// carry whole models) and undercounts JSON escaping, so an estimate-based
 /// guard would admit commands that make undecodable AppendEntries.
-pub(super) fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+pub(super) fn admit_submission(mut s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
     // #4020: a client command that outlived its queue deadline is never
     // proposed; it gets the retryable overload rejection instead of a late
     // success the client has already given up on.

@@ -1,0 +1,109 @@
+//! #4043: bounded command admission on the non-Raft apply paths. Each test
+//! stalls a partition's engine actor and checks that a client's command is
+//! answered with the retryable overload at its queue deadline, without the
+//! actor's help, and never applies afterwards.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use nano_server_runtime::command_admission::{DEFAULT_MAX_QUEUE_WAIT, OVERLOADED_DETAIL};
+use nano_server_storage::caller_scope;
+use nanobpmn_engine_core::identity::IdentityCommand;
+
+use super::*;
+
+/// Parks `engine`'s actor until the returned sender is used or dropped.
+fn stall(engine: &DeepthiHandle) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    engine.spawn_job(move |_| {
+        let _ = rx.recv();
+    });
+    tx
+}
+
+/// Runs `fut` as a client command, bounded well past the queue budget.
+async fn as_client<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::time::timeout(DEFAULT_MAX_QUEUE_WAIT * 3, caller_scope::ingress(None, fut))
+        .await
+        .expect("answered at the queue deadline while the actor is stalled")
+}
+
+fn overloaded() -> (u16, String) {
+    (503, OVERLOADED_DETAIL.to_string())
+}
+
+#[tokio::test]
+async fn a_stalled_partition_sheds_by_key_mutations_and_creates() {
+    let server = ServerImpl::default();
+    let engine = server.engine.for_create().clone();
+    let release = stall(&engine);
+    let ran = Arc::new(AtomicBool::new(false));
+    let create_ran = Arc::clone(&ran);
+    let mutation = server.apply_partition_command(
+        1,
+        Command::CancelInstance {
+            instance_key: 1,
+            terminate_suspended: false,
+        },
+    );
+    let create = async {
+        let rx = server.submit_create_detached_on(
+            CreateAccounting::enter(&server, 1),
+            engine.clone(),
+            move |_| {
+                create_ran.store(true, Ordering::SeqCst);
+                Err::<CreatedInstanceDirect, _>((400, "ran".to_string()))
+            },
+            None,
+        );
+        ServerImpl::observe_create(rx).await
+    };
+    let stalled_mutation = stall(server.engine.by_key(1));
+    let (mutation, create) = as_client(async { tokio::join!(mutation, create) }).await;
+    assert_eq!(mutation.err(), Some(overloaded()));
+    assert_eq!(create.err(), Some(overloaded()));
+    drop((release, stalled_mutation));
+    engine.with_low(|_| ()).await;
+    assert!(!ran.load(Ordering::SeqCst), "a shed create never runs");
+}
+
+/// The detached identity owner runs its authoritative apply as the client's
+/// command: it keeps the admission mark across its plain `tokio::spawn`.
+#[tokio::test]
+async fn the_detached_identity_owner_keeps_the_admission_mark() {
+    let mut server = ServerImpl::default();
+    // Observe the owner's own answer, not the caller's shorter wait limit.
+    server.resource_deletion_proposal_limit = DEFAULT_MAX_QUEUE_WAIT * 2;
+    let command = IdentityCommand::CreateRole {
+        role_id: "shed".into(),
+        name: "shed".into(),
+        description: String::new(),
+    };
+    let release = stall(server.engine.deploy_partition());
+    let applied = as_client(server.apply_identity_command_local(command)).await;
+    let (status, detail, kind) = applied.expect_err("shed at the queue deadline");
+    assert_eq!((status, detail), overloaded());
+    assert!(kind.is_none());
+    drop(release);
+}
+
+#[tokio::test]
+async fn internal_work_on_a_stalled_partition_is_never_shed() {
+    let server = ServerImpl::default();
+    let release = stall(server.engine.by_key(1));
+    let work = caller_scope::ingress(
+        None,
+        caller_scope::internal(server.apply_partition_command(
+            1,
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+        )),
+    );
+    tokio::pin!(work);
+    let waited = tokio::time::timeout(DEFAULT_MAX_QUEUE_WAIT + Duration::from_secs(1), &mut work);
+    assert!(waited.await.is_err(), "still queued past the client budget");
+    drop(release);
+    assert_eq!(work.await.err().map(|e| e.0), Some(404), "it still ran");
+}

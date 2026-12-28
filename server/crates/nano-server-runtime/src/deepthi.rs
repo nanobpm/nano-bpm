@@ -646,49 +646,30 @@ impl DeepthiHandle {
         R: Send + 'static,
         L: Send + Sync + 'static,
     {
-        use std::sync::atomic::AtomicU8;
-        const PENDING: u8 = 0;
-        const RUNNING: u8 = 1;
-        const CANCELLED: u8 = 2;
+        use crate::command_admission::{QueueClaim, await_or_cancel};
         /// Cancels a still-queued job when the awaiting future is dropped.
-        struct CancelOnDrop(Arc<AtomicU8>);
-        impl CancelOnDrop {
-            fn cancel(&self) -> bool {
-                self.0
-                    .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            }
-        }
+        struct CancelOnDrop(Arc<QueueClaim>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
-                let _ = self.cancel();
+                let _ = self.0.try_cancel();
             }
         }
-        let state = Arc::new(AtomicU8::new(PENDING));
-        let job_state = Arc::clone(&state);
+        let claim = Arc::new(QueueClaim::default());
+        let job_claim = Arc::clone(&claim);
         let job_lease = Arc::downgrade(lease);
-        let cancel = CancelOnDrop(state);
-        let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
-            // Upgrade BEFORE claiming RUNNING: if the caller is gone the lease
+        let cancel = CancelOnDrop(claim);
+        let fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            // Upgrade BEFORE claiming the job: if the caller is gone the lease
             // may be gone too, and the job must not run unfenced.
             let job_lease = job_lease.upgrade()?;
-            let started = job_state
-                .compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-            let r = started.then(|| f(journal));
+            let r = job_claim.try_start().then(|| f(journal));
             drop(job_lease);
             r
         }));
-        match tokio::time::timeout(bound, fut.as_mut()).await {
-            Ok(r) => r.flatten(),
-            Err(_) => {
-                if cancel.cancel() {
-                    None
-                } else {
-                    fut.await.flatten()
-                }
-            }
-        }
+        await_or_cancel(Some(Instant::now() + bound), &cancel.0, fut)
+            .await
+            .flatten()
+            .flatten()
     }
 
     /// Fallible [`with_low`](DeepthiHandle::with_low): like
@@ -809,9 +790,11 @@ impl DeepthiHandle {
     /// [`try_with`](Self::try_with), but under the [`crate::command_admission`]
     /// policy. The command is rejected at once, without queueing, when the
     /// `High` lane is already slower than the wait budget (or at the depth
-    /// cap); and it is dropped unexecuted when its queue `deadline` passed
-    /// before the engine reached it. Either rejection is
-    /// [`Admitted::Overloaded`]: the command never ran, so a retry is safe.
+    /// cap); and it is withdrawn unexecuted when its queue deadline passes
+    /// before the engine reached it, answered by a timer at the deadline even
+    /// while the actor is stalled (#4043). Either rejection is
+    /// [`Admitted::Overloaded`]: the command never ran, so a retry is safe. A
+    /// command that already started is waited for, never reported unapplied.
     /// The deadline is stamped at enqueue by
     /// [`crate::command_admission::enqueue_deadline`]: engine-generated work
     /// (outside a client `ingress`) is never shed.
@@ -820,13 +803,64 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.try_with_admitted_under(crate::command_admission::CommandAdmission::get(), f)
+        self.try_with_admitted_priority(Priority::High, f).await
+    }
+
+    /// [`try_with_admitted`](Self::try_with_admitted) on an explicit lane:
+    /// creates are admitted against the `Low` lane they queue on (#4043).
+    pub async fn try_with_admitted_priority<R, F>(&self, priority: Priority, f: F) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let policy = crate::command_admission::CommandAdmission::get();
+        let deadline = crate::command_admission::enqueue_deadline_under(policy, Instant::now());
+        self.try_with_admitted_by(priority, policy, deadline, f)
             .await
+    }
+
+    /// [`try_with_admitted_priority`](Self::try_with_admitted_priority) under
+    /// an explicit `policy` and an already running `deadline`, so a command
+    /// that passes several queues spends ONE wait budget across them (#4043).
+    pub async fn try_with_admitted_by<R, F>(
+        &self,
+        priority: Priority,
+        policy: crate::command_admission::CommandAdmission,
+        deadline: Option<Instant>,
+        f: F,
+    ) -> Admitted<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        use crate::command_admission::{QueueClaim, await_or_cancel};
+        // Admission is gated on the client-work marker, NOT on a deadline
+        // existing: a zero wait budget disables shedding but must keep the
+        // independently configured hard depth cap (#4020 review).
+        let client = nano_server_storage::caller_scope::is_client_command();
+        let claim = Arc::new(QueueClaim::default());
+        let job_claim = Arc::clone(&claim);
+        let reply = Box::pin(self.try_with_priority_gated(
+            priority,
+            client.then_some(policy),
+            move |journal| {
+                job_claim
+                    .try_start_before(deadline, Instant::now())
+                    .then(|| f(journal))
+            },
+        ));
+        match await_or_cancel(deadline, &claim, reply).await {
+            Some(Ok(Some(Some(r)))) => Admitted::Ran(r),
+            Some(Ok(None)) => Admitted::Dead,
+            // Refused at the enqueue, shed on dequeue, or withdrawn by the timer.
+            Some(Err(()) | Ok(Some(None))) | None => Admitted::Overloaded,
+        }
     }
 
     /// [`try_with_admitted`](Self::try_with_admitted) under an explicit
     /// admission `policy`.
-    pub async fn try_with_admitted_under<R, F>(
+    #[cfg(test)]
+    async fn try_with_admitted_under<R, F>(
         &self,
         policy: crate::command_admission::CommandAdmission,
         f: F,
@@ -835,29 +869,9 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        use crate::command_admission::{deadline_passed, enqueue_deadline_under};
-        // Admission is gated on the client-work marker, NOT on a deadline
-        // existing: a zero wait budget disables shedding but must keep the
-        // independently configured hard depth cap (#4020 review).
-        let client = nano_server_storage::caller_scope::is_client_command();
-        let deadline = enqueue_deadline_under(policy, Instant::now());
-        let outcome = self
-            .try_with_priority_gated(Priority::High, client.then_some(policy), move |journal| {
-                if deadline_passed(deadline, Instant::now()) {
-                    None
-                } else {
-                    Some(f(journal))
-                }
-            })
-            .await;
-        let Ok(outcome) = outcome else {
-            return Admitted::Overloaded;
-        };
-        match outcome {
-            Some(Some(r)) => Admitted::Ran(r),
-            Some(None) => Admitted::Overloaded,
-            None => Admitted::Dead,
-        }
+        let deadline = crate::command_admission::enqueue_deadline_under(policy, Instant::now());
+        self.try_with_admitted_by(Priority::High, policy, deadline, f)
+            .await
     }
 
     /// Enqueues `f` to run on the engine thread (at [`Priority::High`]) without
@@ -1126,6 +1140,65 @@ mod tests {
             }
         }
         assert_eq!(ran, 1, "exactly the one admitted command ran");
+    }
+
+    /// #4043 red/green: a client command queued behind a STALLED actor is
+    /// answered `Overloaded` at its deadline, on either lane, without waiting
+    /// for the actor to reach it, and never runs afterwards.
+    #[tokio::test]
+    async fn a_stalled_actor_never_delays_the_overload_answer() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_| {
+            let _ = gate_rx.recv();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        for priority in [Priority::High, Priority::Low] {
+            let ran = Arc::clone(&ran);
+            let answer = tokio::time::timeout(
+                Duration::from_secs(5),
+                h.try_with_admitted_by(
+                    priority,
+                    crate::command_admission::CommandAdmission {
+                        max_wait_ms: 30,
+                        max_depth: 0,
+                    },
+                    Some(Instant::now() + Duration::from_millis(30)),
+                    move |_| ran.store(true, Ordering::SeqCst),
+                ),
+            )
+            .await
+            .expect("answered at the deadline while the actor is still stalled");
+            assert_eq!(answer, Admitted::Overloaded);
+        }
+        gate_tx.send(()).expect("release");
+        h.with_low(|_| ()).await;
+        assert!(!ran.load(Ordering::SeqCst), "withdrawn work never runs");
+    }
+
+    /// #4043: work already running at its deadline is waited for, never
+    /// reported as unapplied.
+    #[tokio::test]
+    async fn work_running_at_its_deadline_reports_its_outcome() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let answer = h
+            .try_with_admitted_by(
+                Priority::High,
+                crate::command_admission::CommandAdmission {
+                    max_wait_ms: 500,
+                    max_depth: 0,
+                },
+                Some(deadline),
+                move |_| {
+                    while Instant::now() < deadline + Duration::from_millis(50) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    7
+                },
+            )
+            .await;
+        assert_eq!(answer, Admitted::Ran(7));
     }
 
     /// #2275 review: a poisoned lifecycle refuses members bound BEFORE and

@@ -1,5 +1,11 @@
 //! The propose batcher.
 
+use nano_server_runtime::command_admission::{
+    CommandAdmission, QueueClaim, admit_on_enqueue, await_or_cancel, deadline_passed,
+    enqueue_deadline_under,
+};
+use nano_server_runtime::deepthi::{Admitted, Priority};
+
 use super::*;
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -15,9 +21,12 @@ pub(super) struct Submission {
     /// [`ProposeError::Overloaded`] instead of proposing it. `None` for
     /// engine-generated work, which is never shed.
     deadline: Option<std::time::Instant>,
-    /// The lane the submission was queued on, whose depth and observed wait
-    /// the batcher keeps current for the admission gate.
-    lane: Option<Arc<LaneStats>>,
+    /// Settles, exactly once, whether the batcher proposes the command or its
+    /// waiter withdraws it at the deadline (#4043).
+    claim: Arc<QueueClaim>,
+    /// The submission's slot on its lane, whose depth and observed wait the
+    /// batcher keeps current for the admission gate.
+    lane: Option<LaneReservation>,
 }
 
 /// Depth and observed queue wait of one propose-batcher lane, read by the
@@ -26,6 +35,39 @@ pub(super) struct Submission {
 pub(crate) struct LaneStats {
     pub(crate) depth: std::sync::atomic::AtomicUsize,
     pub(crate) last_wait_ms: AtomicU64,
+}
+
+/// One command's slot on a lane (#4020), released when dropped: on dequeue, or
+/// when the submitting task gives up before the enqueue (#4043).
+pub(super) struct LaneReservation(Arc<LaneStats>);
+
+impl LaneReservation {
+    /// Reserves a slot. A client command passes the admission gate, the depth
+    /// check and the reservation being ONE compare-and-update, so concurrent
+    /// submits cannot both pass at `max_depth - 1` (#4020 review). `None`:
+    /// admission refused it. Engine-generated work always gets a slot.
+    fn acquire(lane: &Arc<LaneStats>, admission: Option<CommandAdmission>) -> Option<Self> {
+        let last_wait = lane.last_wait_ms.load(Ordering::Relaxed);
+        lane.depth
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                admission
+                    .is_none_or(|policy| admit_on_enqueue(d, last_wait, policy))
+                    .then(|| d.saturating_add(1))
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(lane)))
+    }
+}
+
+impl Drop for LaneReservation {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .depth
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                Some(d.saturating_sub(1))
+            });
+    }
 }
 
 impl Submission {
@@ -52,28 +94,28 @@ impl Submission {
             resp,
             queued,
             deadline,
-            lane,
+            claim: Arc::default(),
+            lane: lane.map(LaneReservation),
         }
+    }
+
+    /// The claim the submission's waiter withdraws it through.
+    #[cfg(test)]
+    pub(crate) fn claim(&self) -> Arc<QueueClaim> {
+        Arc::clone(&self.claim)
     }
 
     /// Leaves its lane (#4020): keeps the lane's depth and observed wait
     /// current for the admission gate, and reports whether a client
     /// command outlived its queue deadline (it must then be shed, never
     /// proposed).
-    pub(crate) fn dequeue_past_deadline(&self) -> bool {
-        if let Some(lane) = &self.lane {
-            let _ = lane
-                .depth
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
-                    Some(d.saturating_sub(1))
-                });
-            lane.last_wait_ms
+    pub(crate) fn dequeue_past_deadline(&mut self) -> bool {
+        if let Some(lane) = self.lane.take() {
+            lane.0
+                .last_wait_ms
                 .store(self.queued.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
-        nano_server_runtime::command_admission::deadline_passed(
-            self.deadline,
-            std::time::Instant::now(),
-        )
+        deadline_passed(self.deadline, std::time::Instant::now())
     }
 
     /// The queued command (read-only: sizing never mutates it).
@@ -259,6 +301,29 @@ fn refuse_unbound(subs: Vec<Submission>) {
     for s in subs {
         s.reject(ProposeError::Leader);
     }
+}
+
+/// The final proposal boundary (#4043): claims every command for the entry
+/// about to be written. A client command that outlived its queue deadline
+/// while the batch was being gated, or that its waiter already withdrew, is
+/// answered [`ProposeError::Overloaded`] and left out. `items` and `subs` stay
+/// paired by index.
+pub(super) fn claim_for_proposal(
+    items: Vec<ReplicatedCommand>,
+    subs: Vec<Submission>,
+) -> (Vec<ReplicatedCommand>, Vec<Submission>) {
+    let now = std::time::Instant::now();
+    let mut claimed_items = Vec::with_capacity(items.len());
+    let mut claimed_subs = Vec::with_capacity(subs.len());
+    for (item, s) in items.into_iter().zip(subs) {
+        if s.claim.try_start_before(s.deadline, now) {
+            claimed_items.push(item);
+            claimed_subs.push(s);
+        } else {
+            s.reject(ProposeError::Overloaded);
+        }
+    }
+    (claimed_items, claimed_subs)
 }
 
 /// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
@@ -1001,7 +1066,7 @@ impl Batcher {
                 // decoder's recursion limit, so once persisted it would wedge
                 // replication and log recovery before the engine's apply-time
                 // guard ever ran. Pre-log, so no replica sees the entry.
-                let (mut items, subs, n) = {
+                let (items, subs) = {
                     let mut kept_items = Vec::with_capacity(items.len());
                     let mut kept_subs = Vec::with_capacity(subs.len());
                     for (item, s) in items.into_iter().zip(subs) {
@@ -1015,19 +1080,11 @@ impl Batcher {
                             }
                         }
                     }
-                    let n = kept_items.len();
-                    (kept_items, kept_subs, n)
+                    (kept_items, kept_subs)
                 };
-                if n == 0 {
+                if items.is_empty() {
                     continue;
                 }
-                // #4237: activate, through the log, every latchable
-                // capability whose live gate is open and which the partition
-                // has not latched yet (only once every member also runs the
-                // latch). Every replica journals the latch on applying this
-                // entry, so later entries keep the capability on whatever a
-                // member's reachability.
-                latchable.activate_in(&mut items);
                 // #4237 audit: not latched. A false close pauses the divergence
                 // comparison (and re-arms the cutover); no user-visible effect.
                 // Carry this (leader) replica's latest chain digest so
@@ -1083,9 +1140,6 @@ impl Batcher {
                     &cutover_checked,
                 );
                 let cutover = cutover_gate_open && cutover_done.is_none();
-                let batch = ReplicatedBatch::new(items)
-                    .with_digest(claim)
-                    .with_digest_cutover(cutover);
                 // #4237 review: the latchable verdicts are only valid for
                 // the leadership term they were gathered in. A node promoted
                 // (or re-elected) since may hold a stale latch view, so
@@ -1095,6 +1149,25 @@ impl Batcher {
                     refuse_unbound(subs);
                     continue;
                 }
+                // #4043: the gates above await peers and the engine, so a
+                // command may have expired since it was dequeued. Nothing
+                // awaits between this claim and the write.
+                let (mut items, subs) = claim_for_proposal(items, subs);
+                let n = items.len();
+                if n == 0 {
+                    continue;
+                }
+                // #4237: activate, through the log, every latchable
+                // capability whose live gate is open and which the partition
+                // has not latched yet (only once every member also runs the
+                // latch). Every replica journals the latch on applying this
+                // entry, so later entries keep the capability on whatever a
+                // member's reachability. After the claim, so the activation is
+                // never carried by a command that is then shed.
+                latchable.activate_in(&mut items);
+                let batch = ReplicatedBatch::new(items)
+                    .with_digest(claim)
+                    .with_digest_cutover(cutover);
                 let written = raft.client_write(batch).await;
                 cutover_done = next_cutover_latch(
                     cutover_done,
@@ -1177,13 +1250,6 @@ impl Batcher {
         if self.held() {
             return Err(ProposeError::Leader);
         }
-        let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
-        // Re-checked after the last await before the enqueue, so a hold taken
-        // while the command was being stamped still refuses it.
-        if self.held() {
-            return Err(ProposeError::Leader);
-        }
-        let (resp, rx) = tokio::sync::oneshot::channel();
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
         // is never queued behind a backlog of creates in the Raft log.
@@ -1194,41 +1260,34 @@ impl Batcher {
         };
         // #4020: bounded admission. A client command is refused at once when
         // its lane is already slower than the wait budget (it never runs, so
-        // the client may retry), and carries a queue deadline the batcher
-        // sheds it past. Engine-generated work has no deadline.
-        // Admission is gated on the client-work marker (a zero wait budget
-        // disables shedding, not the hard depth cap), and the depth check and
-        // the reservation are ONE compare-and-update, so concurrent submits
-        // cannot both pass at `max_depth - 1` (#4020 review).
+        // the client may retry), and carries a queue deadline past which it is
+        // shed. Engine-generated work has no deadline. Admission is gated on
+        // the client-work marker: a zero wait budget disables shedding, not
+        // the hard depth cap.
+        //
+        // #4043: both start BEFORE stamping, which waits on the engine actor,
+        // so one budget covers the stamp, the lane and the batch's gates.
         let queued = std::time::Instant::now();
-        let deadline = nano_server_runtime::command_admission::enqueue_deadline(queued);
-        if nano_server_storage::caller_scope::is_client_command() {
-            let policy = nano_server_runtime::command_admission::CommandAdmission::get();
-            let last_wait = lane.last_wait_ms.load(Ordering::Relaxed);
-            if lane
-                .depth
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                    nano_server_runtime::command_admission::admit_on_enqueue(d, last_wait, policy)
-                        .then(|| d.saturating_add(1))
-                })
-                .is_err()
-            {
-                return Err(ProposeError::Overloaded);
-            }
-        } else {
-            lane.depth.fetch_add(1, Ordering::AcqRel);
-        }
-        let release = |lane: &LaneStats| {
-            let _ = lane
-                .depth
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                    Some(d.saturating_sub(1))
-                });
+        let policy = CommandAdmission::get();
+        let deadline = enqueue_deadline_under(policy, queued);
+        let client = nano_server_storage::caller_scope::is_client_command();
+        let Some(reservation) = LaneReservation::acquire(lane, client.then_some(policy)) else {
+            return Err(ProposeError::Overloaded);
         };
+        let (command, terminal_deadlines) =
+            stamp_for_proposal(&self.engine, command, policy, deadline).await?;
+        // Re-checked after the last await before the enqueue, so a hold taken
+        // while the command was being stamped still refuses it.
+        if self.held() {
+            return Err(ProposeError::Leader);
+        }
+        let (resp, rx) = tokio::sync::oneshot::channel();
+        let claim = Arc::new(QueueClaim::default());
         tx.send(Submission {
             queued,
             deadline,
-            lane: Some(Arc::clone(lane)),
+            claim: Arc::clone(&claim),
+            lane: Some(reservation),
             item: ReplicatedCommand {
                 entry_version: entry_version_for(&command),
                 command,
@@ -1278,13 +1337,16 @@ impl Batcher {
             },
             resp,
         })
-        .map_err(|_| {
-            release(lane);
-            ProposeError::Other("raft propose batcher stopped".to_string())
-        })?;
-        rx.await.map_err(|_| {
-            ProposeError::Other("raft propose batcher dropped the response".to_string())
-        })?
+        .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
+        // #4043: answered at the deadline while still unproposed, even when
+        // the batcher is stuck in an earlier `client_write`. Once claimed for
+        // an entry the outcome is the write's, however late.
+        await_or_cancel(deadline, &claim, rx)
+            .await
+            .ok_or(ProposeError::Overloaded)?
+            .map_err(|_| {
+                ProposeError::Other("raft propose batcher dropped the response".to_string())
+            })?
     }
 }
 
@@ -1388,22 +1450,41 @@ pub(super) fn adhoc_script_tool_process_id(command: &Command) -> String {
 /// [`Batcher`] (the sole `client_write` caller), so stamping here covers every
 /// write path by construction: replicas apply the identical stamped command
 /// and persist identical terminal events.
+///
+/// The engine read is bounded by the command's queue `deadline` (#4043): past
+/// it the command is refused [`ProposeError::Overloaded`]. The read changes
+/// nothing, so it is abandoned even if it already started. A dead engine is the
+/// retryable [`ProposeError::Leader`].
 pub(super) async fn stamp_for_proposal(
     engine: &DeepthiHandle,
     command: Command,
-) -> (
-    Command,
-    std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
-) {
+    policy: CommandAdmission,
+    deadline: Option<std::time::Instant>,
+) -> Result<
+    (
+        Command,
+        std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+    ),
+    ProposeError,
+> {
     if !nanobpmn_engine_core::Engine::command_may_cascade_soft_jobs(&command) {
-        return (command, std::collections::BTreeMap::new());
+        return Ok((command, std::collections::BTreeMap::new()));
     }
-    engine
-        .with(move |journal| {
-            let mut command = command;
-            journal.engine().stamp_terminal_attribution(&mut command);
-            let deadlines = journal.resolve_cascade_terminal_deadlines(&command);
-            (command, deadlines)
-        })
-        .await
+    let read = engine.try_with_admitted_by(Priority::High, policy, deadline, move |journal| {
+        let mut command = command;
+        journal.engine().stamp_terminal_attribution(&mut command);
+        let deadlines = journal.resolve_cascade_terminal_deadlines(&command);
+        (command, deadlines)
+    });
+    let stamped = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), read)
+            .await
+            .unwrap_or(Admitted::Overloaded),
+        None => read.await,
+    };
+    match stamped {
+        Admitted::Ran(stamped) => Ok(stamped),
+        Admitted::Overloaded => Err(ProposeError::Overloaded),
+        Admitted::Dead => Err(ProposeError::Leader),
+    }
 }

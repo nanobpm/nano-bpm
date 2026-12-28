@@ -853,12 +853,20 @@ impl PeerLink {
         // #4092: a trusted operator action keeps its strict-mode exemption
         // on the owner it is forwarded to.
         let operator = crate::caller::is_operator_origin();
+        // #4043: the task-local client mark does not cross the connection, so
+        // internal work says so on the frame and the owner never sheds it.
+        let internal = !nano_server_storage::caller_scope::is_client_command();
         #[allow(
             clippy::expect_used,
             reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
         )]
-        let txt = nano_falcon_protocol::encode_forwarded_frame(&frame, caller.as_ref(), operator)
-            .expect("ClientFrame serializes");
+        let txt = nano_falcon_protocol::encode_forwarded_frame(
+            &frame,
+            caller.as_ref(),
+            operator,
+            internal,
+        )
+        .expect("ClientFrame serializes");
 
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(corr, tx);

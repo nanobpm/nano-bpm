@@ -79,15 +79,53 @@ pub async fn scope<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output
 /// the work as a client command, so the bounded command admission applies to
 /// every queue it reaches ([`is_client_command`]).
 pub async fn ingress<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output {
+    ingress_as(caller, true, fut).await
+}
+
+/// [`ingress`] for work that arrived over a connection, which carries no
+/// task-local: `client` says whether it is a client's command or the peer's
+/// own internal work, which must never be shed (#4043).
+pub async fn ingress_as<F: Future>(
+    caller: Option<CallerClaims>,
+    client: bool,
+    fut: F,
+) -> F::Output {
     AMBIENT
         .scope(
             Ambient {
                 caller: caller.map(Arc::new),
-                client: true,
+                client,
             },
             fut,
         )
         .await
+}
+
+/// A request's ambient context, captured with [`capture`] for a detached owner
+/// that runs only SOME of its steps on the requester's behalf (#4043). The
+/// owner is spawned with a plain `tokio::spawn`, so its internal steps
+/// (fences, partition copies) stay unattributed and are never shed, and runs
+/// the authoritative apply through [`Captured::run`], which restores the caller
+/// AND the client-command mark. Restoring only the caller with [`scope`] would
+/// silently bypass admission.
+#[derive(Clone)]
+pub struct Captured(Ambient);
+
+/// Captures this task's ambient context (see [`Captured`]).
+pub fn capture() -> Captured {
+    Captured(ambient())
+}
+
+impl Captured {
+    /// The captured caller, if any.
+    pub fn caller(&self) -> Option<&CallerClaims> {
+        self.0.caller.as_deref()
+    }
+
+    /// Runs `fut` in the captured context.
+    pub async fn run<F: Future>(self, fut: F) -> F::Output {
+        AMBIENT.scope(self.0, fut).await
+    }
 }
 
 /// Whether this task runs a client's inbound command (see [`ingress`]).
@@ -189,6 +227,26 @@ mod tests {
         assert!(!bare, "a plain spawn is engine work");
         assert!(!cleared, "internal work is not the client's command");
         assert!(!scope(None, async { is_client_command() }).await);
+    }
+
+    /// #4043: a detached owner's authoritative step keeps the caller and the
+    /// client mark; its other steps have neither.
+    #[tokio::test]
+    async fn a_captured_context_restores_the_caller_and_the_client_mark() {
+        let alice = CallerClaims::user("basic:alice");
+        let seen = || async { (current(), is_client_command()) };
+        let (bare, restored) = ingress(Some(alice.clone()), async {
+            let request = capture();
+            assert_eq!(request.caller(), current().as_ref());
+            tokio::spawn(async move { (seen().await, request.run(seen()).await) })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(bare, (None, false));
+        assert_eq!(restored, (Some(alice.clone()), true));
+        let internal = ingress_as(Some(alice.clone()), false, async { capture() }).await;
+        assert_eq!(internal.run(seen()).await, (Some(alice), false));
     }
 
     #[test]
