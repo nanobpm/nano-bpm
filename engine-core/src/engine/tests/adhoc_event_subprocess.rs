@@ -944,3 +944,78 @@ fn an_interrupted_container_admits_no_tool_until_it_closes() {
         }
     }
 }
+
+const ERROR: &str = r#"<bpmn:errorEventDefinition errorRef="Err" />"#;
+
+fn throw_e1(run: &mut Run, job_type: &str) -> Vec<Event> {
+    let job_key = run.claim(job_type);
+    run.apply(Command::ThrowJobError {
+        job_key,
+        lease_token: None,
+        attribution: Default::default(),
+        error_code: "E1".into(),
+        error_message: String::new(),
+        variables: BTreeMap::new(),
+    })
+}
+
+/// A container with an `end` listener `bye`, tool `A`, an interrupting signal
+/// handler `H` and an error handler `X`; `outside` is appended next to it.
+fn listener_throws(outside: &str) -> Run {
+    let ext = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' /><zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    let inner = job_task("A")
+        + &handler_esp(true, NON_INTERRUPTING_SIGNAL)
+        + &esp("err", true, ERROR, "X", &job_task("X"));
+    Run::start(parse(&(adhoc(ext, &inner) + outside)))
+}
+
+fn assert_unhandled(run: &Run) {
+    assert!(run.open("X").is_empty(), "no handler of the container runs");
+    let incidents = &run.engine.instance(run.inst).unwrap().incidents;
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(
+        run.engine.incident(incidents[0]).unwrap().kind,
+        crate::state::IncidentKind::UnhandledError
+    );
+}
+
+/// A container stays interrupted after its handler has ended: an error from its
+/// `end` listener starts none of its event sub-processes.
+#[test]
+fn an_end_listener_error_starts_no_handler_in_an_interrupted_container() {
+    let mut run = listener_throws("");
+    run.signal();
+    run.complete("H");
+    throw_e1(&mut run, "bye");
+    assert_unhandled(&run);
+}
+
+/// The handler that interrupted the container is not started a second time.
+#[test]
+fn an_end_listener_error_does_not_restart_the_error_handler() {
+    let mut run = listener_throws("");
+    throw_e1(&mut run, "A");
+    run.complete("X");
+    throw_e1(&mut run, "bye");
+    assert_unhandled(&run);
+}
+
+/// The interrupted container's own boundary events still catch.
+#[test]
+fn an_end_listener_error_reaches_the_interrupted_containers_boundary() {
+    let outside = format!(
+        r#"<bpmn:boundaryEvent id="b" attachedToRef="host">{ERROR}</bpmn:boundaryEvent>
+           {}<bpmn:endEvent id="b-e" />
+           <bpmn:sequenceFlow id="b1" sourceRef="b" targetRef="caught" />
+           <bpmn:sequenceFlow id="b2" sourceRef="caught" targetRef="b-e" />"#,
+        job_task("caught")
+    );
+    let mut run = listener_throws(&outside);
+    run.signal();
+    run.complete("H");
+    throw_e1(&mut run, "bye");
+    assert!(run.open("X").is_empty());
+    assert!(run.engine.instance(run.inst).unwrap().incidents.is_empty());
+    run.complete("caught");
+    assert!(run.engine.is_completed(run.inst));
+}

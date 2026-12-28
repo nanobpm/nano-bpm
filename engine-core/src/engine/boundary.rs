@@ -831,11 +831,16 @@ impl Engine {
     /// Whether an **interrupting** event sub-process instance is live directly
     /// in scope `scope_eik` (`0` = the process root) of `instance_key`.
     /// Derived from the live element instances, so it holds across replay.
+    /// An ad-hoc container stays interrupted until it closes, also once its
+    /// handler has ended (an `end` listener or an incident keeps it open).
     pub(crate) fn scope_interrupted_by_event_subprocess(
         &self,
         instance_key: Key,
         scope_eik: Key,
     ) -> bool {
+        if self.adhoc_is_interrupted(instance_key, scope_eik) {
+            return true;
+        }
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return false;
         };
