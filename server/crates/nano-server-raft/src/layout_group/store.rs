@@ -1,0 +1,529 @@
+//! The layout group's durable state: one small file, replaced as a whole.
+//!
+//! The file holds the vote, the log and the applied layout, so one rename makes
+//! each change durable and nothing can disagree after a crash. The group writes
+//! a few entries per layout change, so rewriting the file costs nothing.
+//!
+//! After a failed write it is unknown what the disk holds. The store then
+//! refuses every later write, which stops the group on this member.
+
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::io::Cursor;
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use nano_server_storage::basecopy_transfer::write_atomic_proven;
+use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
+use openraft::{
+    BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, Membership,
+    OptionalSend, RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError,
+    StoredMembership, Vote,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{ClusterLayout, Genesis, LayoutConfig, LayoutEntry};
+use crate::raft::NodeId;
+
+/// The layout file in a member's data directory.
+pub const LAYOUT_FILE: &str = "layout.json";
+/// The only file format this release reads and writes.
+const FORMAT: u32 = 1;
+
+type StoreResult<T> = Result<T, StorageError<NodeId>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", bound = "")]
+struct Doc {
+    format: u32,
+    /// What this member agreed to form the group with. Written once, never
+    /// replaced: that is what keeps a second group from forming.
+    record: Option<Genesis>,
+    vote: Option<Vote<NodeId>>,
+    log: Vec<Entry<LayoutConfig>>,
+    purged: Option<LogId<NodeId>>,
+    applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, BasicNode>,
+    /// The committed layout.
+    layout: Option<ClusterLayout>,
+}
+
+impl Default for Doc {
+    fn default() -> Self {
+        Self {
+            format: FORMAT,
+            record: None,
+            vote: None,
+            log: Vec::new(),
+            purged: None,
+            applied: None,
+            membership: StoredMembership::default(),
+            layout: None,
+        }
+    }
+}
+
+impl Doc {
+    fn is_started(&self) -> bool {
+        !self.log.is_empty() || self.purged.is_some() || self.applied.is_some()
+    }
+}
+
+struct Shared {
+    dir: PathBuf,
+    /// Held for a whole write, so writes are ordered. `true` after a failure.
+    writer: Mutex<bool>,
+    /// The state on disk. Locked only to clone or replace the pointer.
+    doc: Mutex<Arc<Doc>>,
+}
+
+/// A handle on the layout file. Clones share it.
+#[derive(Clone)]
+pub struct LayoutStore(Arc<Shared>);
+
+fn write_doc(dir: &Path, doc: &Doc) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+    write_atomic_proven(dir, LAYOUT_FILE, &bytes)
+}
+
+fn is_genesis(entry: &Entry<LayoutConfig>) -> bool {
+    matches!(entry.payload, EntryPayload::Normal(LayoutEntry::Genesis(_)))
+}
+
+impl LayoutStore {
+    /// Creates the empty layout file in `dir`, unless there is one. It marks a
+    /// data directory that takes part in forming a layout group.
+    pub fn create(dir: &Path) -> Result<(), String> {
+        if Self::open(dir)?.is_some() {
+            return Ok(());
+        }
+        write_doc(dir, &Doc::default())
+            .map_err(|e| format!("cannot write {}: {e}", dir.join(LAYOUT_FILE).display()))
+    }
+
+    /// Opens the layout file in `dir`, or `None` when there is none. An
+    /// unreadable file is an error: without its vote this member could vote
+    /// twice in one term.
+    pub fn open(dir: &Path) -> Result<Option<Self>, String> {
+        let path = dir.join(LAYOUT_FILE);
+        let unusable = |e: &dyn std::fmt::Display| {
+            format!(
+                "cannot read the cluster layout ({}): {e}. Do not delete the file",
+                path.display()
+            )
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // A symlink whose target is gone also reads as "not found".
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&path).is_err() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(unusable(&e)),
+        };
+        // The format first: a later one may have other fields.
+        #[derive(Deserialize)]
+        struct Header {
+            format: u32,
+        }
+        let header: Header = serde_json::from_slice(&bytes).map_err(|e| unusable(&e))?;
+        if header.format != FORMAT {
+            return Err(format!(
+                "{} has format {}, but this release reads only format {FORMAT}. Start this node \
+                 with the release that wrote it",
+                path.display(),
+                header.format
+            ));
+        }
+        let doc: Doc = serde_json::from_slice(&bytes).map_err(|e| unusable(&e))?;
+        Ok(Some(Self(Arc::new(Shared {
+            dir: dir.to_path_buf(),
+            writer: Mutex::new(false),
+            doc: Mutex::new(Arc::new(doc)),
+        }))))
+    }
+
+    fn doc(&self) -> Arc<Doc> {
+        self.0
+            .doc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Applies `change` and returns once the result is on disk. A `change` that
+    /// returns `false` changed nothing, and is not written.
+    async fn update<F>(&self, change: F) -> std::io::Result<()>
+    where
+        F: FnOnce(&mut Doc) -> bool + Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let shared = &store.0;
+            let mut failed = shared.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if *failed {
+                return Err(std::io::Error::other(
+                    "an earlier write of the cluster layout failed; restart this node",
+                ));
+            }
+            let mut next = Doc::clone(&store.doc());
+            if !change(&mut next) {
+                return Ok(());
+            }
+            if let Err(e) = write_doc(&shared.dir, &next) {
+                *failed = true;
+                return Err(e);
+            }
+            *shared.doc.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
+    async fn write<F>(&self, subject: ErrorSubject<NodeId>, change: F) -> StoreResult<()>
+    where
+        F: FnOnce(&mut Doc) -> bool + Send + 'static,
+    {
+        self.update(change)
+            .await
+            .map_err(|e| StorageError::from_io_error(subject, ErrorVerb::Write, e))
+    }
+
+    /// What this member agreed to form the group with.
+    pub fn record(&self) -> Option<Genesis> {
+        self.doc().record.clone()
+    }
+
+    /// Agrees to `record`, durably. Keeps an earlier record if there is one.
+    pub async fn agree(&self, record: Genesis) -> std::io::Result<()> {
+        self.update(move |doc| {
+            if doc.record.is_some() {
+                return false;
+            }
+            doc.record = Some(record);
+            true
+        })
+        .await
+    }
+
+    /// Whether the log has, or had, the first membership of the group.
+    pub fn is_started(&self) -> bool {
+        self.doc().is_started()
+    }
+
+    /// Writes the first membership to an empty log, durably. It is the entry that
+    /// `Raft::initialize` appends, so it is the same on every member.
+    pub async fn start(&self, voters: BTreeSet<NodeId>) -> std::io::Result<()> {
+        self.update(move |doc| {
+            if doc.is_started() {
+                return false;
+            }
+            doc.log.push(Entry {
+                log_id: LogId::default(),
+                payload: EntryPayload::Membership(Membership::new(vec![voters], None)),
+            });
+            true
+        })
+        .await
+    }
+
+    /// Whether version 1 is in the log, committed or not.
+    pub fn has_genesis(&self) -> bool {
+        self.doc().log.iter().any(is_genesis)
+    }
+
+    #[cfg(test)]
+    pub(super) fn genesis_entries(&self) -> usize {
+        self.doc().log.iter().filter(|e| is_genesis(e)).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn log_len(&self) -> usize {
+        self.doc().log.len()
+    }
+
+    /// The committed layout, as far as this member has applied the log.
+    pub fn layout(&self) -> Option<ClusterLayout> {
+        self.doc().layout.clone()
+    }
+}
+
+#[allow(clippy::result_large_err, reason = "openraft's own error type")]
+fn snapshot_of(doc: &Doc) -> StoreResult<Snapshot<LayoutConfig>> {
+    let data = serde_json::to_vec(&doc.layout).map_err(|e| {
+        StorageError::from_io_error(
+            ErrorSubject::StateMachine,
+            ErrorVerb::Read,
+            std::io::Error::other(e),
+        )
+    })?;
+    Ok(Snapshot {
+        meta: SnapshotMeta {
+            last_log_id: doc.applied,
+            last_membership: doc.membership.clone(),
+            snapshot_id: doc.applied.map(|id| id.to_string()).unwrap_or_default(),
+        },
+        snapshot: Box::new(Cursor::new(data)),
+    })
+}
+
+impl RaftLogReader<LayoutConfig> for LayoutStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> StoreResult<Vec<Entry<LayoutConfig>>> {
+        let doc = self.doc();
+        Ok(doc
+            .log
+            .iter()
+            .filter(|e| range.contains(&e.log_id.index))
+            .cloned()
+            .collect())
+    }
+}
+
+impl RaftLogStorage<LayoutConfig> for LayoutStore {
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> StoreResult<LogState<LayoutConfig>> {
+        let doc = self.doc();
+        Ok(LogState {
+            last_purged_log_id: doc.purged,
+            last_log_id: doc.log.last().map(|e| e.log_id).or(doc.purged),
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> StoreResult<()> {
+        let vote = *vote;
+        self.write(ErrorSubject::Vote, move |doc| {
+            doc.vote = Some(vote);
+            true
+        })
+        .await
+    }
+
+    async fn read_vote(&mut self) -> StoreResult<Option<Vote<NodeId>>> {
+        Ok(self.doc().vote)
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: LogFlushed<LayoutConfig>) -> StoreResult<()>
+    where
+        I: IntoIterator<Item = Entry<LayoutConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let entries: Vec<_> = entries.into_iter().collect();
+        self.write(ErrorSubject::Logs, move |doc| {
+            doc.log.extend(entries);
+            true
+        })
+        .await?;
+        callback.log_io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate(&mut self, log_id: LogId<NodeId>) -> StoreResult<()> {
+        self.write(ErrorSubject::Logs, move |doc| {
+            doc.log.retain(|e| e.log_id.index < log_id.index);
+            true
+        })
+        .await
+    }
+
+    async fn purge(&mut self, log_id: LogId<NodeId>) -> StoreResult<()> {
+        self.write(ErrorSubject::Logs, move |doc| {
+            doc.log.retain(|e| e.log_id.index > log_id.index);
+            doc.purged = Some(log_id);
+            true
+        })
+        .await
+    }
+}
+
+impl RaftSnapshotBuilder<LayoutConfig> for LayoutStore {
+    async fn build_snapshot(&mut self) -> StoreResult<Snapshot<LayoutConfig>> {
+        snapshot_of(&self.doc())
+    }
+}
+
+impl RaftStateMachine<LayoutConfig> for LayoutStore {
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(
+        &mut self,
+    ) -> StoreResult<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>)> {
+        let doc = self.doc();
+        Ok((doc.applied, doc.membership.clone()))
+    }
+
+    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
+    async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<()>>
+    where
+        I: IntoIterator<Item = Entry<LayoutConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        // Every member computes the same layout. One that is impossible stops the
+        // group on this member before anything is applied.
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let layout = match &entry.payload {
+                    EntryPayload::Normal(LayoutEntry::Genesis(genesis)) => {
+                        Some(genesis.layout().ok_or_else(|| {
+                            StorageError::from_io_error(
+                                ErrorSubject::Apply(entry.log_id),
+                                ErrorVerb::Write,
+                                std::io::Error::other("the entry describes no cluster layout"),
+                            )
+                        })?)
+                    }
+                    EntryPayload::Blank | EntryPayload::Membership(_) => None,
+                };
+                Ok((entry, layout))
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        let results = vec![(); entries.len()];
+        self.write(ErrorSubject::StateMachine, move |doc| {
+            for (entry, layout) in entries {
+                doc.applied = Some(entry.log_id);
+                if let EntryPayload::Membership(m) = entry.payload {
+                    doc.membership = StoredMembership::new(Some(entry.log_id), m);
+                }
+                // Only the first one counts: a new leader may commit it again
+                // when it cannot know that the last one did.
+                if doc.layout.is_none() {
+                    doc.layout = layout;
+                }
+            }
+            true
+        })
+        .await?;
+        Ok(results)
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn begin_receiving_snapshot(&mut self) -> StoreResult<Box<Cursor<Vec<u8>>>> {
+        Ok(Box::default())
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<NodeId, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> StoreResult<()> {
+        let layout: Option<ClusterLayout> =
+            serde_json::from_slice(snapshot.get_ref()).map_err(|e| {
+                StorageError::from_io_error(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Read,
+                    std::io::Error::other(e),
+                )
+            })?;
+        let meta = meta.clone();
+        self.write(ErrorSubject::StateMachine, move |doc| {
+            doc.applied = meta.last_log_id;
+            doc.membership = meta.last_membership;
+            doc.layout = layout;
+            true
+        })
+        .await
+    }
+
+    async fn get_current_snapshot(&mut self) -> StoreResult<Option<Snapshot<LayoutConfig>>> {
+        let doc = self.doc();
+        if doc.applied.is_none() {
+            return Ok(None);
+        }
+        snapshot_of(&doc).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::testing::{StoreBuilder, Suite};
+
+    use super::*;
+
+    struct Builder;
+
+    impl StoreBuilder<LayoutConfig, LayoutStore, LayoutStore, tempfile::TempDir> for Builder {
+        async fn build(&self) -> StoreResult<(tempfile::TempDir, LayoutStore, LayoutStore)> {
+            let dir = tempfile::tempdir().unwrap();
+            LayoutStore::create(dir.path()).unwrap();
+            let store = LayoutStore::open(dir.path()).unwrap().unwrap();
+            Ok((dir, store.clone(), store))
+        }
+    }
+
+    /// openraft's own conformance suite for a log store and state machine.
+    #[test]
+    fn the_store_passes_the_openraft_suite() {
+        Suite::test_all(Builder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reopened_store_has_everything_and_keeps_the_first_record() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(LayoutStore::open(dir.path()).unwrap().is_none());
+        LayoutStore::create(dir.path()).unwrap();
+        let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+        let first = super::super::tests::record(3);
+        store.agree(first.clone()).await.unwrap();
+        store.agree(super::super::tests::record(5)).await.unwrap();
+        store.save_vote(&Vote::new(4, 1)).await.unwrap();
+        // Creating it again must not empty it.
+        LayoutStore::create(dir.path()).unwrap();
+        let mut again = LayoutStore::open(dir.path()).unwrap().unwrap();
+        assert_eq!(again.record(), Some(first));
+        assert_eq!(again.read_vote().await.unwrap(), Some(Vote::new(4, 1)));
+    }
+
+    #[test]
+    fn an_unreadable_layout_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAYOUT_FILE);
+        for bad in ["", "{", r#"{"format":1}"#, r#"{"format":2}"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(LayoutStore::open(dir.path()).is_err(), "{bad}");
+            assert!(LayoutStore::create(dir.path()).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    /// After a failed write the disk is unknown, so no later write may succeed.
+    #[tokio::test]
+    async fn a_failed_write_stops_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        LayoutStore::create(&data).unwrap();
+        let mut store = LayoutStore::open(&data).unwrap().unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
+        std::fs::create_dir(&data).unwrap();
+        store.save_vote(&Vote::new(2, 0)).await.unwrap_err();
+        assert_eq!(store.read_vote().await.unwrap(), None);
+    }
+
+    /// On a filesystem that may lose a rename, no vote is acknowledged.
+    #[tokio::test]
+    async fn an_unproven_filesystem_refuses_the_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        LayoutStore::create(dir.path()).unwrap();
+        let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+        let _unproven = nano_server_storage::durable_fs::sync_fault::unproven(dir.path());
+        store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
+        assert_eq!(store.read_vote().await.unwrap(), None);
+    }
+}

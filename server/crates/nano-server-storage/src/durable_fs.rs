@@ -21,6 +21,8 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// entries (ReFS, FAT, exFAT, network shares, ...). Supported: Unix
 /// filesystems honouring directory `fsync`, and NTFS on Windows.
 pub fn sync_dir_proven(dir: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    sync_fault::check_proven(dir)?;
     #[cfg(windows)]
     let check = |handle: &std::fs::File| ensure_directory_persisting_fs(handle, dir);
     #[cfg(not(windows))]
@@ -232,6 +234,41 @@ pub mod sync_fault {
     /// Armed directories, each with the number of syncs still let through and
     /// the number that then fail.
     static ARMED: Mutex<Vec<(PathBuf, usize, usize)>> = Mutex::new(Vec::new());
+
+    /// Directories that stand for one on an unproven filesystem.
+    static UNPROVEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Makes `dir` look like a directory on a filesystem that is not known to
+    /// persist entries: only [`super::sync_dir_proven`] fails, until the guard
+    /// drops.
+    pub fn unproven(dir: &Path) -> UnprovenGuard {
+        UNPROVEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+        UnprovenGuard(dir.to_path_buf())
+    }
+
+    pub(super) fn check_proven(dir: &Path) -> std::io::Result<()> {
+        let unproven = UNPROVEN.lock().unwrap_or_else(|e| e.into_inner());
+        if unproven.iter().any(|d| d == dir) {
+            return Err(std::io::Error::other(format!(
+                "injected unproven filesystem for {dir:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub struct UnprovenGuard(PathBuf);
+
+    impl Drop for UnprovenGuard {
+        fn drop(&mut self) {
+            UNPROVEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|d| d != &self.0);
+        }
+    }
 
     /// Fails every [`super::sync_dir`] of `dir` until the guard drops.
     pub fn arm(dir: &Path) -> Guard {
