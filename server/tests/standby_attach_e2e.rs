@@ -23,6 +23,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
 
@@ -75,13 +77,16 @@ struct Source {
 
 impl Source {
     fn boot(data: &Path, outbox: &Path, env: &[(&str, &str)]) -> Self {
+        // Leased (#4656): tests kill a source and bind its address again, and
+        // an ephemeral port could be taken in between.
+        let [internal] = ports::reserve_ports::<1>();
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
             .env("NANOBPMN_STANDBY_SOURCE", "1")
             .env("NANOBPMN_STANDBY_OUTBOX", outbox)
-            .env("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:0")
+            .env("NANOBPMN_INTERNAL_ADDR", format!("127.0.0.1:{internal}"))
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000")
