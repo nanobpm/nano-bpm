@@ -1508,23 +1508,31 @@ async fn reader_loop(
                 // `caller` member a client sends is never read. On the
                 // authenticated cluster channel it is the ORIGINAL caller the
                 // forwarding peer carried on the frame, never the peer.
-                let caller = match channel {
-                    Channel::Client => principal.and_then(crate::security_gate::caller_of),
-                    _ => match nano_falcon_protocol::decode_frame_caller(&text) {
-                        Ok(caller) => caller,
+                //
+                // #4043: a peer's internal frames (routing, partition copies)
+                // are not a client's command and must never be shed here.
+                let (caller, client) = match channel {
+                    Channel::Client => (principal.and_then(crate::security_gate::caller_of), true),
+                    _ => match nano_falcon_protocol::decode_frame_origin(&text) {
+                        Ok(origin) => {
+                            let client = origin.is_client_command(&frame);
+                            (origin.caller, client)
+                        }
                         Err(e) => {
                             conn.send(reject_frame(&frame, &e));
                             continue;
                         }
                     },
                 };
-                // #4020: a frame is a client's inbound command, so every
-                // queue in front of the engine bounds its wait — unless a peer
-                // forwarded it on the cluster channel as internal work (#4575).
-                let internal_work = frame_is_internal_work(channel, &text, &frame);
+                // #4020: every queue in front of the engine bounds the wait
+                // of a client's inbound command. #4575: a peer can also mark a
+                // frame as the continuation of an accepted request, which only
+                // exempts it from strict enforcement, never from shedding.
+                let continuation = frame_is_internal_work(channel, &text, &frame);
                 nano_server_raft::caller::forwarded(
                     caller,
-                    internal_work,
+                    client,
+                    continuation,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;
@@ -1864,6 +1872,7 @@ async fn handle_client_frame_body(
         let _ = probe.send((
             frame_type,
             nano_server_storage::caller_scope::is_client_command(),
+            nano_server_storage::caller_scope::is_continuation(),
         ));
     }
 
@@ -4465,11 +4474,13 @@ pub(crate) fn strict_admits_on(
     let operator =
         matches!(channel, Channel::Cluster) && nano_falcon_protocol::decode_frame_operator(text);
     // #4575: the continuation of a request this cluster already accepted
-    // (marked internal by a peer on `/cluster`) is not a new client write.
+    // (marked `internalWork` by a peer on `/cluster`) is not a new client
+    // write. `internalOrigin` only stops shedding and earns nothing here.
     operator || frame_is_internal_work(channel, text, frame) || strict_admits(server, frame)
 }
 
-/// Whether a frame received on `channel` runs as internal work (#4575): only
+/// Whether a frame received on `channel` runs as the continuation of an
+/// accepted request, exempt from strict enforcement (#4575): only
 /// a peer on the authenticated cluster channel can mark it
 /// ([`nano_falcon_protocol::INTERNAL_WORK_MEMBER`]); a client never can.
 ///

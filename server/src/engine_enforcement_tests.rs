@@ -221,10 +221,20 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
     }))
     .expect("a cancel frame");
     let alice = CallerClaims::user("alice");
-    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
-    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
-    let internal = nano_falcon_protocol::encode_forwarded_work(&cancel, Some(&alice), false, true)
-        .expect("encodes");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false, false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true, false).expect("encodes");
+    let encode = |internal, continuation| {
+        nano_falcon_protocol::encode_forwarded_work(
+            &cancel,
+            Some(&alice),
+            false,
+            internal,
+            continuation,
+        )
+        .expect("encodes")
+    };
+    let origin_only = encode(true, false);
+    let continuation = encode(true, true);
     let admits =
         |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
     assert_eq!(
@@ -241,12 +251,17 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
         !holding,
         "client cannot claim operator"
     );
+    assert_eq!(
+        admits(Channel::Cluster, &origin_only),
+        !holding,
+        "`internalOrigin` alone only stops shedding (R9356)"
+    );
     assert!(
-        admits(Channel::Cluster, &internal),
+        admits(Channel::Cluster, &continuation),
         "accepted continuation (#4575)"
     );
     assert_eq!(
-        admits(Channel::Client, &internal),
+        admits(Channel::Client, &continuation),
         !holding,
         "client cannot claim internal work"
     );

@@ -716,25 +716,26 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::ElementInstanceWaitStateQuerySortRequest| (r.field.clone(), r.order),
         );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |ws, field| match field {
-                "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
-                "rootProcessInstanceKey" => query::SortVal::Num(
-                    roots.root_process_instance_key(ws.process_instance_key) as i128,
-                ),
-                "elementId" => query::SortVal::Str(ws.element_id.clone()),
-                "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
-                _ => query::SortVal::Num(ws.element_instance_key as i128),
-            },
-            |ws| (ws.element_instance_key, ws.source_key),
-        );
+        let sort_val = |ws: &WaitState, field: &str| match field {
+            "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
+            "rootProcessInstanceKey" => {
+                query::SortVal::Num(roots.root_process_instance_key(ws.process_instance_key) as i128)
+            }
+            "elementId" => query::SortVal::Str(ws.element_id.clone()),
+            "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
+            _ => query::SortVal::Num(ws.element_instance_key as i128),
+        };
+        query::sort_items(&mut matched, &sort, sort_val, |ws| {
+            (ws.element_instance_key, ws.source_key)
+        });
         let sorted: Vec<((u64, u64), WaitState)> = matched
             .into_iter()
             .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
             .collect();
-        let page = page_or_400!(query::paginate(sorted, page_request), Resp);
+        let page = page_or_400!(
+            query::paginate_pinned(sorted, page_request, &sort, "", sort_val),
+            Resp
+        );
         let items: Vec<models::ElementInstanceWaitStateResult> =
             page.items.into_iter().map(project).collect();
 
@@ -942,6 +943,10 @@ pub(crate) struct AgentLayerPlan {
     /// The `elementInstanceKeys` candidate sets (#4422), resolved to agent
     /// keys through the association inside the search snapshot.
     element_keys: Vec<Vec<i64>>,
+    /// The sort values the cursor pins (#4718), if any.
+    pinned: Option<Vec<nanobpmn_read_model::query::Value>>,
+    /// The request's sort list.
+    sort_keys: Vec<nanobpmn_search::query::SortKey>,
 }
 
 pub(crate) enum AgentLayerError {
@@ -1178,6 +1183,8 @@ pub(crate) fn agent_layer_plan(
         sort,
         limit,
         cursor,
+        pinned: nanobpmn_search::query::pinned_values(page, &sorts),
+        sort_keys: sorts,
         element_keys,
     })
 }
@@ -1212,17 +1219,25 @@ pub(crate) fn agent_layer_page(
                 PageDirection::After => "after",
                 PageDirection::Before => "before",
             };
-            // The cursor row must exist AND match the filter, as in
-            // `paginate`: a vanished or filtered-out row cannot be placed.
+            // A pinned cursor resumes where the previous page ended (#4718).
+            // The row of a key-only one must exist AND match the filter, as
+            // in `paginate`: otherwise it cannot be placed.
             let sort: Vec<_> = plan.sort.iter().cloned().collect();
-            let mut sort_values = None;
+            let mut sort_values = plan.pinned.clone().and_then(|sort_values| {
+                let cursor = Cursor {
+                    sort_values,
+                    key: key as i64,
+                };
+                nanobpmn_search::query::seekable(&AGENT_INSTANCES, &sort, cursor)
+                    .map(|c| c.sort_values)
+            });
             for conn in &conns {
-                sort_values =
-                    cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
-                        .map_err(store_err)?;
                 if sort_values.is_some() {
                     break;
                 }
+                sort_values =
+                    cursor_sort_values(conn, &AGENT_INSTANCES, &predicates, key as i64, &sort)
+                        .map_err(store_err)?;
             }
             let sort_values = sort_values.ok_or(AgentLayerError::InvalidCursor(
                 nanobpmn_search::query::InvalidCursor { field },
@@ -1293,10 +1308,13 @@ pub(crate) fn agent_layer_page(
             count_matching(conn, &AGENT_INSTANCES, &predicates).map_err(store_err)?,
         );
     }
-    let response = nanobpmn_search::query::page_response(
+    let response = nanobpmn_search::query::pinned_page_response(
         i64::try_from(total).unwrap_or(i64::MAX),
-        rows.first().map(|r| r.agent_instance_key),
-        rows.last().map(|r| r.agent_instance_key),
+        &plan.sort_keys,
+        "agentInstanceKey",
+        &rows,
+        |r| r.agent_instance_key,
+        nanobpmn_search::agent::agent_instance_sort_val,
     );
     stats.rows_returned = rows.len() as u64;
     stats.rows_scanned = stats.rows_scanned.saturating_add(association_reads);

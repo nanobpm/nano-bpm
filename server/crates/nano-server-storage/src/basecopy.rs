@@ -1649,6 +1649,53 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
     restrict_dest(dest)
 }
 
+/// Removes the base copy at `dir`, whole or cut off, with the directory.
+///
+/// A directory is only known to hold a base copy by its manifest or its
+/// in-progress marker, so one of them must outlive every other entry: the
+/// marker is durable before the first entry goes and is the last to go. A
+/// removal cut off anywhere (process kill or power loss) then leaves a
+/// cut-off copy that can be removed again, never files nobody may delete.
+///
+/// Nothing is written or deleted through a link: if `dir` is one, only the
+/// link goes, and a marker that is already there is not truncated.
+pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
+    // Without a trailing slash, which would follow a link.
+    let dir = dir.components().as_path();
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        fs::remove_dir_all(dir)?;
+        return seglog::fsync_dir(parent_dir_of(dir));
+    }
+    let marker = dir.join(IN_PROGRESS_NAME);
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker)?
+        .sync_all()?;
+    seglog::fsync_dir(dir)?;
+    persisted("stale copy marked")?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == IN_PROGRESS_NAME {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        persisted("stale entry removed")?;
+    }
+    seglog::fsync_dir(dir)?;
+    persisted("stale copy emptied")?;
+    fs::remove_file(&marker)?;
+    seglog::fsync_dir(dir)?;
+    persisted("stale copy unmarked")?;
+    fs::remove_dir(dir)?;
+    seglog::fsync_dir(parent_dir_of(dir))
+}
+
 /// Makes `dest` private to its owner before any copied data is written: the
 /// copy holds process variables and history, and a directory created under
 /// the process umask (or a pre-existing empty one) may be readable by other

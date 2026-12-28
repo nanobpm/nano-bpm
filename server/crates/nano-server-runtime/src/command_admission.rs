@@ -17,6 +17,11 @@
 //!   wait budget elapsed before it reached the engine is dropped *unexecuted*
 //!   and answered with the retryable rejection.
 //!
+//!   The deadline is *driven by a timer* on the waiting side
+//!   ([`await_or_cancel`], #4043), not only noticed on dequeue, so a stalled
+//!   engine or Raft write never delays the rejection. The waiter and the queue's
+//!   consumer settle who wins through one [`QueueClaim`], which owns the command.
+//!
 //! Both outcomes mean the command never ran, so the client can safely retry it.
 //! Engine-generated work (ticks, routing, distribution) carries no deadline and
 //! is never shed.
@@ -24,7 +29,8 @@
 //! The decision kernels are pure and total (plain integers in, `bool` out), per
 //! the "Write Provable Code" rules; the queues gather the inputs.
 
-use std::sync::OnceLock;
+use std::future::Future;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default client-command queue-wait budget. Well under the SDKs' result
@@ -128,6 +134,89 @@ pub fn enqueue_deadline_under(policy: CommandAdmission, now: Instant) -> Option<
     }
 }
 
+/// Who owns a queued command: its waiter (which may still withdraw it) or the
+/// queue's consumer (which is executing it). The claim holds the command itself
+/// and hands it out once, so exactly one of [`try_start`](Self::try_start) and
+/// [`try_cancel`](Self::try_cancel) ever succeeds: a command answered "not
+/// applied" can never run afterwards, and one that started is never reported as
+/// unapplied (#3723, #4043). Withdrawing it frees it at once, although its
+/// queue entry stays behind a stalled consumer, so a shed command's memory
+/// never outlives the byte accounting its owner releases with the answer.
+#[derive(Debug)]
+pub struct QueueClaim<T>(Mutex<Option<T>>);
+
+impl<T> QueueClaim<T> {
+    /// A pending claim on `command`.
+    pub fn new(command: T) -> Self {
+        Self(Mutex::new(Some(command)))
+    }
+
+    /// Takes the command out. The lock is released before the caller can drop
+    /// it, so the command's own `Drop` never runs under it.
+    fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The consumer takes the command to execute it. `None`: the waiter
+    /// already withdrew it, so it must not run.
+    #[must_use]
+    pub fn try_start(&self) -> Option<T> {
+        self.take()
+    }
+
+    /// The waiter withdraws the command, freeing it. `false`: it already
+    /// started (or was already withdrawn).
+    pub fn try_cancel(&self) -> bool {
+        self.take().is_some()
+    }
+
+    /// The consumer takes the command, or withdraws it if it outlived
+    /// `deadline` at `now`.
+    #[must_use]
+    pub fn try_start_before(&self, deadline: Option<Instant>, now: Instant) -> Option<T> {
+        if deadline_passed(deadline, now) {
+            self.try_cancel();
+            return None;
+        }
+        self.try_start()
+    }
+
+    /// Reads the command while it is pending, `None` once it is settled.
+    pub fn peek<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.update(|command| read(command))
+    }
+
+    /// Edits the command in place while it is pending, `None` once it is
+    /// settled. The consumer prepares a queued command through this rather
+    /// than through a copy, which would outlive a withdrawal.
+    pub fn update<R>(&self, edit: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(edit)
+    }
+}
+
+/// Awaits `reply` to a queued command, withdrawing the command at `deadline`
+/// if it is still pending (#4043). `None` means it was withdrawn and will never
+/// run. A command that had already started is waited for: its outcome is not
+/// "unapplied". No deadline waits for the reply unconditionally.
+pub async fn await_or_cancel<T, F: Future + Unpin>(
+    deadline: Option<Instant>,
+    claim: &QueueClaim<T>,
+    mut reply: F,
+) -> Option<F::Output> {
+    let Some(deadline) = deadline else {
+        return Some(reply.await);
+    };
+    match tokio::time::timeout_at(deadline.into(), &mut reply).await {
+        Ok(answer) => Some(answer),
+        Err(_) if claim.try_cancel() => None,
+        Err(_) => Some(reply.await),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +286,42 @@ mod tests {
         let d = Instant::now();
         assert!(deadline_passed(Some(d), d));
         assert!(!deadline_passed(None, d));
+    }
+
+    #[test]
+    fn a_queue_claim_is_settled_exactly_once() {
+        let started = QueueClaim::new(7);
+        assert_eq!(started.peek(|c| *c), Some(7));
+        assert_eq!(started.update(|c| *c += 1), Some(()));
+        assert_eq!(started.try_start(), Some(8), "it runs as last edited");
+        assert_eq!(started.update(|c| *c += 1), None);
+        assert!(!started.try_cancel(), "running work is never withdrawn");
+        assert_eq!(started.try_start(), None);
+        assert_eq!(started.peek(|c| *c), None);
+        let cancelled = QueueClaim::new(7);
+        assert!(cancelled.try_cancel());
+        assert_eq!(cancelled.try_start(), None, "withdrawn work never runs");
+        let now = Instant::now();
+        let late = QueueClaim::new(7);
+        assert_eq!(late.try_start_before(Some(now), now), None);
+        assert!(!late.try_cancel(), "expired work is withdrawn, and freed");
+        assert_eq!(QueueClaim::new(7).try_start_before(None, now), Some(7));
+    }
+
+    #[tokio::test]
+    async fn the_deadline_withdraws_pending_work_but_waits_for_started_work() {
+        let soon = || Some(Instant::now() + Duration::from_millis(20));
+        let pending = QueueClaim::new(());
+        let never = Box::pin(std::future::pending::<()>());
+        assert_eq!(await_or_cancel(soon(), &pending, never).await, None);
+        assert!(pending.try_start().is_none());
+
+        let started = QueueClaim::new(());
+        assert!(started.try_start().is_some());
+        let late = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            7
+        });
+        assert_eq!(await_or_cancel(soon(), &started, late).await, Some(7));
     }
 }

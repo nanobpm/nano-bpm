@@ -499,8 +499,14 @@ async fn panicking_effects_do_not_unmake_a_durable_write() {
 #[tokio::test]
 async fn every_ingress_marks_its_work_as_a_client_command() {
     assert_rest_requests_run_as_client_commands().await;
-    assert_only_marked_cluster_frames_run_as_internal_work().await;
+    assert_only_cluster_marks_change_how_a_frame_runs().await;
     let main = include_str!("main.rs");
+    // #4043: a detached owner restores the whole captured context; `scope`
+    // alone would restore the caller and silently bypass admission.
+    assert!(
+        !main.contains("caller_scope::scope("),
+        "use caller_scope::capture() and Captured::run in main.rs"
+    );
     let owner = concat!("\n    async fn apply_job_command_direct", "_with<");
     let start = main.find(owner).unwrap();
     let rest_of = &main[start + owner.len()..];
@@ -512,20 +518,22 @@ async fn every_ingress_marks_its_work_as_a_client_command() {
 }
 
 /// A request through the REST middleware reaches its handler as a client
-/// command.
+/// command and never as a continuation, whatever it claims.
 async fn assert_rest_requests_run_as_client_commands() {
     use tower::ServiceExt as _;
     let app = axum::Router::new()
         .route(
             "/kind",
             axum::routing::get(|| async {
-                nano_server_storage::caller_scope::is_client_command().to_string()
+                use nano_server_storage::caller_scope::{is_client_command, is_continuation};
+                format!("{} {}", is_client_command(), is_continuation())
             }),
         )
         .layer(axum::middleware::from_fn(
             crate::security_gate::scope_rest_caller,
         ));
-    let request = axum::extract::Request::get("/kind")
+    let request = axum::extract::Request::get("/kind?internalWork=true")
+        .header("internalWork", "true")
         .body(axum::body::Body::empty())
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
@@ -534,16 +542,19 @@ async fn assert_rest_requests_run_as_client_commands() {
         .unwrap();
     assert_eq!(
         &body[..],
-        b"true",
+        b"true false",
         "the REST middleware must run requests as client commands"
     );
 }
 
 /// Sends frames over real `/falcon` and `/cluster` sockets and observes, inside
-/// the frame handler, how each one runs. Every frame is a client command; the
-/// only exemption is a non-Raft frame carrying `"internalWork": true` on the
-/// cluster channel (#4575).
-async fn assert_only_marked_cluster_frames_run_as_internal_work() {
+/// the frame handler, how each one runs. On `/falcon` every frame is a client
+/// command and nothing else, whatever it claims. On `/cluster` only a literal
+/// `"internalOrigin": true` stops a client-command frame from being one
+/// (#4043), and only a literal `"internalWork": true` on a non-Raft frame makes
+/// it a continuation (#4575); neither mark, nor `operatorOrigin`, implies the
+/// other.
+async fn assert_only_cluster_marks_change_how_a_frame_runs() {
     use futures_util::SinkExt as _;
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
@@ -601,10 +612,20 @@ async fn assert_only_marked_cluster_frames_run_as_internal_work() {
         let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         let frames = public.iter().chain(peer_only.iter().filter(|_| cluster));
         for (frame_type, frame) in frames {
-            for mark in &marks {
+            for (origin, work, operator) in marks.iter().flat_map(|origin| {
+                marks
+                    .iter()
+                    .flat_map(move |work| [(origin, work, false), (origin, work, true)])
+            }) {
                 let mut frame = frame.clone();
-                if let Some(mark) = mark {
-                    frame["internalWork"] = mark.clone();
+                if let Some(origin) = origin {
+                    frame["internalOrigin"] = origin.clone();
+                }
+                if let Some(work) = work {
+                    frame["internalWork"] = work.clone();
+                }
+                if operator {
+                    frame["operatorOrigin"] = json!(true);
                 }
                 let text = frame.to_string();
                 ws.send(Message::text(text.clone())).await.unwrap();
@@ -612,11 +633,14 @@ async fn assert_only_marked_cluster_frames_run_as_internal_work() {
                     .await
                     .unwrap_or_else(|_| panic!("frame never reached the handler: {text}"))
                     .unwrap();
-                let exempt = cluster && *frame_type != "raft" && *mark == Some(json!(true));
+                let set = |mark: &Option<Value>| *mark == Some(json!(true));
+                let raft = *frame_type == "raft";
+                let client = !cluster || !(raft || set(origin));
+                let continuation = cluster && !raft && set(work);
                 assert_eq!(
                     ran,
-                    (*frame_type, !exempt),
-                    "(frame type, runs as a client command); cluster={cluster} {text}"
+                    (*frame_type, client, continuation),
+                    "(frame type, client command, continuation); cluster={cluster} {text}"
                 );
             }
         }

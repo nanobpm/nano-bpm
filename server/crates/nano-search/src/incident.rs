@@ -73,7 +73,13 @@ pub fn search_incident_rows(
 
     let sorted: Vec<(u64, &readstore::IncidentRow)> =
         matched.into_iter().map(|inc| (inc.key, inc)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "incidentKey",
+        |r, f| incident_sort_val(r, f),
+    )?;
     let items: Vec<models::IncidentResult> = page.items.into_iter().map(incident_result).collect();
     Ok(models::IncidentSearchQueryResult::new(page.response, items))
 }

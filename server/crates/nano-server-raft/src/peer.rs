@@ -276,7 +276,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<PeerResult>>>>;
 /// Encodes a request frame exactly as it goes on the wire: with the markers
 /// of the task sending it. The ONE encoder every request uses
 /// ([`PeerLink::request_on`]) and every outbound size check measures
-/// (`install_deployment_sized`), so a size preflight can never compare a
+/// ([`encode_within`]), so a size preflight can never compare a
 /// frame other than the one that is sent against the receiver's cap (#4575).
 fn encode_outbound(frame: &ClientFrame) -> String {
     // #2700: a forwarded command carries its ORIGINAL caller, never this
@@ -286,17 +286,38 @@ fn encode_outbound(frame: &ClientFrame) -> String {
     // #4092: a trusted operator action keeps its strict-mode exemption
     // on the owner it is forwarded to.
     let operator = crate::caller::is_operator_origin();
-    // #4575: only an explicit continuation of an already-accepted request
-    // stays internal on the owner, outside its client admission. Unscoped
-    // work is sent unmarked, so a client path that lost its scope is held
-    // there like any client command.
-    let internal = nano_server_storage::caller_scope::is_continuation();
+    // #4043: the task-local client mark does not cross the connection, so
+    // internal work says so on the frame and the owner never sheds it.
+    let internal = !nano_server_storage::caller_scope::is_client_command();
+    // #4575: only an explicit continuation of an already-accepted request is
+    // exempt from strict enforcement on the owner. Unscoped work is sent
+    // without this mark, so a client path that lost its scope is held there
+    // like any client command.
+    let continuation = nano_server_storage::caller_scope::is_continuation();
     #[allow(
         clippy::expect_used,
         reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
     )]
-    nano_falcon_protocol::encode_forwarded_work(frame, caller.as_ref(), operator, internal)
-        .expect("ClientFrame serializes")
+    nano_falcon_protocol::encode_forwarded_work(
+        frame,
+        caller.as_ref(),
+        operator,
+        internal,
+        continuation,
+    )
+    .expect("ClientFrame serializes")
+}
+
+/// [`encode_outbound`] for a receiver that takes at most `cap` bytes: the
+/// exact text to send, or its length when it does not fit. The ONE size check
+/// for outbound frames, so whatever marks a frame carries are measured (#4575).
+fn encode_within(frame: &ClientFrame, cap: usize) -> Result<String, usize> {
+    let txt = encode_outbound(frame);
+    if txt.len() <= cap {
+        Ok(txt)
+    } else {
+        Err(txt.len())
+    }
 }
 
 /// Removes one outstanding correlation from its [`Pending`] table on drop, making
@@ -1494,21 +1515,21 @@ impl PeerLink {
             events,
             operation_reference,
         };
-        let txt = encode_outbound(&whole);
-        let frame_len = txt.len();
-        if frame_len <= cap {
-            return self
-                .send_encoded_on(
-                    &self.out_app,
-                    &self.pending_app,
-                    &self.app_connected,
-                    step,
-                    corr,
-                    txt,
-                )
-                .await;
-        }
-        drop(txt);
+        let frame_len = match encode_within(&whole, cap) {
+            Ok(txt) => {
+                return self
+                    .send_encoded_on(
+                        &self.out_app,
+                        &self.pending_app,
+                        &self.app_connected,
+                        step,
+                        corr,
+                        txt,
+                    )
+                    .await;
+            }
+            Err(frame_len) => frame_len,
+        };
         let ClientFrame::InstallDeployment { events, .. } = whole else {
             return Err(PeerError::NotSent);
         };
@@ -1549,17 +1570,17 @@ impl PeerLink {
         };
         for (seq, bytes) in slices.into_iter().enumerate() {
             let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
-            let txt = encode_outbound(&ClientFrame::InstallDeploymentSlice {
+            let slice = ClientFrame::InstallDeploymentSlice {
                 corr,
                 transfer,
                 seq: seq as u64,
                 bytes: bytes.to_string(),
                 last: seq == last_seq,
                 operation_reference,
-            });
-            if txt.len() > cap {
+            };
+            let Ok(txt) = encode_within(&slice, cap) else {
                 return Ok(too_large("a slice frame exceeds the cap"));
-            }
+            };
             reply = self
                 .send_encoded_on(
                     &self.out_app,
@@ -3425,28 +3446,78 @@ mod tests {
         assert_eq!(joined, serde_json::to_string(&install_events()).unwrap());
     }
 
-    /// #4575 (R9335): the internal-work mark is opt-in. Unscoped work, a
-    /// client's command, a bare spawn that lost the client's scope and
-    /// cleared internal work are all sent unmarked; only an explicit
-    /// continuation is marked.
+    /// #4575 (R9319, R9356): the size check measures a frame with BOTH marks:
+    /// it fits at exactly the cap and not one byte over, although the frame
+    /// with either mark alone would. (An install frame is never a client's
+    /// command, so `internalOrigin` is not added to it and only `internalWork`
+    /// widens it; `install_size_preflight_measures_the_frame_as_sent`.)
     #[tokio::test]
-    async fn only_an_explicit_continuation_is_sent_marked() {
+    async fn the_size_check_measures_both_marks() {
+        use nano_falcon_protocol::{INTERNAL_MEMBER, INTERNAL_WORK_MEMBER};
+        nano_server_storage::caller_scope::continuation(async {
+            let frame = ClientFrame::BroadcastSignal {
+                corr: 1,
+                signal_name: "go".into(),
+                variables: None,
+                only_partitions: vec![1],
+                operation_reference: None,
+                signal_key: Some("7".into()),
+            };
+            let sent = encode_outbound(&frame);
+            let bare = serde_json::to_string(&frame).unwrap();
+            let marks = format!(r#","{INTERNAL_MEMBER}":true,"{INTERNAL_WORK_MEMBER}":true"#);
+            assert_eq!(sent.len(), bare.len() + marks.len(), "{sent}");
+            let len = sent.len();
+            assert_eq!(encode_within(&frame, len), Ok(sent), "exactly the cap");
+            assert_eq!(encode_within(&frame, len - 1), Err(len), "one byte over");
+        })
+        .await;
+    }
+
+    /// #4575 (R9335, R9356): the two marks have separate jobs. `internalWork`
+    /// (strict-enforcement exemption) is opt-in: only an explicit continuation
+    /// carries it, never unscoped work, a client's or an operator's command, a
+    /// bare spawn that lost the client's scope, or cleared internal work.
+    /// `internalOrigin` (never shed) is on everything but a client's command.
+    #[tokio::test]
+    async fn only_an_explicit_continuation_is_sent_with_internal_work() {
         use nano_server_storage::caller_scope::{continuation, ingress, internal};
-        async fn marked() -> bool {
+        /// `(internalOrigin, internalWork)` of one forwarded broadcast.
+        async fn marks() -> (bool, bool) {
             let (link, seen) = recording_link();
+            let measured = encode_outbound(&ClientFrame::BroadcastSignal {
+                corr: link.next_corr.load(Ordering::Relaxed),
+                signal_name: "go".into(),
+                variables: None,
+                only_partitions: vec![1],
+                operation_reference: None,
+                signal_key: Some("7".into()),
+            });
             link.broadcast_signal("go".into(), None, vec![1], None, Some(7))
                 .await
                 .unwrap();
             let frames = seen.lock().unwrap();
-            assert_eq!(frames.len(), 1);
-            nano_falcon_protocol::decode_frame_internal_work(&frames[0])
+            assert_eq!(*frames, [measured], "a size check measures what is sent");
+            (
+                nano_falcon_protocol::decode_frame_origin(&frames[0])
+                    .unwrap()
+                    .internal,
+                nano_falcon_protocol::decode_frame_internal_work(&frames[0]),
+            )
         }
-        assert!(!marked().await, "unscoped");
-        assert!(!ingress(None, marked()).await, "client command");
-        let bare = ingress(None, async { tokio::spawn(marked()).await.unwrap() }).await;
-        assert!(!bare, "bare spawn from a client path");
-        assert!(!ingress(None, internal(marked())).await, "internal work");
-        assert!(ingress(None, continuation(marked())).await, "continuation");
+        assert_eq!(marks().await, (true, false), "unscoped");
+        assert_eq!(ingress(None, marks()).await, (false, false), "client");
+        assert_eq!(
+            crate::caller::operator_origin(ingress(None, marks())).await,
+            (false, false),
+            "operator request"
+        );
+        let bare = ingress(None, async { tokio::spawn(marks()).await.unwrap() }).await;
+        assert_eq!(bare, (true, false), "bare spawn from a client path");
+        let cleared = ingress(None, internal(marks())).await;
+        assert_eq!(cleared, (true, false), "internal work");
+        let accepted = ingress(None, continuation(marks())).await;
+        assert_eq!(accepted, (true, true), "continuation");
     }
 
     /// #1582: dropping an in-flight `request_on` future (a caller-side timeout,

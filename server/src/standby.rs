@@ -53,6 +53,7 @@ use nano_server_storage::standby_tail;
 use crate::{document_tail, documents};
 
 mod handover;
+mod history_check;
 mod retention;
 mod source_state;
 pub(crate) use handover::serve_if_fenced;
@@ -199,6 +200,7 @@ pub(crate) fn router() -> axum::Router {
         .route(TAIL_PATH, axum::routing::get(tail))
         .route(DOCUMENT_PATH, axum::routing::get(document))
         .merge(handover::source_router())
+        .merge(history_check::source_router())
 }
 
 /// [`serve_source`] at boot: a listener that cannot start refuses it (exit 2).
@@ -353,7 +355,7 @@ async fn outbox_manifest() -> Result<Manifest, (StatusCode, String)> {
             // gets as far as a deletion (#4330 review).
             outbox_clear_preflight(&outbox, crate::base_copy_trigger::cleanup_preflight())?;
             if outbox.exists()
-                && let Err(e) = std::fs::remove_dir_all(&outbox)
+                && let Err(e) = basecopy::remove_base_copy(&outbox)
             {
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1559,7 +1561,7 @@ struct Round<'a> {
     /// This round received neither records nor document changes.
     idle: bool,
     engine: &'a nanobpmn_engine_core::Engine,
-    store: &'a nanobpmn_read_model::ReadStore,
+    store: &'a Arc<nanobpmn_read_model::ReadStore>,
 }
 
 /// Refuses a source whose journal ends below the standby's own (`own`). The
@@ -1594,6 +1596,7 @@ fn follow_blocking(
     let mut seg = standby_tail::open_durable(Arc::clone(&shared)).map_err(|e| other(&e))?;
     let store = nanobpmn_read_model::ReadStore::open(Some(&dir.join("read-model.sqlite")))
         .map_err(|e| other(&e))?;
+    let store = Arc::new(store);
     // Recovery replays terminal instances back into memory. When the read
     // model has projected the whole journal they are all projected, so reap
     // them now (#4455 review); otherwise the first round projects the rest

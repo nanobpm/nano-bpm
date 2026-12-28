@@ -562,8 +562,9 @@ async fn rf3_peer_continuation_retries_internally_once_accepted() {
 }
 
 /// #4575 (R9335): while strict engine enforcement waits, a peer holds every
-/// forwarded broadcast that is not an explicit continuation: unscoped work, a
-/// client's command, and a bare spawn that lost the client's scope. The rest
+/// forwarded broadcast that is not an explicit continuation: unscoped work and
+/// a bare spawn that lost the client's scope (both sent with `internalOrigin`
+/// alone, R9356), and a client's command. The rest
 /// of a broadcast some partition accepted is marked, so it completes, both
 /// within the request and in the background after a slow first partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2373,6 +2373,8 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
 /// Serves member `via`'s port in this process: `answer` maps each request line
 /// to a 200 body. The other members stay down. Serves until the test ends.
 fn stub_ingress(c: &Cluster, via: usize, mut answer: impl FnMut(&str) -> String + Send + 'static) {
+    // port-owner: the accept thread. The port is leased to the member, which is
+    // down.
     let listener = std::net::TcpListener::bind(("127.0.0.1", c.port(via))).unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming() {

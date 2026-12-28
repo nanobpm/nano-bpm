@@ -24,30 +24,23 @@ use std::sync::Arc;
 
 use nanobpmn_engine_core::CallerClaims;
 
-/// What kind of work a task runs. Carried by [`spawn`] and [`scope`].
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Work {
-    /// Engine work, or work outside any scope. Never shed locally, but a peer
-    /// it is forwarded to treats it as a client command: a client path that
-    /// lost its scope looks exactly like this, so it earns no exemption.
-    #[default]
-    Unscoped,
-    /// A client's inbound command, set by [`ingress`] (#4020). Every queue in
-    /// front of the engine bounds the queue wait of these only.
-    Client,
-    /// The rest of a request some partition already accepted, set only by
-    /// [`continuation`] (#4575). The one kind marked as internal work when
-    /// forwarded, so it stays outside client admission on the owner too.
-    Continuation,
-}
-
-/// The ambient context one ingress scopes on its task: the caller and the
-/// kind of work. One task-local, so a scope adds a single future layer (deep
-/// request futures are stack-bound).
+/// The ambient context one ingress scopes on its task: the caller, and two
+/// independent marks. One task-local, so a scope adds a single future layer
+/// (deep request futures are stack-bound).
 #[derive(Clone, Default)]
 struct Ambient {
     caller: Option<Arc<CallerClaims>>,
-    work: Work,
+    /// A client's inbound command (#4020). Set by [`ingress`], carried by
+    /// [`spawn`], cleared by [`internal`]. Every queue in front of the engine
+    /// bounds the queue wait of client commands only; engine-generated work is
+    /// never shed.
+    client: bool,
+    /// The rest of a request some partition already accepted, set only by
+    /// [`continuation`] (#4575). The one kind of work exempt from strict engine
+    /// enforcement on the owner it is forwarded to. Says nothing about
+    /// shedding, and unscoped work never has it: a client path that lost its
+    /// scope looks exactly like that, so it earns no exemption.
+    continuation: bool,
 }
 
 tokio::task_local! {
@@ -74,18 +67,13 @@ pub fn current() -> Option<CallerClaims> {
 
 /// Runs `fut` as `caller`: every command funnel it reaches attributes its
 /// command to `caller` (or to no one, for `None`, which also shadows an outer
-/// scope). The kind of work is inherited.
+/// scope). The marks ([`is_client_command`], [`is_continuation`]) are inherited.
 pub async fn scope<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output {
-    let work = ambient_work();
-    AMBIENT
-        .scope(
-            Ambient {
-                caller: caller.map(Arc::new),
-                work,
-            },
-            fut,
-        )
-        .await
+    let ambient = Ambient {
+        caller: caller.map(Arc::new),
+        ..ambient()
+    };
+    AMBIENT.scope(ambient, fut).await
 }
 
 /// Runs `fut` as a client's inbound command (the REST request, the Falcon
@@ -93,54 +81,78 @@ pub async fn scope<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output
 /// the work as a client command, so the bounded command admission applies to
 /// every queue it reaches ([`is_client_command`]).
 pub async fn ingress<F: Future>(caller: Option<CallerClaims>, fut: F) -> F::Output {
-    AMBIENT
-        .scope(
-            Ambient {
-                caller: caller.map(Arc::new),
-                work: Work::Client,
-            },
-            fut,
-        )
-        .await
+    ingress_as(caller, true, fut).await
 }
 
-/// Runs a command a peer forwarded on the authenticated cluster channel as
-/// `caller`: a client's inbound command ([`ingress`]) unless the forwarding
-/// node marked it as the [`continuation`] of an accepted request (#4575),
-/// which it stays here, outside client admission.
+/// [`ingress`] for work that arrived over a connection, which carries no
+/// task-local: `client` says whether it is a client's command or the peer's
+/// own internal work, which must never be shed (#4043).
+pub async fn ingress_as<F: Future>(
+    caller: Option<CallerClaims>,
+    client: bool,
+    fut: F,
+) -> F::Output {
+    forwarded(caller, client, false, fut).await
+}
+
+/// [`ingress_as`] for a command a peer forwarded on the authenticated cluster
+/// channel, which may also be marked as the [`continuation`] of an accepted
+/// request (#4575). It stays one here, so what it forwards in turn keeps the
+/// mark. Whether it may be shed is decided by `client` alone.
 pub async fn forwarded<F: Future>(
     caller: Option<CallerClaims>,
-    internal_work: bool,
+    client: bool,
+    continuation: bool,
     fut: F,
 ) -> F::Output {
     AMBIENT
         .scope(
             Ambient {
                 caller: caller.map(Arc::new),
-                work: if internal_work {
-                    Work::Continuation
-                } else {
-                    Work::Client
-                },
+                client,
+                continuation,
             },
             fut,
         )
         .await
 }
 
+/// A request's ambient context, captured with [`capture`] for a detached owner
+/// that runs only SOME of its steps on the requester's behalf (#4043). The
+/// owner is spawned with a plain `tokio::spawn`, so its internal steps
+/// (fences, partition copies) stay unattributed and are never shed, and runs
+/// the authoritative apply through [`Captured::run`], which restores the caller
+/// AND the client-command mark. Restoring only the caller with [`scope`] would
+/// silently bypass admission.
+#[derive(Clone)]
+pub struct Captured(Ambient);
+
+/// Captures this task's ambient context (see [`Captured`]).
+pub fn capture() -> Captured {
+    Captured(ambient())
+}
+
+impl Captured {
+    /// The captured caller, if any.
+    pub fn caller(&self) -> Option<&CallerClaims> {
+        self.0.caller.as_deref()
+    }
+
+    /// Runs `fut` in the captured context.
+    pub async fn run<F: Future>(self, fut: F) -> F::Output {
+        AMBIENT.scope(self.0, fut).await
+    }
+}
+
 /// Whether this task runs a client's inbound command (see [`ingress`]).
 pub fn is_client_command() -> bool {
-    ambient_work() == Work::Client
+    AMBIENT.try_with(|a| a.client).unwrap_or(false)
 }
 
 /// Whether this task runs inside an explicit [`continuation`] scope, so a
-/// frame it forwards is marked as internal work (#4575).
+/// frame it forwards is exempt from strict engine enforcement (#4575).
 pub fn is_continuation() -> bool {
-    ambient_work() == Work::Continuation
-}
-
-fn ambient_work() -> Work {
-    AMBIENT.try_with(|a| a.work).unwrap_or_default()
+    AMBIENT.try_with(|a| a.continuation).unwrap_or(false)
 }
 
 /// `tokio::spawn` that carries the current caller into the spawned task, for
@@ -161,13 +173,13 @@ pub async fn internal<F: Future>(fut: F) -> F::Output {
 }
 
 /// Runs `fut` as the rest of a request some partition already accepted
-/// (#4575): with no caller, like [`internal`], and exempt from client
-/// admission and strict engine enforcement on every node it is forwarded to.
+/// (#4575): with no caller and never shed, like [`internal`], and also exempt
+/// from strict engine enforcement on every node it is forwarded to.
 /// Enter it only on this request's own proof of acceptance.
 pub async fn continuation<F: Future>(fut: F) -> F::Output {
     let ambient = Ambient {
-        caller: None,
-        work: Work::Continuation,
+        continuation: true,
+        ..Ambient::default()
     };
     AMBIENT.scope(ambient, fut).await
 }
@@ -285,16 +297,40 @@ mod tests {
         assert_eq!(caller, None);
     }
 
-    /// #4575: a forwarded frame stays internal work on the owner only when
-    /// the forwarding node marked it so; otherwise it is a client command.
+    /// #4575 (R9356): a forwarded frame's two marks are independent on the
+    /// owner: neither one sets or clears the other.
     #[tokio::test]
-    async fn forwarded_keeps_the_forwarding_nodes_work_kind() {
-        let x = CallerClaims::user("x");
-        let kind = || async { (is_client_command(), is_continuation(), current()) };
-        let client = forwarded(Some(x.clone()), false, kind()).await;
-        assert_eq!(client, (true, false, Some(x.clone())));
-        let internal_work = forwarded(Some(x.clone()), true, kind()).await;
-        assert_eq!(internal_work, (false, true, Some(x)));
+    async fn forwarded_keeps_both_marks_apart() {
+        let x = Some(CallerClaims::user("x"));
+        for client in [true, false] {
+            for marked in [true, false] {
+                let seen = forwarded(x.clone(), client, marked, async {
+                    (current(), is_client_command(), is_continuation())
+                })
+                .await;
+                assert_eq!(seen, (x.clone(), client, marked));
+            }
+        }
+    }
+
+    /// #4043: a detached owner's authoritative step keeps the caller and the
+    /// client mark; its other steps have neither.
+    #[tokio::test]
+    async fn a_captured_context_restores_the_caller_and_the_client_mark() {
+        let alice = CallerClaims::user("basic:alice");
+        let seen = || async { (current(), is_client_command()) };
+        let (bare, restored) = ingress(Some(alice.clone()), async {
+            let request = capture();
+            assert_eq!(request.caller(), current().as_ref());
+            tokio::spawn(async move { (seen().await, request.run(seen()).await) })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(bare, (None, false));
+        assert_eq!(restored, (Some(alice.clone()), true));
+        let internal = ingress_as(Some(alice.clone()), false, async { capture() }).await;
+        assert_eq!(internal.run(seen()).await, (Some(alice), false));
     }
 
     #[test]

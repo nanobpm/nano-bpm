@@ -20683,8 +20683,7 @@ async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
     rf3_transfer_leadership(nodes, 2, 0).await;
     for (i, node) in nodes.iter().enumerate() {
         assert_eq!(
-            node.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-                .await,
+            rf3_harness::settled_owned_fence(node).await,
             Ok(()),
             "node {i} (a follower of the partition it owns) passes the fence"
         );
@@ -20747,8 +20746,7 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
     let nodes = [&n0, &n1, &n2];
     rf3_transfer_leadership(nodes, 0, 0).await;
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "the leading owner passes"
     );
@@ -20761,8 +20759,7 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
         .get(0)
         .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "the follower owner confirms the leader's position and catches up"
     );
@@ -20800,8 +20797,7 @@ async fn owned_partitions_raft_fence_fails_closed_while_follower_owner_apply_is_
     n0.owned_partitions_raft_fence_read_index_lead
         .store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "released, the owner applies through the confirmed index"
     );
@@ -20822,8 +20818,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_rebuild_during_the_probe(
     rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
     n0.owned_partitions_raft_fence_promote_during_probe
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let rebuilt = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let rebuilt = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a lineage change during the probe must fail closed");
     assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
@@ -20848,8 +20843,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_remote_rebuild_not_yet_ad
         let entry = map.entry(0).or_insert((0, 1));
         entry.0 = entry.0.saturating_add(1);
     }
-    let rebuilt = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let rebuilt = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a read index from a rebuilt leader log must fail closed");
     assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
@@ -20882,8 +20876,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(0, 42);
-    let window = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let window = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a fence on an adopted but not yet installed epoch must fail closed");
     assert_eq!(window.0, 503, "{window:?}");
@@ -20892,8 +20885,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
     // observe this adoption, so it must not clear the mark.
     let part = n0.raft_registry().get(0).expect("partition 0");
     n0.install_raft_group(0, part.clone(), stale_token);
-    let overlap = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let overlap = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a recovery that predates the adoption must not clear its mark");
     assert_eq!(overlap.0, 503, "{overlap:?}");
@@ -20903,8 +20895,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
     assert_eq!(token, 42);
     n0.install_raft_group(0, part, token);
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "once the group is installed the fence passes"
     );
@@ -21848,29 +21839,10 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
     assert_eq!(node2.read_route(instance_key), Some(0));
 
     use apis::process_instance::GetProcessInstanceResponse as R;
-    let path = models::GetProcessInstancePathParams {
-        process_instance_key: instance_key.to_string(),
-    };
     for node in [&node0, &node1, &node2] {
-        // Right after the transfer the owner's apply barrier may not yet be
-        // confirmable against the new leader (it has not committed in its
-        // term), so the owner answers the documented retryable 503. A client
-        // retries that; only a non-retryable answer, or a 503 that outlives
-        // the bound, fails the test.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let resp = loop {
-            let resp = node.get_process_instance_impl(&path).await.unwrap();
-            let retryable = matches!(
-                &resp,
-                R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(pd)
-                    if pd.status == 503
-            );
-            if !retryable || tokio::time::Instant::now() >= deadline {
-                break resp;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        };
-        match resp {
+        // A leader named by every node may not confirm a read index yet
+        // (#4720), so the read is retried like a client's.
+        match rf3_harness::settled_instance_read(node, instance_key).await {
             R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
                 assert_eq!(r.process_instance_key.0, instance_key.to_string());
             }
@@ -30205,8 +30177,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_adoption_while_leading() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(0, 42);
-    let adopted = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let adopted = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a leader whose partition adopted a newer promotion must fail closed");
     assert_eq!(adopted.0, 503, "{adopted:?}");
