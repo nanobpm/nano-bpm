@@ -576,10 +576,13 @@ fn read_segment_span<T>(
         events: 0,
         byte: span.from,
     };
-    if !path.exists() {
-        return Ok((out, end));
-    }
-    let mut file = File::open(path)?;
+    // One open, not a check and then an open: a seal may rename the active
+    // file in between.
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((out, end)),
+        Err(e) => return Err(e),
+    };
     file.seek(io::SeekFrom::Start(span.from))?;
     let mut src = BufReader::new(file);
     let mut raw = Vec::new();
@@ -767,6 +770,15 @@ pub struct SealInfo {
     pub per_partition_end: Vec<u64>,
 }
 
+impl SealedSeg {
+    /// Whether the file is still there: compaction deletes it before it drops
+    /// the registry entry. A failed check counts as there, so the read
+    /// reports the real error instead of a compacted segment.
+    fn on_disk(&self) -> bool {
+        self.path.try_exists().unwrap_or(true)
+    }
+}
+
 /// State shared between the writer thread (which seals segments) and the
 /// snapshot/compaction maintenance task (which reads boundaries and deletes
 /// covered segments). Lives in an `Arc`.
@@ -778,10 +790,13 @@ pub struct SegShared {
     /// Cumulative count of events durably appended across all segments
     /// (sealed + active). Advanced by the writer after each batch.
     pub total_events: AtomicU64,
-    /// Absolute index of the active segment's first event (advanced on each seal).
+    /// Absolute index of the active segment's first event (advanced on each
+    /// seal, under the [`sealed`](Self::sealed) lock).
     pub active_start: AtomicU64,
     /// Sealed segments, ascending by `start`. Mutated by the writer on seal and
-    /// by compaction on delete.
+    /// by compaction on delete. A seal registers its segment and advances the
+    /// active starts under this one lock (#4489), so under it a position below
+    /// the active start that no entry holds has been compacted away.
     pub sealed: Mutex<Vec<SealedSeg>>,
     /// Active-segment seal threshold in bytes (`u64::MAX` disables it).
     pub segment_bytes: u64,
@@ -999,8 +1014,8 @@ pub struct ActiveSegment {
     /// an earlier process may have failed or stopped before writing them. The
     /// next seal writes them even when it has no records to seal (#4537).
     heads_pending: bool,
-    /// Syncs the journal directory; a test replaces it to make it fail.
-    sync_dir: fn(&Path) -> io::Result<()>,
+    /// Syncs the journal directory; a test replaces it to make it fail or stall.
+    pub(crate) sync_dir: fn(&Path) -> io::Result<()>,
     #[cfg(test)]
     pub(crate) fsyncs: Arc<AtomicU64>,
 }
@@ -1156,33 +1171,35 @@ impl ActiveSegment {
             .open(&self.shared.active_path)?;
         self.bytes = 0;
 
-        self.shared.active_start.store(end, Ordering::Release);
-        // Advance the per-partition active start to this seal's end; persisted
-        // below, so `base_p` survives even once every sealed segment is compacted.
-        if !per_partition_end.is_empty() {
-            for (slot, v) in self
-                .shared
-                .per_partition_active_start
-                .iter()
-                .zip(&per_partition_end)
-            {
-                slot.store(*v, Ordering::Release);
-            }
-        }
-        self.shared
-            .sealed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(SealedSeg {
-                start,
-                end,
-                path: sealed_path,
-                per_partition_end: per_partition_end.clone(),
-            });
+        // Persist the new active start (per partition too, so `base_p` survives
+        // even once every sealed segment is compacted) before the segment is
+        // registered, and so before it can be compacted.
+        let heads = self.write_heads(end, &per_partition_end);
 
-        // Last: on an error the state above already matches the files, so a
-        // later seal does not seal the same range again.
-        self.write_heads(end, &per_partition_end)?;
+        // Publish the boundary and the segment as one step (#4489): a seal
+        // stalled in the I/O above has published neither, so no reader takes
+        // its events for compacted ones. Also when that I/O failed: the state
+        // must match the renamed file, or a later seal would seal the same
+        // range again (#4537).
+        let mut sealed = self.shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.active_start.store(end, Ordering::Release);
+        for (slot, v) in self
+            .shared
+            .per_partition_active_start
+            .iter()
+            .zip(&per_partition_end)
+        {
+            slot.store(*v, Ordering::Release);
+        }
+        sealed.push(SealedSeg {
+            start,
+            end,
+            path: sealed_path,
+            per_partition_end: per_partition_end.clone(),
+        });
+        drop(sealed);
+
+        heads?;
 
         Ok(SealInfo {
             end,
@@ -3370,9 +3387,9 @@ fn below(floor: u64, start: u64) -> usize {
 /// Positions are the partition's cumulative event counts, the same unit as
 /// [`crate::journal::ExportBatch::position`] and the shard's exported
 /// position. Never returns an empty chunk for a non-empty range: an `Err`
-/// means the range is not readable right now (a seal raced the read, the
-/// writer has not appended it yet) or no longer exists (compacted away); the
-/// caller retries.
+/// means the range is not readable right now (`Interrupted`: a seal raced the
+/// read, the writer has not appended it yet) or no longer exists (`NotFound`:
+/// compacted away, for good).
 pub fn read_partition_chunk(
     shared: &SegShared,
     partition: u64,
@@ -3484,12 +3501,11 @@ fn read_chunk_with<T>(
             shared.per_partition_active_start[slot].load(Ordering::Acquire)
         }
     };
-    let sealed: Vec<SealedSeg> = shared
-        .sealed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let active_start = active_start_now();
+    // One consistent view of the log (#4489): see [`SegShared::sealed`].
+    let (sealed, active_start) = {
+        let sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        (sealed.clone(), active_start_now())
+    };
     if !single {
         let (seg_start, events) = if from >= active_start {
             let (events, _) = read(
@@ -3505,9 +3521,9 @@ fn read_chunk_with<T>(
             let Some((seg, end)) = sealed
                 .iter()
                 .filter_map(|s| s.per_partition_end.get(slot).map(|end| (s, *end)))
-                .find(|(_, end)| *end > from)
+                .find(|(seg, end)| *end > from && seg.on_disk())
             else {
-                return Err(not_yet_held(from, partition));
+                return Err(compacted_away(from, partition));
             };
             let (events, _) = read(&seg.path, SegmentSpan::WHOLE, TailPolicy::Strict)?;
             (end.saturating_sub(events.len() as u64), events)
@@ -3517,8 +3533,8 @@ fn read_chunk_with<T>(
     let (path, seg_start, tail) = if from >= active_start {
         (&shared.active_path, active_start, TailPolicy::DropTorn)
     } else {
-        let Some(seg) = sealed.iter().find(|s| s.end > from) else {
-            return Err(not_yet_held(from, partition));
+        let Some(seg) = sealed.iter().find(|s| s.end > from && s.on_disk()) else {
+            return Err(compacted_away(from, partition));
         };
         (&seg.path, seg.start, TailPolicy::Strict)
     };
@@ -3584,10 +3600,10 @@ fn sealed_during_read() -> io::Error {
     )
 }
 
-fn not_yet_held(from: u64, partition: u64) -> io::Error {
+fn compacted_away(from: u64, partition: u64) -> io::Error {
     io::Error::new(
-        io::ErrorKind::Interrupted,
-        format!("no segment holds position {from} of partition {partition} yet"),
+        io::ErrorKind::NotFound,
+        format!("no segment holds position {from} of partition {partition} any more"),
     )
 }
 

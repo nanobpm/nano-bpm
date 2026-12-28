@@ -37,6 +37,7 @@
 use std::fs;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{EventDecodeError, Record, decode_record_json, encode_record_json};
 use serde::{Deserialize, Serialize};
@@ -322,6 +323,40 @@ pub fn decide_hold_now(
     let (ends, bytes, active) = hold_inputs(shared);
     let unsegmented = active.saturating_add(document_bytes);
     decide_hold(acked, &ends, &bytes, unsegmented, budget)
+}
+
+/// How long a tail read waits for a seal in progress before the standby is
+/// told to ask again (#4489).
+pub const SEAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Reads the source's journal records at positions `[after, end)`, all of
+/// them projected and so already appended, waiting up to `wait` for a seal
+/// in progress. The error kinds decide what becomes of the hold (#4489):
+/// `NotFound` means the prefix is compacted and cannot come back, so the
+/// standby needs a new base copy; `Interrupted` means the seal is still
+/// running, so nothing is lost and the hold stays.
+pub fn read_tail_records(
+    shared: &SegShared,
+    after: u64,
+    end: u64,
+    wait: Duration,
+) -> io::Result<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut from = after;
+    let deadline = Instant::now() + wait;
+    while from < end {
+        match seglog::read_records_chunk(shared, from, end) {
+            Ok(chunk) => {
+                from += chunk.len() as u64;
+                records.extend(chunk);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(records)
 }
 
 /// Opens the active segment of the standby's recovered journal and makes what
