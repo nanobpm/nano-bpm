@@ -34,6 +34,7 @@ pub mod migration_progress;
 pub mod offheap_validation;
 #[cfg(all(test, unix))]
 mod powerloss;
+pub mod projection_ledger;
 pub mod readstore;
 pub mod reclaim_pace;
 pub mod remote_sink;

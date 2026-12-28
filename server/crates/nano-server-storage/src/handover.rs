@@ -22,7 +22,8 @@ pub const HANDOVER_NAME: &str = "handover.json";
 /// The source's list of every drain attempt it ended unfenced ([`note_abort`]).
 pub const ABORTS_NAME: &str = "handover-aborts.json";
 
-/// Enables the test hooks of the base copy and the handover (`1` or `true`).
+/// Enables the test hooks of the base copy, the handover and an observer's
+/// promotion marker (`1` or `true`).
 pub const DEBUG_ENV: &str = "NANOBPMN_DEBUG_BASE_COPY";
 /// Test hook, honoured only with [`DEBUG_ENV`]: the named point is where the
 /// process is killed, or where the named fault happens.
@@ -46,8 +47,13 @@ pub fn crash_point(at: &str) {
         eprintln!("nanobpm: {CRASH_ENV}={at}");
         #[cfg(unix)]
         // SAFETY: signals this process only; no memory is involved.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
+        if unsafe { libc::kill(libc::getpid(), libc::SIGKILL) } == 0 {
+            // `kill` can return before the signal stops this thread. Wait for
+            // it: running on would let the `abort` below win, and the process
+            // would die of SIGABRT instead (#4231).
+            loop {
+                std::thread::park();
+            }
         }
         std::process::abort();
     }
