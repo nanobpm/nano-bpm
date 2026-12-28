@@ -613,8 +613,8 @@ impl ServerImpl {
 
     /// The keys of the instances of `process_definition_keys` in state `from`
     /// that THIS node's read model projects (its own partitions), sorted.
-    /// Keyed by definition (`idx_process_instances_definition`) and state
-    /// (#4308), never a scan of every instance.
+    /// Keyed by definition and state
+    /// (`qx_process_instances_definition_key_live` and its siblings, #4308), never a scan of every instance.
     pub(crate) fn local_definition_instance_keys(
         &self,
         process_definition_keys: &[u64],

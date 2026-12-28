@@ -1882,7 +1882,7 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
-        43,
+        42,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -1923,6 +1923,12 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4182 serves `processInstanceKey` with `messageName`, also with a
+/// `correlationKey` (7 to 6); `messageName` with `state` was flat. Accepted
+/// as residual cost: any other filter beside an instance, element-instance,
+/// message or subscription key (costs that key's few rows), and `elementId`
+/// with `messageName` (an element waits for one message name).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "correlatedMessageSubscriptions",
@@ -1931,7 +1937,7 @@ pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "messageSubscriptions",
-        7,
+        6,
         "https://github.com/nanobpm/nano-bpm/issues/4182",
     ),
 ];

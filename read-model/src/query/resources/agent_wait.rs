@@ -368,6 +368,9 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// Accepted as residual cost (#4182): no client was found to send a pair,
+/// and there is one row per agent, not per event.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "agent_instances",
     // Every pair of the eight `$eq` filters (#4422 added `elementId`).
