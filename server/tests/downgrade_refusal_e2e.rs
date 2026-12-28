@@ -21,9 +21,17 @@
 //!
 //! The previous release is the newest release that predates the record under
 //! test (`EnforcementPolicyFenced`, the only record this scenario writes),
-//! built from its tag by `scripts/upgrade-harness.sh downgrade-run`, which CI runs
-//! nightly (`.github/workflows/upgrade-harness.yml`). Both tests are
-//! ignored unless `NANO_DOWNGRADE_OLD_BIN` names that binary.
+//! named by `NANO_DOWNGRADE_OLD_BIN`.
+//!
+//! A second scenario (#4563) interrupts a Raft snapshot adoption after its
+//! rebase floor. The newest release that does not know the staged base
+//! (`NANO_ADOPTION_OLD_BIN`) must refuse it the same way, and this build must
+//! then finish the adoption.
+//!
+//! Both binaries are built from their tags by
+//! `scripts/upgrade-harness.sh downgrade-run`, which CI runs nightly
+//! (`.github/workflows/upgrade-harness.yml`); the tests that need one are
+//! ignored without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -423,20 +431,39 @@ fn refusal_verdict(
     before: &BTreeMap<PathBuf, Vec<u8>>,
     after: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), String> {
-    if served {
-        return Err("the previous release served the fenced storage".into());
-    }
-    // A listening announcement is a failed refusal even if the process exited
-    // before a probe reached it.
-    if listening_port_in(log).is_some() {
-        return Err("the previous release announced a listening port".into());
-    }
     if !history_from_zero(before) {
         return Err(format!(
             "this build's journal no longer holds the history from event 0, so a refusal \
              cannot prove the record {VARIANT} is rejected on replay: {:?}",
             before.keys().collect::<Vec<_>>()
         ));
+    }
+    // The refusal names its cause: the record replay cannot decode
+    // (`EventDecodeError::UnknownVariant`). A snapshot-format or fail-closed
+    // line alone is not enough: v0.26.1 logs one when migration by replay
+    // *starts*, before replay reaches the record, so an unrelated failure
+    // after it would otherwise pass.
+    let named = format!("unknown variant `{VARIANT}` in journal record");
+    fail_closed_verdict(exit, served, log, &named, before, after)
+}
+
+/// Whether the previous release exited non-zero for the cause `named` in its
+/// log, without serving and without changing the durable storage.
+fn fail_closed_verdict(
+    exit: Option<std::process::ExitStatus>,
+    served: bool,
+    log: &str,
+    named: &str,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<(), String> {
+    if served {
+        return Err("the previous release served the storage".into());
+    }
+    // A listening announcement is a failed refusal even if the process exited
+    // before a probe reached it.
+    if listening_port_in(log).is_some() {
+        return Err("the previous release announced a listening port".into());
     }
     match exit {
         None => return Err("the previous release kept running instead of refusing".into()),
@@ -445,14 +472,8 @@ fn refusal_verdict(
         }
         Some(_) => {}
     }
-    // The refusal names its cause: the record replay cannot decode
-    // (`EventDecodeError::UnknownVariant`). A snapshot-format or fail-closed
-    // line alone is not enough: v0.26.1 logs one when migration by replay
-    // *starts*, before replay reaches the record, so an unrelated failure
-    // after it would otherwise pass.
-    let named = format!("unknown variant `{VARIANT}` in journal record");
-    if !log.contains(&named) {
-        return Err(format!("the refusal does not name the record ({named})"));
+    if !log.contains(named) {
+        return Err(format!("the refusal does not name its cause ({named})"));
     }
     for (path, bytes) in before.iter().filter(|(p, _)| is_durable(p)) {
         match after.get(path) {
@@ -750,6 +771,43 @@ fn exited_guard_still_kills_its_group() {
         .unwrap();
 }
 
+/// Waits until this build's `server` serves, and returns its port.
+fn ready(server: &mut Guard, log: &Path) -> u16 {
+    await_ready(server, log, READY).unwrap_or_else(|why| {
+        panic!(
+            "this build never became ready: {why}\n{}",
+            fs::read_to_string(log).unwrap_or_default()
+        )
+    })
+}
+
+/// Runs the previous release `cmd` over `data` until it exits, serves or
+/// [`REFUSAL`] passes. Returns its exit status and whether it served.
+fn run_to_refusal(
+    cmd: Command,
+    data: &Path,
+    log: &Path,
+    enforce: bool,
+) -> (Option<std::process::ExitStatus>, bool) {
+    let mut old = Guard::new(spawn(cmd, data, log, enforce));
+    let started = Instant::now();
+    loop {
+        if let Some(status) = old.try_wait().unwrap() {
+            return (Some(status), false);
+        }
+        // Any answer, not only a 200, means it served the storage.
+        if let Some(port) = listening_port(log)
+            && get(port, "/v2/topology").is_some()
+        {
+            return (None, true);
+        }
+        if started.elapsed() >= REFUSAL {
+            return (None, false);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// The previous release's binary and its ref, from the environment.
 fn old_release() -> (PathBuf, String) {
     let bin = std::env::var("NANO_DOWNGRADE_OLD_BIN")
@@ -789,8 +847,7 @@ fn write_storage(root: &Path, enforce: bool) -> PathBuf {
     let new_log = root.join("new.log");
     let log = || fs::read_to_string(&new_log).unwrap_or_default();
     let mut new = Guard::new(spawn(common::server_command(), &data, &new_log, enforce));
-    let port = await_ready(&mut new, &new_log, READY)
-        .unwrap_or_else(|why| panic!("this build never became ready: {why}\n{}", log()));
+    let port = ready(&mut new, &new_log);
     eprintln!("[downgrade] this build ready on port {port}");
     write_admin_grant(port, READY);
     // Enforcement on: the policy commits with the fence (#3958). Off: the
@@ -836,32 +893,8 @@ fn previous_release_binary_refuses_this_builds_storage_fail_closed() {
     // (2) The previous release must refuse it, fail closed.
     // A fixed name: a ref may contain `/`; the verdict names the ref.
     let old_log = root.join("old.log");
-    let mut old = Guard::new(spawn(
-        common::server_command_for(&old_bin),
-        &data,
-        &old_log,
-        true,
-    ));
-    let started = Instant::now();
-    let mut served = false;
-    let exit = loop {
-        if let Some(status) = old.try_wait().unwrap() {
-            break Some(status);
-        }
-        // Any answer, not only a 200, means it served the fenced storage.
-        if let Some(port) = listening_port(&old_log)
-            && get(port, "/v2/topology").is_some()
-        {
-            served = true;
-            break None;
-        }
-        if started.elapsed() >= REFUSAL {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    old.kill();
-    drop(old);
+    let (exit, served) =
+        run_to_refusal(common::server_command_for(&old_bin), &data, &old_log, true);
     let log = fs::read_to_string(&old_log).unwrap_or_default();
     let after = inventory(&data);
     if let Err(why) = refusal_verdict(exit, served, &log, &before, &after) {
@@ -927,5 +960,157 @@ fn previous_release_binary_serves_this_builds_unfenced_storage() {
     eprintln!("[downgrade] control scratch {}", root.display());
     assert_serves_unfenced_storage(&root.join("snapshot"), false);
     assert_serves_unfenced_storage(&root.join("replay"), true);
+    let _ = fs::remove_dir_all(&root);
+}
+
+type Variables = BTreeMap<String, nanobpmn_engine_core::Value>;
+
+fn origin(value: &str) -> Variables {
+    let value = nanobpmn_engine_core::Value::Str(value.into());
+    [("origin".to_string(), value)].into()
+}
+
+/// Deploys a process that waits at a job, and starts `count` instances holding
+/// `vars`. Returns the last one's key.
+fn start_instances(
+    journal: &mut nano_server_storage::journal::Journal,
+    count: usize,
+    vars: &Variables,
+) -> u64 {
+    use nanobpmn_engine_core::{Command, ProcessBuilder};
+    let demo = ProcessBuilder::new("demo")
+        .start_event("start")
+        .service_task("work", "demo-work")
+        .end_event("end")
+        .connect("start", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    let _ = journal.apply_synced(Command::DeployProcess(demo)).unwrap();
+    let mut key = None;
+    for _ in 0..count {
+        let create = Command::create_instance_with("demo", vars.clone());
+        let events = journal.apply_synced(create).unwrap();
+        key = events.iter().find_map(|e| e.instance_key());
+    }
+    key.unwrap()
+}
+
+/// What partition 0 of the stopped node's journal in `dir` recovers: the
+/// variables of the instances `keys`.
+fn recovered_variables(dir: &Path, keys: [u64; 2]) -> [Option<Variables>; 2] {
+    let store = nano_server_storage::varstore::VarStore::open(Some(&dir.join("var-store.sqlite")))
+        .expect("open var store");
+    let recovery =
+        nano_server_storage::seglog::recover_multi(dir, &[0, 1], 2, Some(&store)).expect("recover");
+    let (_, engine) = recovery.engines.iter().find(|(p, _)| *p == 0).unwrap();
+    keys.map(|key| engine.instance(key).map(|i| i.variables.as_ref().clone()))
+}
+
+/// Journals an old state in partition 0 of the stopped node's `dir`, then
+/// adopts another replica's snapshot, interrupted after the rebase floor.
+/// Returns the key of an instance only the old state has, and of one that has
+/// other variables in the adopted state.
+fn interrupt_adoption(dir: &Path, donor_dir: &Path) -> [u64; 2] {
+    use nano_server_storage::{
+        journal::{Journal, SharedWriter},
+        varstore::VarStore,
+    };
+    let (mut donor, _) = Journal::open_segmented(donor_dir).expect("open donor");
+    let adopted_key = start_instances(&mut donor, 3, &origin("adopted"));
+    let snapshot = donor.engine_snapshot();
+    drop(donor);
+
+    let store = VarStore::open(Some(&dir.join("var-store.sqlite"))).expect("open var store");
+    let store = std::sync::Arc::new(store);
+    let (writer, recovery) =
+        SharedWriter::open_segmented(dir, &[0, 1], 2, Some(&store)).expect("open segmented");
+    let (_, engine) = recovery.engines.into_iter().find(|(p, _)| *p == 0).unwrap();
+    let mut journal = Journal::from_engine_shared(0, engine, false, &writer);
+    // The shared writer hands every durable batch to an exporter.
+    let (exporter, _batches) = std::sync::mpsc::channel();
+    journal.set_exporter(exporter, Default::default());
+    journal.set_varstore(store);
+    let old_key = start_instances(&mut journal, 4, &origin("old"));
+    let permit = journal.seg_shared().unwrap().try_checkpoint_permit();
+    let permit = permit.expect("checkpoint gate free");
+    // An old checkpoint that holds the old variables.
+    journal.checkpoint_base(Some(&permit)).expect("checkpoint");
+    let err = journal
+        .adopt_snapshot_interrupted_after_floor_for_test(snapshot, &permit)
+        .expect_err("the adoption was not interrupted");
+    assert!(err.to_string().contains("injected crash"), "{err}");
+    [old_key, adopted_key]
+}
+
+/// #4563: the newest release that does not know the staged base refuses an
+/// adoption interrupted after its rebase floor and leaves it intact; this build
+/// then finishes it, with the adopted variables.
+#[test]
+#[ignore = "needs NANO_ADOPTION_OLD_BIN (scripts/upgrade-harness.sh downgrade-run)"]
+fn previous_release_binary_refuses_an_interrupted_adoption_this_build_finishes() {
+    let old_bin = PathBuf::from(
+        std::env::var("NANO_ADOPTION_OLD_BIN")
+            .expect("NANO_ADOPTION_OLD_BIN must name the previous release's server binary"),
+    );
+    let old_tag = std::env::var("NANO_ADOPTION_OLD_TAG").unwrap_or_else(|_| "previous".into());
+    let root = scratch();
+    let data = root.join("data");
+    eprintln!("[adoption] scratch {}", root.display());
+    // The staged variables matter to a lean node, which needs two partitions.
+    let lean = |mut cmd: Command| {
+        cmd.env("NANOBPMN_PARTITIONS", "2")
+            .env("NANOBPMN_LEAN_SNAPSHOT", "1");
+        cmd
+    };
+
+    // (1) A node of this build, stopped, then an interrupted adoption in it.
+    let new_log = root.join("new.log");
+    let mut new = Guard::new(spawn(
+        lean(common::server_command()),
+        &data,
+        &new_log,
+        false,
+    ));
+    ready(&mut new, &new_log);
+    drop(new);
+    let dir = journal_dir(&data);
+    assert!(dir.join("var-store.sqlite").exists(), "not a lean node");
+    let keys = interrupt_adoption(&dir, &root.join("donor"));
+    let staged = |files: &BTreeMap<PathBuf, Vec<u8>>| {
+        let mut names = files.keys().map(|p| p.to_string_lossy());
+        names.any(|n| n.contains("journal.rebase-base."))
+    };
+    let before = inventory(&data);
+    assert!(staged(&before), "no staged base: {:?}", before.keys());
+
+    // (2) The previous release refuses it, fail closed.
+    let old_log = root.join("old.log");
+    let old_cmd = lean(common::server_command_for(&old_bin));
+    let (exit, served) = run_to_refusal(old_cmd, &data, &old_log, false);
+    let log = fs::read_to_string(&old_log).unwrap_or_default();
+    let named = "was rebased onto an adopted Raft snapshot";
+    let after = inventory(&data);
+    if let Err(why) = fail_closed_verdict(exit, served, &log, named, &before, &after) {
+        panic!("{old_tag} did not refuse the interrupted adoption fail closed: {why}\n{log}");
+    }
+    eprintln!("[adoption] {old_tag} refused the interrupted adoption fail closed");
+
+    // (3) This build finishes it.
+    let finish_log = root.join("finish.log");
+    let mut new = Guard::new(spawn(
+        lean(common::server_command()),
+        &data,
+        &finish_log,
+        false,
+    ));
+    ready(&mut new, &finish_log);
+    drop(new);
+    assert!(!staged(&inventory(&data)), "the staged base is still there");
+    assert_eq!(
+        recovered_variables(&dir, keys),
+        [None, Some(origin("adopted"))],
+        "not the whole adopted state"
+    );
     let _ = fs::remove_dir_all(&root);
 }
