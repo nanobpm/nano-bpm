@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 
 use crate::basecopy::{
     ADOPTING_NAME, ArchiveBinding, BaseCopyError, IN_PROGRESS_NAME, MANIFEST_NAME, Manifest,
-    ManifestFile, RECOVERING_NAME, persisted, read_own_file, recover_base_copy, startup_check,
-    verify_base_copy,
+    ManifestFile, RECOVERING_NAME, persisted, read_own_file, recover_base_copy,
+    require_single_partition, startup_check, verify_base_copy,
 };
 use crate::seglog::SegRecovery;
 
@@ -389,6 +389,7 @@ fn read_state(dest: &Path) -> Result<Option<Manifest>, PullError> {
                 source_history_archive_id: None,
                 read_model_digest: None,
                 documents_seq: None,
+                partitions: Vec::new(),
                 files: Vec::new(),
             })),
         },
@@ -466,6 +467,7 @@ pub fn recover_pulled_copy(
         Err(PullError::Io(e)) => return Err(e),
         Err(e) => return Err(io::Error::other(e.to_string())),
     };
+    require_single_partition(&manifest)?;
     // Finishes an adoption cut off mid-way (a no-op once it completed).
     startup_check(dest, archive)?;
     let (engine, recovery) = crate::seglog::recover(dest)?;

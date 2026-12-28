@@ -693,6 +693,31 @@ struct CursorAt<'a> {
     matches: &'a dyn Fn(&readstore::JobRow) -> bool,
 }
 
+/// The `JOBS` position a cursor pins under `sort` (#4718), if any.
+fn pinned_cursor(
+    page: Option<&models::SearchQueryPageRequest>,
+    key: u64,
+    sort: &[query::SortKey],
+) -> Option<Cursor> {
+    let pinned = query::pinned_position::<u64>(page, sort)?;
+    let sort_values = pinned
+        .iter()
+        .zip(sort)
+        .map(|(v, k)| match (k.field.as_str(), v) {
+            // The layer stores an absent end as a sentinel, not NULL.
+            ("endTime", query::SortVal::Null) => Some(Value::Int(end_time_value(None))),
+            ("endTime", query::SortVal::Num(ms)) => {
+                Some(Value::Int(end_time_value(u64::try_from(*ms).ok())))
+            }
+            (_, v) => query::value_of_sort_val(v),
+        })
+        .collect::<Option<Vec<Value>>>()?;
+    Some(Cursor {
+        sort_values,
+        key: key as i64,
+    })
+}
+
 /// Why a job search read produced no page.
 #[derive(Debug)]
 pub(crate) enum JobsReadError {
@@ -1424,15 +1449,18 @@ impl ServerImpl {
             );
             let sorted: Vec<(u64, &readstore::JobRow)> =
                 matched.into_iter().map(|job| (job.key, job)).collect();
-            let page = match query::paginate(sorted, page_request) {
-                Ok(page) => page,
-                Err(e) => {
-                    observe(&stats);
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                        crate::invalid_cursor_problem(&e),
-                    ));
-                }
-            };
+            let page =
+                match query::paginate_pinned(sorted, page_request, &sort, "jobKey", |job, field| {
+                    job_sort_val(job, field)
+                }) {
+                    Ok(page) => page,
+                    Err(e) => {
+                        observe(&stats);
+                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                            crate::invalid_cursor_problem(&e),
+                        ));
+                    }
+                };
             let items: Vec<models::JobSearchResult> = page
                 .items
                 .into_iter()
@@ -1447,18 +1475,26 @@ impl ServerImpl {
             ));
         };
 
-        // Keyset path. A cursor row must still exist and match the search: a
+        // Keyset path. A cursor that pins its position resumes from it. The
+        // row of a key-only cursor must still exist and match the search: a
         // cursor this search could not have issued is rejected, never
         // restarted from the first page.
         let direction = window.cursor.map_or(PageDirection::After, |(_, d)| d);
-        let cursor_at = window.cursor.map(|(key, _)| CursorAt {
-            key,
-            matches: &matches,
-        });
+        let pinned = window
+            .cursor
+            .and_then(|(key, _)| pinned_cursor(page_request, key, &sort))
+            .and_then(|c| query::seekable(&JOBS, layer_sort.as_slice(), c));
+        let cursor_at = match (&pinned, window.cursor) {
+            (None, Some((key, _))) => Some(CursorAt {
+                key,
+                matches: &matches,
+            }),
+            _ => None,
+        };
         let spec = QuerySpec {
             predicates: predicates.clone(),
             sort: layer_sort.into_iter().collect(),
-            cursor: None,
+            cursor: pinned,
             direction,
             limit: window.skip.saturating_add(window.limit),
         };
@@ -1515,11 +1551,8 @@ impl ServerImpl {
             let before = window.cursor.is_some();
             residual_page_total(page.items.len(), page.has_more, before)
         };
-        let mut response = query::page_response(
-            total,
-            rows.first().map(|r| r.key),
-            rows.last().map(|r| r.key),
-        );
+        let mut response =
+            query::pinned_page_response(total, &sort, "jobKey", &rows, |job| job.key, job_sort_val);
         response.has_more_total_items = has_more_total;
         let items: Vec<models::JobSearchResult> = rows
             .iter()

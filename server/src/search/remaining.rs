@@ -81,26 +81,28 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::ClusterVariableSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |v, field| match field {
-                "name" => query::SortVal::Str(v.name.clone()),
-                "value" => query::SortVal::Str(cluster_variable_value_string(&v.value)),
-                "tenantId" => query::opt_str_sort_val(v.tenant_id.as_deref()),
-                "scope" => {
-                    let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
-                    query::SortVal::Str(scope_enum.to_string())
-                }
-                _ => query::SortVal::Num(v.id as i128),
-            },
-            |v| v.id,
-        );
+        let sort_val = |v: &StoredClusterVariable, field: &str| match field {
+            "name" => query::SortVal::Str(v.name.clone()),
+            "value" => query::SortVal::Str(cluster_variable_value_string(&v.value)),
+            "tenantId" => query::opt_str_sort_val(v.tenant_id.as_deref()),
+            "scope" => {
+                let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
+                query::SortVal::Str(scope_enum.to_string())
+            }
+            _ => query::SortVal::Num(v.id as i128),
+        };
+        query::sort_items(&mut matched, &sort, sort_val, |v| v.id);
 
         let sorted: Vec<(u64, StoredClusterVariable)> =
             matched.into_iter().map(|v| (v.id, v)).collect();
         let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            query::paginate_pinned(
+                sorted,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+                &sort,
+                "",
+                sort_val
+            ),
             Resp
         );
         let items: Vec<models::ClusterVariableSearchResult> = page
@@ -569,28 +571,30 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::BatchOperationSearchQuerySortRequest| (r.field.clone(), r.order),
         );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |rec, field| match field {
-                "state" => query::SortVal::Str(rec.state.to_string()),
-                "operationType" => query::SortVal::Str(rec.op_type.to_string()),
-                "startDate" => query::SortVal::Num(rec.start_date_ms as i128),
-                "endDate" => query::opt_num_sort_val(rec.end_date_ms.map(|v| v as i128)),
-                // Constant in Nano: `batch_operation_response` always projects
-                // `actorId` / `actorType` as null (no identity layer), so every
-                // row ties and the batch-key tiebreak orders them.
-                "actorId" | "actorType" => query::SortVal::Num(0),
-                "batchOperationKey" => query::SortVal::Num(rec.key as i128),
-                _ => query::SortVal::Num(rec.key as i128),
-            },
-            |rec| rec.key,
-        );
+        let sort_val = |rec: &BatchOperationRecord, field: &str| match field {
+            "state" => query::SortVal::Str(rec.state.to_string()),
+            "operationType" => query::SortVal::Str(rec.op_type.to_string()),
+            "startDate" => query::SortVal::Num(rec.start_date_ms as i128),
+            "endDate" => query::opt_num_sort_val(rec.end_date_ms.map(|v| v as i128)),
+            // Constant in Nano: `batch_operation_response` always projects
+            // `actorId` / `actorType` as null (no identity layer), so every
+            // row ties and the batch-key tiebreak orders them.
+            "actorId" | "actorType" => query::SortVal::Num(0),
+            "batchOperationKey" => query::SortVal::Num(rec.key as i128),
+            _ => query::SortVal::Num(rec.key as i128),
+        };
+        query::sort_items(&mut matched, &sort, sort_val, |rec| rec.key);
 
         let sorted: Vec<(u64, BatchOperationRecord)> =
             matched.into_iter().map(|rec| (rec.key, rec)).collect();
         let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            query::paginate_pinned(
+                sorted,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+                &sort,
+                "batchOperationKey",
+                sort_val
+            ),
             Resp
         );
         let items: Vec<models::BatchOperationResponse> =
@@ -650,43 +654,55 @@ impl ServerImpl {
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::BatchOperationItemSearchQuerySortRequest| (r.field.clone(), r.order),
         );
+        let sort_val = |(batch_key, op_type, item): &(
+            u64,
+            models::BatchOperationTypeEnum,
+            BatchOperationItemRecord,
+        ),
+                        field: &str| match field {
+            "state" => query::SortVal::Str(item.state.to_string()),
+            "batchOperationKey" => query::SortVal::Num(*batch_key as i128),
+            "processedDate" => query::opt_num_sort_val(item.processed_date_ms.map(|ms| ms as i128)),
+            "operationType" => query::SortVal::Str(op_type.to_string()),
+            "processInstanceKey" => {
+                query::opt_num_sort_val(item.process_instance_key.map(|v| v as i128))
+            }
+            "itemKey" => query::SortVal::Num(item.item_key as i128),
+            _ => query::SortVal::Num(item.item_key as i128),
+        };
         query::sort_items(
             &mut matched,
             &sort,
-            |(batch_key, op_type, item), field| match field {
-                "state" => query::SortVal::Str(item.state.to_string()),
-                "batchOperationKey" => query::SortVal::Num(*batch_key as i128),
-                "processedDate" => {
-                    query::opt_num_sort_val(item.processed_date_ms.map(|ms| ms as i128))
-                }
-                "operationType" => query::SortVal::Str(op_type.to_string()),
-                "processInstanceKey" => {
-                    query::opt_num_sort_val(item.process_instance_key.map(|v| v as i128))
-                }
-                "itemKey" => query::SortVal::Num(item.item_key as i128),
-                _ => query::SortVal::Num(item.item_key as i128),
-            },
+            sort_val,
             // No single column is unique (the same instance can appear in two
             // batches), so the cursor key is the composite (batchKey, itemKey).
             |(batch_key, _, item)| (*batch_key, item.item_key),
         );
 
-        let sorted: Vec<((u64, u64), models::BatchOperationItemResponse)> = matched
+        let sorted: Vec<((u64, u64), _)> = matched
             .into_iter()
-            .map(|(batch_key, op_type, item)| {
-                (
-                    (batch_key, item.item_key),
-                    batch_operation_item_response(batch_key, op_type, &item),
-                )
-            })
+            .map(|row| ((row.0, row.2.item_key), row))
             .collect();
         let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            query::paginate_pinned(
+                sorted,
+                body.as_ref().and_then(|q| q.page.as_ref()),
+                &sort,
+                "",
+                sort_val
+            ),
             Resp
         );
+        let items = page
+            .items
+            .iter()
+            .map(|(batch_key, op_type, item)| {
+                batch_operation_item_response(*batch_key, *op_type, item)
+            })
+            .collect();
 
         Ok(Resp::Status200_TheBatchOperationSearchResult(
-            models::BatchOperationItemSearchQueryResult::new(page.response, page.items),
+            models::BatchOperationItemSearchQueryResult::new(page.response, items),
         ))
     }
 }
@@ -784,6 +800,8 @@ pub(crate) mod layer {
         pub(crate) predicates: Vec<Predicate>,
         pub(crate) sort: Option<Sort>,
         pub(crate) after: Option<u64>,
+        /// See [`WindowRequest::pinned`].
+        pub(crate) pinned: Option<Vec<Value>>,
         pub(crate) limit: usize,
         /// The rows of `keys`, in `keys` order (vanished keys skipped).
         pub(crate) fetch: &'a dyn Fn(&[u64]) -> Vec<R>,
@@ -814,6 +832,7 @@ pub(crate) mod layer {
             predicates,
             sort,
             after,
+            pinned,
             limit,
             fetch,
             keep,
@@ -832,6 +851,7 @@ pub(crate) mod layer {
                 predicates,
                 sort: sort.clone().into_iter().collect(),
                 window: Window::After(after),
+                pinned,
                 limit,
                 fetch,
                 keep,
@@ -853,6 +873,10 @@ pub(crate) mod layer {
         /// The sort criteria, in order (empty: key order).
         pub(crate) sort: Vec<Sort>,
         pub(crate) window: Window,
+        /// The sort values the request's cursor pinned, one per criterion
+        /// (#4718): the walk resumes from them, not from the cursor row's
+        /// current ones. `None` (a key-only cursor): the row is looked up.
+        pub(crate) pinned: Option<Vec<Value>>,
         pub(crate) limit: usize,
         /// The rows of `keys`, in `keys` order (vanished keys skipped).
         pub(crate) fetch: &'a dyn Fn(&[u64]) -> Vec<R>,
@@ -879,6 +903,7 @@ pub(crate) mod layer {
             predicates,
             sort,
             window,
+            pinned,
             limit,
             fetch,
             keep,
@@ -900,11 +925,23 @@ pub(crate) mod layer {
             Window::Before(k) => (PageDirection::Before, Some((k, "before"))),
             Window::Offset(_) => (PageDirection::After, None),
         };
-        // A cursor resumes from its row's sort position; a cursor whose row is
-        // gone, or outside the filter, is rejected (as the in-memory paging).
+        // A cursor resumes from its pinned position; a key-only one from its
+        // row's current position, and is rejected when that row is gone or
+        // outside the filter (as `paginate_pinned` does in memory).
         let anchor_key = anchor.map(|(k, _)| k);
+        let pinned = anchor.zip(pinned).and_then(|((k, _), sort_values)| {
+            query::seekable(
+                resource,
+                &sort,
+                Cursor {
+                    sort_values,
+                    key: k as i64,
+                },
+            )
+        });
         let mut cursor = match anchor {
             None => None,
+            Some(_) if pinned.is_some() => pinned,
             Some((k, field)) => {
                 let Some(row) = fetch(&[k]).pop().filter(|r| keep(r)) else {
                     return Err(LayerError::Cursor(query::InvalidCursor { field }));
@@ -1291,13 +1328,18 @@ pub(crate) mod incidents_layer {
         Some(preds)
     }
 
+    /// The request's sort list, as the in-memory pipeline reads it.
+    fn sort_list(body: Option<&models::IncidentSearchQuery>) -> Vec<query::SortKey> {
+        query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::IncidentSearchQuerySortRequest| (r.field.clone(), r.order),
+        )
+    }
+
     /// The single sort, if the layer serves it exactly. No sort (and
     /// `incidentKey` ascending) is key order.
     fn sort(body: Option<&models::IncidentSearchQuery>) -> Option<Option<Sort>> {
-        let keys = query::sort_keys(
-            body.and_then(|q| q.sort.as_ref()),
-            |r: &models::IncidentSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
+        let keys = sort_list(body);
         match keys.as_slice() {
             [] => Some(None),
             [k] => match k.field.as_str() {
@@ -1365,6 +1407,7 @@ pub(crate) mod incidents_layer {
         else {
             return Ok(None);
         };
+        let keys = sort_list(body);
         let served = layer::serve(
             store,
             layer::Request {
@@ -1372,6 +1415,7 @@ pub(crate) mod incidents_layer {
                 predicates,
                 sort,
                 after,
+                pinned: query::pinned_values(body.and_then(|q| q.page.as_ref()), &keys),
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)),
@@ -1381,10 +1425,13 @@ pub(crate) mod incidents_layer {
             },
         )?;
         let rows = served.rows;
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             served.total,
-            rows.first().map(|r| r.key),
-            rows.last().map(|r| r.key),
+            &keys,
+            "incidentKey",
+            &rows,
+            |r| r.key,
+            incident::incident_sort_val,
         );
         response.has_more_total_items = served.has_more_total;
         let items = rows.iter().map(incident::incident_result).collect();
@@ -1520,13 +1567,18 @@ pub(crate) mod user_tasks_layer {
         Some(preds)
     }
 
+    /// The request's sort list, as the in-memory pipeline reads it.
+    fn sort_list(body: Option<&models::UserTaskSearchQuery>) -> Vec<query::SortKey> {
+        query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::UserTaskSearchQuerySortRequest| (r.field.clone(), r.order),
+        )
+    }
+
     /// The single sort, if the layer serves it exactly: none (key order) or
     /// `creationDate`.
     fn sort(body: Option<&models::UserTaskSearchQuery>) -> Option<Option<Sort>> {
-        let keys = query::sort_keys(
-            body.and_then(|q| q.sort.as_ref()),
-            |r: &models::UserTaskSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
+        let keys = sort_list(body);
         match keys.as_slice() {
             [] => Some(None),
             [k] if k.field == "creationDate" => Some(Some(Sort {
@@ -1579,6 +1631,7 @@ pub(crate) mod user_tasks_layer {
         // No pushed filter references variables or suspension, so the
         // matcher needs no variable index.
         let vars = UserTaskVariableIndex::default();
+        let keys = sort_list(body);
         let served = layer::serve(
             store,
             layer::Request {
@@ -1586,6 +1639,7 @@ pub(crate) mod user_tasks_layer {
                 predicates,
                 sort,
                 after,
+                pinned: query::pinned_values(body.and_then(|q| q.page.as_ref()), &keys),
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| match_user_task_filter(r, f, &vars)),
@@ -1595,10 +1649,13 @@ pub(crate) mod user_tasks_layer {
             },
         )?;
         let rows = served.rows;
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             served.total,
-            rows.first().map(|r| r.key),
-            rows.last().map(|r| r.key),
+            &keys,
+            "userTaskKey",
+            &rows,
+            |r| r.key,
+            nanobpmn_search::user_task::user_task_sort_val,
         );
         response.has_more_total_items = served.has_more_total;
         let roots = RootResolver::new(|k| store.process_instance(k));
@@ -1914,6 +1971,41 @@ pub(crate) mod variables_layer {
         Some(preds)
     }
 
+    /// The request's sort list, as the in-memory pipeline reads it.
+    fn sort_list(body: Option<&models::VariableSearchQuery>) -> Vec<query::SortKey> {
+        query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::VariableSearchQuerySortRequest| (r.field.clone(), r.order),
+        )
+    }
+
+    /// The position the request's cursor pins, as values of the normalized
+    /// `sort`: the cursor holds one per criterion of the request.
+    fn pinned(
+        page: Option<&models::SearchQueryPageRequest>,
+        window: &Window,
+        keys: &[query::SortKey],
+        sort: &[Sort],
+    ) -> Option<Vec<Value>> {
+        let (Window::After(Some(key)) | Window::Before(key)) = window else {
+            return None;
+        };
+        let key = Value::Int(*key as i64);
+        let values = query::pinned_values(page, keys)?;
+        if sort.is_empty() {
+            return Some(vec![key]);
+        }
+        sort.iter()
+            .map(|s| {
+                if s.field == "variableKey" {
+                    return Some(key.clone());
+                }
+                let at = keys.iter().position(|k| k.field == s.field)?;
+                values.get(at).cloned()
+            })
+            .collect()
+    }
+
     /// The sort as layer criteria, matching the in-memory `sort_items` over
     /// `variable_sort_val`: `tenantId` is the same for every row, so it
     /// never decides and is dropped; an unknown field projects the key, so
@@ -1921,10 +2013,7 @@ pub(crate) mod variables_layer {
     /// repeating an earlier field, never decide either. A sort that ends as
     /// `variableKey` ascending is key order (no criteria).
     pub(crate) fn sort(body: Option<&models::VariableSearchQuery>) -> Vec<Sort> {
-        let keys = query::sort_keys(
-            body.and_then(|q| q.sort.as_ref()),
-            |r: &models::VariableSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
+        let keys = sort_list(body);
         let mut out: Vec<Sort> = Vec::new();
         for k in keys {
             let field = match k.field.as_str() {
@@ -2045,8 +2134,10 @@ pub(crate) mod variables_layer {
             Ok(ReadStore::variable_on(conn, key)?.is_some_and(|r| matches(&r)))
         };
         let sort = sort(body);
-        let (window, limit) = query::page_window::<u64>(body.and_then(|q| q.page.as_ref()))
-            .map_err(LayerError::Cursor)?;
+        let page = body.and_then(|q| q.page.as_ref());
+        let (window, limit) = query::page_window::<u64>(page).map_err(LayerError::Cursor)?;
+        let keys = sort_list(body);
+        let pinned = pinned(page, &window, &keys, &sort);
         // Shapes the in-memory pipeline answered before they moved to the
         // layer (#4364): past the budget they fall back to it rather than
         // turn a search that answered into a 400.
@@ -2065,6 +2156,7 @@ pub(crate) mod variables_layer {
                 predicates,
                 sort: sort.clone(),
                 window,
+                pinned,
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| matches(r),
@@ -2081,10 +2173,13 @@ pub(crate) mod variables_layer {
             other => other?,
         };
         let rows = served.rows;
-        let mut response = query::page_response(
+        let mut response = query::pinned_page_response(
             served.total,
-            rows.first().map(|r| r.key),
-            rows.last().map(|r| r.key),
+            &keys,
+            "variableKey",
+            &rows,
+            |r| r.key,
+            nanobpmn_search::variable::variable_sort_val,
         );
         response.has_more_total_items = served.has_more_total;
         let items = rows
@@ -2407,6 +2502,8 @@ pub(crate) mod resources_layer {
                 predicates,
                 sort,
                 after,
+                // Its rows never change: a key lookup finds the position.
+                pinned: None,
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep: &|r| filter.is_none_or(|f| super::match_resource_filter(r, f)),
@@ -2717,6 +2814,8 @@ pub(crate) mod audit_logs_layer {
                 predicates,
                 sort,
                 after,
+                // Its rows never change: a key lookup finds the position.
+                pinned: None,
                 limit,
                 fetch: &|keys| fetch(store, keys),
                 keep,
@@ -4187,6 +4286,7 @@ mod variables_layer_tests {
                 predicates: Vec::new(),
                 sort: sort.clone(),
                 window: layer::Window::After(None),
+                pinned: None,
                 limit: 3,
                 fetch: &fetch,
                 keep: &|_| true,
@@ -4242,6 +4342,7 @@ mod variables_layer_tests {
                 predicates: Vec::new(),
                 sort: sort.clone(),
                 window: layer::Window::After(None),
+                pinned: None,
                 limit: 1,
                 fetch: &fetch,
                 keep: &|_| true,
@@ -4305,6 +4406,7 @@ mod variables_layer_tests {
                 predicates: Vec::new(),
                 sort: sort.clone(),
                 window: layer::Window::After(None),
+                pinned: None,
                 limit: 3,
                 fetch: &fetch,
                 keep: &|_| true,
