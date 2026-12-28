@@ -5253,7 +5253,7 @@ const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 /// a whole hold, so this bounds what a prune pass adds to a new row's time to
 /// become searchable, however large the pass's batch is.
 #[cfg(feature = "native")]
-const EVICT_HOLD_INSTANCES: usize = 128;
+pub const EVICT_HOLD_INSTANCES: usize = 128;
 
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
@@ -8294,6 +8294,20 @@ fn evict_hold(
     let _write = write_lock
         .lock_yielding()
         .unwrap_or_else(|e| e.into_inner());
+    evict_locked(conn, keys, digests, terminal_archive, counter_conn)
+}
+
+/// The body of an eviction hold ([`evict_hold`],
+/// [`ReadStore::prune_terminal_step`]). The caller holds the write lock.
+/// `counter_conn` is the main connection when `conn` is not it.
+#[cfg(feature = "native")]
+fn evict_locked(
+    conn: &mut Connection,
+    keys: &[i64],
+    digests: Option<&[u64]>,
+    terminal_archive: Option<&Path>,
+    counter_conn: Option<&HeldMutex<Connection>>,
+) -> Result<EvictionSummary, PruneError> {
     let candidates: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
     let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
     // Lock order write lock → `conn` → SQLite write lock: take the main
@@ -8364,6 +8378,113 @@ fn commit_reconciling_counter(
         );
     }
     Ok(())
+}
+
+/// The progress of one fixed-count retention sweep, which
+/// [`ReadStore::prune_terminal_step`] advances one bounded step at a time
+/// (#4618), so its caller can project between the steps.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub struct RetentionSweep {
+    /// Most candidates the rest of the sweep may still visit.
+    left: usize,
+    /// Terminal-capture holds still to run before the first eviction.
+    capture_holds: usize,
+    /// The last key visited when some candidates were kept (their capture is
+    /// not complete), so the sweep moves past them instead of stopping there.
+    after: Option<i64>,
+    /// Whether rows were deleted since the WAL size was last checked.
+    wal_unchecked: bool,
+    done: bool,
+}
+
+#[cfg(feature = "native")]
+impl RetentionSweep {
+    /// A sweep that visits at most `max_delete` instances (0 = unbounded).
+    pub fn new(max_delete: usize) -> Self {
+        Self {
+            left: if max_delete == 0 {
+                usize::MAX
+            } else {
+                max_delete
+            },
+            capture_holds: capture_pass_holds(),
+            after: None,
+            wal_unchecked: false,
+            done: false,
+        }
+    }
+
+    /// Whether the sweep has nothing left to do.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// One `SELECT {cols}` over the evictable instances per terminal state, each a
+/// range of the state index in key order, so a bounded read visits neither the
+/// running instances nor the retained history (#4618).
+#[cfg(feature = "native")]
+fn evictable_by_state(cols: &str, and: &str) -> [String; 2] {
+    // `+state`: only the equality may choose the index range.
+    let evictable = evictable_terminal_predicate("+state");
+    TERMINAL_INSTANCE_STATE_CODES.map(|code| {
+        format!(
+            "SELECT {cols} FROM process_instances INDEXED BY idx_process_instances_state \
+             WHERE state = {code} AND {evictable} AND {and}"
+        )
+    })
+}
+
+/// Selects the oldest `?2` evictable instances with a key above `?1`.
+#[cfg(feature = "native")]
+fn oldest_evictable_sql() -> String {
+    let [a, b] = evictable_by_state("key", "key > ?1 ORDER BY key ASC LIMIT ?2");
+    format!(
+        "SELECT key FROM (SELECT * FROM ({a}) UNION ALL SELECT * FROM ({b})) ORDER BY key ASC LIMIT ?2"
+    )
+}
+
+/// How many instances are evictable ([`evictable_terminal_predicate`]), from
+/// the triggered counters minus the rows that are neither active nor evictable
+/// (read from their indexes), so the retained history is not scanned (#4618).
+#[cfg(feature = "native")]
+fn count_evictable(conn: &Connection) -> rusqlite::Result<usize> {
+    // A counter error must not fall back to 0: that would inflate the excess.
+    let total = counter_on(conn, InstanceCounter::Total)?.0;
+    let active = counter_on(conn, InstanceCounter::Active)?.0;
+    let last_terminal = TERMINAL_INSTANCE_STATE_CODES
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    let count = |sql: &str| -> rusqlite::Result<usize> {
+        let n: i64 = conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    };
+    let transient = count(&format!(
+        "SELECT COUNT(*) FROM process_instances WHERE state > {last_terminal}"
+    ))?;
+    let restorable = count(&format!(
+        "SELECT COUNT(*) FROM ({})",
+        sweep_retired_pending_sql()
+    ))?;
+    Ok(total
+        .saturating_sub(active)
+        .saturating_sub(transient)
+        .saturating_sub(restorable))
+}
+
+/// How many evictable instances have a key of at most `key`.
+#[cfg(feature = "native")]
+fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize> {
+    let mut count = 0usize;
+    for sql in evictable_by_state("COUNT(*)", "key <= ?1") {
+        let n: i64 = conn
+            .prepare_cached(&sql)?
+            .query_row(params![key], |r| r.get(0))?;
+        count = count.saturating_add(usize::try_from(n).unwrap_or(0));
+    }
+    Ok(count)
 }
 
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
@@ -11063,36 +11184,6 @@ impl ReadStore {
         stamp_message_subscription_positions_to_cursor(&conn)
     }
 
-    /// Caps retained *terminal* (Completed/Terminated) process instances at
-    /// `max_keep`, deleting the oldest beyond the cap together with all their
-    /// dependent rows (variables, jobs, incidents, user tasks). Active instances
-    /// are never touched. Returns the number of instances evicted.
-    ///
-    /// This bounds read-model memory to the working set instead of letting it
-    /// grow without limit with cumulative throughput: without it, every
-    /// completed instance — and its full variable payload — is retained forever,
-    /// so a long-running engine's memory climbs indefinitely even with no active
-    /// processes. An in-memory (`:memory:`) store never returns freed pages to
-    /// the OS, so the win is *prevention* — pruning continuously keeps the page
-    /// arena from ballooning in the first place (freed pages are reused by new
-    /// instances). `max_keep == 0` disables pruning (unbounded history, the
-    /// default — see `NANOBPMN_HISTORY_MAX_INSTANCES`).
-    ///
-    /// Terminal instances are ordered by `key`, which is monotonic in creation
-    /// order, so the most recently created terminal instances are retained.
-    ///
-    /// `max_delete` bounds a single sweep to the *oldest* `max_delete` terminal
-    /// instances beyond `max_keep` (0 = unbounded). This is essential when a
-    /// store that has grown well past budget first crosses the retention
-    /// watermark: pruning the entire backlog in one transaction would build a
-    /// multi-gigabyte WAL and block this shard's single exporter thread for
-    /// seconds, during which the unbounded exporter channel backs up with events
-    /// and process RSS explodes. Bounding each sweep keeps every prune transaction
-    /// small and quick so the exporter stays responsive; a backlog is worked down
-    /// gently across successive sweeps, while steady-state sweeps (only a
-    /// prune-threshold's worth of new completions exceed `max_keep`) delete a
-    /// small batch and the store holds flat. After a non-empty sweep the WAL is
-    /// checkpoint-truncated so it does not accumulate the freed pages.
     /// Stops this store's writers for a base copy (#4329, ADR 0074): while
     /// the guard lives no projection, prune chunk, cold-jobs move or terminal
     /// archive write runs, so the read model, its terminal archive and a
@@ -11121,87 +11212,136 @@ impl ReadStore {
         })
     }
 
+    /// Caps retained *terminal* (Completed/Terminated) process instances at
+    /// `max_keep`, deleting the oldest beyond the cap together with all their
+    /// dependent rows (variables, jobs, incidents, user tasks). Active instances
+    /// are never touched. Returns a summary of the instances evicted.
+    ///
+    /// This bounds the read model to the working set instead of letting it
+    /// grow with cumulative throughput. An in-memory (`:memory:`) store never
+    /// returns freed pages to the OS, so there the win is *prevention*: freed
+    /// pages are reused by new instances. `max_keep == 0` disables pruning
+    /// (unbounded history, the default; see `NANOBPMN_HISTORY_MAX_INSTANCES`).
+    ///
+    /// Terminal instances are ordered by `key`, which is monotonic in creation
+    /// order, so the most recently created terminal instances are retained.
+    /// `max_delete` bounds the sweep to the oldest `max_delete` instances
+    /// beyond the cap (0 = unbounded).
+    ///
+    /// Runs the whole sweep, each step under its own hold of the locks. The
+    /// exporter thread must not call this: it would project nothing until the
+    /// sweep ends. It runs [`Self::prune_terminal_step`] between batches.
     #[cfg(feature = "native")]
     pub fn prune_terminal_instances(
         &self,
         max_keep: usize,
         max_delete: usize,
-    ) -> rusqlite::Result<EvictionSummary> {
+    ) -> Result<EvictionSummary, PruneError> {
+        let mut sweep = RetentionSweep::new(max_delete);
+        let mut total = EvictionSummary::default();
+        while !sweep.is_done() {
+            total.merge(self.prune_terminal_step(max_keep, &mut sweep)?);
+        }
+        Ok(total)
+    }
+
+    /// Advances `sweep` (see [`Self::prune_terminal_instances`]) by one bounded
+    /// step (#4618) and returns what it evicted. A step is one terminal-capture
+    /// hold, one eviction of at most [`EVICT_HOLD_INSTANCES`] instances, or one
+    /// size-gated WAL checkpoint, never two of them. The cap is re-evaluated in
+    /// every step, so events projected between the steps are accounted for. An
+    /// error ends the sweep; what earlier steps evicted stays evicted.
+    #[cfg(feature = "native")]
+    pub fn prune_terminal_step(
+        &self,
+        max_keep: usize,
+        sweep: &mut RetentionSweep,
+    ) -> Result<EvictionSummary, PruneError> {
         if max_keep == 0 {
+            sweep.done = true;
+        }
+        if sweep.done {
             return Ok(EvictionSummary::default());
         }
-        // #4467: advance queued terminal captures in bounded holds first.
-        if let Err(e) = self.drain_terminal_captures(capture_pass_holds()) {
-            tracing::warn!(
-                error = %e,
-                "failed to advance terminal-archive captures before eviction (#4467); \
-                 uncaptured instances are kept live"
-            );
+        let stepped = self.prune_terminal_step_inner(max_keep, sweep);
+        if stepped.is_err() {
+            sweep.done = true;
+        }
+        stepped
+    }
+
+    #[cfg(feature = "native")]
+    fn prune_terminal_step_inner(
+        &self,
+        max_keep: usize,
+        sweep: &mut RetentionSweep,
+    ) -> Result<EvictionSummary, PruneError> {
+        let nothing = EvictionSummary::default();
+        // #4467: advance queued terminal captures first.
+        if sweep.capture_holds > 0 && self.archive_path.is_some() {
+            sweep.capture_holds -= 1;
+            match self.drain_terminal_captures(1) {
+                Ok(true) => {}
+                Ok(false) => sweep.capture_holds = 0,
+                Err(e) => {
+                    sweep.capture_holds = 0;
+                    tracing::warn!(
+                        error = %e,
+                        "failed to advance terminal-archive captures before eviction (#4467); \
+                         uncaptured instances are kept live"
+                    );
+                }
+            }
+            return Ok(nothing);
         }
         // Main-connection writers serialize through `write_lock` before
         // `conn` (#2921 review), so they never contend with the pruner.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.retention_held() {
-            return Ok(EvictionSummary::default());
-        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let del_limit: i64 = if max_delete == 0 {
-            -1
-        } else {
-            max_delete as i64
-        };
-        let select = format!(
-            "SELECT key FROM ( \
-               SELECT key FROM process_instances WHERE {} \
-               ORDER BY key DESC LIMIT -1 OFFSET ?1 \
-             ) ORDER BY key ASC LIMIT ?2",
-            evictable_terminal_predicate("state")
-        );
-        // #2291: re-capture the candidates into the terminal archive before the
-        // gated delete (outside the transaction: it ATTACHes).
-        let mut recaptured = true;
-        if self.archive_path.is_some() {
-            let candidates: Vec<Key> = {
-                let mut stmt = conn.prepare(&select)?;
-                let rows =
-                    stmt.query_map(params![max_keep as i64, del_limit], |r| r.get::<_, i64>(0))?;
-                rows.map(|r| r.map(|k| k as Key))
-                    .collect::<rusqlite::Result<Vec<Key>>>()?
-            };
-            recaptured =
-                rearchive_eviction_candidates(&conn, self.archive_path.as_deref(), &candidates);
-        }
-        let tx = conn.transaction()?;
-        // Materialize the keys to evict: of the terminal instances beyond the most
-        // recent `max_keep` (inner `LIMIT -1 OFFSET max_keep` = "all but the newest
-        // max_keep"), take the OLDEST `max_delete` of them (outer `ORDER BY key ASC
-        // LIMIT`). `max_delete == 0` => `LIMIT -1` (unbounded).
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
-             DELETE FROM _evict;",
-        )?;
-        tx.execute(
-            &format!("INSERT INTO _evict(key) {select}"),
-            params![max_keep as i64, del_limit],
-        )?;
-        retain_archived_evictions(&tx, self.archive_path.as_deref(), recaptured)?;
-        let summary = evict_marked_instances(&tx)?;
-        if summary.count == 0 {
-            tx.commit()?;
-            return Ok(summary);
-        }
-        tx.commit()?;
-        // Return the WAL's freed pages to a bounded size — but only once it has
-        // grown meaningfully. TRUNCATE-ing after every sweep copies the whole WAL
-        // back into the random-access main DB and was a dominant write-amplifier;
-        // size-gating it (default 32 MiB) keeps the WAL bounded via the raised
-        // autocheckpoint and reclaims file space only occasionally. TRUNCATE is
-        // best-effort: a concurrent reader can hold it back, and that is fine —
-        // the next sweep retries.
-        if self.wal_len_bytes() >= read_wal_truncate_bytes() {
+        // Return the WAL's freed pages to a bounded size, but only once it has
+        // grown meaningfully: TRUNCATE-ing after every eviction copies the
+        // whole WAL back into the random-access main DB and was a dominant
+        // write-amplifier. Best-effort: a concurrent reader can hold it back,
+        // and a later eviction retries.
+        if std::mem::take(&mut sweep.wal_unchecked)
+            && self.wal_len_bytes() >= read_wal_truncate_bytes()
+        {
             truncate_wal_fail_fast(&conn);
+            return Ok(nothing);
         }
-        Ok(summary)
+        if self.retention_held() {
+            sweep.done = true;
+            return Ok(nothing);
+        }
+        let passed = match sweep.after {
+            Some(key) => count_evictable_up_to(&conn, key)?,
+            None => 0,
+        };
+        let excess = count_evictable(&conn)?
+            .saturating_sub(max_keep)
+            .saturating_sub(passed);
+        let want = excess.min(sweep.left).min(EVICT_HOLD_INSTANCES);
+        let keys: Vec<i64> = if want == 0 {
+            Vec::new()
+        } else {
+            let mut stmt = conn.prepare_cached(&oldest_evictable_sql())?;
+            let rows = stmt
+                .query_map(params![sweep.after.unwrap_or(i64::MIN), want as i64], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let Some(&last) = keys.last() else {
+            sweep.done = true;
+            return Ok(nothing);
+        };
+        let evicted = evict_locked(&mut conn, &keys, None, self.archive_path.as_deref(), None)?;
+        sweep.left = sweep.left.saturating_sub(keys.len());
+        if evicted.count < keys.len() {
+            sweep.after = Some(last);
+        }
+        sweep.wal_unchecked |= evicted.count > 0;
+        Ok(evicted)
     }
 
     // --- queries used by the search/get handlers ---
@@ -29306,6 +29446,133 @@ mod definition_xml_tests {
 
         // Re-pruning at the same cap is a no-op (nothing beyond the cap).
         assert_eq!(store.prune_terminal_instances(2, 0).unwrap().count, 0);
+    }
+
+    /// #4618: a fixed-count sweep is split into bounded steps, and what is
+    /// projected between them counts toward the cap.
+    #[test]
+    fn a_fixed_count_sweep_evicts_one_bounded_chunk_per_step() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        let store = ReadStore::open(None).unwrap();
+        let complete = |k: u64| {
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created_event(k), &done]).unwrap();
+        };
+        // A long-running instance older than the whole history stays.
+        store.export(&[&created_event(1)]).unwrap();
+        (2..2 + 3 * HOLD).for_each(complete);
+        let keep = 10;
+        let mut sweep = super::RetentionSweep::new(0);
+        let mut evicted = Vec::new();
+        while !sweep.is_done() {
+            let step = store.prune_terminal_step(keep, &mut sweep).unwrap();
+            if step.count > 0 {
+                evicted.push(step.count as u64);
+            }
+            if evicted.len() == 1 && step.count > 0 {
+                (1000..1005).for_each(complete);
+            }
+        }
+        assert_eq!(evicted, [HOLD, HOLD, HOLD - 5]);
+        assert_eq!(store.instance_count(), keep + 1);
+        assert!(store.process_instance(1).is_some());
+        // The newest 10 are the 5 late ones and the last 5 of the first run.
+        assert!(store.process_instance(2 + 3 * HOLD - 5).is_some());
+        assert!(store.process_instance(2 + 3 * HOLD - 6).is_none());
+
+        // `max_delete` bounds the sweep, not only a step.
+        let evicted = store.prune_terminal_instances(1, 3).unwrap();
+        assert_eq!(evicted.count, 3);
+    }
+
+    /// #4618: candidates the archive gate keeps are passed over, but still
+    /// count as beyond the cap: the sweep must not evict one of the newest
+    /// `max_keep` instances in their place.
+    #[test]
+    fn a_sweep_passes_kept_candidates_without_evicting_the_newest() {
+        const HOLD: u64 = super::EVICT_HOLD_INSTANCES as u64;
+        let dir = std::env::temp_dir().join(format!(
+            "rm-4618-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read.db"))).unwrap();
+        for k in 1..=2 * HOLD + 5 {
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created_event(k), &done]).unwrap();
+        }
+        while store.drain_terminal_captures(16).unwrap() {}
+        // The oldest three are not captured, and this sweep captures nothing.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE terminal_capture SET stage = 0 WHERE key <= 3", [])
+            .unwrap();
+        let mut sweep = super::RetentionSweep::new(0);
+        sweep.capture_holds = 0;
+        let mut evicted = super::EvictionSummary::default();
+        while !sweep.is_done() {
+            evicted.merge(store.prune_terminal_step(5, &mut sweep).unwrap());
+        }
+        assert_eq!(evicted.count as u64, 2 * HOLD - 3);
+        assert_eq!((evicted.min_key, evicted.max_key), (4, 2 * HOLD));
+        assert_eq!(store.instance_count(), 5 + 3);
+        // The next sweep captures them first, then evicts them.
+        assert_eq!(store.prune_terminal_instances(5, 0).unwrap().count, 3);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4618: a sweep step reads neither the retained history nor the running
+    /// instances, and its counter-based count equals the canonical predicate.
+    #[test]
+    fn a_sweep_step_finds_its_candidates_without_a_history_scan() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=12u64 {
+            store.export(&[&created_event(k)]).unwrap();
+        }
+        let conn = store.conn.lock().unwrap();
+        // Every state code, each authoritative, settled and restorable.
+        conn.execute_batch(
+            "UPDATE process_instances SET state = (key - 1) % 4, \
+             sweep_retired = (key - 1) / 4 - 1;",
+        )
+        .unwrap();
+        let scanned: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM process_instances WHERE {}",
+                    super::evictable_terminal_predicate("state")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scanned, 4);
+        assert_eq!(super::count_evictable(&conn).unwrap(), 4);
+        assert_eq!(super::count_evictable_up_to(&conn, 6).unwrap(), 3);
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::oldest_evictable_sql()
+            ))
+            .unwrap()
+            .query_map(rusqlite::params![0, 3], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let ranges = plan
+            .iter()
+            .filter(|l| l.contains("idx_process_instances_state (state=? AND rowid>?)"))
+            .count();
+        assert_eq!(ranges, 2, "{plan:#?}");
+        assert!(
+            !plan.iter().any(|l| l.contains("SCAN process_instances")),
+            "{plan:#?}"
+        );
     }
 
     /// A terminal instance with a variable and a raw element-instance row, so

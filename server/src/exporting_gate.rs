@@ -45,6 +45,7 @@ use std::sync::Arc;
 use nano_server_storage::journal::ExportBatch;
 use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
+use nanobpmn_read_model::{EvictionSummary, RetentionSweep};
 
 /// How long the exporter's channel must stay empty before queued archiving
 /// runs for whatever is pending (#4534). Long enough that a steady stream of
@@ -653,6 +654,44 @@ impl ExportingGate {
                 return;
             }
         }
+    }
+
+    /// Runs `sweep` (fixed-count retention) step by step while nothing waits to
+    /// be projected (#4618). With work waiting it runs one step and returns;
+    /// the sweep continues after that work was projected, so it makes progress
+    /// under load and holds back a batch for at most one step. `carried` is as
+    /// in [`Self::pace_capture`]. Leaves `None` once the sweep is over. Returns
+    /// what was evicted.
+    pub(crate) fn pace_prune(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+        carried: bool,
+        max_keep: usize,
+        sweep: &mut Option<RetentionSweep>,
+    ) -> EvictionSummary {
+        let mut total = EvictionSummary::default();
+        while let Some(running) = sweep.as_mut() {
+            let behind = carried || self.has_waiting(rx, sink);
+            let over = match sink.prune_terminal_step(max_keep, running) {
+                Ok(Some(evicted)) => {
+                    total.merge(evicted);
+                    running.is_done()
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    tracing::warn!("history retention prune failed: {e}");
+                    true
+                }
+            };
+            if over {
+                *sweep = None;
+            }
+            if behind {
+                break;
+            }
+        }
+        total
     }
 
     /// Non-blocking: the next released live batch, admitting whatever the

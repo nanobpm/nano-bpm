@@ -544,3 +544,106 @@ async fn the_exporter_reports_projection_stages_per_partition() {
         8192.0
     );
 }
+
+/// A real read model whose first retention step finds one more batch arriving,
+/// recording how many instances are stored when each batch is projected.
+struct ArrivalDuringPrune {
+    store: ReadStore,
+    arrives: std::sync::Mutex<Option<(mpsc::Sender<ExportBatch>, ExportBatch)>>,
+    stored_at_export: mpsc::Sender<usize>,
+}
+
+impl ProjectionSink for ArrivalDuringPrune {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.stored_at_export
+            .send(self.store.instance_count())
+            .unwrap();
+        ProjectionSink::export_at(&self.store, base, events)
+    }
+    fn prune_terminal_step(
+        &self,
+        max_keep: usize,
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        if let Some((tx, batch)) = self.arrives.lock().unwrap().take() {
+            tx.send(batch).unwrap();
+        }
+        ProjectionSink::prune_terminal_step(&self.store, max_keep, sweep)
+    }
+}
+
+/// #4618: a batch that arrives during a fixed-count retention sweep is
+/// projected after at most one bounded chunk, not after the whole sweep, and
+/// the sweep still finishes.
+#[tokio::test]
+async fn a_fixed_count_sweep_projects_between_its_chunks() {
+    const CHUNK: usize = nanobpmn_read_model::EVICT_HOLD_INSTANCES;
+    const INSTANCES: usize = 5 * CHUNK;
+    const KEEP: usize = 10;
+    let created = |instance_key| Event::ProcessInstanceCreated {
+        instance_key,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 1,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 1,
+        version: 1,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    };
+    let history: Vec<Event> = (1..=INSTANCES as u64)
+        .flat_map(|k| {
+            [
+                created(k),
+                Event::ProcessInstanceCompleted { instance_key: k },
+            ]
+        })
+        .collect();
+    let server = ServerImpl::default();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let (stored_at_export, seen) = mpsc::channel();
+    let late = ExportBatch::events(Arc::new(vec![created(1_000_000)]), 0);
+    let sink = Arc::new(ArrivalDuringPrune {
+        store: ReadStore::open(None).unwrap(),
+        arrives: std::sync::Mutex::new(Some((tx.clone(), late))),
+        stored_at_export,
+    });
+    tx.send(ExportBatch::events(Arc::new(history), 0)).unwrap();
+    spawn_exporter(
+        4618,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        sink.clone(),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Fixed(KEEP),
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let deadline = std::time::Duration::from_secs(60);
+    assert_eq!(seen.recv_timeout(deadline).unwrap(), 0);
+    let left = seen.recv_timeout(deadline).unwrap();
+    assert!(
+        left >= INSTANCES - 2 * CHUNK,
+        "the arriving batch waited until only {left} of {INSTANCES} were left"
+    );
+    // The sweep goes on after the batch, down to the cap plus the new instance.
+    let started = std::time::Instant::now();
+    while sink.store.instance_count() != KEEP + 1 {
+        assert!(started.elapsed() < deadline, "the sweep did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(tx);
+}
