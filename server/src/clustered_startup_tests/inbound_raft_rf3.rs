@@ -262,11 +262,11 @@ async fn a_feature_probe_that_stalls_while_running_is_unknown() {
     in_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the engine started the probe");
-    // Awaiting with nothing else to do advances the clock to the next timer.
+    // Resumed, not advanced: the bounded lookup takes its deadline from the
+    // std clock, which an advanced clock would leave behind.
+    tokio::time::resume();
     let answer = tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND * 3, probe).await;
     gate_tx.send(()).expect("release the engine");
-    // A paused clock would run ahead of the engine thread's answer.
-    tokio::time::resume();
     assert_eq!(answer, Ok(None), "a stalled probe is unknown at the bound");
     assert_eq!(
         server.required_cluster_features().await,

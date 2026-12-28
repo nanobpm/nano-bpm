@@ -2323,6 +2323,10 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// A closure a test seam runs once.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -2624,7 +2628,7 @@ pub struct ServerImpl {
     /// Test seam (#4706 review): runs once, on the engine thread, inside the next
     /// feature probe an engine starts ([`Self::required_cluster_features`]).
     #[cfg(test)]
-    feature_probe_hook: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    feature_probe_hook: Arc<std::sync::Mutex<Option<TestHook>>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.

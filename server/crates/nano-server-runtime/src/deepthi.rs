@@ -1397,15 +1397,15 @@ mod tests {
         in_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("the actor started the probe");
-        // Awaiting with nothing else to do advances the clock to the next timer.
+        // Resumed, not advanced: the bounded lookup takes its deadline from the
+        // std clock, which an advanced clock would leave behind.
+        tokio::time::resume();
         let answer = tokio::time::timeout(bound * 3, probe).await;
         let free = h.mb.bounded_jobs.available_permits();
         gate_tx.send(()).expect("release the probe");
         assert_eq!(answer, Ok(None), "given up at the bound");
         assert_eq!(free, MAX_QUEUED_BOUNDED_JOBS - 1, "it still holds its slot");
         wait_until(|| h.mb.bounded_jobs.available_permits() == MAX_QUEUED_BOUNDED_JOBS);
-        // A paused clock would run ahead of the actor thread's answer.
-        tokio::time::resume();
         assert_eq!(
             h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
