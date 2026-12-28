@@ -43,6 +43,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod journal_compaction;
 mod keep_alive;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
@@ -41018,11 +41019,6 @@ async fn snapshot_blocker_cancel_handler(
         .expect("snapshot-blocker cancel response builds")
 }
 
-/// Logged when a maintenance tick keeps the whole journal because the read
-/// model's position could not be made durable (#4694).
-const COMPACTION_SKIPPED: &str =
-    "journal compaction skipped: syncing the read model's exported position failed";
-
 /// How often the storage-usage sampler refreshes the journal-backlog and
 /// disk-space gauges (#1385), independently of snapshot scheduling.
 const STORAGE_USAGE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -43267,16 +43263,8 @@ async fn main() {
                         let compact_shared = Arc::clone(&shared);
                         let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed = match compact_store.sync_compaction_watermarks(1) {
-                                Ok(exported) => {
-                                    let exported = exported.first().copied().unwrap_or(0);
-                                    seglog::compact(&compact_shared, bound.min(exported))
-                                }
-                                Err(e) => {
-                                    tracing::warn!("{COMPACTION_SKIPPED}: {e}");
-                                    0
-                                }
-                            };
+                            let removed =
+                                journal_compaction::compact(&compact_shared, &compact_store, bound);
                             // Prune the cold archive one generation back now that
                             // a fresh in-format snapshot is durable. Bounded disk:
                             // net cold size ≈ one generation.
@@ -43531,27 +43519,12 @@ async fn main() {
                         let compact_shared = Arc::clone(&shared);
                         let compact_store = store.clone();
                         let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            // Compaction may delete a sealed segment only once every
-                            // partition has durably projected it (read model, #4694)
-                            // AND, in lean mode, its variables are durable in the
-                            // var store — hence the per-partition min of the two
-                            // watermarks.
-                            let exported =
-                                compact_store.sync_compaction_watermarks(num_partitions as usize);
-                            let removed = match exported {
-                                Ok(exported) => {
-                                    let gate: Vec<u64> = exported
-                                        .iter()
-                                        .zip(var_position.iter())
-                                        .map(|(e, v)| (*e).min(*v))
-                                        .collect();
-                                    seglog::compact_multi(&compact_shared, &covered, &gate)
-                                }
-                                Err(e) => {
-                                    tracing::warn!("{COMPACTION_SKIPPED}: {e}");
-                                    0
-                                }
-                            };
+                            let removed = journal_compaction::compact_multi(
+                                &compact_shared,
+                                &compact_store,
+                                &covered,
+                                &var_position,
+                            );
                             let pruned =
                                 seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
                             (removed, pruned)
