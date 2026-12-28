@@ -616,7 +616,7 @@ fn reopening_a_pre_4001_store_bounds_every_admitted_element_instance_shape() {
         .filter(|i| i.columns.contains(&"(element_instance_key < 0)"))
         .map(|i| i.name)
         .collect();
-    assert_eq!(unsigned.len(), 25, "{unsigned:?}");
+    assert_eq!(unsigned.len(), 26, "{unsigned:?}");
     let (store, dir) = reopen_without_indexes("4001", &unsigned);
     drop(store);
     let path = dir.join("rm.sqlite");
@@ -720,4 +720,122 @@ fn served_eq_range_pairs_do_not_scale_with_history() {
             Ok(())
         })
         .unwrap();
+}
+
+/// #4182: the two-field `$eq` pairs the REST clients send cost work
+/// proportional to the matches, whatever the history carrying only one side.
+/// The job searches filter `state` by a set of stored codes (REST `CREATED`
+/// is two), so `open_job_searches_do_not_scale_with_completed_history` and
+/// its closed-state sibling measure them instead.
+#[test]
+fn served_eq_pairs_do_not_scale_with_history() {
+    use crate::query::cost_scaling::{CostShape, HISTORY, measure};
+    const SERVED: &[(&str, &str, &str)] = &[
+        ("element_instances", "processInstanceKey", "elementId"),
+        ("element_instances", "processInstanceKey", "state"),
+        ("process_instances", "processDefinitionKey", "state"),
+        ("process_instances", "processDefinitionId", "state"),
+        ("messageSubscriptions", "processInstanceKey", "messageName"),
+        ("incidents", "processInstanceKey", "state"),
+        ("user_tasks", "processInstanceKey", "state"),
+    ];
+    let resources: Vec<&ResourceDecl> = FAMILIES
+        .iter()
+        .flat_map(|f| {
+            f.resources
+                .iter()
+                .chain(f.cost_twins.iter().map(|(_, t)| t))
+        })
+        .collect();
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let mut grows = Vec::new();
+            for &(name, a, b) in SERVED {
+                let r = resources.iter().find(|r| r.name == name).unwrap();
+                let shape = CostShape::Pair { a, b };
+                let v = measure(c, r, &shape, HISTORY).unwrap();
+                if !v.is_flat() {
+                    grows.push(format!("{name} {}: {v:?}", shape.id()));
+                }
+            }
+            assert!(grows.is_empty(), "{grows:#?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Upgrade (#4182): a store written before the pair indexes gets their new
+/// shapes at open and loses the retired ones; its rows stay.
+#[test]
+fn reopening_a_pre_4182_store_reshapes_the_pair_indexes() {
+    let dir = std::env::temp_dir().join(format!("nano-rm-4182-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rm.sqlite");
+    let shapes = |store: &ReadStore| {
+        store
+            .with_read_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'index' \
+                     AND sql IS NOT NULL ORDER BY name",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<(String, String)>, _>>()?)
+            })
+            .unwrap()
+    };
+    let fresh = shapes(&ReadStore::open(Some(&path)).unwrap());
+    let old = [
+        ("idx_jobs_instance", "jobs(instance_key)"),
+        ("idx_jobs_cold_instance", "jobs_cold(instance_key)"),
+        ("idx_jobs_open", "jobs(instance_key) WHERE state IN (0, 1)"),
+        (
+            "idx_element_instances_instance",
+            "element_instances(instance_key)",
+        ),
+        (
+            "idx_message_subscriptions_instance",
+            "message_subscriptions(instance_key)",
+        ),
+        (
+            "idx_process_instances_definition",
+            "process_instances(process_definition_key)",
+        ),
+    ];
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("DROP INDEX qx_jobs_closed_instance; DROP INDEX qx_jobs_open_instance; DELETE FROM meta WHERE k = 'schema_version';")
+            .unwrap();
+        for (name, on) in old {
+            c.execute_batch(&format!(
+                "DROP INDEX IF EXISTS {name}; CREATE INDEX {name} ON {on};"
+            ))
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO element_instances (element_instance_key, instance_key, \
+             process_definition_id, process_definition_key, element_id, element_type, \
+             state, start_date_ms, has_incident, tenant_id) \
+             VALUES (1, 2, 'p', '3', 'e', 'SERVICE_TASK', 0, 0, 0, 't')",
+            [],
+        )
+        .unwrap();
+    }
+    let store = ReadStore::open(Some(&path)).unwrap();
+    let reopened = shapes(&store);
+    let differing: Vec<_> = reopened
+        .iter()
+        .filter(|i| !fresh.contains(i))
+        .chain(fresh.iter().filter(|i| !reopened.contains(i)))
+        .collect();
+    assert!(differing.is_empty(), "{differing:#?}");
+    let rows: i64 = store
+        .with_read_conn(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM element_instances", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

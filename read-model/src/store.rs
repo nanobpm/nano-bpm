@@ -59,7 +59,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 57;
+const SCHEMA_VERSION: i64 = 58;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -292,7 +292,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8787337502540007373;
+const SCHEMA_FINGERPRINT: i64 = -837334390143975152;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -490,8 +490,9 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
--- Backs the processDefinitionKey search pushdown (#1890).
-CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
+-- Backs the processDefinitionKey search pushdown (#1890), alone or with a
+-- `state` in page order (#4182: the ACTIVE instances of one version).
+CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key, state, (key < 0), key);
 -- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
 -- live rows instead of scanning every historical instance.
 CREATE INDEX idx_process_instances_state ON process_instances(state);
@@ -761,7 +762,8 @@ CREATE TABLE element_instances (
     has_incident           INTEGER NOT NULL DEFAULT 0,
     tenant_id              TEXT NOT NULL DEFAULT '<default>'
 );
-CREATE INDEX idx_element_instances_instance ON element_instances(instance_key);
+-- One instance's elements, alone or in one `state` in page order (#4182).
+CREATE INDEX idx_element_instances_instance ON element_instances(instance_key, state, (element_instance_key < 0), element_instance_key);
 CREATE TABLE message_subscriptions (
     business_id            TEXT,
     subscription_key       INTEGER PRIMARY KEY,
@@ -778,7 +780,8 @@ CREATE TABLE message_subscriptions (
     -- overlapping or out-of-order replay never regresses the element.
     last_event_position    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key);
+-- One instance's subscriptions, alone or to one message in page order (#4182).
+CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key, message_name, (subscription_key < 0), subscription_key);
 CREATE TABLE message_start_subscriptions (
     message_name           TEXT PRIMARY KEY,
     process_definition_key INTEGER NOT NULL,
@@ -1053,9 +1056,9 @@ CREATE TABLE agent_history (
 );
 CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 -- Instance-keyed indexes backing history deletion (#1948): without them each
--- deleted instance full-scans these tables. Pinned by
+-- deleted instance full-scans these tables (`jobs` / `jobs_cold` use the query
+-- layer's `qx_jobs_instance` twins, #4182). Pinned by
 -- `history_deletion_covers_every_instance_scoped_table`.
-CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- Open-row partial indexes backing the wait-states search (#3634): a JOB /
@@ -1064,8 +1067,6 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
 -- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
 -- these indexes (a renumbered code would turn them back into table scans).
-CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
-CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
 -- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
 -- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
 -- every retained terminal job. The expression must match that query's.
@@ -3655,7 +3656,7 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 /// (bound as `?1`), or nothing for an unscoped read.
 /// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
 /// instance (`?1`). The state predicate is spelled exactly as the
-/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+/// `qx_jobs_open_*` partial index's `WHERE`, so SQLite can use the index.
 fn open_jobs_sql(scoped: bool) -> String {
     let (c, a) = (
         job_state_code(JobState::Created),
@@ -12562,7 +12563,7 @@ impl ReadStore {
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
-    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// instance's — read through a `qx_jobs_open_*` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
         // Unscoped, it reads every open row: a scan connection, so it never
@@ -13682,7 +13683,7 @@ impl ReadStore {
     }
 
     /// The job rows admitted by `pushdown` (#1890): `keys` → primary key,
-    /// `instance_keys` → `idx_jobs_instance`. Superset-safe.
+    /// `instance_keys` → `qx_jobs_instance`. Superset-safe.
     pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
         self.rows_matching(PushdownTable::Jobs, pushdown, map_job)
     }
@@ -42595,7 +42596,7 @@ mod history_deletion_tests {
 
     use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
 
-    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore, SCHEMA};
+    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore};
 
     fn rows(store: &ReadStore, table: &str, column: &str, key: u64) -> i64 {
         let conn = store.conn.lock().unwrap();
@@ -43089,8 +43090,9 @@ mod history_deletion_tests {
     /// [`PROCESS_INSTANCE_HISTORY_TABLES`] fails here instead of leaking rows.
     #[test]
     fn history_deletion_covers_every_instance_scoped_table() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        // An opened store: `jobs` seeks a query-layer index (#4182).
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap();
@@ -46588,12 +46590,9 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Any open-rows partial index serves it (`idx_jobs_open`, or a
-            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
-            assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
-                "jobs plan: {jobs}"
-            );
+            // Any open-rows partial index serves it (the query
+            // layer's `qx_jobs_open_*`, all `WHERE state IN (0, 1)`).
+            assert!(jobs.contains("qx_jobs_open_"), "jobs plan: {jobs}");
             // A scan of the (open-rows-only) partial index is fine; a bare
             // table scan is the #3634 defect.
             assert!(

@@ -613,9 +613,15 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4182 serves `processDefinitionKey` with `state` (8 to 7);
+/// `processDefinitionId` with `state` was flat. Accepted as residual cost:
+/// `processDefinitionKey` with `suspended` or `hasIncident` and either flag
+/// with `state` or the other (the live or incident-carrying rows), and a
+/// definition's id, key and version with each other (one implies the rest).
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "process_instances",
-    8,
+    7,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 

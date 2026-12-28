@@ -49,6 +49,15 @@ pub struct Family {
     /// The two-field `$eq` cost ratchet (#3982): per resource, the exact
     /// number of [`pair_shapes`](super::cost_scaling::pair_shapes) that are
     /// not flat, and the issue tracking them. Absent means none.
+    ///
+    /// The pairs left are residual cost by design (#4182), except where an
+    /// entry names another issue: the pairs the REST clients send are served
+    /// (`served_eq_pairs_do_not_scale_with_history`), and an index per
+    /// remaining pair would tax every event on the one projection thread
+    /// (#4571) for filters no client was found to send. Such a search costs
+    /// the rows matching its more selective indexed field, never the table.
+    /// Each family's list says which pairs it accepts. To serve another one,
+    /// first extend an existing index; add one only for a real request.
     pub pair_cost_ratchet: &'static [(&'static str, usize, &'static str)],
     /// The `$eq` × one-sided range cost ratchet (#4577): per resource, the
     /// exact number of
@@ -143,9 +152,22 @@ pub const FAMILIES: &[Family] = &[
     },
 ];
 
+/// Indexes an older release created that nothing declares any more, dropped at
+/// open: an undeclared index would survive every upgrade and tax each write.
+/// `idx_jobs_instance` and its cold twin are prefixes of `qx_jobs_instance`
+/// and `qx_jobs_cold_instance` (#4182).
+const RETIRED_INDEXES: &[&str] = &[
+    "idx_jobs_instance",
+    "idx_jobs_open",
+    "idx_jobs_cold_instance",
+];
+
 /// Creates every family's declared indexes that do not exist yet.
 /// Also the cold-jobs mirrors of the jobs family's indexes (#3979).
 pub fn apply_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    for name in RETIRED_INDEXES {
+        conn.execute_batch(&format!("DROP INDEX IF EXISTS main.\"{name}\""))?;
+    }
     apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))?;
     apply_sql(conn, jobs::cold_indexes().into_iter())?;
     // Derived lookup tables a declared field needs (#4422).
