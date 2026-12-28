@@ -88,6 +88,9 @@ pub struct RaftPartition {
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
+    /// Latched by [`suspend`](Self::suspend) (#4312). Every release takes this
+    /// lock, so none can reopen a suspended member.
+    suspended: std::sync::Mutex<bool>,
     /// Count of snapshots this member's state machine BUILT and published as
     /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
     /// wait for a fresh capture, not just a snapshot index an older (possibly
@@ -112,8 +115,44 @@ impl RaftPartition {
     }
 
     /// Lifts [`hold_proposals`](Self::hold_proposals).
+    /// No effect on a [suspended](Self::suspend) member.
     pub fn release_proposals(&self) {
-        self.batcher.set_held(false);
+        let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+        if !*suspended {
+            self.batcher.set_held(false);
+        }
+    }
+
+    /// Suspends this member for the rest of its life (#4312): closes its
+    /// outbound gate and proposal intake, then STOPS its Raft core and waits
+    /// for it to exit. Once this returns `Ok`, nothing the core still had
+    /// queued (a client write, a peer's reply, an inbound RPC) can append,
+    /// vote or commit. For a member whose lineage this node has already
+    /// abandoned but may not replace yet. No release lifts it: only a
+    /// replacement member resumes the partition. Nothing on disk is deleted.
+    ///
+    /// `Err` when the core did not exit within the retirement bound (wedged
+    /// storage): the latch and the stop request stand, but the caller must not
+    /// yet rely on the core being stopped.
+    pub async fn suspend(&self) -> Result<(), String> {
+        {
+            let mut suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            *suspended = true;
+            self.outbound_open.store(false, Ordering::SeqCst);
+            self.batcher.set_held(true);
+        }
+        match tokio::time::timeout(RETIRE_DRAIN_BOUND, self.raft.shutdown()).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!(
+                "partition {}: the suspended raft core did not stop within {RETIRE_DRAIN_BOUND:?}",
+                self.partition_id
+            )),
+        }
+    }
+
+    /// Whether this member is [suspended](Self::suspend).
+    pub fn is_suspended(&self) -> bool {
+        *self.suspended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether proposals are currently held.
@@ -222,6 +261,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
         })
@@ -321,6 +361,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
         };
@@ -466,9 +507,16 @@ impl RaftPartition {
     /// failed or timed out across the compaction's log purge, so a leader
     /// re-runs its election: a new term rebuilds every replication stream
     /// from scratch, and a target behind the purged prefix is then sent the
-    /// snapshot. A non-leader has no streams to reset.
+    /// snapshot. A non-leader has no streams to reset. No effect on a
+    /// [suspended](Self::suspend) member.
     pub async fn release_outbound(&self) -> Result<(), String> {
-        let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
+        let was_held = {
+            let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            if *suspended {
+                return Ok(());
+            }
+            !self.outbound_open.swap(true, Ordering::SeqCst)
+        };
         if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
             self.raft
                 .trigger()
@@ -625,6 +673,7 @@ impl RaftPartition {
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
+            suspended: std::sync::Mutex::new(false),
             published_builds,
             sm_halt,
         })
