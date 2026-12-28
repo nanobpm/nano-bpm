@@ -1263,13 +1263,31 @@ fn batch_endpoint_derivation_finds_the_known_batches() {
 #[test]
 fn plain_paginate_is_only_for_immutable_sorts() {
     const IMMUTABLE: &[(&str, &str)] = &[
-        ("agent.rs::search_agent_instance_history", "append-only history items"),
+        (
+            "agent.rs::search_agent_instance_history",
+            "append-only history items",
+        ),
         ("audit_log.rs::run", "append-only audit entries"),
-        ("decisions.rs::search_decision_definitions_impl", "deployed definitions"),
-        ("decisions.rs::search_decision_instances_impl", "completed evaluations"),
-        ("decisions.rs::search_decision_requirements_impl", "deployed definitions"),
-        ("process.rs::search_process_definitions_windowed", "deployed definitions"),
-        ("remaining.rs::search_resources_in_memory", "deployed resources"),
+        (
+            "decisions.rs::search_decision_definitions_impl",
+            "deployed definitions",
+        ),
+        (
+            "decisions.rs::search_decision_instances_impl",
+            "completed evaluations",
+        ),
+        (
+            "decisions.rs::search_decision_requirements_impl",
+            "deployed definitions",
+        ),
+        (
+            "process.rs::search_process_definitions_windowed",
+            "deployed definitions",
+        ),
+        (
+            "remaining.rs::search_resources_in_memory",
+            "deployed resources",
+        ),
     ];
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read source dir") {

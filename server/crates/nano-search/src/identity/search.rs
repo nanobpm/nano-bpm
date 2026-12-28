@@ -701,6 +701,53 @@ mod tests {
         json(serde_json::json!({"page": {"after": c, "limit": limit}}))
     }
 
+    /// #4718: a boundary user renamed between pages moves the row, not the
+    /// position the walk resumes from.
+    #[test]
+    fn user_walk_survives_a_renamed_boundary_row() {
+        let names = |r: &models::UserSearchResult| -> Vec<String> {
+            r.items.iter().map(|u| u.username.clone()).collect()
+        };
+        let cursor = |c: &Nullable<String>| match c {
+            Nullable::Present(c) => c.clone(),
+            Nullable::Null => panic!("a cursor"),
+        };
+        for order in ["ASC", "DESC"] {
+            for forward in [true, false] {
+                let mut s = IdentityState::default();
+                for (key, id) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
+                    s.users.insert(id.into(), user(key, id, id));
+                }
+                let read = |s: &IdentityState, page: serde_json::Value| {
+                    let q: models::UserSearchQueryRequest = json(serde_json::json!({
+                        "sort": [{"field": "name", "order": order}], "page": page
+                    }));
+                    search_users(s, Some(&q)).expect("a page")
+                };
+                let first = read(&s, serde_json::json!({"limit": 2}));
+                let end = cursor(&first.page.end_cursor);
+                let second = read(&s, serde_json::json!({"limit": 2, "after": end}));
+                let start = cursor(&second.page.start_cursor);
+                let (boundary, want, page) = if forward {
+                    let page = serde_json::json!({"limit": 4, "after": end});
+                    (names(&first)[1].clone(), names(&second), page)
+                } else {
+                    let page = serde_json::json!({"limit": 4, "before": start});
+                    (names(&second)[0].clone(), names(&first), page)
+                };
+                let name = if forward == (order == "ASC") {
+                    "z"
+                } else {
+                    "0"
+                };
+                s.users.get_mut(&boundary).expect("the user").name = name.into();
+                let mut got = names(&read(&s, page));
+                got.retain(|u| *u != boundary);
+                assert_eq!(got, want, "{order} forward {forward}");
+            }
+        }
+    }
+
     /// A member-id cursor names the member, not its rank: removing an
     /// earlier member between pages neither skips nor repeats one.
     #[test]
