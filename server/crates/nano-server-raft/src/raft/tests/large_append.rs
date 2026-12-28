@@ -69,7 +69,7 @@ fn applied_index(part: &RaftPartition) -> u64 {
 
 /// A create carrying 4 MiB of variables.
 fn large_command() -> Command {
-    let blob = nanobpmn_engine_core::Value::Str("x".repeat(4 << 20).into());
+    let blob = nanobpmn_engine_core::Value::Str("x".repeat(4 << 20));
     Command::CreateInstance {
         process_id: "p".into(),
         variables: BTreeMap::from([("blob".to_string(), blob)]),
