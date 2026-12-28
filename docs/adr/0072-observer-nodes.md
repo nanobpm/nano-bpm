@@ -193,6 +193,14 @@ never promotes itself.
   the first one, now a learner, is still reachable. The new voter also takes over the step-down
   fence: a replica that missed the promotion or the hand-back steps down to its lineage when it
   returns, in both replication modes.
+  The old observer is pinned in memory to the moved lineage, as every other receiver of it is, so
+  its member refuses Raft RPCs of the lost lineage, also on the empty receiver a recovery installs.
+  While a transfer is in flight the register still names the observer, and that alone arms the same
+  sender guard.
+  The snapshot and log prefix the new voter inherited still name the observer as sole voter. An
+  observer that comes back empty would install them and elect itself beside the new voter, so an
+  observer refuses any replicated membership in which it is the sole voter, and the new voter
+  compacts its log past the committed hand-back so that the observer can resync.
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion

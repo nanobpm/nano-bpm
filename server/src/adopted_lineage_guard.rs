@@ -48,6 +48,17 @@ pub(crate) fn refuses(
     true
 }
 
+/// Whether observer `me` refuses replicated state (a snapshot, or appended
+/// entries) whose latest membership has the voters `voters` (#4104 review).
+/// Only a manual promotion, which builds its own group, makes an observer the
+/// sole voter, so another node that says so is replaying the past: after a
+/// hand-back the new voter may still hold the snapshot of the time the
+/// observer was the sole voter. Installed on an empty member it would elect
+/// itself beside the new voter. Total.
+pub(crate) fn refuses_replayed_sole_vote(is_observer: bool, me: u64, voters: &[u64]) -> bool {
+    is_observer && voters.len() == 1 && voters.first() == Some(&me)
+}
+
 /// Whether an install advances `p`'s pin to the promotion register
 /// (#3704 review): an install that completes the adoption (`token_completes`,
 /// a non-zero adoption token, i.e. the register is durably recorded) always
@@ -275,6 +286,16 @@ mod tests {
         pin_release, receiver_bound_to, recovered_core_is_handoff_receiver, recovery_rebuild,
         refuses, sole_voter_election_blocked, volatile_voter_refuses_recovery,
     };
+
+    #[test]
+    fn only_an_observer_told_it_is_the_sole_voter_refuses() {
+        use super::refuses_replayed_sole_vote;
+        assert!(refuses_replayed_sole_vote(true, 3, &[3]));
+        assert!(!refuses_replayed_sole_vote(false, 3, &[3]));
+        for voters in [&[][..], &[0][..], &[0, 3][..], &[3, 0][..]] {
+            assert!(!refuses_replayed_sole_vote(true, 3, voters), "{voters:?}");
+        }
+    }
 
     /// #4280 review: only a non-adopted disposable-mode voter whose core ran
     /// on a volatile log is left down; every other shape recovers.

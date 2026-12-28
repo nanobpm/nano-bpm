@@ -3372,6 +3372,125 @@ async fn an_uncommitted_learner_change_does_not_hide_a_committed_hand_back() {
     shutdown_cluster(&nodes, Vec::new()).await;
 }
 
+/// #4104 review: the promoted observer keeps refusing the lost lineage after
+/// it handed back. As a learner of voter 0 it holds no sole-voter membership,
+/// so only the lineage pin keeps voter 1, which never saw the promotion, out.
+/// Covered: right after the hand-back, before the register moved (the window
+/// in which a transfer is in flight), and on the empty receiver a shutdown
+/// recovery installs. Red before the fix: every one of them accepted voter 1.
+async fn a_handed_back_observer_refuses_the_lost_lineage(mode: ReplicationMode) {
+    async fn refuses_only_the_lost_lineage(observer: &ServerImpl, p: u64, when: &str) {
+        for req in [vote_from(1, 1_000), append_from(1, 1_000)] {
+            let refused = dispatch_to(observer, p, req).await;
+            assert!(
+                refused.as_ref().is_err_and(|(_, e)| e.contains("#3704")),
+                "{when}: p{p} refuses voter 1: {refused:?}"
+            );
+        }
+        let part = observer.raft_registry().get(p).expect("member");
+        assert_eq!(
+            observer
+                .refuse_unadopted_raft_sender(p, &part, &vote_from(0, 1_000))
+                .await,
+            Ok(()),
+            "{when}: p{p} admits voter 0"
+        );
+    }
+    let (nodes, _peers, handles) = boot_observer_cluster(mode).await;
+    lose_every_voter(&nodes).await;
+    let observer = &nodes[OBSERVER as usize];
+    let report = observer.promote_observer(1).await.expect("promoted");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    let promoted = registers_of(observer);
+    set_link(&nodes, 0, OBSERVER, true).await;
+    assert!(
+        applies_every_log(&nodes[0], observer).await,
+        "voter 0 rejoins"
+    );
+    hand_back_to_voter_0(&nodes).await;
+    for p in 0..3u64 {
+        let moved = promoted[p as usize].map(|(epoch, _)| (epoch + 1, 0));
+        assert_eq!(observer.receiver_adopted_for(p), moved, "p{p} is pinned");
+        assert!(observer.adopted_receiver_live(p), "p{p} is bound");
+        refuses_only_the_lost_lineage(observer, p, "after the hand-back").await;
+
+        // Rewind to the state between the commit and the register's move.
+        let set_register = |to: Option<(u64, u64)>| {
+            let mut map = observer
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(p, to.expect("register"));
+        };
+        observer.clear_adoption_pin(p);
+        set_register(promoted[p as usize]);
+        refuses_only_the_lost_lineage(observer, p, "before the register moves").await;
+        observer.follow_moved_vote(p);
+        assert_eq!(observer.receiver_adopted_for(p), moved, "p{p} is pinned");
+
+        // A recovery that classified the core before the pin existed still
+        // binds the replacement it publishes.
+        let part = observer.raft_registry().get(p).expect("member");
+        observer
+            .receiver_adopted_member
+            .lock()
+            .expect("binding lock")
+            .remove(&p);
+        observer.publish_recovered_group(p, &part, 0, false, false);
+        assert!(observer.adopted_receiver_live(p), "p{p} is bound again");
+    }
+
+    // The replacement of a shut-down core has an empty membership.
+    set_link(&nodes, 0, OBSERVER, false).await;
+    for p in 0..3u64 {
+        let old = observer.raft_registry().get(p).expect("member");
+        old.raft.shutdown().await.expect("shutdown");
+        assert!(
+            observer.recover_shutdown_partition(p).await,
+            "p{p} recovers"
+        );
+        assert_eq!(voters_of(observer, p), Vec::<u64>::new(), "p{p} is empty");
+        assert!(observer.adopted_receiver_live(p), "p{p} is bound");
+        refuses_only_the_lost_lineage(observer, p, "after the recovery").await;
+    }
+    set_link(&nodes, 0, OBSERVER, true).await;
+    // The leader meets the reverted (empty) log on its next entry.
+    for p in 0..3u64 {
+        let process = ProcessBuilder::new(format!("after-recovery-{p}"))
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let leader = nodes[0].raft_registry().get(p).expect("leader");
+        leader
+            .propose(Command::DeployProcess(process), 9_000)
+            .await
+            .expect("voter 0 commits");
+    }
+    assert!(
+        applies_every_log(observer, &nodes[0]).await,
+        "the recovered observer follows voter 0"
+    );
+    // Red before the fix: seeded with the snapshot voter 0 inherited, whose
+    // sole voter is the observer, it elected itself beside voter 0.
+    for p in 0..3u64 {
+        assert_eq!(voters_of(observer, p), vec![0], "p{p} has one voter");
+        assert!(!observer.i_lead_raft(p), "p{p} is not led twice");
+    }
+    shutdown_cluster(&nodes, handles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_back_observer_refuses_the_lost_lineage_leader_durable() {
+    a_handed_back_observer_refuses_the_lost_lineage(ReplicationMode::LeaderDurable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_back_observer_refuses_the_lost_lineage_quorum() {
+    a_handed_back_observer_refuses_the_lost_lineage(ReplicationMode::Quorum).await;
+}
+
 /// #4104 review: a hand-back whose final membership was appended but never
 /// committed is still owed. OpenRaft then no longer reports the observer as
 /// leader of p0, so a retry must not skip it: it fails naming p0, touches no

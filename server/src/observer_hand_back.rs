@@ -356,6 +356,12 @@ impl ServerImpl {
         if !recorded {
             return;
         }
+        if voter != me {
+            // Before the register moves, so the sender guard never lapses: an
+            // observer that handed back held no pin, and a disk record alone
+            // (none in memory) fences nothing this lifetime.
+            self.pin_followed_lineage(p, (epoch, voter));
+        }
         map.insert(p, (epoch, voter));
         drop(map);
         tracing::warn!(
@@ -365,7 +371,38 @@ impl ServerImpl {
         );
         if voter == me {
             self.spawn_promoted_observer_fence(vec![(p, epoch)]);
+            self.spawn_compaction_past_hand_back(p, epoch);
         }
+    }
+
+    /// Compacts the new voter's member of `p` past the committed hand-back.
+    /// Its inherited snapshot and log prefix still name the observer sole
+    /// voter: an observer that comes back empty refuses them
+    /// ([`crate::adopted_lineage_guard::refuses_replayed_sole_vote`]), so it
+    /// only resyncs from a snapshot taken after the hand-back. Retried until
+    /// it succeeds or this node no longer holds `epoch`.
+    fn spawn_compaction_past_hand_back(&self, p: u64, epoch: u64) {
+        let server = self.clone();
+        let me = u64::from(self.engine.topology().node_id);
+        tokio::spawn(async move {
+            while server.current_app_epoch(p) == epoch {
+                if let Some(part) = server.raft.get(p)
+                    && sole_voter_of(part.applied_membership().membership()) == Some(me)
+                {
+                    match part
+                        .compact_to_applied(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+                        .await
+                    {
+                        Ok(_) => return,
+                        Err(e) => tracing::warn!(
+                            "observer hand-back: partition {p} is not compacted past the \
+                             hand-back yet ({e}); retrying"
+                        ),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
     }
 
     /// Announces this node's lineage of `p` to every member of its group that
