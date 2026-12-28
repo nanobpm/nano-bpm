@@ -299,4 +299,39 @@ mod tests {
         tap.push_entry(None, 1, events(1));
         assert_eq!(tap.queued_events(), 0);
     }
+
+    /// The journal feeds its tap every applied entry with its predecessor, and
+    /// tells it when a snapshot replaces the entries it never applied.
+    #[test]
+    fn the_journal_feeds_entries_in_order_and_reports_an_adopted_snapshot() {
+        let mut journal = crate::journal::Journal::in_memory_partition(1);
+        let tap = Arc::new(VoterTap::new(100));
+        assert_eq!(journal.set_voter_tap(Arc::clone(&tap)), None);
+        for index in [2, 5] {
+            journal.begin_raft_entry();
+            let _ = journal
+                .commit_raft_entry(index, String::new())
+                .expect("the entry commits");
+        }
+        let steps: Vec<_> = tap
+            .take(usize::MAX, Duration::ZERO)
+            .iter()
+            .map(|i| match i {
+                TapItem::Entry(e) => (e.prev, e.index),
+                other => panic!("an entry, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(steps, [(None, 2), (Some(2), 5)]);
+
+        let mut snapshot = journal.engine().snapshot();
+        snapshot.raft_applied = Some((9, String::new()));
+        journal
+            .adopt_snapshot_as_base(snapshot, None)
+            .expect("the snapshot is adopted");
+        let items = tap.take(usize::MAX, Duration::ZERO);
+        assert!(
+            matches!(items.as_slice(), [TapItem::Adopted(Some(9))]),
+            "{items:?}"
+        );
+    }
 }
