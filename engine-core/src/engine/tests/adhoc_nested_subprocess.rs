@@ -129,18 +129,8 @@ fn interrupting_the_outer_container_cancels_the_tool_body() {
 /// reuses the live tool, and never opens the tool directly in `host`.
 #[test]
 fn a_modification_never_places_the_tool_in_the_outer_container() {
-    let activate_a = |inst| Command::ModifyInstance {
-        instance_key: inst,
-        activate_instructions: vec![crate::command::ActivateElementInstruction {
-            element_id: "A".into(),
-            ..Default::default()
-        }],
-        terminate_instructions: vec![],
-        terminate_element_ids: vec![],
-        move_instructions: vec![],
-    };
     let mut run = Run::start(nested("p"));
-    run.apply(activate_a(run.inst));
+    run.apply(activate(run.inst, "A", &[]));
     assert_eq!(active(&run, "A").len(), 2);
     assert_eq!(active(&run, "sub").len(), 1);
 
@@ -148,11 +138,102 @@ fn a_modification_never_places_the_tool_in_the_outer_container() {
     let sub = sub_process("sub", "A", &task("A", ""));
     let inner = task("B", "") + &container("in1", r#"["sub"]"#, &sub);
     let mut run = Run::start(model("p", &activating(r#"["B"]"#), &inner, ""));
-    match run.engine.apply_command(activate_a(run.inst)) {
+    match run.engine.apply_command(activate(run.inst, "A", &[])) {
         Err(EngineError::ElementNotActivatable { reason, .. }) => {
             assert!(reason.contains("ad-hoc sub-process 'in1'"), "{reason}")
         }
         other => panic!("expected ElementNotActivatable, got {other:?}"),
+    }
+}
+
+fn activate(inst: Key, element_id: &str, scoped: &[(&str, &str)]) -> Command {
+    Command::modify_instance(
+        inst,
+        vec![crate::command::ActivateElementInstruction {
+            element_id: element_id.into(),
+            variable_instructions: scoped
+                .iter()
+                .map(|(scope, name)| crate::command::VariableInstruction {
+                    variables: vars(&[(*name, Value::Int(1))]),
+                    scope_id: Some((*scope).into()),
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        vec![],
+    )
+}
+
+/// A modification cannot register a tool with its container, so it refuses to
+/// create one, as the target or on the way to its body, at any nesting level.
+#[test]
+fn a_modification_cannot_create_a_tool_in_an_active_container() {
+    let inner = task("B", "")
+        + &compensable_task("D")
+        + &sub_process("sub", "A", &task("A", ""))
+        + &task("C", "")
+        + r#"<bpmn:sequenceFlow id="i1" sourceRef="sub" targetRef="C" />"#;
+    let tools = activating(r#"["B"]"#);
+    let in1 = container("in1", r#"["B"]"#, &inner);
+    for (def, scope) in [
+        (model("p", &activating(r#"["in1"]"#), &in1, ""), "in1"),
+        (model("p", &tools, &inner, ""), "host"),
+    ] {
+        let mut run = Run::start(def);
+        assert_eq!(active(&run, scope).len(), 1);
+        for target in ["sub", "A", "undo-D"] {
+            match run.engine.apply_command(activate(run.inst, target, &[])) {
+                Err(EngineError::ElementNotActivatable { reason, .. }) => {
+                    assert!(reason.contains("directly inside the ad-hoc"), "{reason}")
+                }
+                other => panic!("{target} in {scope}: {other:?}"),
+            }
+        }
+        // The rejected commands left the container able to finish.
+        run.complete("B");
+        run.complete("next");
+        assert!(run.done());
+    }
+}
+
+/// Every scope enclosing the target takes a variable instruction, including the
+/// nested container, which only the catalog knows.
+#[test]
+fn a_modification_writes_variables_to_the_nested_container() {
+    let mut run = Run::start(nested("p"));
+    run.apply(activate(
+        run.inst,
+        "A",
+        &[("host", "h"), ("in1", "i"), ("sub", "s")],
+    ));
+    for (scope, name) in [("host", "h"), ("in1", "i"), ("sub", "s")] {
+        let key = active(&run, scope)[0];
+        let instance = run.engine.instance(run.inst).unwrap();
+        assert_eq!(
+            instance.scope_variables[&key].get(name),
+            Some(&Value::Int(1)),
+            "{name} is local to {scope}"
+        );
+        assert!(!instance.variables.contains_key(name));
+    }
+
+    // A known element outside the chain is not reported as missing.
+    let inner = container(
+        "in1",
+        r#"["sub"]"#,
+        &sub_process("sub", "A", &task("A", "")),
+    ) + &container("in2", "[]", &task("B", ""));
+    let mut run = Run::start(model("p", &activating(r#"["in1"]"#), &inner, ""));
+    for (scope, expected) in [("in2", "doesn't belong"), ("nope", "could not be found")] {
+        let error = run
+            .engine
+            .apply_command(activate(run.inst, "A", &[(scope, "x")]))
+            .unwrap_err();
+        assert!(
+            matches!(&error, EngineError::ModificationInstructionInvalid { reason, .. }
+                if reason.contains(expected)),
+            "{scope}: {error:?}"
+        );
     }
 }
 
