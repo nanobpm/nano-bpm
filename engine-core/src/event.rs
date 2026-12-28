@@ -2815,6 +2815,16 @@ pub enum Event {
             serde(default, skip_serializing_if = "BTreeMap::is_empty")
         )]
         path_seed: BTreeMap<String, Value>,
+        /// The `#innerInstance` that started this tool's execution path (#633):
+        /// the scope the path's compensation subscriptions are recorded in,
+        /// shared by every follow-up of an inner flow. Recorded only for a
+        /// container that takes part in compensation
+        /// ([`crate::model::AdHocSubProcessDef::compensation`]).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// An ad-hoc tool child completed: its `output` (the container's evaluated
     /// `output_element`, if any) is appended to the container's accumulated
@@ -4374,9 +4384,15 @@ impl Event {
             Event::AdHocToolActivated {
                 container_key,
                 child_key,
+                path_root,
                 ..
+            } => {
+                m = m
+                    .max(*container_key)
+                    .max(*child_key)
+                    .max(path_root.unwrap_or(0))
             }
-            | Event::AdHocToolCompleted {
+            Event::AdHocToolCompleted {
                 container_key,
                 child_key,
                 ..
