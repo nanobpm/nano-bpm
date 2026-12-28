@@ -104,7 +104,7 @@ pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
 pub use fanout::{
     ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
-    UNBOUNDED_FANOUT_BYTE_BUDGET,
+    SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY, UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
 pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
@@ -535,6 +535,12 @@ pub struct Engine {
     /// entry keeps the previous emission on every replica. Host-set, never
     /// persisted.
     scope_teardown_stages: bool,
+    /// Whether a scope teardown clears its spent announcement stages
+    /// incrementally (#4055) although the partition did not activate
+    /// [`SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so its replicas switch only on the
+    /// generic latch. Host-set, never persisted.
+    scope_teardown_stage_cleanup: bool,
     /// Whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611) instead of delivering it
     /// whole in one command (the previous release's emission). On by
