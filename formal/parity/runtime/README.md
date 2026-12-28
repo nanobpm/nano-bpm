@@ -85,6 +85,13 @@ tracked with its red scenario in
 [#2137](https://github.com/nanobpm/nano-bpm/issues/2137). Every BPMN carries DI (repo rule: all BPMN models need DI for
 human rendering).
 
+Every BPMN must also be valid against the BPMN schema, or Camunda refuses to
+deploy it. The usual mistake is element order: artifacts (`association`,
+`textAnnotation`) come after **all** flow elements of their scope. Nano's parser
+does not check this. `node formal/parity/schema/check-schema.mjs` does, without a
+Camunda, and the required `formal (tlc)` job runs it over every model under
+`formal/`. It needs a JDK, and downloads the pinned model jars on first use.
+
 The seed corpus is a small MC-derived sample — a linear service task, an
 exclusive-gateway route, and a parallel diamond — enough to exercise the spine —
 plus three timer-cycle scenarios (#1916; Zeebe `timeCycle` semantics from #1878):
@@ -147,6 +154,13 @@ CAMUNDA_REST_ADDRESS=http://localhost:8080/v2 \
 # unit tests (nano + oracle logic):
 node --test formal/parity/runtime/*.test.mjs
 ```
+
+A failing scenario, including one an engine refuses to deploy, does not stop the
+run. The remaining scenarios still run, all failures are listed at the end, and
+the exit code is non-zero. Only a failed backend cleanup stops the run, because
+later scenarios would no longer be isolated. On Camunda that includes a scenario
+that failed after its start when the runner cannot confirm that its instance is
+gone, for example because no job was activated and the instance key is unknown.
 
 Env for the Camunda backend: `CAMUNDA_REST_ADDRESS` (required to run it — unset
 ⇒ skip-tolerant skip), optional `CAMUNDA_AUTH_TOKEN` (Bearer) or

@@ -146,7 +146,8 @@ An embedded sub-process is a tool of a nested ad-hoc sub-process as it is of a
 top-level one: its body runs by token flow
 (https://github.com/nanobpm/nano-bpm/issues/4729). During a rolling upgrade, a
 definition with such a tool is refused with a retryable `503` until every member
-advertises `adhoc-nested-subprocess-v1`. Pinned by
+advertises `adhoc-nested-subprocess-v1`; do not downgrade once one is deployed
+([cluster version 25](upgrading/cluster-version-25.md)). Pinned by
 `engine/tests/adhoc_nested_subprocess.rs`.
 
 A process instance modification cannot create a tool in a running ad-hoc
@@ -170,7 +171,8 @@ paths, and an interrupted container, drop their subscriptions. An
 tool: it cannot be activated by id. A compensation throw nested in an event
 sub-process directly inside the container is rejected at deploy. During a rolling
 upgrade, a definition using any of this is refused with a retryable `503` until
-every member advertises `adhoc-compensation-v1`. Pinned by
+every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
+storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
 `engine/tests/adhoc_compensation.rs`.
 
 | Element | Status | Evidence |
