@@ -1488,6 +1488,7 @@ fn a_source_behind_the_standby_journal_is_refused_after_an_interrupted_projectio
     restore_files(&projected, &dest, &["read-model.sqlite"]);
 
     // A source at the same address whose journal ends at the cursor.
+    // port-owner: the `asked` thread. The port is leased to the killed source.
     let listener = std::net::TcpListener::bind(url.trim_start_matches("http://")).unwrap();
     let asked = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();

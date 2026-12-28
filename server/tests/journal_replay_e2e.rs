@@ -2721,6 +2721,7 @@ fn process_definition_search_honours_name_wildcard_and_version() {
 /// intermittent failure is diagnosable from its message.
 #[test]
 fn a_stalled_response_names_the_request_io_budget() {
+    // port-owner: the `holder` thread, until the client connected.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().expect("addr").port();
     // Accept and hold the connection open without ever responding, until the
