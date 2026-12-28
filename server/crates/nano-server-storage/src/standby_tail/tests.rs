@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nanobpmn_engine_core::{Event, Record};
 
@@ -342,5 +343,89 @@ fn a_bounded_chunk_keeps_the_torn_tail_rules() {
         let body = format!("{}{garbled}{after}", good(1));
         assert_eq!(read(body, 0, 2).unwrap(), vec![record(1)], "{after:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log of `records` 1..=n in its active segment, never sealed by size.
+fn log_of(name: &str, n: u64) -> (std::path::PathBuf, Arc<SegShared>, ActiveSegment) {
+    let dir = crate::basecopy::tests::temp_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = shared(&dir, u64::MAX);
+    let mut seg = ActiveSegment::open(Arc::clone(&shared)).unwrap();
+    append_records(&mut seg, &(1..=n).map(record).collect::<Vec<_>>()).unwrap();
+    (dir, shared, seg)
+}
+
+/// #4489: a seal stalled at any of its writes, for however long, never makes
+/// the prefix look compacted: a tail read past its wait says "ask again", and
+/// one that is still waiting when the seal ends gets the records. The stall is
+/// a FIFO in place of the head file's staging path: the seal blocks there
+/// until the test reads it.
+#[cfg(unix)]
+#[test]
+fn a_stalled_seal_never_reads_as_a_lost_prefix() {
+    let (dir, shared, mut seg) = log_of("standby-tail-stalled-seal", 4);
+    let fifo = dir.join(seglog::HEAD_NAME).with_extension("head.tmp");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let sealing = std::thread::spawn(move || seg.seal().map(|info| info.end));
+    // The active file is renamed and reopened empty before the head write.
+    while std::fs::metadata(&shared.active_path).map_or(true, |m| m.len() > 0) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stalled = read_tail_records(&shared, 1, 4, Duration::from_millis(200));
+    let reader = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || read_tail_records(&shared, 1, 4, Duration::from_secs(60)))
+    };
+    // Lets the seal finish, before any assertion can leave it blocked.
+    assert_eq!(std::fs::read_to_string(&fifo).unwrap(), "4");
+    assert_eq!(sealing.join().unwrap().unwrap(), 4);
+    assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    let want: Vec<Record> = (2..=4).map(record).collect();
+    assert_eq!(reader.join().unwrap().unwrap(), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4489: between a seal's rename and the fresh active file there is no file
+/// at the active path. That is a seal in progress, not a lost prefix.
+#[test]
+fn a_missing_active_file_is_a_seal_in_progress() {
+    let (dir, shared, _seg) = log_of("standby-tail-renamed-active", 4);
+    std::fs::rename(&shared.active_path, dir.join("renamed")).unwrap();
+    let read = read_tail_records(&shared, 0, 4, Duration::ZERO);
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    std::fs::rename(dir.join("renamed"), &shared.active_path).unwrap();
+    let read = read_tail_records(&shared, 0, 4, Duration::ZERO).unwrap();
+    assert_eq!(read, (1..=4).map(record).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A compacted prefix is lost at once, without waiting: with later segments
+/// left, and with none (e.g. after a source restart).
+#[test]
+fn a_compacted_prefix_is_lost_without_waiting() {
+    let (dir, shared, mut seg) = log_of("standby-tail-compacted", 4);
+    seg.seal().unwrap();
+    append_records(&mut seg, &[record(5)]).unwrap();
+    seg.seal().unwrap();
+    append_records(&mut seg, &[record(6)]).unwrap();
+    for covered in [4, 5] {
+        assert_eq!(seglog::compact(&shared, covered), 1);
+        // An hour's wait: only a read that does not wait returns.
+        let read = read_tail_records(&shared, 1, 6, Duration::from_secs(3600));
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+    let read = read_tail_records(&shared, 5, 6, Duration::ZERO).unwrap();
+    assert_eq!(read, vec![record(6)]);
+    // Compaction deleted the file and has not dropped the entry yet.
+    seg.seal().unwrap();
+    let path = shared.sealed.lock().unwrap()[0].path.clone();
+    std::fs::remove_file(path).unwrap();
+    let read = read_tail_records(&shared, 5, 6, Duration::from_secs(3600));
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::NotFound);
     let _ = std::fs::remove_dir_all(&dir);
 }
