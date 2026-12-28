@@ -3,7 +3,9 @@
 //! container waits for it, and leaves no job of its own behind. These
 //! containers take no part in compensation; `adhoc_compensation.rs` covers the
 //! ones that do.
-use super::adhoc_compensation::{activate_tool, activating, compensable_task, model, task, Run};
+use super::adhoc_compensation::{
+    activate_tool, activating, adhoc_key, compensable_task, model, task, Run,
+};
 use super::*;
 
 const AUDIT: &str = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners>"#;
@@ -90,10 +92,7 @@ fn a_container_waits_for_a_failed_activation_when_its_end_listeners_finish() {
 #[test]
 fn a_late_tool_does_not_restart_the_loop_of_a_completing_agent() {
     for listener_first in [true, false] {
-        let host = format!(
-            r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /><zeebe:adHoc />{AUDIT}</bpmn:extensionElements>"#
-        );
-        let mut run = start(&host);
+        let mut run = start(&agent(AUDIT));
         // No activation and nothing running: the agent is done.
         run.complete("agent");
         activate_tool(&mut run, "host", "B");
@@ -127,23 +126,142 @@ fn a_replicated_partition_waits_only_once_the_capability_is_activated() {
     }
 }
 
-/// A replica restored from a previous release's snapshot lacks the `completing`
-/// mark a replaying one has. Activation makes them equal; a container that
-/// takes part in compensation keeps its mark, which every release records.
+/// Before the partition activates the wait, a snapshot must hold what the
+/// previous release's would: that release reads the mark from it, and records
+/// it only for a container that takes part in compensation.
 #[test]
-fn activating_the_capability_drops_marks_recorded_before_it() {
+fn the_completing_mark_keeps_its_previous_meaning_until_activation() {
     let compensable = compensable_task("A") + &task("B", "");
-    for (inner, kept) in [(task("A", "") + &task("B", ""), false), (compensable, true)] {
+    for (inner, marked) in [(task("A", "") + &task("B", ""), false), (compensable, true)] {
         let mut run = Run::start(model("p", &starting_a(AUDIT), &inner, ""));
         run.engine.set_adhoc_completion_waits(false);
         run.complete("A");
-        assert!(completing(&run));
+        assert_eq!(completing(&run), marked);
+        activate_tool(&mut run, "host", "B");
+        assert_eq!(completing(&run), marked);
+    }
+}
+
+/// The agent ended its loop before the partition activated the wait, so no
+/// mark says so. Its open listener job does, whether the instance stayed
+/// resident or was cold-spilled across the activation.
+#[test]
+fn an_agent_completing_across_the_activation_is_not_restarted() {
+    let run_late_tool = |spilled: bool, listener_first: bool| {
+        let mut run = start(&agent(AUDIT));
+        run.engine.set_adhoc_completion_waits(false);
+        run.complete("agent");
+        let cold = spilled.then(|| run.engine.snapshot_instance(run.inst).unwrap());
         run.engine.set_capability_activation_envelope(vec![
             crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into(),
         ]);
-        set_root(&mut run, "x", Value::Int(1));
-        assert_eq!(completing(&run), kept);
+        // Any entry applies the activation.
+        run.engine
+            .apply_command(Command::create_instance("p"))
+            .unwrap();
+        if let Some(cold) = cold {
+            run.engine.rehydrate_instance(cold);
+        }
+        let mut events = Vec::new();
+        let ad_hoc_instance_key = adhoc_key(&run, "host");
+        let activate = Command::ActivateAdHocActivities {
+            ad_hoc_instance_key,
+            activate_elements: vec![crate::AdHocActivateElement {
+                element_id: "B".into(),
+                variables: Default::default(),
+            }],
+            cancel_remaining: false,
+        };
+        events.extend(run.engine.apply_command(activate).unwrap());
+        let order = if listener_first {
+            ["audit", "B", "audit"].as_slice()
+        } else {
+            &["B", "audit"]
+        };
+        for job_type in order {
+            let jobs = own_jobs(&run, job_type);
+            assert_eq!(jobs.len(), 1, "exactly one open {job_type} job");
+            run.engine.activate_jobs(*job_type, "w", 1, 60_000, 0);
+            events.extend(
+                run.engine
+                    .apply_command(Command::complete_job(jobs[0]))
+                    .unwrap(),
+            );
+            assert!(own_jobs(&run, "agent").is_empty(), "the loop ended");
+        }
+        assert_eq!(own_jobs(&run, "next").len(), 1);
+        events
+    };
+    for listener_first in [true, false] {
+        assert_eq!(
+            run_late_tool(false, listener_first),
+            run_late_tool(true, listener_first)
+        );
     }
+}
+
+/// The agent's completion is parked on a failing output mapping, before
+/// anything recorded that it ended its loop.
+#[test]
+fn a_late_tool_does_not_restart_an_agent_whose_completion_an_incident_retried() {
+    let mapping = r#"<zeebe:ioMapping><zeebe:output source="=assert(ok, ok != null)" target="x" /></zeebe:ioMapping>"#;
+    let mut run = start(&agent(mapping));
+    run.complete("agent");
+    activate_tool(&mut run, "host", "B");
+    set_root(&mut run, "ok", Value::Int(1));
+    resolve_incident(&mut run);
+    assert!(run.open("next").is_empty(), "B still runs");
+    run.complete("B");
+    assert!(run.open("agent").is_empty(), "the loop ended");
+    finish(run);
+}
+
+/// A nested container whose completion its parent deferred waits for a tool
+/// activated meanwhile, like any other.
+#[test]
+fn a_nested_container_retried_by_an_incident_waits_for_a_running_tool() {
+    let inner = format!(
+        r#"<bpmn:adHocSubProcess id="in">{}{}{}</bpmn:adHocSubProcess>"#,
+        agent(""),
+        task("A", ""),
+        task("B", ""),
+    );
+    let host = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["in"]' outputCollection="results" outputElement="=1" /></bpmn:extensionElements>"#;
+    let mut run = Run::start(model("p", host, &inner, ""));
+    let host_key = adhoc_key(&run, "host");
+    let set_results = |run: &mut Run, value: Value| {
+        run.apply(Command::SetVariables {
+            scope_key: host_key,
+            variables: vars(&[("results", value)]),
+            local: true,
+        });
+    };
+    set_results(&mut run, Value::Str("broken".into()));
+    run.complete("agent");
+    activate_tool(&mut run, "in", "B");
+    set_results(&mut run, Value::List(Vec::new()));
+    resolve_incident(&mut run);
+    assert!(run.open("next").is_empty(), "B still runs");
+    run.complete("B");
+    assert!(run.open("agent").is_empty(), "the loop ended");
+    finish(run);
+}
+
+fn agent(extra: &str) -> String {
+    format!(
+        r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /><zeebe:adHoc />{extra}</bpmn:extensionElements>"#
+    )
+}
+
+/// The open jobs of `job_type` in the run's own instance.
+fn own_jobs(run: &Run, job_type: &str) -> Vec<Key> {
+    run.engine
+        .state()
+        .jobs
+        .values()
+        .filter(|j| j.instance_key == run.inst && j.job_type == job_type && j.state.is_live())
+        .map(|j| j.key)
+        .collect()
 }
 
 fn completing(run: &Run) -> bool {

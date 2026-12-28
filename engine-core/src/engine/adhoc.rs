@@ -2702,14 +2702,7 @@ impl Engine {
         // A container already completing (its `end` listeners are open, or
         // finished while a late tool ran) asks its agent for no further turn:
         // the drain completes it again (#633, #4779).
-        let completing = self
-            .state
-            .instances
-            .get(&instance_key)
-            .and_then(|i| i.adhoc_instances.get(&container_key))
-            .is_some_and(|a| a.completing)
-            && self.adhoc_tracks_completion(instance_key, container_key);
-        if declarative || completing {
+        if declarative || self.adhoc_completion_due(instance_key, container_key) {
             return (
                 events,
                 vec![Step::CompleteAdHoc {
@@ -3238,21 +3231,71 @@ impl Engine {
     /// (#4779), once the host setting
     /// ([`Self::set_adhoc_completion_waits`]) or the partition's activation of
     /// [`ADHOC_COMPLETION_WAIT_CAPABILITY`] says so.
-    fn adhoc_tracks_completion(&self, instance_key: Key, container_key: Key) -> bool {
-        if self.adhoc_completion_waits
+    pub(super) fn adhoc_tracks_completion(&self, instance_key: Key, container_key: Key) -> bool {
+        self.adhoc_completion_wait_active()
+            || self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&container_key))
+                .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+                .is_some_and(|d| d.compensation)
+    }
+
+    /// Whether this host or partition runs the completion wait (#4779).
+    fn adhoc_completion_wait_active(&self) -> bool {
+        self.adhoc_completion_waits
             || self
                 .state
                 .activated_capabilities
                 .contains(ADHOC_COMPLETION_WAIT_CAPABILITY)
-        {
-            return true;
-        }
-        self.state
+    }
+
+    /// Whether the container was already due to complete when its last tool
+    /// drained, so an agent that ended its loop gets no further turn (#633,
+    /// #4779). Besides the recorded mark, an open `end` listener job says so:
+    /// it needs no mark, so a completion that began before the partition
+    /// activated the wait counts too, on every replica alike.
+    fn adhoc_completion_due(&self, instance_key: Key, container_key: Key) -> bool {
+        let marked = self
+            .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.adhoc_instances.get(&container_key))
-            .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
-            .is_some_and(|d| d.compensation)
+            .is_some_and(|a| a.completing);
+        marked
+            || (self.adhoc_completion_wait_active()
+                && self.state.jobs_on(container_key).any(|j| {
+                    j.state.is_live()
+                        && matches!(
+                            j.kind,
+                            state::JobKind::ExecutionListener {
+                                event_type: crate::model::ListenerEventType::End,
+                                ..
+                            }
+                        )
+                }))
+    }
+
+    /// Records that a natural completion of the container was due but has to
+    /// wait (#4779): every path that defers one returns this, so the intent
+    /// survives until the last tool drains. Nothing when already recorded, or
+    /// while the wait is not active (a previous release cannot decode it).
+    fn adhoc_completion_deferred(&self, instance_key: Key, container_key: Key) -> Vec<Event> {
+        let unmarked = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| !a.completing);
+        if unmarked && self.adhoc_completion_wait_active() {
+            vec![Event::AdHocCompletionDeferred {
+                instance_key,
+                container_key,
+            }]
+        } else {
+            Vec::new()
+        }
     }
 
     /// `true` while an ACTIVE incident parks on this ad-hoc container element
@@ -3321,12 +3364,15 @@ impl Engine {
         // incident's resolution re-drives the container. An explicit `cancel`
         // (agent `cancelRemainingInstances`, MI cancel-remaining, terminate)
         // still proceeds — it is the sanctioned way out of a parked container.
-        if !cancel && self.adhoc_container_blocked_by_incident(instance_key, container_key) {
-            return (Vec::new(), Vec::new());
-        }
         // Nor around a running tool or execution path (#633, #4779).
-        if !cancel && self.adhoc_waits_for_tools(instance_key, container_key) {
-            return (Vec::new(), Vec::new());
+        if !cancel
+            && (self.adhoc_container_blocked_by_incident(instance_key, container_key)
+                || self.adhoc_waits_for_tools(instance_key, container_key))
+        {
+            return (
+                self.adhoc_completion_deferred(instance_key, container_key),
+                Vec::new(),
+            );
         }
 
         // A MISSING `outputCollection` binding (a migration renamed the
@@ -4004,7 +4050,10 @@ impl Engine {
         // A tool activated while the listeners ran keeps the container open; the
         // last tool to finish completes it again (#633, #4779).
         if !cancelled && self.adhoc_waits_for_tools(instance_key, container_key) {
-            return (Vec::new(), Vec::new());
+            return (
+                self.adhoc_completion_deferred(instance_key, container_key),
+                Vec::new(),
+            );
         }
         let scope = self.scope_of(instance_key, container_key);
         let mut events = self.adhoc_closing_events(instance_key, container_key, cancelled);

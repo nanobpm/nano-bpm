@@ -847,7 +847,7 @@ fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
     }
 }
 
-fn adhoc_key(run: &Run, container: &str) -> Key {
+pub(super) fn adhoc_key(run: &Run, container: &str) -> Key {
     run.engine
         .instance(run.inst)
         .unwrap()

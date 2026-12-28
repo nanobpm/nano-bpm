@@ -1900,8 +1900,11 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub path_ends: Vec<Key>,
-    /// The container began completing (`ElementCompleting`, #633) and is held
-    /// open by its `end` listeners or by a tool activated since (#4779).
+    /// The container's completion is due: its `end` listeners or a tool
+    /// activated since hold it open. Recorded at `ElementCompleting` only for a
+    /// container that takes part in compensation (#633), as previous releases
+    /// do, since they read it from a snapshot. Any other container records it
+    /// at `AdHocCompletionDeferred` (#4779).
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "std::ops::Not::not")

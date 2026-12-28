@@ -522,10 +522,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             ..
         } => {
             for feature in features {
-                let newly = state.activated_capabilities.insert(feature.clone());
-                if newly && feature == crate::ADHOC_COMPLETION_WAIT_CAPABILITY {
-                    forget_untracked_adhoc_completions(state);
-                }
+                state.activated_capabilities.insert(feature.clone());
             }
             // #4426: the usage-metrics latch bounds the ledger's coverage at
             // the latch command's replicated instant, on every partition.
@@ -672,41 +669,5 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
             state.message_start_lock_holders.remove(instance_key);
         }
         _ => {}
-    }
-}
-
-/// Clears `completing` on every live ad-hoc container that takes no part in
-/// compensation (#4779). Nothing reads the mark before the partition activates
-/// the completion wait, and a previous release never recorded it: a replica
-/// restored from such a snapshot lacks marks that one replaying the same
-/// events has. Clearing them at the activating entry makes replicas agree.
-fn forget_untracked_adhoc_completions(state: &mut State) {
-    let marked: Vec<(Key, Key)> = state
-        .instances
-        .iter()
-        .flat_map(|(instance_key, i)| {
-            let definition = state.definition_for(i);
-            i.adhoc_instances
-                .iter()
-                .filter(move |(_, a)| {
-                    a.completing
-                        && !definition.is_some_and(|p| {
-                            p.definition
-                                .adhoc
-                                .iter()
-                                .any(|d| d.container_id == a.element_id && d.compensation)
-                        })
-                })
-                .map(|(container_key, _)| (*instance_key, *container_key))
-        })
-        .collect();
-    for (instance_key, container_key) in marked {
-        if let Some(adhoc) = state
-            .instances
-            .get_mut(&instance_key)
-            .and_then(|i| i.adhoc_instances.get_mut(&container_key))
-        {
-            adhoc.completing = false;
-        }
     }
 }
