@@ -6568,6 +6568,26 @@ fn endtimeless_terminal_job_predicate(column: &str) -> String {
     let [failed, errored] = ENDTIMELESS_TERMINAL_JOB_STATE_CODES;
     format!("{column} IN ({failed}, {errored})")
 }
+
+/// The codes of the job states that are not live ([`JobState::is_live`]).
+const ENDED_JOB_STATE_CODES: [i64; 3] = [
+    job_state_code(JobState::Errored),
+    job_state_code(JobState::Completed),
+    job_state_code(JobState::Canceled),
+];
+
+/// The SQL that every write to an EXISTING `jobs` row uses for its `priority`:
+/// `value`, unless the row has no priority and `state` (the row's state after
+/// the write) is an ended one. Such a job ended before the column existed
+/// (#4663) and stays unknown (`NULL`), whether a snapshot or a replayed event
+/// reaches it.
+fn known_job_priority_sql(state: &str, value: &str) -> String {
+    let [errored, completed, canceled] = ENDED_JOB_STATE_CODES;
+    format!(
+        "CASE WHEN jobs.priority IS NULL AND {state} IN ({errored}, {completed}, {canceled}) \
+         THEN NULL ELSE {value} END"
+    )
+}
 fn job_state_from(code: i64) -> JobState {
     match code {
         1 => JobState::Activated,
@@ -16958,6 +16978,7 @@ fn project_engine_state_rows(
     }
 
     // 7) Jobs (carry their current state/worker/deadline/kind directly).
+    let known_priority = known_job_priority_sql("excluded.state", "excluded.priority");
     for job in state.jobs.values() {
         // A cold job (#3979) is final: re-seeding it would duplicate it in
         // the hot table.
@@ -17036,7 +17057,7 @@ fn project_engine_state_rows(
         let deadline = job.deadline.or(terminal_end.and_then(|t| t.deadline));
         let replay_floor = job.created_at.max(job.activated_at.unwrap_or(0));
         tx.cexecute(
-            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
+            &format!("INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
              state, retries, worker, deadline_ms, process_definition_id, process_definition_key, \
              job_kind, listener_event_type, lease_token, error_message, error_code, \
              has_failed_with_retries_left, created_at_ms, last_update_ms, business_id, \
@@ -17044,7 +17065,7 @@ fn project_engine_state_rows(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
              ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21, ?23) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
-             priority = excluded.priority, \
+             priority = {known_priority}, \
              worker = CASE WHEN excluded.state = ?22 \
                  THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
              deadline_ms = excluded.deadline_ms, \
@@ -17059,7 +17080,7 @@ fn project_engine_state_rows(
                  ELSE jobs.created_at_ms END, \
              last_update_ms = CASE WHEN jobs.end_ms IS NULL AND excluded.end_ms IS NOT NULL \
                  THEN excluded.last_update_ms ELSE jobs.last_update_ms END, \
-             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)",
+             last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), excluded.last_event_identity_ms)"),
             params![
                 job.key as i64,
                 job.instance_key as i64,
@@ -19423,7 +19444,7 @@ fn project_event(
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
-                 priority = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?12 <> 0 AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19434,6 +19455,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?12)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?12 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19494,7 +19522,7 @@ fn project_event(
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
-                 priority = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19505,6 +19533,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -19567,7 +19602,7 @@ fn project_event(
                  ON CONFLICT(key) DO UPDATE SET \
                  state = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.state ELSE jobs.state END, \
                  retries = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.retries ELSE jobs.retries END, \
-                 priority = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.priority ELSE COALESCE(jobs.priority, excluded.priority) END, \
+                 priority = {known_priority}, \
                  worker = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.worker END, \
                  deadline_ms = CASE WHEN jobs.state = ?6 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN NULL ELSE jobs.deadline_ms END, \
                  created_at_ms = CASE WHEN ?14 <> 0 AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) THEN excluded.created_at_ms ELSE jobs.created_at_ms END, \
@@ -19578,6 +19613,13 @@ fn project_event(
                      ELSE jobs.last_update_ms END, \
                  last_event_identity_ms = MAX(COALESCE(jobs.last_event_identity_ms, 0), ?14)",
                     freeze_jobs = endtimeless_terminal_job_predicate("jobs.state"),
+                    known_priority = known_job_priority_sql(
+                        "jobs.state",
+                        "CASE WHEN jobs.state = ?6 \
+                         AND ?14 > COALESCE(jobs.last_event_identity_ms, 0) \
+                         THEN excluded.priority \
+                         ELSE COALESCE(jobs.priority, excluded.priority) END",
+                    ),
                 ),
                 params![
                     *job_key as i64,
@@ -20003,9 +20045,12 @@ fn project_event(
             // update it is allowed on a parked job, so only `end_ms` freezes
             // `lastUpdateTime`.
             tx.cexecute(
-                "UPDATE jobs SET priority = ?2, \
-                 last_update_ms = CASE WHEN end_ms IS NOT NULL THEN end_ms ELSE ?3 END \
-                 WHERE key = ?1",
+                &format!(
+                    "UPDATE jobs SET priority = {known_priority}, \
+                     last_update_ms = CASE WHEN end_ms IS NOT NULL THEN end_ms ELSE ?3 END \
+                     WHERE key = ?1",
+                    known_priority = known_job_priority_sql("jobs.state", "?2"),
+                ),
                 params![*job_key as i64, *priority, now_ms as i64],
             )?;
         }

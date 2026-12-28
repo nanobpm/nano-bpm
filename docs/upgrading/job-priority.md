@@ -21,7 +21,8 @@ The full behaviour is in
 - **The read model gains a `priority` column** (schema version 60). Live jobs are
   filled in at the first start. Jobs that already ended have no stored priority:
   search returns 0 for them, sorts them last by `priority` in both directions,
-  and a `priority` filter does not match them.
+  and a `priority` filter does not match them. If the read model is rebuilt, a
+  rebuilt job takes the priority the journal or snapshot holds, usually 50.
 
 **Rolling upgrade**
 

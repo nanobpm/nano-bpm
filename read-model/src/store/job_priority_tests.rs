@@ -153,6 +153,81 @@ fn a_snapshot_seed_carries_the_current_priority() {
 }
 
 #[test]
+fn no_write_gives_a_priority_to_a_job_that_ended_without_one() {
+    let listener = Event::ExecutionListenerJobCreated {
+        job_key: 1,
+        instance_key: 7_000,
+        element_instance_key: 7_001,
+        element_id: "t".into(),
+        job_type: "worker".into(),
+        event_type: ListenerEventType::Start,
+        listener_index: 0,
+        retries: 3,
+        created_at: 900,
+        priority: 50,
+        scope: 7_000,
+    };
+    let task_listener = Event::TaskListenerJobCreated {
+        job_key: 1,
+        instance_key: 7_000,
+        element_instance_key: 7_001,
+        element_id: "t".into(),
+        job_type: "worker".into(),
+        event_type: TaskListenerEventType::Creating,
+        listener_index: 0,
+        retries: 3,
+        created_at: 900,
+        priority: 50,
+        user_task_key: 7_002,
+    };
+    for row_state in [
+        JobState::Created,
+        JobState::Activated,
+        JobState::Failed,
+        JobState::Errored,
+        JobState::Completed,
+        JobState::Canceled,
+    ] {
+        let want = row_state.is_live().then_some(50);
+        let row = || {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&created(1, 5)]).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE jobs SET priority = NULL, state = ?1",
+                    [super::job_state_code(row_state)],
+                )
+                .unwrap();
+            store
+        };
+        for event in [&created(1, 50), &listener, &task_listener, &updated(1, 50)] {
+            let store = row();
+            store.export(&[event]).unwrap();
+            assert_eq!(
+                job_row(&store, 1).priority,
+                want,
+                "{row_state:?} row, {event:?}"
+            );
+        }
+
+        let mut retained = job(1, 50);
+        retained.state = row_state;
+        let mut state = State::default();
+        state.jobs.insert(1, retained);
+        let store = row();
+        store.reconcile_from_engine_state(&state).unwrap();
+        assert_eq!(
+            job_row(&store, 1).priority,
+            want,
+            "{row_state:?} row, snapshot"
+        );
+    }
+}
+
+#[test]
 fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
     let path = std::env::temp_dir().join(format!(
         "nanobpm-job-priority-backfill-{}-{}.sqlite",
@@ -204,6 +279,11 @@ fn an_upgraded_store_fills_live_jobs_and_leaves_ended_ones_unknown() {
         assert_eq!(job_row(&store, key).priority, want, "job {key}");
     }
     assert!(!store.backfill_pending_event_waits(&state).unwrap(), "once");
+    // A snapshot adopted later still retains the ended jobs.
+    store.reconcile_from_engine_state(&state).unwrap();
+    for (key, want) in [(1, Some(50)), (2, None), (3, Some(50)), (4, None)] {
+        assert_eq!(job_row(&store, key).priority, want, "adopted, job {key}");
+    }
     drop(store);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
