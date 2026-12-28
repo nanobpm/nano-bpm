@@ -2530,7 +2530,13 @@ impl Load {
     /// now, but an answer it gave before can still arrive.
     fn moves_to(&self, port: u16, creates: u64, budget: Duration) {
         self.target.store(port, Ordering::Relaxed);
-        until_within(budget, "the new node acknowledges creates", || {
+        self.acknowledged_by(port, creates, budget, "the new node acknowledges creates");
+    }
+
+    /// Waits until the node on `port` acknowledged more than `creates`
+    /// instances, or fails with `what` after `budget`.
+    fn acknowledged_by(&self, port: u16, creates: u64, budget: Duration, what: &str) {
+        until_within(budget, what, || {
             let created = self.created.lock().unwrap();
             created.get(&port).is_some_and(|n| *n > creates)
         });
@@ -2942,6 +2948,13 @@ fn rehearse_a_move_on_a_copy_of_real_data() {
     let mut source = pair.source_within(&bin, &pair.source_dir(), &[], budget);
     deploy(source.port, "moves.bpmn", MOVE_BPMN);
     let load = Load::start(source.port);
+    // The write gap across the switch is measured from a create on the source.
+    load.acknowledged_by(
+        source.port,
+        0,
+        budget,
+        "the source acknowledged no create before the go-live",
+    );
 
     // Source latency while the standby copies its base.
     let probe = {
