@@ -208,6 +208,8 @@ use nanobpmn_agent_command::{
 #[cfg(test)]
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_engine_core::ProblemKind;
+#[cfg(test)]
+use nanobpmn_engine_core::bpmn::parse_bpmn;
 use nanobpmn_engine_core::bpmn::parse_bpmn_with_warnings;
 use nanobpmn_engine_core::{
     ActivatedJob, AdHocActivateElement, AdHocJobResult, Command, EngineError, Event, IncidentKind,
@@ -4837,7 +4839,7 @@ fn parse_deploy_resources(
     let mut warnings = Vec::new();
     // The one BPMN parse of a deployment: it keeps the deprecation warnings of
     // a resource that parses.
-    let mut parse_bpmn = |resource_name: &str, xml: &str| {
+    let mut parse_model = |resource_name: &str, xml: &str| {
         let mut found = Vec::new();
         let defs = parse_bpmn_with_warnings(xml, &mut found)?;
         warnings.extend(
@@ -4897,7 +4899,7 @@ fn parse_deploy_resources(
         //     filename (Zeebe's default resource transformer). The engine stores
         //     generic resources verbatim and serves them by key / `resourceId`.
         if lower.ends_with(".bpmn") {
-            match parse_bpmn(resource_name, xml) {
+            match parse_model(resource_name, xml) {
                 Ok(defs) => {
                     for def in defs {
                         process_resource_names.insert(def.id.clone(), resource_name.clone());
@@ -4916,7 +4918,7 @@ fn parse_deploy_resources(
         // `.xml` is BPMN iff it parses as valid BPMN; otherwise it falls through
         // to generic-resource handling below.
         if lower.ends_with(".xml")
-            && let Ok(defs) = parse_bpmn(resource_name, xml)
+            && let Ok(defs) = parse_model(resource_name, xml)
         {
             for def in defs {
                 process_resource_names.insert(def.id.clone(), resource_name.clone());

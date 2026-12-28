@@ -4,6 +4,7 @@
 //! filter is exact in SQL — `totalItems`.
 
 use apis::job::SearchJobsResponse as Resp;
+use serde_json::json;
 
 use super::*;
 
