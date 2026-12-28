@@ -93,52 +93,18 @@ fn read(root: &Path) -> Result<Option<StoredIdentity>, String> {
         .map_err(|e| unusable(&e))
 }
 
-/// Checks the identity of the data directory `root` against the settings, and
-/// writes it on a clustered node's first start. `topology` must come from
-/// valid settings ([`Topology::try_from_config`]), so that its node id is the
-/// configured one. An `Err` is the reason to refuse the start; nothing was
-/// written then, unless the write itself failed.
-pub(crate) fn check_or_record(root: &Path, topology: &Topology) -> Result<(), String> {
+/// Whether `dir` holds no identity and needs one. An `Err` is the reason to
+/// refuse the start: `dir` belongs to another member, or its identity is
+/// unreadable.
+fn needs_identity(dir: &Path, topology: &Topology) -> Result<bool, String> {
     let configured = topology.node_id;
-    let stored = read(root)?;
     let clustered = !topology.is_single_node();
-    match identity_at_start(stored.as_ref().map(|s| s.member_id), configured, clustered) {
-        IdentityStart::Run => {
-            if stored.is_some() {
-                // A crash may have come between the rename and its sync.
-                sync_dir(root).map_err(|e| {
-                    format!("cannot sync the data directory {}: {e}", root.display())
-                })?;
-            }
-            Ok(())
-        }
-        IdentityStart::Record => {
-            let identity = StoredIdentity {
-                format: FORMAT,
-                cluster_id: initial_cluster_id(&topology.peers),
-                member_id: configured,
-                directory_id: Uuid::new_v4(),
-            };
-            let path = path(root);
-            serde_json::to_vec_pretty(&identity)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| write_atomic(&path, &bytes))
-                .map_err(|e| {
-                    format!(
-                        "cannot write the identity of this data directory ({}): {e}",
-                        path.display()
-                    )
-                })?;
-            tracing::info!(
-                "recorded this data directory as member {} of cluster {} (directory {})",
-                identity.member_id,
-                identity.cluster_id,
-                identity.directory_id
-            );
-            Ok(())
-        }
+    let stored = read(dir)?.map(|s| s.member_id);
+    match identity_at_start(stored, configured, clustered) {
+        IdentityStart::Run => Ok(false),
+        IdentityStart::Record => Ok(true),
         IdentityStart::RefuseOtherMember => {
-            let member = stored.map_or(configured, |s| s.member_id);
+            let member = stored.unwrap_or(configured);
             let setting = if clustered {
                 format!("NANOBPMN_NODE_ID is {configured}")
             } else {
@@ -147,11 +113,60 @@ pub(crate) fn check_or_record(root: &Path, topology: &Topology) -> Result<(), St
             Err(format!(
                 "the data directory {} belongs to cluster member {member}, but {setting}. Start \
                  it with the NANOBPMN_NODES list of its cluster and NANOBPMN_NODE_ID={member}, or \
-                 point NANOBPMN_DATA_DIR at the data directory of member {configured}",
-                root.display()
+                 point NANOBPMN_DATA_DIR (or NANOBPMN_JOURNAL and NANOBPMN_READ_DB) at the data \
+                 directory of member {configured}",
+                dir.display()
             ))
         }
     }
+}
+
+/// Checks the identity of the data directory `root` against the settings, and
+/// writes it on a clustered node's first start. `dirs` are all directories the
+/// node opens store files in ([`crate::serving_lock_dirs`]): `NANOBPMN_READ_DB`
+/// or a symlink can put one in another member's directory, so each is checked.
+/// Only `root` gets an identity, so another directory without one is accepted.
+///
+/// `topology` must come from valid settings ([`Topology::try_from_config`]), so
+/// that its node id is the configured one. An `Err` is the reason to refuse the
+/// start; nothing was written then, unless the write itself failed.
+pub(crate) fn check_or_record(
+    root: &Path,
+    dirs: &[PathBuf],
+    topology: &Topology,
+) -> Result<(), String> {
+    let record = needs_identity(root, topology)?;
+    for dir in dirs {
+        needs_identity(dir, topology)?;
+    }
+    if !record {
+        // A crash may have come between the rename and its sync.
+        return sync_dir(root)
+            .map_err(|e| format!("cannot sync the data directory {}: {e}", root.display()));
+    }
+    let identity = StoredIdentity {
+        format: FORMAT,
+        cluster_id: initial_cluster_id(&topology.peers),
+        member_id: topology.node_id,
+        directory_id: Uuid::new_v4(),
+    };
+    let path = path(root);
+    serde_json::to_vec_pretty(&identity)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| write_atomic(&path, &bytes))
+        .map_err(|e| {
+            format!(
+                "cannot write the identity of this data directory ({}): {e}",
+                path.display()
+            )
+        })?;
+    tracing::info!(
+        "recorded this data directory as member {} of cluster {} (directory {})",
+        identity.member_id,
+        identity.cluster_id,
+        identity.directory_id
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,7 +181,7 @@ mod tests {
     const NODES: &str = "http://a.example.com,http://b.example.com,http://c.example.com";
 
     fn check(root: &Path, nodes: &str, id: &str) -> Result<(), String> {
-        check_or_record(root, &topology(nodes, id))
+        check_or_record(root, &[root.to_path_buf()], &topology(nodes, id))
     }
 
     fn stored(root: &Path) -> StoredIdentity {
@@ -208,7 +223,7 @@ mod tests {
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains("NANOBPMN_NODE_ID is 2"), "{e}");
         // Without peers the node would run as member 0.
-        let e = check_or_record(dir.path(), &Topology::single(3)).unwrap_err();
+        let e = check_or_record(dir.path(), &[], &Topology::single(3)).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
     }
@@ -216,8 +231,33 @@ mod tests {
     #[test]
     fn a_single_node_gets_no_identity() {
         let dir = tempfile::tempdir().unwrap();
-        check_or_record(dir.path(), &Topology::single(3)).unwrap();
+        check_or_record(dir.path(), &[], &Topology::single(3)).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A store file outside the data directory, for example `NANOBPMN_READ_DB`,
+    /// may lie in another member's directory.
+    #[test]
+    fn every_store_directory_is_checked_and_only_the_root_records() {
+        let (root, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dirs = [root.path().to_path_buf(), other.path().to_path_buf()];
+        let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+
+        check(other.path(), NODES, "1").unwrap();
+        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap_err();
+        assert!(e.contains("belongs to cluster member 1"), "{e}");
+        assert!(e.contains(&other.path().display().to_string()), "{e}");
+        let e = check_or_record(root.path(), &dirs, &Topology::single(3)).unwrap_err();
+        assert!(e.contains("this node is member 0"), "{e}");
+        std::fs::write(path(other.path()), "{").unwrap();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap_err();
+        assert_eq!(files(root.path()), 0, "a refused start records nothing");
+
+        // A directory without an identity is accepted, and gets none.
+        std::fs::remove_file(path(other.path())).unwrap();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap();
+        assert_eq!(stored(root.path()).member_id, 2);
+        assert_eq!(files(other.path()), 0);
     }
 
     #[test]

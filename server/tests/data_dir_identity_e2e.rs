@@ -80,6 +80,31 @@ fn a_node_with_another_members_data_directory_refuses_to_start() {
         assert_eq!(c.identity(1), identity, "{key}={value}");
     }
 
+    // Member 2 has its own journal, but its read model lies in member 1's
+    // directory, directly or through a symlink.
+    let fresh = tempfile::tempdir().unwrap();
+    let foreign_db = c.members[1].data.join("read-model.sqlite");
+    let mut read_dbs = vec![foreign_db.clone()];
+    #[cfg(unix)]
+    {
+        let links = fresh.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        // The shard is what a node opens, so link the shard.
+        let shard = "read-model.p2.sqlite";
+        std::os::unix::fs::symlink(c.members[1].data.join(shard), links.join(shard)).unwrap();
+        read_dbs.push(links.join("read-model.sqlite"));
+    }
+    for db in read_dbs {
+        let own = fresh.path().join("own");
+        let mut cmd = c.command(2);
+        cmd.env_remove("NANOBPMN_DATA_DIR")
+            .env("NANOBPMN_JOURNAL", own.join("journal.jsonl"))
+            .env("NANOBPMN_READ_DB", &db);
+        assert_refused(cmd, "belongs to cluster member 1");
+        assert!(!own.join("node-identity.json").exists(), "{db:?}");
+        assert_eq!(c.identity(1), identity, "{db:?}");
+    }
+
     // The right settings still start it, under the same identity.
     c.start(1);
     wait_for("node 1 to answer", Duration::from_secs(60), || {

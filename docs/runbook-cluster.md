@@ -264,6 +264,11 @@ Each node records its node id in its data directory on its first start, in
 nanobpm: refusing to start: the data directory … belongs to cluster member 1, but NANOBPMN_NODE_ID is 2. …
 ```
 
+The node checks every directory it opens store files in. The directory in the
+message can therefore also be the one of `NANOBPMN_READ_DB`, or the target of a
+symlink. A separate `NANOBPMN_READ_DB` directory gets no file of its own, so the
+node cannot see that such a directory was used by another member.
+
 Correct `--node-id` (`NANOBPMN_NODE_ID`) or the data directory. **Do not delete or
 edit the file.** With the wrong id, the node would vote as another member, with
 that member's place in the cluster but not its data. A changed address does not
