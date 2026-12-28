@@ -1247,6 +1247,10 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// Accepted as residual cost (#4182): no client was found to send a pair.
+/// Definitions and requirements are deployment-sized tables; a decision
+/// instance search costs the rows of its more selective filter.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[
     (
         "decision_definitions",
