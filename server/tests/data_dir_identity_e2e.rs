@@ -84,16 +84,17 @@ fn a_node_with_another_members_data_directory_refuses_to_start() {
     // directory, directly or through a symlink.
     let fresh = tempfile::tempdir().unwrap();
     let foreign_db = c.members[1].data.join("read-model.sqlite");
-    let mut read_dbs = vec![foreign_db.clone()];
+    #[cfg(not(unix))]
+    let read_dbs = [foreign_db];
     #[cfg(unix)]
-    {
+    let read_dbs = {
         let links = fresh.path().join("links");
         std::fs::create_dir(&links).unwrap();
         // The shard is what a node opens, so link the shard.
         let shard = "read-model.p2.sqlite";
         std::os::unix::fs::symlink(c.members[1].data.join(shard), links.join(shard)).unwrap();
-        read_dbs.push(links.join("read-model.sqlite"));
-    }
+        [foreign_db, links.join("read-model.sqlite")]
+    };
     for db in read_dbs {
         let own = fresh.path().join("own");
         let mut cmd = c.command(2);
