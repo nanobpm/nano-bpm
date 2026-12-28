@@ -207,7 +207,7 @@ use nanobpmn_agent_command::{
 #[cfg(test)]
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_engine_core::ProblemKind;
-use nanobpmn_engine_core::bpmn::parse_bpmn;
+use nanobpmn_engine_core::bpmn::parse_bpmn_with_warnings;
 use nanobpmn_engine_core::{
     ActivatedJob, AdHocActivateElement, AdHocJobResult, Command, EngineError, Event, IncidentKind,
     IncidentState, Key, MAX_PARTITION_ID, ProcessBuilder, ProcessDefinition, ProcessInstanceState,
@@ -4807,6 +4807,8 @@ struct ParsedDeploy {
     /// `searchResources` can serve the content; it does not execute them. For a
     /// generic resource the `resource_id` is its filename (Zeebe parity).
     generic_resources: Vec<nanobpmn_engine_core::GenericResource>,
+    /// Deprecated constructs the BPMN resources use, for the log.
+    warnings: Vec<String>,
 }
 
 /// Parses every deployment resource up front so a deploy is all-or-nothing.
@@ -4831,6 +4833,19 @@ fn parse_deploy_resources(
         std::collections::HashMap::new();
     let mut forms = Vec::new();
     let mut generic_resources = Vec::new();
+    let mut warnings = Vec::new();
+    // The one BPMN parse of a deployment: it keeps the deprecation warnings of
+    // a resource that parses.
+    let mut parse_bpmn = |resource_name: &str, xml: &str| {
+        let mut found = Vec::new();
+        let defs = parse_bpmn_with_warnings(xml, &mut found)?;
+        warnings.extend(
+            found
+                .into_iter()
+                .map(|warning| format!("'{resource_name}': {warning}")),
+        );
+        Ok::<_, nanobpmn_engine_core::bpmn::ParseError>(defs)
+    };
     for (resource_name, xml) in resources {
         let lower = resource_name.to_ascii_lowercase();
         if lower.ends_with(".dmn") {
@@ -4881,7 +4896,7 @@ fn parse_deploy_resources(
         //     filename (Zeebe's default resource transformer). The engine stores
         //     generic resources verbatim and serves them by key / `resourceId`.
         if lower.ends_with(".bpmn") {
-            match parse_bpmn(xml) {
+            match parse_bpmn(resource_name, xml) {
                 Ok(defs) => {
                     for def in defs {
                         process_resource_names.insert(def.id.clone(), resource_name.clone());
@@ -4900,7 +4915,7 @@ fn parse_deploy_resources(
         // `.xml` is BPMN iff it parses as valid BPMN; otherwise it falls through
         // to generic-resource handling below.
         if lower.ends_with(".xml")
-            && let Ok(defs) = parse_bpmn(xml)
+            && let Ok(defs) = parse_bpmn(resource_name, xml)
         {
             for def in defs {
                 process_resource_names.insert(def.id.clone(), resource_name.clone());
@@ -4926,6 +4941,7 @@ fn parse_deploy_resources(
         drg_resource_names,
         forms,
         generic_resources,
+        warnings,
     })
 }
 
@@ -24506,6 +24522,9 @@ impl ServerImpl {
                 return Err((400, detail));
             }
         };
+        for warning in &parsed.warnings {
+            tracing::warn!("deployment: {warning}");
+        }
         match self
             .deploy_resources_locally_with_forms(
                 parsed.processes,
@@ -34780,7 +34799,7 @@ fn job_matches_filter(f: &models::JobFilter, job: &readstore::JobRow) -> bool {
                 ),
             }
             // A job stored without a priority never matches (spec).
-            && query::match_integer(&f.priority, job.priority.map(i64::from))
+            && search::jobs::match_priority(&f.priority, job.priority)
 }
 
 /// v2 REST batch-operations surface (epic #903, sub-issue #905).

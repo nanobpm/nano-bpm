@@ -377,7 +377,7 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
         f.end_time.as_ref(),
         Absent::Sentinel(END_TIME_ABSENT),
     );
-    if !push_integer(&mut out, "priority", f.priority.as_ref()) {
+    if !push_priority(&mut out, f.priority.as_ref()) {
         return None;
     }
     match &f.deadline {
@@ -448,14 +448,21 @@ fn push_opt_text(
     true
 }
 
-/// Pushes a nullable integer filter exactly as `match_integer` decides it: a
-/// value operator never matches an absent (NULL) value. Returns `false` when
-/// no row can match (an empty `$in`).
-fn push_integer(
-    out: &mut JobPushdown,
-    field: &str,
-    prop: Option<&models::IntegerFilterProperty>,
+/// Whether `job` passes the `priority` filter. Any such filter, even an empty
+/// one or `$exists: false`, excludes a job stored without a priority
+/// (`spec/jobs.yaml`). [`push_priority`] is the same rule in SQL.
+pub(crate) fn match_priority(
+    filter: &Option<models::IntegerFilterProperty>,
+    priority: Option<i32>,
 ) -> bool {
+    filter.is_none()
+        || (priority.is_some() && query::match_integer(filter, priority.map(i64::from)))
+}
+
+/// Pushes the `priority` filter exactly as [`match_priority`] decides it.
+/// Returns `false` when no row can match (`$exists: false`, an empty `$in`).
+fn push_priority(out: &mut JobPushdown, prop: Option<&models::IntegerFilterProperty>) -> bool {
+    let field = "priority";
     let int = |v: i32| Value::Int(i64::from(v));
     let a = match prop {
         None => return true,
@@ -466,15 +473,11 @@ fn push_integer(
         }
         Some(models::IntegerFilterProperty::AdvancedIntegerFilter(a)) => a,
     };
-    match a.dollar_exists {
-        Some(true) => out
-            .predicates
-            .push(Predicate::new(field, Op::IsNotNull, Vec::new())),
-        Some(false) => out
-            .predicates
-            .push(Predicate::new(field, Op::IsNull, Vec::new())),
-        None => {}
+    if a.dollar_exists == Some(false) {
+        return false;
     }
+    out.predicates
+        .push(Predicate::new(field, Op::IsNotNull, Vec::new()));
     for (op, v) in [
         (Op::Eq, a.dollar_eq),
         (Op::Neq, a.dollar_neq),

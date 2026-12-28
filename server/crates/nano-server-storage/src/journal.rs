@@ -6633,6 +6633,10 @@ impl Journal {
     /// the line (#1388) and is not tried again this poll. The read budget
     /// bounds what one poll restores (#933); restored rows are resident, so the
     /// next poll continues past them.
+    ///
+    /// Before that, a few unreadable rows are tried again at intervals even
+    /// when enough other jobs are ready, so a job whose row became readable
+    /// does not wait behind them for good.
     fn rehydrate_activation_candidates(
         &mut self,
         job_type: &str,
@@ -6644,8 +6648,20 @@ impl Journal {
             .saturating_add(ACTIVATION_EXTRA_READS)
             .saturating_mul(ACTIVATION_MAX_PASSES);
         let mut seen: BTreeSet<Key> = BTreeSet::new();
+        if max_jobs == 0 {
+            return;
+        }
+        let retries = self.cold.as_mut().map_or_else(Vec::new, |cold| {
+            cold.index
+                .unreadable_rows_to_retry(job_type, now, ACTIVATION_EXTRA_READS)
+        });
+        for key in retries {
+            seen.insert(key);
+            reads_left = reads_left.saturating_sub(1);
+            self.rehydrate_cold_candidate(job_type, key);
+        }
         loop {
-            let Some(cold) = self.cold.as_ref() else {
+            let Some(cold) = self.cold.as_mut() else {
                 return;
             };
             let cold_jobs = cold.index.activation_line(job_type, now, &seen, max_jobs);
@@ -6672,19 +6688,23 @@ impl Journal {
                 }
                 reads_left -= 1;
                 done = false;
-                match self.rehydrate_cold(key) {
-                    ColdRehydration::Restored => {}
-                    ColdRehydration::Unreadable
-                    | ColdRehydration::NotCold
-                    | ColdRehydration::Absent => {
-                        if let Some(cold) = self.cold.as_mut() {
-                            cold.index.demote(job_type, key);
-                        }
-                    }
-                }
+                self.rehydrate_cold_candidate(job_type, key);
             }
             if done {
                 return;
+            }
+        }
+    }
+
+    /// Restores one cold instance for a poll of `job_type`, or moves it to the
+    /// back of the line when that fails.
+    fn rehydrate_cold_candidate(&mut self, job_type: &str, key: Key) {
+        match self.rehydrate_cold(key) {
+            ColdRehydration::Restored => {}
+            ColdRehydration::Unreadable | ColdRehydration::NotCold | ColdRehydration::Absent => {
+                if let Some(cold) = self.cold.as_mut() {
+                    cold.index.demote(job_type, key);
+                }
             }
         }
     }
@@ -17866,6 +17886,52 @@ mod tests {
             }
         }
         panic!("healthy cold instance starved behind an unreadable oldest row");
+    }
+
+    /// #4663 (review): a high-priority job whose cold row could not be read is
+    /// served once the row is readable again, although every poll finds enough
+    /// resident jobs.
+    #[test]
+    fn a_recovered_cold_row_is_served_under_sustained_resident_load() {
+        let path = restart_store_path("recovered-cold-4663");
+        let (mut journal, urgent) = {
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_cold_spill(store, 1, 0);
+            let urgent = deploy_and_create(&mut journal);
+            let job = only_job_of(&journal, urgent);
+            set_priority(&mut journal, job, 100);
+            assert_eq!(journal.force_cold_spill_all(), 1);
+            (journal, urgent)
+        };
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let row: rusqlite::types::Value = conn
+            .query_row(
+                "SELECT snapshot FROM cold WHERE key = ?1",
+                [urgent as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        corrupt_row(&path, "cold", "snapshot", urgent);
+        let mut poll = |now: u64| {
+            deploy_and_create(&mut journal);
+            deploy_and_create(&mut journal);
+            let jobs = journal.activate_jobs("demo-work", "w", 1, 1_000_000, now);
+            assert_eq!(jobs.len(), 1);
+            jobs[0].instance_key
+        };
+        for now in 0..3 {
+            assert_ne!(poll(now), urgent, "its row is unreadable");
+        }
+        conn.execute(
+            "UPDATE cold SET snapshot = ?2 WHERE key = ?1",
+            rusqlite::params![urgent as i64, row],
+        )
+        .unwrap();
+        assert_eq!(poll(10_000), urgent);
+        drop(conn);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// #933 / #1388: one poll spends at most the overall read budget on rows

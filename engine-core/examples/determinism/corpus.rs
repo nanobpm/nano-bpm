@@ -120,6 +120,8 @@ impl Gen {
         // #4222: and applies an ad-hoc sub-process's own output mappings.
         engine.set_adhoc_container_outputs(runtime.event_gateway_runtime());
         engine.set_boundary_canceling_listeners(runtime.event_gateway_runtime());
+        // #4663: and resolves job priorities as Camunda does.
+        engine.set_camunda_job_priority(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,

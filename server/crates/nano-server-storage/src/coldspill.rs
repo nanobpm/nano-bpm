@@ -60,12 +60,19 @@ struct ColdJob {
 }
 
 /// The cold jobs of one type. Like the engine's own indexes, the deferred ones
-/// are kept apart by deadline, so a poll walks only those that are due.
+/// are kept apart by deadline. A poll moves the due ones to `ready` once, so it
+/// never sorts or walks a due backlog to serve its first few jobs.
 #[derive(Default)]
 struct ColdLine {
     ready: BTreeSet<(ActivationRank, Key)>,
     deferred: BTreeSet<(u64, ActivationRank, Key)>,
+    /// When rows known to be unreadable were last offered by
+    /// [`ColdIndex::unreadable_rows_to_retry`].
+    retried_at: Option<u64>,
 }
+
+/// The least time between two reserved retries of a type's unreadable rows.
+const UNREADABLE_RETRY_INTERVAL_MS: u64 = 1_000;
 
 impl ColdLine {
     fn insert(&mut self, job: ColdJob, instance: Key) {
@@ -73,6 +80,19 @@ impl ColdLine {
             self.ready.insert((job.rank, instance));
         } else {
             self.deferred.insert((job.ready_at, job.rank, instance));
+        }
+    }
+
+    /// Moves the deferred jobs due at `now` to `ready`: each one once, in
+    /// logarithmic time. If the clock then steps back, a poll may restore such
+    /// a job early; the engine still decides whether it is activatable.
+    fn promote_due(&mut self, now: u64) {
+        while let Some(&(ready_at, rank, instance)) = self.deferred.first() {
+            if ready_at > now {
+                break;
+            }
+            self.deferred.pop_first();
+            self.ready.insert((rank, instance));
         }
     }
 
@@ -654,32 +674,60 @@ impl ColdIndex {
     /// lock is left out, so it cannot lend its place to another job of its
     /// instance.
     pub fn activation_line(
-        &self,
+        &mut self,
         job_type: &str,
         now: u64,
         skip: &BTreeSet<Key>,
         limit: usize,
     ) -> Vec<(ActivationRank, Key)> {
-        let Some(line) = self.by_job_type.get(job_type) else {
+        let Some(line) = self.by_job_type.get_mut(job_type) else {
             return Vec::new();
         };
-        let mut jobs: Vec<(ActivationRank, Key)> = line
-            .ready
+        line.promote_due(now);
+        line.ready
             .iter()
             .filter(|(_, key)| !skip.contains(key))
             .take(limit)
             .copied()
-            .collect();
-        jobs.extend(
-            line.deferred
-                .iter()
-                .take_while(|(ready_at, ..)| *ready_at <= now)
-                .filter(|(_, _, key)| !skip.contains(key))
-                .map(|(_, rank, key)| (*rank, *key)),
-        );
-        jobs.sort_unstable();
-        jobs.truncate(limit);
-        jobs
+            .collect()
+    }
+
+    /// Up to `limit` instances with a due job of `job_type` whose rows could
+    /// not be read, the longest untried first. They stand behind every
+    /// readable job, so a steady supply of those would otherwise keep a row
+    /// from being read again after the fault clears. Empty until
+    /// [`UNREADABLE_RETRY_INTERVAL_MS`] after the last call that returned any,
+    /// so a row that stays unreadable costs a busy type little.
+    pub fn unreadable_rows_to_retry(&mut self, job_type: &str, now: u64, limit: usize) -> Vec<Key> {
+        let Some(line) = self.by_job_type.get_mut(job_type) else {
+            return Vec::new();
+        };
+        if line
+            .retried_at
+            .is_some_and(|at| at.abs_diff(now) < UNREADABLE_RETRY_INTERVAL_MS)
+        {
+            return Vec::new();
+        }
+        line.promote_due(now);
+        let first_demoted = ActivationRank {
+            demoted: 1,
+            order: (i64::MIN, Key::MIN),
+        };
+        let mut rows: Vec<Key> = Vec::new();
+        // One demotion covers all of an instance's jobs, so they are adjacent.
+        for (_, key) in line.ready.range((first_demoted, Key::MIN)..) {
+            if rows.last() == Some(key) {
+                continue;
+            }
+            if rows.len() >= limit {
+                break;
+            }
+            rows.push(*key);
+        }
+        if !rows.is_empty() {
+            line.retried_at = Some(now);
+        }
+        rows
     }
 
     /// Moves the jobs of the still-cold instance `key` to the back of the line
@@ -1148,7 +1196,7 @@ mod tests {
     }
 
     /// The owners of the first `limit` jobs of the `job_type` line at `now`.
-    fn line(idx: &ColdIndex, job_type: &str, now: u64, limit: usize) -> Vec<Key> {
+    fn line(idx: &mut ColdIndex, job_type: &str, now: u64, limit: usize) -> Vec<Key> {
         idx.activation_line(job_type, now, &BTreeSet::new(), limit)
             .into_iter()
             .map(|(_, key)| key)
@@ -1177,8 +1225,8 @@ mod tests {
         idx.insert(&with(400, &[(401, i32::MAX)]));
         idx.insert(&with(500, &[(501, i32::MIN)]));
         let want = [400, 300, 200, 300, 100, 200, 500];
-        assert_eq!(line(&idx, "payment", 0, 10), want);
-        assert_eq!(line(&idx, "payment", 0, 2), want[..2]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), want);
+        assert_eq!(line(&mut idx, "payment", 0, 2), want[..2]);
         let skipped = idx.activation_line("payment", 0, &BTreeSet::from([400, 300]), 1);
         assert_eq!(skipped[0].1, 200);
         for key in [100, 200, 300, 400, 500] {
@@ -1209,25 +1257,71 @@ mod tests {
         let mut idx = ColdIndex::default();
         idx.insert(&snapshot);
         idx.insert(&snapshot_with_job(200, 201, "payment"));
-        let keys = |idx: &ColdIndex, now| -> Vec<Key> {
+        let keys = |idx: &mut ColdIndex, now| -> Vec<Key> {
             idx.activation_line("payment", now, &BTreeSet::new(), 10)
                 .into_iter()
                 .map(|(rank, _)| rank.order.1)
                 .collect()
         };
-        assert_eq!(keys(&idx, 49), [103, 201]);
-        assert_eq!(keys(&idx, 50), [101, 103, 201]);
-        assert_eq!(keys(&idx, 70), [101, 102, 103, 201]);
+        assert_eq!(keys(&mut idx, 49), [103, 201]);
+        assert_eq!(keys(&mut idx, 50), [101, 103, 201]);
+        assert_eq!(keys(&mut idx, 70), [101, 102, 103, 201]);
         // The strict path still sees the instance, due or not.
         assert_eq!(
             idx.instances_for_job_type("payment"),
             BTreeSet::from([100, 200])
         );
         idx.demote("payment", 100);
-        assert_eq!(keys(&idx, 70), [201, 101, 102, 103]);
+        assert_eq!(keys(&mut idx, 70), [201, 101, 102, 103]);
         idx.remove(100);
         idx.remove(200);
         assert!(idx.by_job_type.is_empty());
+    }
+
+    /// #4663 (review): a poll moves each due job to the ordered line once, so
+    /// a large backlog whose backoffs expired is not collected and sorted again
+    /// by every restore pass.
+    #[test]
+    fn due_jobs_leave_the_deferred_set_once() {
+        let mut idx = ColdIndex::default();
+        for i in 0..50 {
+            let mut snapshot = snapshot_with_job(1_000 + i, 2_000 + i, "payment");
+            snapshot.jobs[0].retry_backoff_until = Some(if i < 40 { 50 } else { 90 });
+            idx.insert(&snapshot);
+        }
+        assert_eq!(line(&mut idx, "payment", 50, 1), [1_000]);
+        let held = |idx: &ColdIndex| {
+            let line = &idx.by_job_type["payment"];
+            (line.ready.len(), line.deferred.len())
+        };
+        assert_eq!(held(&idx), (40, 10));
+        for i in 0..50 {
+            idx.remove(1_000 + i);
+        }
+        assert!(idx.by_job_type.is_empty());
+    }
+
+    /// #4663 (review): unreadable rows are offered again in turn, whatever
+    /// readable work stands before them, and at most once per interval.
+    #[test]
+    fn unreadable_rows_are_offered_again_in_turn() {
+        let mut idx = ColdIndex::default();
+        for key in [100, 200, 300] {
+            idx.insert(&snapshot_with_job(key, key + 1, "payment"));
+        }
+        assert!(idx.unreadable_rows_to_retry("payment", 0, 8).is_empty());
+        idx.demote("payment", 200);
+        idx.demote("payment", 100);
+        assert_eq!(idx.unreadable_rows_to_retry("payment", 5, 1), [200]);
+        idx.demote("payment", 200);
+        let next = 5 + UNREADABLE_RETRY_INTERVAL_MS;
+        assert!(
+            idx.unreadable_rows_to_retry("payment", next - 1, 8)
+                .is_empty()
+        );
+        assert_eq!(idx.unreadable_rows_to_retry("payment", next, 8), [100, 200]);
+        // A clock that stepped back does not stop the retries.
+        assert_eq!(idx.unreadable_rows_to_retry("payment", 0, 8), [100, 200]);
     }
 
     #[test]
@@ -1239,25 +1333,25 @@ mod tests {
         assert_eq!(idx.instance_for_job(101), Some(100));
         assert_eq!(idx.instance_for_job(201), Some(200));
         // Oldest-first, limit-respecting.
-        assert_eq!(line(&idx, "payment", 0, 1), vec![100]);
-        assert_eq!(line(&idx, "payment", 0, 10), vec![100, 200]);
-        assert!(line(&idx, "other", 0, 10).is_empty());
+        assert_eq!(line(&mut idx, "payment", 0, 1), vec![100]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![100, 200]);
+        assert!(line(&mut idx, "other", 0, 10).is_empty());
         // An unreadable row goes to the back (#1388), so an unreadable oldest
         // row cannot starve later instances; several are retried in turn.
         idx.demote("payment", 100);
-        assert_eq!(line(&idx, "payment", 0, 10), vec![200, 100]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![200, 100]);
         idx.demote("payment", 200);
-        assert_eq!(line(&idx, "payment", 0, 1), vec![100]);
+        assert_eq!(line(&mut idx, "payment", 0, 1), vec![100]);
         idx.demote("other", 100);
         idx.demote("payment", 999);
-        assert_eq!(line(&idx, "payment", 0, 10), vec![100, 200]);
-        assert!(line(&idx, "other", 0, 10).is_empty());
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![100, 200]);
+        assert!(line(&mut idx, "other", 0, 10).is_empty());
 
         idx.remove(100);
         assert_eq!(idx.instance_for_job(101), None);
-        assert_eq!(line(&idx, "payment", 0, 10), vec![200]);
+        assert_eq!(line(&mut idx, "payment", 0, 10), vec![200]);
         idx.remove(200);
-        assert!(line(&idx, "payment", 0, 10).is_empty());
+        assert!(line(&mut idx, "payment", 0, 10).is_empty());
         assert_eq!(idx.len(), 0);
     }
 
