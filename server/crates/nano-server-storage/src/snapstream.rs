@@ -898,21 +898,22 @@ where
 /// Opens a journal snapshot to read its frames.
 fn open_frames(path: &Path) -> std::io::Result<impl Read> {
     let file = File::open(path)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let file = read_fault::wrap(path, file)?;
     Ok(file)
 }
 
 /// Test-only fault injection for [`open_frames`] (#4610): this thread's reads
-/// of an armed file fail with an OS error halfway through.
-#[cfg(test)]
+/// of an armed file fail with an OS error halfway through. Unix only, as the
+/// tests that arm it are.
+#[cfg(all(test, unix))]
 pub(crate) mod read_fault {
     use std::cell::RefCell;
     use std::fs::File;
     use std::io::{Error, Read, Result};
     use std::path::{Path, PathBuf};
 
-    /// The raw OS error of an injected failure (`EIO` on Unix).
+    /// The raw OS error of an injected failure (`EIO`).
     pub(crate) const OS_ERROR: i32 = 5;
 
     thread_local! {
