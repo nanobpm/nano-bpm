@@ -3723,3 +3723,93 @@ fn a_chunk_that_terminates_nothing_does_not_list_the_leaves() {
         );
     }
 }
+
+/// #4058 review: suspension holds back a teardown's members, not its stage
+/// bookkeeping (#4055). Suspended when only the trigger's reserved member is
+/// left and spent stages are pending, the teardown's chunks still clear
+/// those stages without terminating that member, and the broadcast waits
+/// while any is left. The signal is delivered once, after the resume here.
+#[test]
+fn a_suspended_teardown_still_clears_its_spent_stages() {
+    const BUDGET: u64 = 1024;
+    for boundary in [true, false] {
+        let mut engine = Engine::new();
+        configure_sibling_engine(&mut engine, BUDGET, true);
+        engine.set_scope_teardown_stage_cleanup(true);
+        let mut log = engine
+            .apply_command(Command::DeployProcess(sibling_containers(boundary)))
+            .unwrap();
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+        log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+        let key = scope_teardown_keys(&engine)[0];
+        let members = |e: &Engine| e.signal_recipient_scope(key).map(|scope| scope.2);
+        let mut chunks = 0usize;
+        while members(&engine).is_some_and(|m| m.len() > 1) {
+            log.extend(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+            );
+            chunks += 1;
+            assert!(chunks < 1_000, "the members are torn down");
+        }
+        let reserved = members(&engine).expect("the reserved member is left");
+        assert_eq!(reserved.len(), 1);
+        assert!(engine.has_spent_stages(key), "spent stages are pending");
+        let stages = stage_keys(&log);
+
+        let instance_key = *engine.state().instances.keys().next().unwrap();
+        engine
+            .apply_command(Command::SuspendInstance { instance_key })
+            .unwrap();
+        let mut clearing = 0usize;
+        while engine.has_spent_stages(key) {
+            // Every other key is the broadcast's own retry.
+            for waiting in engine.pending_fanout_keys() {
+                if waiting != key {
+                    let out = engine
+                        .apply_command(Command::ContinueFanout { key: waiting })
+                        .unwrap();
+                    assert!(out.is_empty(), "boundary {boundary}: {out:?}");
+                }
+            }
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert!(!out.is_empty(), "boundary {boundary}: no stage was cleared");
+            assert_eq!(
+                stage_clear_events(&out, &stages).len(),
+                out.len(),
+                "boundary {boundary}: a suspended chunk only clears stages"
+            );
+            clearing += 1;
+            assert_eq!(members(&engine).as_ref(), Some(&reserved));
+        }
+        assert!(clearing > 1, "the stages were cleared across chunks");
+        // Nothing is left to clear, so the teardown's own chunk waits.
+        let out = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert!(out.is_empty(), "boundary {boundary}: {out:?}");
+        assert_eq!(members(&engine).as_ref(), Some(&reserved));
+
+        engine
+            .apply_command(Command::ResumeInstance { instance_key })
+            .unwrap();
+        let mut commands = Vec::new();
+        continue_all(&mut engine, &mut commands);
+        assert_eq!(commands.iter().map(|c| correlated(c)).sum::<usize>(), 1);
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert_eq!(
+            engine.state().instances[&instance_key].state,
+            ProcessInstanceState::Completed
+        );
+    }
+}
