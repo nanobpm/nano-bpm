@@ -980,7 +980,16 @@ impl RaftLogStore {
         I: IntoIterator<Item = Entry<RaftConfig>>,
     {
         #[cfg(test)]
-        append_thread_probe::note_append_on_this_thread();
+        {
+            append_thread_probe::note_append_on_this_thread();
+            let dir = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dir
+                .clone();
+            append_gate::wait(&dir);
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = 0i64;
         let mut new_bytes = 0usize;
@@ -1700,6 +1709,8 @@ impl RaftLogReader<RaftConfig> for RaftLogStore {
         // It holds `io_order`, so a concurrent vote or committed write awaits it
         // instead of blocking its worker on the store mutex.
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        #[cfg(test)]
+        append_gate::wait_to_read(self).await;
         self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
             .await
             .map_err(io_err)
@@ -3159,5 +3170,83 @@ mod append_thread_probe {
 
     pub(super) fn appends_on_this_thread() -> u64 {
         APPENDS_ON_THREAD.with(Cell::get)
+    }
+}
+
+/// Holds the durable appends of one log directory, in place of a slow disk or a
+/// very large entry (#4711).
+#[cfg(test)]
+pub(crate) mod append_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// The closed gates, each with whether an append has reached it.
+    static CLOSED: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+    static OPENED: Condvar = Condvar::new();
+
+    fn closed() -> MutexGuard<'static, Vec<(PathBuf, bool)>> {
+        CLOSED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Opens again when dropped.
+    pub(crate) struct Gate(PathBuf);
+
+    pub(crate) fn close(dir: &Path) -> Gate {
+        closed().push((dir.to_path_buf(), false));
+        Gate(dir.to_path_buf())
+    }
+
+    impl Gate {
+        pub(crate) fn reached(&self) -> bool {
+            closed().iter().any(|(dir, hit)| *hit && *dir == self.0)
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            closed().retain(|(dir, _)| *dir != self.0);
+            OPENED.notify_all();
+        }
+    }
+
+    /// The log directories whose reads are held before they queue for `io_order`.
+    static READS_HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn reads_held() -> MutexGuard<'static, Vec<PathBuf>> {
+        READS_HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the reads go on when dropped.
+    pub(crate) struct HeldReads(PathBuf);
+
+    pub(crate) fn hold_reads(dir: &Path) -> HeldReads {
+        reads_held().push(dir.to_path_buf());
+        HeldReads(dir.to_path_buf())
+    }
+
+    impl Drop for HeldReads {
+        fn drop(&mut self) {
+            reads_held().retain(|dir| *dir != self.0);
+        }
+    }
+
+    pub(super) async fn wait_to_read(store: &super::RaftLogStore) {
+        // Usually nothing is held: do not touch the store mutex then.
+        while !reads_held().is_empty() {
+            // Never block an async worker on the store mutex; ask again if it is taken.
+            let dir = store.inner.try_lock().ok().map(|inner| inner.dir.clone());
+            if dir.is_some_and(|dir| !reads_held().contains(&dir)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    pub(super) fn wait(dir: &Path) {
+        let mut gates = closed();
+        while let Some(gate) = gates.iter_mut().find(|(d, _)| d == dir) {
+            gate.1 = true;
+            gates = OPENED.wait(gates).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
