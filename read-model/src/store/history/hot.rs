@@ -247,32 +247,33 @@ pub(super) fn durably<T>(
     result
 }
 
-/// The smallest pin of a terminal row; `Some(None)` when one is unknown.
-fn first_pin(conn: &Connection) -> rusqlite::Result<Option<Option<i64>>> {
-    conn.prepare_cached(
-        "SELECT pin FROM split_instances INDEXED BY idx_split_instances_done \
-         WHERE done = 1 ORDER BY pin LIMIT 1",
-    )?
-    .query_row([], |r| r.get(0))
-    .optional()
+/// Whether a terminal row has an unknown pin, and the smallest known one. Two
+/// facts: an unknown pin must not hide a known one, which still holds the log.
+pub(super) const TERMINAL_PINS: &str = "SELECT \
+     EXISTS (SELECT 1 FROM split_instances INDEXED BY idx_split_instances_done \
+             WHERE done = 1 AND pin IS NULL), \
+     (SELECT pin FROM split_instances INDEXED BY idx_split_instances_done \
+      WHERE done = 1 AND pin IS NOT NULL ORDER BY pin LIMIT 1)";
+
+fn terminal_pins(conn: &Connection) -> rusqlite::Result<(bool, Option<i64>)> {
+    conn.prepare_cached(TERMINAL_PINS)?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 /// Compares the indexed answer in [`ownership`] with the rows themselves.
 #[cfg(debug_assertions)]
-fn check_first_pin(conn: &Connection) -> rusqlite::Result<()> {
-    let scanned: Option<Option<i64>> = conn
-        .query_row(
-            &format!(
-                "SELECT i.pin FROM process_instances p \
-                 LEFT JOIN split_instances i ON i.key = p.key WHERE {} ORDER BY i.pin LIMIT 1",
-                crate::store::terminal_state_predicate("p.state")
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
+fn check_terminal_pins(conn: &Connection) -> rusqlite::Result<()> {
+    let scanned: (bool, Option<i64>) = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) > COUNT(i.pin), MIN(i.pin) FROM process_instances p \
+             LEFT JOIN split_instances i ON i.key = p.key WHERE {}",
+            crate::store::terminal_state_predicate("p.state")
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     debug_assert_eq!(
-        first_pin(conn)?,
+        terminal_pins(conn)?,
         scanned,
         "split_instances.done is out of date"
     );
@@ -283,7 +284,7 @@ fn check_first_pin(conn: &Connection) -> rusqlite::Result<()> {
 /// `None` for none at all.
 pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
     #[cfg(debug_assertions)]
-    check_first_pin(conn)?;
+    check_terminal_pins(conn)?;
     ownership_in_batch(conn, since)
 }
 
@@ -296,9 +297,7 @@ pub(super) fn ownership_in_batch(
     let n = |k: &str| control(conn, k).map(|v| v as u64);
     let cursor = exported(conn)?;
     // Terminal rows only this store has. Unknown pins cannot hold the log.
-    // NULL sorts first, so the first entry of the index answers both.
-    let first = first_pin(conn)?;
-    let (unknown, pinned) = (first == Some(None), first.flatten());
+    let (unknown, pinned) = terminal_pins(conn)?;
     let queued: Option<i64> =
         conn.query_row("SELECT MIN(position) - 1 FROM split_changes", [], |r| {
             r.get(0)

@@ -857,6 +857,36 @@ fn a_store_from_before_the_split_is_taken_over() {
     assert_eq!(rig.places().keys().copied().collect::<Vec<_>>(), [3]);
 }
 
+/// An instance from before the split has no known start in the log. It must not
+/// hide that another completed instance still needs the log.
+#[test]
+fn an_unknown_pin_does_not_release_the_log_of_a_known_one() {
+    let mut rig = Rig::new();
+    rig.lose_hot();
+    for f in rig.files("ledger").into_iter().chain(rig.files("segment")) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let plain = ReadStore::open(Some(&rig.path())).unwrap();
+    rig.log = vec![created(1, None), completed(1)];
+    let all: Vec<&Event> = rig.log.iter().collect();
+    plain.export_at_time(None, &all, 1_000).unwrap();
+    drop(plain);
+    rig.open().unwrap();
+    let bounds = |rig: &Rig| {
+        rig.store().refresh_split_log_bound().unwrap();
+        let conn = rig.store().conn.lock().unwrap();
+        let own = super::hot::ownership(&conn, None).unwrap();
+        drop(conn);
+        assert_eq!(rig.store().split_log_bound().unwrap(), Some(own.log_bound));
+        (own.safe_position, own.log_bound)
+    };
+    assert_eq!(bounds(&rig), (0, 2), "an unknown pin cannot hold the log");
+    rig.push([created(2, None), completed(2), created(3, None)]);
+    assert_eq!(bounds(&rig), (0, 2), "instance 2 starts after position 2");
+    rig.drain();
+    assert_eq!(bounds(&rig), (5, 5), "nothing completed is left");
+}
+
 /// Partition 0 holds the message, partition 1 the instance.
 fn remote(instance: Key, message: Key) -> (Event, Event) {
     let subscription_key = compose_key(0, 700);
@@ -1383,6 +1413,26 @@ fn choosing_a_batch_walks_an_index() {
             "{plan:?}"
         );
     }
+}
+
+/// The same for the log bound, which every ownership record computes.
+#[test]
+fn the_log_bound_seeks_in_an_index() {
+    let rig = Rig::new();
+    let conn = rig.store().conn.lock().unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::hot::TERMINAL_PINS))
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let seeks = plan
+        .iter()
+        .filter(|l| l.starts_with("SEARCH") && l.contains("idx_split_instances_done (pin"))
+        .count();
+    assert_eq!(seeks, 2, "{plan:?}");
+    assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
 }
 
 /// The hot store holds what runs, so neither its size nor the pages one
