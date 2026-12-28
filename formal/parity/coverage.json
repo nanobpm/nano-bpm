@@ -826,6 +826,13 @@
       ]
     },
     {
+      "match": "validation:ZeebeJobPriorityDefinitionValidator:expected-priority-to-be-a-literal-integer-or-a-feel-expression-starting-with-but-got",
+      "status": "parity",
+      "evidence": [
+        "engine-core/tests/conformance/corpus/reject-job-priority.bpmn"
+      ]
+    },
+    {
       "match": "validation:ProcessValidator:multiple-none-start-events-are-not-allowed",
       "status": "parity",
       "evidence": [
