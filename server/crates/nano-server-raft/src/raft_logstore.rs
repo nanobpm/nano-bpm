@@ -54,7 +54,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{Entry, LogId, OptionalSend, StorageError, StorageIOError, Vote};
+use openraft::{
+    BasicNode, Entry, EntryPayload, LogId, Membership, OptionalSend, StorageError, StorageIOError,
+    Vote,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::raft::{NodeId, RaftConfig, sync_dir};
@@ -1303,6 +1306,28 @@ impl RaftLogStore {
             .next_back()
             .map(|s| s.log_id)
             .or(inner.last_purged)
+    }
+
+    /// The newest membership entry this store holds, committed or not. `None`
+    /// when no retained entry is one: the snapshot then carries it.
+    pub(crate) fn last_membership(
+        &self,
+    ) -> io::Result<Option<(LogId<NodeId>, Membership<NodeId, BasicNode>)>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for s in inner.log.values().rev() {
+            let read;
+            let entry = match &s.entry {
+                Some(entry) => entry,
+                None => {
+                    read = read_entry_at(&inner.dir, s.seg_start, s.offset, s.len)?;
+                    &read
+                }
+            };
+            if let EntryPayload::Membership(m) = &entry.payload {
+                return Ok(Some((s.log_id, m.clone())));
+            }
+        }
+        Ok(None)
     }
 
     /// Opens (creating if absent) a durable log store rooted at `dir`, replaying

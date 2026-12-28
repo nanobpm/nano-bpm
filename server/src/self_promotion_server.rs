@@ -100,6 +100,16 @@ impl LineageView {
 }
 
 #[cfg(test)]
+impl LineageView {
+    /// The view after `node` answered with `report` (the JSON it serves).
+    pub(crate) fn with_report(mut self, node: u32, report: serde_json::Value) -> Self {
+        let report = serde_json::from_value(report).expect("a report");
+        self.reports.insert(node, report);
+        self
+    }
+}
+
+#[cfg(test)]
 impl ServerImpl {
     /// Forgets what a process restart forgets of the lineage gate.
     pub(crate) fn restart_lineage_gate(&self) {
@@ -112,6 +122,11 @@ impl ServerImpl {
         locked(&l.stamped).clear();
         locked(&l.read).clear();
         l.disk_read.store(false, Ordering::SeqCst);
+    }
+
+    /// Lets the gate decide, as if every peer had answered at boot.
+    pub(crate) fn settle_lineage_peers(&self) {
+        self.lineage.peers_settled.store(true, Ordering::SeqCst);
     }
 
     /// The epoch and length of the copy of `p` the gate knows of.
@@ -401,17 +416,28 @@ impl ServerImpl {
     async fn read_lineage(&self, p: u64, dir: PathBuf) -> std::io::Result<LocalLineage> {
         let reserved = self.reserved_handoff(p)?;
         let owned = self.engine.topology().is_local(p);
-        let mut found = tokio::task::spawn_blocking(move || self_promotion::inspect(&dir, owned))
-            .await
-            .map_err(std::io::Error::other)??;
-        if let Some(entry) = reserved
-            && found.kind != LocalKind::Forming
-        {
-            // A crash may have come before the receiver's stamp.
-            found.kind = LocalKind::Stamped;
-            found.history.epoch = found.history.epoch.max(entry.offered_handoff_epoch());
-        }
-        Ok(found)
+        let me = u64::from(self.engine.topology().node_id);
+        tokio::task::spawn_blocking(move || {
+            let mut found = self_promotion::inspect(&dir, owned)?;
+            if let Some(entry) = reserved
+                && found.kind != LocalKind::Forming
+            {
+                found.kind = LocalKind::Stamped;
+                let offered = entry.offered_handoff_epoch();
+                found.history.epoch = if crate::raft::durable_sole_voter(&dir, me)? {
+                    // A crash may have come before the receiver's stamp.
+                    found.history.epoch.max(offered)
+                } else {
+                    // The stamp only names what the hand-off would have
+                    // become: until the vote moved this is a partial copy of
+                    // the incumbent's lineage, and ranks as one.
+                    offered.saturating_sub(1)
+                };
+            }
+            Ok(found)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Reads what the disk held of `p` before this process hosts its first
@@ -452,6 +478,18 @@ impl ServerImpl {
     /// `false`: it could not be read or kept, so nothing may replace it. The
     /// caller holds the rebuild lock.
     pub(crate) async fn keep_newer_copy(&self, p: u64, epoch: u64) -> bool {
+        if !self.lineage_readable(p).await {
+            return false;
+        }
+        match self.newer_copy(p, epoch) {
+            Some(l) => self.set_copy_aside(p, l).await,
+            None => true,
+        }
+    }
+
+    /// Whether what the disk held of `p` is known, reading it if it is not.
+    /// Call it with no live member of `p`, under the rebuild lock.
+    pub(crate) async fn lineage_readable(&self, p: u64) -> bool {
         if !self.lineage_gated() {
             return true;
         }
@@ -459,12 +497,43 @@ impl ServerImpl {
             self.hold_lineage(p, format!("its data cannot be read: {e}"));
             return false;
         }
-        let copy = locked(&self.lineage.disk).get(&p).copied();
-        match copy {
-            Some(l) if l.history.entries > 0 && l.history.epoch > epoch => {
-                self.set_copy_aside(p, l).await
+        true
+    }
+
+    /// This node's copy of `p`, when it is of a newer lineage than `epoch`.
+    fn newer_copy(&self, p: u64, epoch: u64) -> Option<LocalLineage> {
+        locked(&self.lineage.disk)
+            .get(&p)
+            .copied()
+            .filter(|l| l.history.entries > 0 && l.history.epoch > epoch)
+    }
+
+    /// Before an adoption of the lineage at `epoch` is recorded, which makes
+    /// boot discard the directory: marks a newer copy in it to be set aside
+    /// instead, so a crash at any later point keeps it. `false`: not durable,
+    /// so the adoption must not be recorded.
+    pub(crate) fn mark_newer_copy_kept(&self, p: u64, epoch: u64) -> bool {
+        if !self.lineage_gated() {
+            return true;
+        }
+        self.newer_copy(p, epoch)
+            .is_none_or(|copy| self.mark_copy_kept(p, copy))
+    }
+
+    fn mark_copy_kept(&self, p: u64, copy: LocalLineage) -> bool {
+        let Some(dir) = self.raft_member_dir(p) else {
+            return true;
+        };
+        match self_promotion::keep_on_discard(&dir, copy.history.epoch) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "leader-durable: this node's newer copy cannot be marked to be kept; not \
+                     following another lineage yet: {e} (#4684)"
+                );
+                false
             }
-            _ => true,
         }
     }
 
@@ -614,10 +683,14 @@ impl ServerImpl {
                 }
                 Err(e) => self.hold_lineage(p, format!("its data cannot be resumed: {e:#}")),
             },
-            LineageVerdict::Yield(_) => match peer {
-                Some(PeerLineage::Leads(theirs)) => {
-                    self.follow_live_leader(p, local, theirs).await;
-                }
+            LineageVerdict::Yield(i) => match peer {
+                Some(PeerLineage::Leads(theirs)) => match self.lineage_peers(p).0.get(i).copied() {
+                    Some(leader) => {
+                        self.follow_live_leader(p, local, u64::from(leader), theirs)
+                            .await;
+                    }
+                    None => self.hold_lineage(p, reason),
+                },
                 // The peer takes the partition over; its announcement makes
                 // this node a receiver.
                 _ => self.hold_lineage(p, reason),
@@ -650,13 +723,31 @@ impl ServerImpl {
         self.unhold_lineage(p);
     }
 
-    /// Another node leads `p`: joins it with an empty log. A local copy that
+    /// Node `leader` leads `p`: joins it with an empty log. A local copy that
     /// reaches further than the leader's is kept for the operator.
-    async fn follow_live_leader(&self, p: u64, local: LocalLineage, theirs: History) {
-        if local.history > theirs
-            && local.history.entries > 0
-            && !self.set_copy_aside(p, local).await
-        {
+    ///
+    /// An adoption of another lineage (a hand-off its incumbent did not
+    /// survive) is replaced by this leader's first, durably: its pin would
+    /// refuse the leader's replication, and its record would bring the pin
+    /// back after a restart.
+    async fn follow_live_leader(&self, p: u64, local: LocalLineage, leader: u64, theirs: History) {
+        let further = local.history > theirs && local.history.entries > 0;
+        let repin = self.is_adopted_receiver(p);
+        if repin {
+            if self.promotion_adoption_pending(p) {
+                // An announcement is being adopted right now: its rebuild
+                // hosts the receiver.
+                return self.hold_lineage(p, "it is adopting an announced lineage".to_string());
+            }
+            // The record makes boot discard the directory: mark it first.
+            if further && !self.mark_copy_kept(p, local) {
+                return self.hold_lineage(p, "its diverged copy cannot be kept".to_string());
+            }
+            if let Err(e) = self.adopt_live_leader(p, theirs.epoch, leader) {
+                return self.hold_lineage(p, format!("its adoption cannot be replaced: {e}"));
+            }
+        }
+        if further && !self.set_copy_aside(p, local).await {
             return;
         }
         if self.raft.get(p).is_none() {
@@ -669,6 +760,9 @@ impl ServerImpl {
             };
             let transport = self.raft_transport_for_start().await;
             match RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await {
+                Ok(part) if repin => {
+                    self.install_recovered_receiver(p, Arc::new(part), theirs.epoch, leader);
+                }
                 Ok(part) => self.raft.insert(Arc::new(part)),
                 Err(e) => {
                     self.hold_lineage(p, format!("it cannot be hosted as a receiver: {e:#}"));
@@ -677,6 +771,25 @@ impl ServerImpl {
             }
         }
         self.unhold_lineage(p);
+    }
+
+    /// Replaces the adoption of `p`, on disk and then in memory, by the live
+    /// `leader`'s lineage at `epoch`, which may be older. A reserved hand-off
+    /// ends with it.
+    fn adopt_live_leader(&self, p: u64, epoch: u64, leader: u64) -> std::io::Result<()> {
+        if let Some(root) = self.observer_promotion_root()
+            && crate::adopted_lineage::is_recorded(&root, p)
+        {
+            let me = u64::from(self.engine.topology().node_id);
+            crate::adopted_lineage::record_live_leader(&root, me, p, epoch, leader)?;
+        }
+        self.end_handoff_attempt(p);
+        // The admission guard reads both; the register first, so no moment
+        // names a third leader.
+        locked(&self.promotion_epoch).insert(p, (epoch, leader));
+        locked(&self.receiver_adopted).insert(p, (epoch, leader));
+        locked(&self.lineage.followed).insert(p, epoch);
+        Ok(())
     }
 
     /// Hosts this node's own copy of `p`. Returns whether it can lead it: a
@@ -1028,10 +1141,7 @@ mod tests {
     use super::*;
 
     fn view(node: u32, report: serde_json::Value) -> LineageView {
-        let mut view = LineageView::default();
-        view.reports
-            .insert(node, serde_json::from_value(report).unwrap());
-        view
+        LineageView::default().with_report(node, report)
     }
 
     #[test]

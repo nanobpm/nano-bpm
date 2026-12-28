@@ -21,6 +21,7 @@
 //! that exactly one receiver is hosted and the hand-off still completes.
 
 use super::*;
+use crate::self_promotion_server::LineageView;
 
 /// The hand-off steps a crash can follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -319,7 +320,9 @@ async fn owned_with_root() -> (
 /// Stops node 1's member of `p` and forgets its process state.
 async fn restart_member(node: &ServerImpl, p: u64) {
     let core = node.raft_registry().get(p).expect("core");
-    core.raft.shutdown().await.ok();
+    // Joined: no snapshot work or log flush of the old member may still write
+    // into the directory the caller inspects or replaces.
+    core.crash().await.expect("joined crash");
     drop(core);
     node.raft_registry().remove_for_test(p);
     node.handoff_reservation
@@ -448,5 +451,185 @@ async fn a_promotion_during_boot_keeps_the_newer_copy_on_disk() {
     );
     assert!(node.keep_newer_copy(p, 200).await);
     assert_eq!(kept(), 1, "a retry does not archive again");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// The epochs in the names of the copies of `dir` kept for the operator.
+fn kept_copies(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir.parent().expect("raft dir"))
+        .expect("listing")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".diverged-"))
+        .collect()
+}
+
+/// Leaves node 1 crashed with its hand-off of `p` still reserved and a
+/// published snapshot in its directory, which is returned.
+async fn crash_with_a_seeded_reservation(node: &ServerImpl, p: u64) -> std::path::PathBuf {
+    assert!(
+        node.handle_promotion(p, 99, u64::from(OBSERVER)).await,
+        "adopted"
+    );
+    drive_to(node, p, 99, CrashPoint::Confirmation)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    let core = node.raft_registry().get(p).expect("core");
+    core.raft.trigger().snapshot().await.expect("snapshot");
+    assert!(
+        eventually(|| matches!(
+            crate::raft::probe_handoff_target_dir(&dir),
+            Ok(crate::raft::HandoffTargetDir::Seeded(_))
+        ))
+        .await,
+        "the snapshot is published"
+    );
+    drop(core);
+    restart_member(node, p).await;
+    dir
+}
+
+/// Rewrites the seeded directory as a crash before the vote moved leaves it:
+/// the incumbent's snapshot, whose only voter is the incumbent, and no log.
+fn undo_the_vote_transfer(dir: &std::path::Path) {
+    let mut rewritten = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(d) = pending.pop() {
+        for entry in std::fs::read_dir(&d).expect("listing").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                pending.push(path);
+            } else if name.starts_with("seg-") {
+                std::fs::remove_file(&path).expect("log segment");
+            } else if name.ends_with(".json") {
+                let text = std::fs::read_to_string(&path).expect("json");
+                let voters = format!("\"configs\":[[{ME}]]");
+                if text.contains(&voters) {
+                    let incumbent = format!("\"configs\":[[{OBSERVER}]]");
+                    std::fs::write(&path, text.replace(&voters, &incumbent)).expect("rewrite");
+                    rewritten += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(rewritten, 1, "the snapshot pointer names the voters");
+}
+
+/// #4773 review: a crash right after the adoption record that replaces this
+/// node's newer copy. Boot discards the directory the record supersedes, but
+/// keeps the newer copy, though the record no longer names the reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_replacement_record_keeps_the_newer_copy() {
+    let (nodes, handles, p, root) = owned_with_root().await;
+    let node = &nodes[1];
+    let dir = crash_with_a_seeded_reservation(node, p).await;
+    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    node.promotion_epoch.lock().expect("register").remove(&p);
+
+    // The rebuild stops right after the record, before the copy is moved.
+    let crash = node.fail_receiver_rebuild_for_test.clone();
+    crash.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !node.handle_promotion(p, 200, u64::from(OBSERVER)).await,
+        "crashed before the receiver was rebuilt"
+    );
+    crash.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(kept_copies(&dir).is_empty(), "nothing was archived yet");
+
+    let topology = node.engine.topology().clone();
+    crate::adopted_lineage::recover_at_boot(root.path(), ME, topology.num_partitions)
+        .expect("boot")
+        .expect("the adoption is on record");
+    assert_eq!(kept_copies(&dir).len(), 1, "the newer copy is archived");
+    assert!(!dir.exists(), "and never resumed");
+    crate::adopted_lineage::recover_at_boot(root.path(), ME, topology.num_partitions)
+        .expect("boot");
+    assert_eq!(kept_copies(&dir).len(), 1, "once");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: a seeded target that crashed before the vote moved holds a
+/// partial copy of the incumbent's lineage. It ranks as one, so a longer copy
+/// of that lineage leads, whatever epoch the hand-off had reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_never_got_the_vote_yields_to_the_longer_copy() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let dir = crash_with_a_seeded_reservation(node, p).await;
+    assert!(crate::raft::durable_sole_voter(&dir, ME).expect("readable"));
+    undo_the_vote_transfer(&dir);
+    assert!(!crate::raft::durable_sole_voter(&dir, ME).expect("readable"));
+
+    node.read_lineages_at_boot(|_| false).await;
+    let (epoch, entries) = node.known_disk_copy(p).expect("reported");
+    assert_eq!(epoch, 99, "the incumbent's epoch, not the reserved one");
+    assert!(entries > 0, "it holds a copy");
+    node.settle_lineage_peers();
+    let longer = serde_json::json!({ "partitions": { p.to_string(): {
+        "leads": false,
+        "history": { "epoch": 99, "term": 1, "entries": entries + 50 },
+    }}});
+    let view = LineageView::default().with_report(0, longer);
+    let verdict = node.resolve_lineage(p, &view).await;
+    assert!(
+        matches!(verdict, Some(crate::lineage_gate::LineageVerdict::Yield(_))),
+        "{verdict:?}"
+    );
+    assert!(node.lineage_held(p), "it waits for the longer copy to lead");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: a reserved target that yields to a live leader of an older
+/// lineage follows that leader: its adoption, on disk and in memory, names
+/// it, so the leader's replication is admitted, also after another restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserved_target_repins_to_the_live_leader_it_yields_to() {
+    let (nodes, handles, p, root) = owned_with_root().await;
+    let node = &nodes[1];
+    let dir = crash_with_a_seeded_reservation(node, p).await;
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    let leads = serde_json::json!({ "partitions": { p.to_string(): {
+        "leads": true,
+        "history": { "epoch": 1, "term": 1, "entries": 5 },
+    }}});
+    let view = LineageView::default().with_report(0, leads);
+    node.resolve_lineage(p, &view).await.expect("decided");
+
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+    let receiver = node.raft_registry().get(p).expect("hosted as a receiver");
+    assert_eq!(node.receiver_adopted_for(p), Some((1, 0)), "the pin");
+    let register = node
+        .promotion_epoch
+        .lock()
+        .expect("register")
+        .get(&p)
+        .copied();
+    assert_eq!(register, Some((1, 0)), "the register");
+    let append = |from: u64| {
+        crate::raft_net::RaftRpcRequest::AppendEntries(openraft::raft::AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(1, from),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        })
+    };
+    node.refuse_unadopted_raft_sender(p, &receiver, &append(0))
+        .await
+        .expect("the live leader replicates");
+    node.refuse_unadopted_raft_sender(p, &receiver, &append(u64::from(OBSERVER)))
+        .await
+        .expect_err("the lost incumbent does not");
+    assert_eq!(kept_copies(&dir).len(), 1, "the diverged copy is kept");
+
+    let partitions = node.engine.topology().num_partitions;
+    let entry = crate::adopted_lineage::recover_at_boot(root.path(), ME, partitions)
+        .expect("boot")
+        .and_then(|r| r.of(p))
+        .expect("still an adoption");
+    assert_eq!((entry.epoch, entry.leader), (1, 0), "after a restart too");
+    assert!(!entry.handoff_reserved, "the hand-off is over");
     shutdown_cluster(&nodes, handles).await;
 }

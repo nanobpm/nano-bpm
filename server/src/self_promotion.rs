@@ -71,6 +71,12 @@ fn intent_path(dir: &Path) -> PathBuf {
     sibling(dir, ".forming.json")
 }
 
+/// `p<N>.keep.json`: the copy in the directory must outlive its replacement.
+/// Its epoch names the archive.
+fn keep_path(dir: &Path) -> PathBuf {
+    sibling(dir, ".keep.json")
+}
+
 fn stamp_path(dir: &Path) -> PathBuf {
     dir.join("lineage.json")
 }
@@ -139,7 +145,39 @@ pub(crate) fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
 pub(crate) fn commit(dir: &Path, epoch: u64) -> Result<()> {
     stamp(dir, epoch)?;
     sync_parent(dir)?;
-    forget_attempt(dir)
+    forget_attempt(dir)?;
+    forget_keep(dir)
+}
+
+fn forget_keep(dir: &Path) -> Result<()> {
+    remove_file_if_present(&keep_path(dir))?;
+    sync_parent(dir)
+}
+
+/// Durably records that the copy in `dir`, of lineage `epoch`, is to be set
+/// aside, never deleted. Write it before anything that lets boot discard the
+/// directory: whoever discards it then finishes the archival
+/// ([`discard_or_keep`]).
+pub(crate) fn keep_on_discard(dir: &Path, epoch: u64) -> Result<()> {
+    let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
+    write_atomic(&keep_path(dir), &bytes)
+}
+
+/// Discards the superseded log in `dir`, unless [`keep_on_discard`] asked for
+/// it to be set aside.
+pub(crate) fn discard_or_keep(dir: &Path) -> Result<()> {
+    if let Some(keep) = read_json::<Stamp>(&keep_path(dir))? {
+        if let Some(kept) = set_aside(dir, keep.epoch)? {
+            tracing::error!(
+                "leader-durable: this node's superseded copy reached further than the lineage \
+                 that replaced it; it is kept in {} (#4684)",
+                kept.display()
+            );
+        }
+        return Ok(());
+    }
+    remove_dir_if_present(dir)?;
+    sync_parent(dir)
 }
 
 fn forget_attempt(dir: &Path) -> Result<()> {
@@ -153,7 +191,9 @@ fn forget_attempt(dir: &Path) -> Result<()> {
 pub(crate) fn discard(dir: &Path) -> Result<()> {
     remove_dir_if_present(dir)?;
     sync_parent(dir)?;
-    forget_attempt(dir)
+    forget_attempt(dir)?;
+    // Last: a crash before this leaves an empty directory to set aside.
+    forget_keep(dir)
 }
 
 /// Moves a resumable lineage aside for the operator, because another node
@@ -363,6 +403,24 @@ mod tests {
             (LocalKind::Original, History::default())
         );
         assert_eq!(set_aside(&dir, 2).unwrap(), None, "nothing left to keep");
+    }
+
+    /// #4773 review: a copy marked to be kept is archived by whoever discards
+    /// the directory; an unmarked one is deleted.
+    #[test]
+    fn a_marked_copy_is_set_aside_instead_of_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "newer");
+        keep_on_discard(&dir, 900).unwrap();
+        discard_or_keep(&dir).unwrap();
+        let kept = sibling(&dir, ".diverged-900-0");
+        assert_eq!(content(&kept).as_deref(), Some("newer"));
+        assert!(!dir.exists() && !keep_path(&dir).exists());
+        discard_or_keep(&dir).unwrap();
+        dir_with(root.path(), "older");
+        discard_or_keep(&dir).unwrap();
+        assert!(!dir.exists());
+        assert!(!sibling(&dir, ".diverged-900-1").exists());
     }
 
     #[test]

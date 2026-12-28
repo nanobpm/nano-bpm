@@ -1095,6 +1095,31 @@ pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>>
     Ok(snapshot.max(log))
 }
 
+/// Whether the member directory `log_dir` proves that a hand-off moved the
+/// vote to `me` (#4684): its newest membership, in the log or the published
+/// snapshot, names `me` as the only voter. A leader appends that membership
+/// only once the joint one before it committed, and nothing commits without
+/// `me` from there on. A learner's or a joint membership proves nothing.
+pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
+    if !log_dir.try_exists()? {
+        return Ok(false);
+    }
+    let sole = |m: &openraft::Membership<NodeId, BasicNode>| {
+        let configs = m.get_joint_config();
+        configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
+    };
+    // The log keeps entries the snapshot already covers, never older
+    // membership than the snapshot's unless they were installed over.
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
+    Ok(match (log, snapshot) {
+        (Some((id, m)), Some(s)) if Some(id) >= *s.log_id() => sole(&m),
+        (_, Some(s)) => sole(s.membership()),
+        (Some((_, m)), None) => sole(&m),
+        (None, None) => false,
+    })
+}
+
 /// The replication state journaled in each [`Event::RaftEntryApplied`] record
 /// (#1405): the applied log id and the membership in effect after it. Opaque to
 /// engine-core (carried as a JSON string), decoded only here.

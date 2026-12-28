@@ -752,6 +752,10 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(topology.node_id);
+        // From the record on, boot discards the directory (#4684).
+        if !self.mark_newer_copy_kept(p, epoch) {
+            return false;
+        }
         match adopted_lineage::record_adoption(&root, me, p, epoch, leader_node) {
             Ok(()) => true,
             Err(e) => {
@@ -1609,7 +1613,7 @@ impl ServerImpl {
     /// exactly the recovered lineage, no newer adoption is pending, so the mark
     /// is cleared atomically with the install. A newer adoption (the register
     /// moved past the record) keeps its mark until its own rebuild installs.
-    fn install_recovered_receiver(
+    pub(crate) fn install_recovered_receiver(
         &self,
         p: u64,
         part: Arc<crate::raft::RaftPartition>,
