@@ -182,6 +182,122 @@ fn a_job_worker_container_compensates_its_completed_tools() {
     assert!(run.done());
 }
 
+const END_LISTENER: &str = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners>"#;
+
+/// Every live job on the ad-hoc container `key`.
+fn container_jobs(run: &Run, key: Key) -> Vec<String> {
+    run.engine
+        .state()
+        .jobs_on(key)
+        .filter(|j| j.state.is_live())
+        .map(|j| j.job_type.to_string())
+        .collect()
+}
+
+fn cancel_remaining(run: &mut Run, ad_hoc_instance_key: Key) {
+    run.apply(Command::ActivateAdHocActivities {
+        ad_hoc_instance_key,
+        activate_elements: vec![],
+        cancel_remaining: true,
+    });
+}
+
+/// Cancelling a container that waits on an `end` listener takes the listener's
+/// job with it, whichever way the cancellation is triggered.
+#[test]
+fn cancelling_a_completing_container_cancels_its_end_listener() {
+    for by_condition in [false, true] {
+        let host = format!(
+            r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' />{END_LISTENER}</bpmn:extensionElements><bpmn:completionCondition>=stop = true</bpmn:completionCondition>"#
+        );
+        let inner = compensable_task("A") + &compensable_task("B");
+        let mut run = Run::start(model("p", &host, &inner, ""));
+        run.apply(Command::SetVariables {
+            scope_key: run.inst,
+            variables: vars(&[("stop", Value::Bool(false))]),
+            local: false,
+        });
+        run.complete("A");
+        let key = adhoc_key(&run, "host");
+        assert_eq!(container_jobs(&run, key), ["audit"]);
+        if by_condition {
+            activate_tool(&mut run, "host", "B");
+            run.apply(Command::SetVariables {
+                scope_key: run.inst,
+                variables: vars(&[("stop", Value::Bool(true))]),
+                local: false,
+            });
+            run.complete("B");
+        } else {
+            cancel_remaining(&mut run, key);
+        }
+        assert!(container_jobs(&run, key).is_empty(), "{by_condition}");
+        run.complete("next");
+        if by_condition {
+            run.complete("undo-B");
+        }
+        run.complete("undo-A");
+        assert!(run.done(), "{by_condition}");
+    }
+}
+
+/// An agent container whose agent ended the loop, with its `end` listener open.
+fn completing_agent_container() -> (Run, Key) {
+    let agent = format!(
+        r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" />{END_LISTENER}</bpmn:extensionElements>"#
+    );
+    let inner = compensable_task("A") + &compensable_task("B");
+    let mut run = Run::start(model("p", &agent, &inner, ""));
+    let key = adhoc_key(&run, "host");
+    run.complete("agent");
+    assert_eq!(container_jobs(&run, key), ["audit"]);
+    (run, key)
+}
+
+/// A tool activated after the agent ended the loop completes the container
+/// again when it finishes; the agent gets no further turn.
+#[test]
+fn a_late_tool_keeps_an_agent_container_completing() {
+    for listener_first in [false, true] {
+        let (mut run, key) = completing_agent_container();
+        activate_tool(&mut run, "host", "B");
+        if listener_first {
+            run.complete("audit");
+            assert!(run.open("next").is_empty(), "B still runs");
+        }
+        run.complete("B");
+        assert_eq!(container_jobs(&run, key), ["audit"], "{listener_first}");
+        run.complete("audit");
+        assert!(container_jobs(&run, key).is_empty());
+        run.complete("next");
+        run.complete("undo-B");
+        assert!(run.done(), "{listener_first}");
+    }
+}
+
+/// A container never has two jobs of its own: a tool activated from outside
+/// that drains while the agent's job is open replaces that job.
+#[test]
+fn an_agent_container_has_one_job_and_leaves_none_behind() {
+    for cancel in [false, true] {
+        let agent = r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>"#;
+        let mut run = Run::start(model("p", agent, &compensable_task("A"), ""));
+        let key = adhoc_key(&run, "host");
+        activate_tool(&mut run, "host", "A");
+        run.complete("A");
+        assert_eq!(container_jobs(&run, key), ["agent"]);
+        if cancel {
+            cancel_remaining(&mut run, key);
+        } else {
+            run.complete("agent");
+        }
+        assert!(container_jobs(&run, key).is_empty(), "{cancel}");
+        run.complete("next");
+        run.complete("undo-A");
+        assert!(run.done(), "{cancel}");
+    }
+}
+
 /// Only a tool that completed has something to compensate.
 #[test]
 fn a_tool_that_was_never_activated_is_not_compensated() {

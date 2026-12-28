@@ -1900,6 +1900,14 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub path_ends: Vec<Key>,
+    /// The container began completing (`ElementCompleting`, #633) and is held
+    /// open by its `end` listeners or by a tool activated since. Recorded only
+    /// for a container that takes part in compensation.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub completing: bool,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

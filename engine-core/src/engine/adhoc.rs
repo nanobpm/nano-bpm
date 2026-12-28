@@ -2699,7 +2699,16 @@ impl Engine {
             .adhoc_def_of(instance_key, container_element_id)
             .map(|d| d.impl_type == crate::model::AdHocImplementationType::BpmnTask)
             .unwrap_or(false);
-        if declarative {
+        // A container already completing (its `end` listeners are open, or
+        // finished while a late tool ran) asks its agent for no further turn:
+        // the drain completes it again (#633).
+        let completing = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.completing);
+        if declarative || completing {
             return (
                 events,
                 vec![Step::CompleteAdHoc {
@@ -3063,8 +3072,10 @@ impl Engine {
                 )];
             }
         };
+        // Tools activated from outside can drain while an agent job is open.
+        let mut events = self.cancel_container_jobs(instance_key, container_key, false);
         let job_key = self.mint_key();
-        vec![Event::JobCreated {
+        events.push(Event::JobCreated {
             job_key,
             instance_key,
             element_instance_key: container_key,
@@ -3074,7 +3085,8 @@ impl Engine {
             priority,
             retries,
             secret_provenance: Vec::new(),
-        }]
+        });
+        events
     }
 
     /// Resolves the agent-job type of an ad-hoc container. A top-level container
@@ -3184,38 +3196,50 @@ impl Engine {
         merged
     }
 
-    /// `JobCanceled` for the container's own agent job when it sits `Failed`
-    /// (retries exhausted, a `JobNoRetries` incident parked on the container).
-    /// Emitted before [`Self::resolve_incidents_on`] on a cancel-remaining
-    /// teardown: resolving that incident would otherwise resurrect the failed
-    /// job to `Created` while the container is removed, leaving an orphaned,
-    /// activatable agent job. Only a `Failed` job is touched — a job completing
-    /// in this same step (the agent's own cancel-remaining turn) is not yet
-    /// reduced and must not be double-terminated.
-    pub(super) fn cancel_failed_container_job(
+    /// `JobCanceled` for the jobs still open on the container itself (its agent
+    /// job, or an `end` listener), which would otherwise outlive it or run next
+    /// to their replacement. As in Zeebe, a container has at most one: every
+    /// place that mints a container job or completes the container calls this
+    /// first (#633). A job whose completion led here is already terminal.
+    ///
+    /// Containers that take no part in compensation keep their behaviour
+    /// (#4779): only a `Failed` job is cancelled, and only by a
+    /// cancel-remaining teardown (`cancel`). In both cases this must precede
+    /// [`Self::resolve_incidents_on`], which would resurrect the failed job.
+    fn cancel_container_jobs(
         &self,
         instance_key: Key,
         container_key: Key,
+        cancel: bool,
     ) -> Vec<Event> {
-        let mut failed: Vec<Key> = self
-            .state
-            .jobs
-            .values()
+        let compensates = self.adhoc_compensates(instance_key, container_key);
+        self.state
+            .jobs_on(container_key)
             .filter(|j| {
-                j.element_instance_key == container_key && j.state == state::JobState::Failed
+                if compensates {
+                    j.state.is_live()
+                } else {
+                    cancel && j.state == state::JobState::Failed
+                }
             })
-            .map(|j| j.key)
-            .collect();
-        failed.sort_unstable();
-        failed
-            .into_iter()
-            .map(|job_key| Event::JobCanceled {
-                job_key,
+            .map(|j| Event::JobCanceled {
+                job_key: j.key,
                 instance_key,
                 canceled_at: self.now,
                 deadline: None, // stamped centrally in `emit` (#1440)
             })
             .collect()
+    }
+
+    /// Whether the live container `container_key` takes part in compensation
+    /// ([`crate::model::AdHocSubProcessDef::compensation`]).
+    fn adhoc_compensates(&self, instance_key: Key, container_key: Key) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .and_then(|a| self.adhoc_def_ref(instance_key, &a.element_id))
+            .is_some_and(|d| d.compensation)
     }
 
     /// `true` while an ACTIVE incident parks on this ad-hoc container element
@@ -3436,12 +3460,12 @@ impl Engine {
                 // would otherwise stay active against the removed container —
                 // a later external resolve would re-drive a retry whose state
                 // is gone. No-op when the container carries no incident.
-                events.extend(self.cancel_failed_container_job(instance_key, container_key));
+                events.extend(self.cancel_container_jobs(instance_key, container_key, true));
                 events.extend(self.resolve_incidents_on(instance_key, container_key));
                 events
                     .extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
             }
-            events.extend(self.adhoc_path_seal_events(instance_key, container_key));
+            events.extend(self.adhoc_closing_events(instance_key, container_key, cancel));
             // Drop the container's ad-hoc runtime record; its `outputCollection`
             // stays resident in the child scope for the MI `output_element` below.
             events.push(Event::AdHocCompleted {
@@ -3480,7 +3504,7 @@ impl Engine {
             // otherwise stay active against the removed container — a later
             // external resolve would re-drive a retry whose state is gone.
             // No-op when the container carries no incident.
-            events.extend(self.cancel_failed_container_job(instance_key, container_key));
+            events.extend(self.cancel_container_jobs(instance_key, container_key, true));
             events.extend(self.resolve_incidents_on(instance_key, container_key));
             events.extend(self.adhoc_live_path_compensation_cleared(instance_key, container_key));
         }
@@ -3570,7 +3594,7 @@ impl Engine {
             // A deferred container still takes new tools, so its paths are not
             // sealed until it really completes (#633).
             if completed {
-                events.extend(self.adhoc_path_seal_events(instance_key, container_key));
+                events.extend(self.adhoc_closing_events(instance_key, container_key, cancel));
             }
             events.extend(tool_events);
             if completed {
@@ -3647,17 +3671,15 @@ impl Engine {
                 // COMPLETING window the end chain opens (defensive/symmetric with
                 // the sub-process path; a no-op when the container carries none).
                 events.extend(self.disarm_boundaries_on(container_key));
-                events.extend(self.cancel_superseded_end_listeners(
-                    instance_key,
-                    container_key,
-                    &element_id,
-                ));
+                // A tool that ran while a chain was open completes the
+                // container again: the fresh chain sees its result.
+                events.extend(self.cancel_container_jobs(instance_key, container_key, false));
                 events.push(job);
                 return (events, Vec::new());
             }
         }
 
-        events.extend(self.adhoc_path_seal_events(instance_key, container_key));
+        events.extend(self.adhoc_closing_events(instance_key, container_key, cancel));
         events.push(Event::ElementCompleted {
             instance_key,
             element_instance_key: container_key,
@@ -3730,43 +3752,6 @@ impl Engine {
             .path_roots
             .get(&inner_key)
             .copied()
-    }
-
-    /// Cancels the `end` listener job a compensating container already has open
-    /// (#633): a tool that ran while it was open completes the container again,
-    /// with a fresh chain that sees the tool's result. Left open, the first
-    /// chain to drain would complete the container and orphan the other's job.
-    fn cancel_superseded_end_listeners(
-        &self,
-        instance_key: Key,
-        container_key: Key,
-        element_id: &str,
-    ) -> Vec<Event> {
-        if !self
-            .adhoc_def_ref(instance_key, element_id)
-            .is_some_and(|d| d.compensation)
-        {
-            return Vec::new();
-        }
-        self.state
-            .jobs_on(container_key)
-            .filter(|j| {
-                j.state.is_live()
-                    && matches!(
-                        j.kind,
-                        state::JobKind::ExecutionListener {
-                            event_type: crate::model::ListenerEventType::End,
-                            ..
-                        }
-                    )
-            })
-            .map(|j| Event::JobCanceled {
-                job_key: j.key,
-                instance_key,
-                canceled_at: self.now,
-                deadline: None, // stamped centrally in `emit` (#1440)
-            })
-            .collect()
     }
 
     /// Whether a container that takes part in compensation still has an
@@ -3856,6 +3841,24 @@ impl Engine {
                 ) => *path_root,
                 _ => None,
             })
+    }
+
+    /// What every batch emitting a container's `AdHocCompleted` records first:
+    /// the jobs it leaves behind are cancelled (a `cancel` teardown already did,
+    /// ahead of its incidents) and its finished paths are sealed (#633).
+    fn adhoc_closing_events(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        cancel: bool,
+    ) -> Vec<Event> {
+        let mut events = if cancel {
+            Vec::new()
+        } else {
+            self.cancel_container_jobs(instance_key, container_key, false)
+        };
+        events.extend(self.adhoc_path_seal_events(instance_key, container_key));
+        events
     }
 
     /// The scope subscriptions of a completing container's finished execution
@@ -3992,7 +3995,7 @@ impl Engine {
             return (Vec::new(), Vec::new());
         }
         let scope = self.scope_of(instance_key, container_key);
-        let mut events = self.adhoc_path_seal_events(instance_key, container_key);
+        let mut events = self.adhoc_closing_events(instance_key, container_key, cancelled);
         events.extend([
             Event::ElementCompleted {
                 instance_key,
