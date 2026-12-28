@@ -774,6 +774,7 @@ fn a_reserved_port_is_not_given_out_again() {
     let [c] = ports::reserve_ports::<1>();
     assert!(a != b && b != c && a != c, "{a} {b} {c}");
     assert!([a, b, c].iter().all(|p| ports::LEASED.contains(p)));
+    // port-owner: the test, to its end.
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     assert!(!ports::LEASED.contains(&other.local_addr().unwrap().port()));
 }
@@ -812,6 +813,7 @@ fn a_report_waits_for_the_stderr_of_a_dead_server() {
 #[test]
 fn a_server_that_ends_before_it_answers_is_reported() {
     let pair = Pair::new("port-taken");
+    // port-owner: the test, to its end. The port is leased to `pair`.
     let _taken = std::net::TcpListener::bind(("127.0.0.1", pair.internal)).unwrap();
     let started = Instant::now();
     let Err(why) = pair.try_source_on(&pair.source_dir(), &[]) else {
@@ -829,6 +831,7 @@ fn a_server_that_ends_before_it_answers_is_reported() {
 /// ends early are told apart.
 #[test]
 fn a_request_without_an_answer_says_why() {
+    // port-owner: the test, then the `closer` thread, until it answered.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let get = |wait| ask(port, "GET", "/", "", wait);
@@ -845,6 +848,7 @@ fn a_request_without_an_answer_says_why() {
     let broken = get(BUDGET);
     assert!(matches!(broken, Err(NoAnswer::Broken(_))), "{broken:?}");
     closer.join().unwrap();
+    // port-owner: the `staller` thread, until the test has read its part.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (done, wait) = std::sync::mpsc::channel::<()>();
@@ -879,6 +883,7 @@ fn a_request_without_an_answer_says_why() {
             "4 of 9 body bytes",
         ),
     ] {
+        // port-owner: the `cutter` thread, until it answered the one request.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let cutter = std::thread::spawn(move || {

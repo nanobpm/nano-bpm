@@ -1,6 +1,6 @@
 /*
- * Records what a power loss would leave of the files below $PL_ROOT, and cuts
- * the power at a chosen write step. Loaded with LD_PRELOAD into the real
+ * Records what a power loss would leave of $PL_ROOT and the files below it, and
+ * cuts the power at a chosen write step. Loaded with LD_PRELOAD into the real
  * server binary (see mod.rs, which builds the surviving directory).
  *
  * The model is the strictest one POSIX allows:
@@ -223,7 +223,7 @@ static int simulated(int fd) {
     if (n < 0 || fstat(fd, &st)) return 0;
     path[n] = 0;
     size_t len = strlen(root);
-    if (strncmp(path, root, len) || path[len] != '/') return 0;
+    if (strncmp(path, root, len) || (path[len] && path[len] != '/')) return 0;
     pthread_mutex_lock(&lock);
     if (S_ISDIR(st.st_mode)) {
         sync_dir(self, st.st_ino);

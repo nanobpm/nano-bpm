@@ -23,6 +23,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
 
@@ -75,13 +77,16 @@ struct Source {
 
 impl Source {
     fn boot(data: &Path, outbox: &Path, env: &[(&str, &str)]) -> Self {
+        // Leased (#4656): tests kill a source and bind its address again, and
+        // an ephemeral port could be taken in between.
+        let [internal] = ports::reserve_ports::<1>();
         let mut command = common::server_command();
         command
             .env("NANOBPMN_JOURNAL", data.join("journal.jsonl"))
             .env("PORT", "0")
             .env("NANOBPMN_STANDBY_SOURCE", "1")
             .env("NANOBPMN_STANDBY_OUTBOX", outbox)
-            .env("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:0")
+            .env("NANOBPMN_INTERNAL_ADDR", format!("127.0.0.1:{internal}"))
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000")
@@ -1136,8 +1141,10 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
     // The active segment counts against the hold, so the budget is several
     // segments: with less than one, a snapshot tick during the copy could
     // release the hold and refuse the attach. The load below still passes it.
+    let hold_budget: u64 = 32 * 1024;
+    let budget_env = hold_budget.to_string();
     let env = [
-        ("NANOBPMN_STANDBY_HOLD_BYTES", "32768"),
+        ("NANOBPMN_STANDBY_HOLD_BYTES", budget_env.as_str()),
         ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "8192"),
         ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "200"),
     ];
@@ -1152,9 +1159,12 @@ fn a_standby_behind_the_hold_budget_is_told_to_recopy() {
         load(source.port, 20, 10);
     }
     // The hold is released and compaction moves on: the journal shrinks
-    // back well below what the standby would have pinned.
+    // back below what the standby would have pinned. It must fit the budget
+    // before the new attach below: a copy taken while the source's exporter
+    // is still further behind than that is past the budget from the start.
+    // The source is idle from here on, so the journal cannot grow again.
     let started = Instant::now();
-    while journal_bytes(&data) > 64 * 1024 {
+    while journal_bytes(&data) > hold_budget {
         assert!(
             started.elapsed() < BUDGET,
             "the source's journal stayed at {} bytes",
@@ -1483,6 +1493,7 @@ fn a_source_behind_the_standby_journal_is_refused_after_an_interrupted_projectio
     restore_files(&projected, &dest, &["read-model.sqlite"]);
 
     // A source at the same address whose journal ends at the cursor.
+    // port-owner: the `asked` thread. The port is leased to the killed source.
     let listener = std::net::TcpListener::bind(url.trim_start_matches("http://")).unwrap();
     let asked = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
