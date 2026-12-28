@@ -67,7 +67,13 @@ pub fn search_user_tasks_visible<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::UserTaskRow)> =
         matched.into_iter().map(|task| (task.key, task)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "userTaskKey",
+        |r, f| user_task_sort_val(r, f),
+    )?;
     // One resolver spans the whole page so tasks sharing a parent chain walk
     // it once (mirrors the process-instance search; issue #1095).
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));

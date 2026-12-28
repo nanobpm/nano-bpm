@@ -547,6 +547,7 @@ fn await_recovered_grant(port: u16, within: Duration) -> Result<(), String> {
 /// stores the grant; the first one gets no answer, as when it is lost.
 /// Returns its port.
 fn grant_stub(mut held: bool) -> u16 {
+    // port-owner: the accept thread, until the process exits.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {

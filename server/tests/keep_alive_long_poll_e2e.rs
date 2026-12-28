@@ -178,6 +178,7 @@ struct CountingProxy {
 
 impl CountingProxy {
     fn start(upstream: u16) -> Self {
+        // port-owner: the accept thread, until the process exits.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let peers = Arc::new(Mutex::new(Vec::new()));
@@ -526,6 +527,7 @@ fn job_commands_keep_the_connection_alive() {
 #[test]
 fn counting_proxy_counts_only_registered_clients() {
     // Upstream need only accept TCP; the kernel backlog does that.
+    // port-owner: the test, to its end.
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = CountingProxy::start(upstream.local_addr().unwrap().port());
 
