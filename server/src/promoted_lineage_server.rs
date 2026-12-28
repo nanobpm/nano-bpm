@@ -1077,6 +1077,9 @@ impl ServerImpl {
             );
             return Some(false);
         }
+        if !self.take_over_transferred_lineage(p, observed) {
+            return Some(false);
+        }
         if !self.supersede_adoption_before_leading(p, None) {
             return None;
         }
@@ -1393,7 +1396,7 @@ impl ServerImpl {
                 false
             }
             PinRelease::RetireThenRelease => {
-                if !self.stamp_transferred_epoch(p, part) {
+                if !self.take_over_transferred_lineage(p, part) {
                     return false;
                 }
                 if !self.supersede_adoption_before_leading(p, None) {

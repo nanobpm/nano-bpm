@@ -28270,6 +28270,10 @@ impl ServerImpl {
         // register between this handler's decision and its rebuild, and an
         // older handler can never replace a newer receiver and still ack.
         let rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        // #4684: a vote already transferred here fences at its own epoch.
+        if !self.fence_transferred_vote(p).await {
+            return false;
+        }
         // #3703: retire a superseded lineage's marker first, under its lock.
         let (adopt, i_lead_here, adopted_generation) = {
             let marker_guard = promoted_lineage::marker_lock();

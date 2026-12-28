@@ -431,7 +431,7 @@ impl ServerImpl {
                     // The stamp only names what the hand-off would have
                     // become: until the vote moved this is a partial copy of
                     // the incumbent's lineage, and ranks as one.
-                    offered.saturating_sub(1)
+                    entry.incumbent_epoch()
                 };
             }
             Ok(found)
@@ -651,7 +651,7 @@ impl ServerImpl {
             let resumes = match (verdict, peer) {
                 (LineageVerdict::Lead, _) => true,
                 (LineageVerdict::Yield(i), Some(PeerLineage::Leads(theirs))) => {
-                    theirs.epoch == entry.epoch
+                    theirs.epoch == entry.incumbent_epoch()
                         && self.lineage_peers(p).0.get(i).map(|&n| u64::from(n))
                             == Some(entry.leader)
                 }
@@ -715,11 +715,17 @@ impl ServerImpl {
         else {
             return self.hold_lineage(p, "it has no healthy engine".to_string());
         };
+        let epoch = local.history.epoch;
         // The register still names the lineage the hand-off came from.
-        locked(&self.lineage.followed).insert(p, local.history.epoch);
+        locked(&self.lineage.followed).insert(p, epoch);
         let transport = self.raft_transport_for_start().await;
         self.host_adopted_receiver_locked(p, entry, engine, transport)
             .await;
+        // `read_lineage` ranks the copy at the offer or above only when the
+        // directory proves that the vote moved here.
+        if local.kind == LocalKind::Stamped && epoch >= entry.offered_handoff_epoch() {
+            self.register_transferred_epoch(p, epoch);
+        }
         self.unhold_lineage(p);
     }
 
@@ -1112,6 +1118,84 @@ impl ServerImpl {
                 );
                 false
             }
+        }
+    }
+
+    /// The one step from "a reserved hand-off made this node the voter of `p`
+    /// on `part`" to "this node holds `p` at the transferred epoch": stamps
+    /// the log, then raises the promotion register, whether or not the
+    /// incumbent's completion ever arrives. Every path that acts on the vote
+    /// takes it before the reservation is retired, else an announcement older
+    /// than the transferred lineage passes the fence and replaces the voter.
+    /// The caller proved the voting role and holds the rebuild lock. `false`:
+    /// the epoch is not durable or not readable, so nothing may go on.
+    pub(crate) fn take_over_transferred_lineage(&self, p: u64, part: &RaftPartition) -> bool {
+        use crate::adopted_lineage_guard::RecordState;
+        if !self.stamp_transferred_epoch(p, part) {
+            return false;
+        }
+        if !self.lineage_gated()
+            || !part.has_durable_log()
+            || self.adoption_record_state(p) != RecordState::HandoffReserved
+        {
+            return true;
+        }
+        let Some(dir) = self.raft_member_dir(p) else {
+            return true;
+        };
+        // The stamp outlives the in-memory reservation, and was made durable
+        // before the vote could move.
+        match self_promotion::stamped_epoch(&dir) {
+            Ok(epoch) => {
+                if let Some(epoch) = epoch {
+                    self.register_transferred_epoch(p, epoch);
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "hand-off: the transferred epoch cannot be read; writes stay refused: {e} \
+                     (#4684)"
+                );
+                false
+            }
+        }
+    }
+
+    /// Before an announcement of `p` meets the fence: a hand-off that already
+    /// moved the vote here counts, though its completion has not arrived. The
+    /// caller holds the rebuild lock. `false`: refuse the announcement for now.
+    pub(crate) async fn fence_transferred_vote(&self, p: u64) -> bool {
+        use crate::adopted_lineage_guard::RecordState;
+        let Some(part) = self.raft.get(p) else {
+            return true;
+        };
+        if self.adoption_record_state(p) != RecordState::HandoffReserved {
+            return true;
+        }
+        let me = u64::from(self.engine.topology().node_id);
+        match crate::promoted_lineage_server::voting_role_evidence(&part, me).await {
+            Some(true) => self.take_over_transferred_lineage(p, &part),
+            _ => true,
+        }
+    }
+
+    /// Raises the promotion register of `p` to this node's own lineage at
+    /// `epoch`. Never lowers it, and leaves an announcement that already won
+    /// the fence, and whose receiver is still to be built, in place.
+    fn register_transferred_epoch(&self, p: u64, epoch: u64) {
+        if self.promotion_adoption_pending(p) {
+            return;
+        }
+        let me = u64::from(self.engine.topology().node_id);
+        let mut register = locked(&self.promotion_epoch);
+        let (seen, leader) = register
+            .get(&p)
+            .copied()
+            .unwrap_or((0, crate::fence::NO_LEADER));
+        if crate::fence::wins(seen, leader, epoch, me) {
+            register.insert(p, (epoch, me));
         }
     }
 }

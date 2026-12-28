@@ -68,14 +68,24 @@ fn committed_sole_voter(node: &ServerImpl, p: u64) -> bool {
 /// Drives the hand-off on the requester from the adopted receiver up to and
 /// including `stop`, returning the committed index once the vote moved.
 async fn drive_to(node: &ServerImpl, p: u64, offer: u64, stop: CrashPoint) -> Option<u64> {
-    let observer = u64::from(OBSERVER);
+    drive_from(node, p, u64::from(OBSERVER), offer, stop).await
+}
+
+/// [`drive_to`] for a hand-off from `incumbent`.
+async fn drive_from(
+    node: &ServerImpl,
+    p: u64,
+    incumbent: u64,
+    offer: u64,
+    stop: CrashPoint,
+) -> Option<u64> {
     if stop == CrashPoint::Reservation {
         // The reservation names the epoch above the adopted lineage.
-        node.reserve_handoff_epoch(p, offer + 1, Some(observer))
+        node.reserve_handoff_epoch(p, offer + 1, Some(incumbent))
             .expect("reserved");
         return None;
     }
-    node.handle_handoff_ack(p, offer, true, Some(observer))
+    node.handle_handoff_ack(p, offer, true, Some(incumbent))
         .await;
     let receiver = node.raft_registry().get(p).expect("hand-off receiver");
     assert!(
@@ -474,6 +484,11 @@ async fn crash_with_a_seeded_reservation(node: &ServerImpl, p: u64) -> std::path
     drive_to(node, p, 99, CrashPoint::Confirmation)
         .await
         .expect("the vote moved");
+    crash_seeded(node, p).await
+}
+
+/// Publishes a snapshot of node 1's hand-off target of `p`, then crashes it.
+async fn crash_seeded(node: &ServerImpl, p: u64) -> std::path::PathBuf {
     let dir = node.raft_member_dir(p).expect("dir");
     let core = node.raft_registry().get(p).expect("core");
     core.raft.trigger().snapshot().await.expect("snapshot");
@@ -632,4 +647,138 @@ async fn a_reserved_target_repins_to_the_live_leader_it_yields_to() {
     assert_eq!((entry.epoch, entry.leader), (1, 0), "after a restart too");
     assert!(!entry.handoff_reserved, "the hand-off is over");
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: the incumbent renewed its offer at a newer epoch, which the
+/// reservation keeps beside the epoch it first adopted. A target restarted
+/// before the vote moved goes on as the durable receiver of that offer while
+/// the incumbent still leads: it may move the vote at any time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewed_offer_resumes_its_durable_receiver_after_a_restart() {
+    let (nodes, handles, p, root) = owned_with_root().await;
+    let node = &nodes[1];
+    let incumbent = 0;
+    assert!(node.handle_promotion(p, 99, incumbent).await, "adopted");
+    drive_from(node, p, incumbent, 99, CrashPoint::DurableRebuild).await;
+    drive_from(node, p, incumbent, 102, CrashPoint::Confirmation)
+        .await
+        .expect("the vote moved");
+    let dir = crash_seeded(node, p).await;
+    undo_the_vote_transfer(&dir);
+    let entry = || {
+        crate::adopted_lineage::read_record(root.path())
+            .expect("readable")
+            .and_then(|r| r.of(p))
+            .expect("on record")
+    };
+    let before = entry();
+    assert_eq!((before.epoch, before.offered_handoff_epoch()), (99, 103));
+
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    let leads = serde_json::json!({ "partitions": { p.to_string(): {
+        "leads": true,
+        "history": { "epoch": 102, "term": 1, "entries": 50 },
+    }}});
+    let view = LineageView::default().with_report(0, leads);
+    node.resolve_lineage(p, &view).await.expect("decided");
+
+    let core = node.raft_registry().get(p).expect("hosted");
+    assert!(core.has_durable_log(), "the vote may still move to it");
+    assert_eq!(entry(), before, "the reservation stands");
+    assert_eq!(
+        node.promotion_register(p),
+        Some((99, incumbent)),
+        "the vote has not moved: the incumbent still leads"
+    );
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// Makes the hand-off of `p` reserve epoch 501, far above the offer, and
+/// moves the vote. Its completion never arrives.
+async fn move_the_vote_at_501(node: &ServerImpl, p: u64) {
+    let marker = node.formed_epoch_marker(p).expect("marker path");
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("dir");
+    std::fs::write(&marker, "500").expect("marker");
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    drive_to(node, p, 99, CrashPoint::Confirmation)
+        .await
+        .expect("the vote moved");
+}
+
+/// An announcement older than the transferred lineage leaves its voter be.
+async fn refuses_an_intermediate_epoch(node: &ServerImpl, p: u64) {
+    let voter = node.raft_registry().get(p).expect("the voter");
+    assert!(!node.handle_promotion(p, 200, 0).await, "refused");
+    assert_eq!(node.promotion_register(p), Some((501, ME)));
+    let still = node.raft_registry().get(p).expect("core");
+    assert!(Arc::ptr_eq(&voter, &still) && !still.is_shutdown());
+}
+
+/// #4773 review: a restart after the vote moved, before the adoption was
+/// retired. The resumed voter fences at the transferred epoch at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_voter_refuses_an_announcement_older_than_its_lineage() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    move_the_vote_at_501(node, p).await;
+    crash_seeded(node, p).await;
+    node.promotion_epoch.lock().expect("register").remove(&p);
+    let topology = node.engine.topology().clone();
+    node.recover_adopted_lineages_at_boot(&topology);
+    assert_eq!(
+        node.promotion_register(p),
+        Some((99, u64::from(OBSERVER))),
+        "boot knows the adoption only"
+    );
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    let empty = || {
+        serde_json::json!({ "partitions": { p.to_string(): {
+            "leads": false,
+            "history": { "epoch": 0, "term": 0, "entries": 0 },
+        }}})
+    };
+    let view = LineageView::default()
+        .with_report(0, empty())
+        .with_report(2, empty());
+    let verdict = node.resolve_lineage(p, &view).await;
+    assert_eq!(verdict, Some(crate::lineage_gate::LineageVerdict::Lead));
+    assert_eq!(node.promotion_register(p), Some((501, ME)), "restored");
+    refuses_an_intermediate_epoch(node, p).await;
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #4773 review: the same fence without a restart, while the completion of
+/// the hand-off is still on its way, and after the voter retires the
+/// reservation on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_voter_fences_at_its_epoch_before_the_completion_arrives() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    move_the_vote_at_501(node, p).await;
+    refuses_an_intermediate_epoch(node, p).await;
+    shutdown_cluster(&nodes, handles).await;
+
+    for elects in [false, true] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        move_the_vote_at_501(node, p).await;
+        // Only the stamp on disk names the epoch after a restart.
+        node.handoff_reservation
+            .lock()
+            .expect("reservations")
+            .remove(&p);
+        let core = node.raft_registry().get(p).expect("core");
+        if elects {
+            assert_eq!(node.elect_sole_voter_core(p, &core).await, Some(true));
+        } else {
+            node.release_adoption_pin_once_voter(p, &core).await;
+        }
+        assert_eq!(node.promotion_register(p), Some((501, ME)), "{elects}");
+        assert!(node.receiver_adopted_for(p).is_none(), "retired");
+        refuses_an_intermediate_epoch(node, p).await;
+        shutdown_cluster(&nodes, handles).await;
+    }
 }

@@ -79,6 +79,12 @@ impl AdoptedPartition {
         self.handoff_offered
             .unwrap_or_else(|| self.epoch.saturating_add(1))
     }
+
+    /// The epoch the incumbent of a reserved hand-off leads: the one before
+    /// its offer. A renewed offer moves it past the adopted `epoch`.
+    pub(crate) fn incumbent_epoch(&self) -> u64 {
+        self.offered_handoff_epoch().saturating_sub(1)
+    }
 }
 
 /// The adoption record of `node`.
