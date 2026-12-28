@@ -21,6 +21,7 @@ mod staged_install_rf3;
 mod start_dispatch_rf3;
 mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
+mod survivor_instance_read_rf3;
 mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on

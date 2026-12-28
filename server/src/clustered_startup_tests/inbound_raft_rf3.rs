@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
+use nano_server_raft::codec_gate::{CodecGate, MAX_LARGE_INBOUND_RPCS};
+
 use super::*;
 use crate::raft::MAX_OUTSTANDING_INBOUND_RPCS;
-use crate::raft_net::RaftRpcRequest;
+use crate::raft_net::{DecodeError, RaftRpcRequest};
 
 /// A heartbeat, as a leadership check sends it. Its vote is old, so a core that
 /// handles it changes nothing.
@@ -39,7 +41,7 @@ async fn heartbeats_to_a_stalled_follower_are_bounded() {
     let nodes = [&n0, &n1, &n2];
     rf3_transfer_leadership(nodes, 0, 1).await;
     let part = n0.raft_registry().get(0).expect("node 0 hosts partition 0");
-    let (rpc, zip) = crate::raft_net::encode_request_offloaded(heartbeat())
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(heartbeat(), &CodecGate::inbound())
         .await
         .expect("encode");
 
@@ -79,6 +81,80 @@ async fn heartbeats_to_a_stalled_follower_are_bounded() {
     assert!(
         eventually(|| part.admit_inbound(&heartbeat()).is_ok()).await,
         "a drained core admits heartbeats again"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// A snapshot chunk from an old leader, large enough to be decoded on the
+/// blocking pool. A core that handles it changes nothing.
+fn large_rpc() -> RaftRpcRequest {
+    RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+        vote: openraft::Vote::new_committed(0, 1),
+        meta: Default::default(),
+        offset: 0,
+        data: vec![7; 4096],
+        done: false,
+    })
+}
+
+/// #4706 review: a large RPC keeps its slot from before it is decoded until the
+/// core has answered, so a stalled follower holds a bounded number of large
+/// payloads, and refusing more never refuses a vote or a heartbeat. Red before
+/// the fix: the extra RPC queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_rpcs_to_a_stalled_follower_are_bounded() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_inner(false, false, None, None, vec![], None, Node2Binary::Current)
+            .await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    let part = n0.raft_registry().get(0).expect("node 0 hosts partition 0");
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(large_rpc(), &CodecGate::inbound())
+        .await
+        .expect("encode");
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+    part.raft.external_request(move |_| {
+        let _ = in_tx.send(());
+        let _ = gate_rx.recv();
+    });
+    in_rx.await.expect("the core is stalled");
+    let sent: Vec<_> = (0..MAX_LARGE_INBOUND_RPCS)
+        .map(|_| {
+            let (node, rpc) = (n0.clone(), rpc.clone());
+            tokio::spawn(async move { node.dispatch_raft_rpc(0, &rpc, zip).await })
+        })
+        .collect();
+    let mut refused = false;
+    for _ in 0..1500 {
+        // Decoded and dropped at once while a slot is free.
+        refused = matches!(
+            part.decode_inbound(&rpc, zip).await,
+            Err(DecodeError::Refused)
+        );
+        if refused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let extra =
+        tokio::time::timeout(Duration::from_secs(5), n0.dispatch_raft_rpc(0, &rpc, zip)).await;
+    let control = part.admit_inbound(&heartbeat());
+    gate_tx.send(()).expect("release the core");
+    assert!(refused, "the queued large RPCs hold every slot");
+    assert!(
+        matches!(extra, Ok(Err((503, _)))),
+        "refused at once: {extra:?}"
+    );
+    assert!(control.is_ok(), "large RPCs never refuse a heartbeat");
+
+    for task in sent {
+        let _ = task.await.expect("the drained core answers");
+    }
+    assert!(
+        part.decode_inbound(&rpc, zip).await.is_ok(),
+        "a drained core admits large RPCs again"
     );
     parity_shutdown(nodes, serve).await;
 }

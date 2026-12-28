@@ -1,0 +1,61 @@
+//! #4616: a gateway that cannot answer an instance read itself gets it from the
+//! other survivor while the partition's owner is unreachable.
+
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::*;
+use crate::replica_read::LegacyLeader;
+
+/// Red without the peer probe in `forward_instance_get_with`: the gateway's own
+/// fence fails, so only the other voter can answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_serves_a_completed_instance_from_the_other_survivor() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_inner(false, false, None, None, vec![], None, Node2Binary::Current)
+            .await;
+    let nodes = [&n0, &n1, &n2];
+    // Node 0 owns partition 0. Cut off, it never projects the instance, so the
+    // survivors keep the ended row.
+    rf3_transfer_leadership(nodes, 0, 2).await;
+    rf3_harness::cut(nodes, 0).await;
+    rf3_harness::await_agreed_leaders(&[&n1, &n2]).await;
+    let leader = match rf3_harness::leader_view(&n1, 0) {
+        Some(1) => &n1,
+        _ => &n2,
+    };
+    let (events, persisted) = leader
+        .propose_partition_command(
+            nanobpmn_engine_core::compose_key(0, 0),
+            Command::create_instance("auto"),
+            false,
+        )
+        .await
+        .expect("create through the leader");
+    persisted.wait().await;
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("the instance was created");
+
+    n1.owned_partitions_raft_fence_fault.store(true, SeqCst);
+    assert!(
+        n1.process_instance_from_replica(key, LegacyLeader::Excused)
+            .await
+            .is_none(),
+        "the gateway cannot answer from its own replica"
+    );
+    let (status, body) = rf3_harness::settle(
+        async || n1.forward_instance_get(0, key).await,
+        |(status, _)| *status == 503,
+    )
+    .await;
+    assert_eq!(status, 200, "the other survivor answers: {body:?}");
+    let body = body.expect("an instance");
+    assert_eq!(body["state"], "COMPLETED", "{body}");
+    assert_eq!(body["processInstanceKey"], key.to_string(), "{body}");
+    n1.owned_partitions_raft_fence_fault.store(false, SeqCst);
+    parity_shutdown(nodes, serve).await;
+}

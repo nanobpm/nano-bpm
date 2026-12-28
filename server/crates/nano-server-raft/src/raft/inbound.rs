@@ -7,12 +7,14 @@
 //! at the request rate, whatever the leader's own cap
 //! ([`super::MAX_OUTSTANDING_READ_INDEX_CHECKS`]). [`InboundRpcGate`] caps what
 //! the receiver itself holds. A refused RPC is a transport failure to the
-//! sender, which Raft retries.
+//! sender, which Raft retries. RPCs large enough to be decoded on the blocking
+//! pool are capped lower, and from before they queue there ([`CodecGate`]).
 
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::codec_gate::CodecGate;
 use crate::raft_net::RaftRpcRequest;
 
 /// How many inbound RPCs of each lane one member may hold unanswered.
@@ -24,6 +26,7 @@ pub const MAX_OUTSTANDING_INBOUND_RPCS: usize = 1024;
 pub(crate) struct InboundRpcGate {
     heartbeats: Arc<Semaphore>,
     others: Arc<Semaphore>,
+    pub(crate) large: CodecGate,
 }
 
 impl Default for InboundRpcGate {
@@ -32,6 +35,7 @@ impl Default for InboundRpcGate {
         Self {
             heartbeats: lane(),
             others: lane(),
+            large: CodecGate::inbound(),
         }
     }
 }

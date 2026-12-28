@@ -229,15 +229,25 @@ fn rf3_completed_instances_are_readable_on_every_survivor_while_the_owner_is_dow
             let mut last = None;
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                last = request(c.port(id), "GET", &path, None).or(last);
-                let state = last
-                    .as_ref()
-                    .filter(|(status, _)| *status == 200)
-                    .and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok())
-                    .and_then(|v| v["state"].as_str().map(str::to_owned));
-                if state.as_deref() == Some("COMPLETED") {
-                    break;
+                let answer = request(c.port(id), "GET", &path, None);
+                // The completion was acknowledged, so the only answer other
+                // than COMPLETED a client may see is a retryable 503.
+                match &answer {
+                    None | Some((503, _)) => {}
+                    Some((200, body)) => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(body).expect("instance JSON");
+                        assert_eq!(
+                            v["state"], "COMPLETED",
+                            "survivor {id} served a stale row for completed instance {key}: {v}"
+                        );
+                        break;
+                    }
+                    Some(other) => {
+                        panic!("survivor {id} answered {other:?} for completed instance {key}")
+                    }
                 }
+                last = answer.or(last);
                 assert!(
                     Instant::now() < deadline,
                     "completed instance {key} is not readable on survivor {id} while its owner \

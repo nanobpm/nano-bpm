@@ -105,6 +105,23 @@ pub struct RaftPartition {
 }
 
 impl RaftPartition {
+    /// Decodes an inbound RPC of this member. A large one is refused at once
+    /// while [`MAX_LARGE_INBOUND_RPCS`](crate::codec_gate::MAX_LARGE_INBOUND_RPCS)
+    /// are held; hold its slot until the core has answered (#4706 review).
+    pub async fn decode_inbound(
+        &self,
+        rpc: &str,
+        compressed: bool,
+    ) -> Result<
+        (
+            crate::raft_net::RaftRpcRequest,
+            Option<crate::codec_gate::CodecSlot>,
+        ),
+        crate::raft_net::DecodeError,
+    > {
+        crate::raft_net::decode_request_offloaded(rpc, compressed, &self.inbound.large).await
+    }
+
     /// A slot for the inbound `req`, taken before anything is asked of the
     /// Raft core and held until the core has answered it; refused at once while
     /// [`MAX_OUTSTANDING_INBOUND_RPCS`](super::MAX_OUTSTANDING_INBOUND_RPCS)

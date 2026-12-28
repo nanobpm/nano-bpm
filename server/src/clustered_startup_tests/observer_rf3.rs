@@ -4086,9 +4086,12 @@ async fn dispatch_to(
     p: u64,
     req: crate::raft_net::RaftRpcRequest,
 ) -> Result<serde_json::Value, (u16, String)> {
-    let (rpc, zip) = crate::raft_net::encode_request_offloaded(req)
-        .await
-        .expect("encode");
+    let (rpc, zip) = crate::raft_net::encode_request_offloaded(
+        req,
+        &nano_server_raft::codec_gate::CodecGate::inbound(),
+    )
+    .await
+    .expect("encode");
     node.dispatch_raft_rpc(p, &rpc, zip).await
 }
 
