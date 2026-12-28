@@ -386,8 +386,7 @@ pub fn lock_archive(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
 pub fn forget_applied(dir: &Path) -> io::Result<()> {
     if matches!(load(dir)?, Some(Record::Applied { .. })) {
         fs::remove_file(dir.join(HANDOVER_NAME))?;
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
+        crate::durable_fs::sync_dir(dir)?;
     }
     Ok(())
 }

@@ -1300,16 +1300,7 @@ fn persist_epoch(path: &Path, epoch: u64) -> io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    crate::snapstream::sync_rename_dir(path)
 }
 
 /// An archive target that ships each eviction batch to `nano-exporter`'s
