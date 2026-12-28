@@ -64,16 +64,17 @@ impl AsRef<ServerImpl> for ReadRouted {
 
 /// The partitions a read needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Needs {
-    /// The one partition of a key.
+pub(crate) enum Needs {
+    /// The one partition of a definition's key.
     One(u64),
-    /// Every partition: a search or a statistic.
+    /// Every partition: a search, a statistic, or a row of an instance.
     All,
 }
 
-/// The resources whose rows a partition's read model holds.
-const PROJECTED: [&str; 13] = [
-    "audit-logs",
+/// The resources whose rows a partition's read model holds and Raft
+/// replicates. Audit entries are not among them: the node that refuses a
+/// command records that in its own store only.
+const PROJECTED: [&str; 12] = [
     "correlated-message-subscriptions",
     "decision-definitions",
     "decision-instances",
@@ -88,6 +89,15 @@ const PROJECTED: [&str; 13] = [
     "variables",
 ];
 
+/// The resources whose rows name nothing on another partition. Every other
+/// row belongs to an instance, and its parents and its root, which answers
+/// include, can be on any partition.
+const SELF_CONTAINED: [&str; 3] = [
+    "decision-definitions",
+    "decision-requirements",
+    "process-definitions",
+];
+
 /// What the read `method path` needs; `None` when it is not a read of
 /// projected data.
 fn needs(method: &Method, path: &str) -> Option<Needs> {
@@ -97,24 +107,25 @@ fn needs(method: &Method, path: &str) -> Option<Needs> {
         return None;
     }
     let rest: Vec<&str> = segments.collect();
+    if rest.contains(&"audit-logs") {
+        return None;
+    }
     let search = rest.last() == Some(&"search") || rest.contains(&"statistics");
     let read = *method == Method::GET || (*method == Method::POST && search);
     if !read {
         return None;
     }
-    match rest.first().and_then(|k| k.parse::<u64>().ok()) {
-        // A definition's own rows are on its deployment partition, but what
-        // is counted or searched under it is on every partition.
-        Some(_) if search && resource == "process-definitions" => Some(Needs::All),
-        Some(key) => Some(Needs::One(partition_of(key))),
-        None if search => Some(Needs::All),
-        // `<key>-<n>` names one decision evaluation; anything else is not a
-        // key, and the handler refuses it without a lookup.
-        None => {
-            let key = rest.first()?.split('-').next()?.parse::<u64>().ok()?;
-            Some(Needs::One(partition_of(key)))
-        }
+    if search {
+        return Some(Needs::All);
     }
+    // `<key>-<n>` names one decision evaluation; anything else is not a key,
+    // and the handler refuses it without a lookup.
+    let key = rest.first()?.split('-').next()?.parse::<u64>().ok()?;
+    Some(if SELF_CONTAINED.contains(&resource) {
+        Needs::One(partition_of(key))
+    } else {
+        Needs::All
+    })
 }
 
 /// Who answers a read.
@@ -199,18 +210,21 @@ fn unavailable(detail: &str, instance: &str) -> Response {
 }
 
 impl ServerImpl {
-    async fn voter_stores_current(&self, needs: Needs) -> Result<(), String> {
+    /// Proves, for this one read, that the stores it needs hold everything
+    /// committed before it. A proof is never reused: a projection can stall
+    /// and a store can be replaced right after it.
+    pub(crate) async fn voter_stores_current(&self, needs: Needs) -> Result<(), String> {
         match needs {
             Needs::One(p) if p < self.engine.topology().num_partitions => {
                 self.voter_read_is_current(p, LOCAL_WAIT).await
             }
             // No such partition: every node answers alike.
             Needs::One(_) => Ok(()),
-            Needs::All => self
-                .voter_reads
-                .as_ref()
-                .ok_or("this node keeps no voter read models")?
-                .all_verified(self.engine.topology().num_partitions),
+            Needs::All => {
+                let proofs = (0..self.engine.topology().num_partitions)
+                    .map(|p| Box::pin(self.voter_read_is_current(p, LOCAL_WAIT)));
+                futures_util::future::try_join_all(proofs).await.map(|_| ())
+            }
         }
     }
 
@@ -378,19 +392,28 @@ mod tests {
     fn reads_of_projected_data_are_routed_by_key_or_to_every_partition() {
         let key = (2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
         let one = Some(Needs::One(2));
+        let all = Some(Needs::All);
         let get = |path: String| needs(&Method::GET, &path);
         let post = |path: String| needs(&Method::POST, &path);
-        assert_eq!(get(format!("/v2/process-instances/{key}")), one);
-        assert_eq!(get(format!("/v2/variables/{key}")), one);
-        assert_eq!(get(format!("/v2/decision-instances/{key}-1")), one);
+        for resource in ["process-definitions", "decision-definitions"] {
+            assert_eq!(get(format!("/v2/{resource}/{key}")), one);
+            assert_eq!(get(format!("/v2/{resource}/{key}/xml")), one);
+        }
+        // An instance's parents and root can be on other partitions.
+        assert_eq!(get(format!("/v2/process-instances/{key}")), all);
+        assert_eq!(
+            get(format!("/v2/process-instances/{key}/call-hierarchy")),
+            all
+        );
+        assert_eq!(get(format!("/v2/variables/{key}")), all);
+        assert_eq!(get(format!("/v2/decision-instances/{key}-1")), all);
         assert_eq!(
             get(format!(
                 "/v2/process-instances/{key}/statistics/element-instances"
             )),
-            one
+            all
         );
-        assert_eq!(post(format!("/v2/user-tasks/{key}/variables/search")), one);
-        let all = Some(Needs::All);
+        assert_eq!(post(format!("/v2/user-tasks/{key}/variables/search")), all);
         assert_eq!(post("/v2/process-instances/search".into()), all);
         assert_eq!(post("/v2/jobs/statistics/by-types".into()), all);
         assert_eq!(get("/v2/jobs/statistics/global".into()), all);
@@ -404,6 +427,13 @@ mod tests {
         assert_eq!(post("/v2/process-instances".into()), None);
         assert_eq!(
             post(format!("/v2/process-instances/{key}/cancellation")),
+            None
+        );
+        // A refused command is audited on the node that refused it only.
+        assert_eq!(get(format!("/v2/audit-logs/{key}")), None);
+        assert_eq!(post("/v2/audit-logs/search".into()), None);
+        assert_eq!(
+            post(format!("/v2/user-tasks/{key}/audit-logs/search")),
             None
         );
         assert_eq!(post("/v2/users/search".into()), None);

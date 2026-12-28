@@ -1882,6 +1882,10 @@ pub enum ClientFrame {
     ReadModelPeer {
         corr: u64,
         request: Value,
+        /// The asking node's peer-link receive limit: a larger answer arrives
+        /// as [`ServerFrame::CommandResultSlice`]s that each fit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a

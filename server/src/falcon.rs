@@ -3235,17 +3235,19 @@ async fn handle_client_frame_body(
                 });
             });
         }
-        ClientFrame::ReadModelPeer { corr, request } => {
+        ClientFrame::ReadModelPeer {
+            corr,
+            request,
+            max_reply_bytes,
+        } => {
             // Spawned: a copy or a search must not stall the reader loop.
+            // Sliced: a chunk of a copy or a page of rows can exceed the
+            // message limit of either end, which would close the connection.
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
+            spawn_committed_reply(conn, corr, Some(cap), async move {
                 let (status, body) = server.answer_read_model_peer(request).await;
-                conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(body),
-                });
+                (status, Some(body))
             });
         }
         ClientFrame::RaftReadIndex {

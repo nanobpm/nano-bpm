@@ -477,6 +477,9 @@ pub struct ReadModel {
     /// `remote` exporter mode (#2634), shipped through the configured
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
+    /// Partitions whose staged boot tail held Raft entries (#4603). Kept after
+    /// the exporter takes the tail, because it may hold it behind a pause.
+    boot_deferred_entries: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// Per-partition phase changes to apply inside the staged boot tail
     /// (#3430 review): `(offset into the tail, phase, revision)`, in offset order. See
     /// [`crate::seglog::restore_pending_reseeds_before_tail`].
@@ -595,6 +598,7 @@ impl ReadModel {
                 export_signals,
             })),
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
+            boot_deferred_entries: std::sync::Mutex::default(),
             boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
         }
@@ -753,12 +757,30 @@ impl ReadModel {
         if tail.is_empty() {
             return;
         }
+        if tail
+            .iter()
+            .any(|e| matches!(e, Event::RaftEntryApplied { .. }))
+        {
+            self.boot_deferred_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid);
+        }
         self.boot_redelivery
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(pid)
             .or_default()
             .extend(tail);
+    }
+
+    /// The partitions whose boot left Raft entries to the exporter: their
+    /// stores were behind the engine when the server started (#4603).
+    pub fn partitions_with_deferred_entries(&self) -> std::collections::BTreeSet<u64> {
+        self.boot_deferred_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Takes (and clears) partition `pid`'s staged boot-redelivery tail.

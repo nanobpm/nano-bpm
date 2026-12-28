@@ -5903,6 +5903,10 @@ const BOOT_TAIL_WINDOW: usize = 1024;
 
 /// `base` is the journal position before the tail's first event, when known
 /// (#3611); each window is exported at its own position.
+///
+/// A window never ends inside a Raft entry: the record that closes the entry
+/// carries the instant that dates its events (#4603), so a window grows to the
+/// end of its last entry.
 fn redeliver_boot_tail_windowed(
     pid: u64,
     mut base: Option<u64>,
@@ -5928,8 +5932,20 @@ fn redeliver_boot_tail_windowed(
         window,
         "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
     );
+    let mut entries_left = true;
     while !tail.is_empty() {
-        let n = window.min(tail.len());
+        let mut n = window.min(tail.len());
+        if entries_left {
+            let end = tail
+                .iter()
+                .skip(n - 1)
+                .position(|e| matches!(e, Event::RaftEntryApplied { .. }));
+            match end {
+                Some(more) => n += more,
+                // Not looked for again: a tail without entries stays linear.
+                None => entries_left = false,
+            }
+        }
         // Take the next window in log order and release it from the tail.
         let batch: Vec<Event> = tail.drain(..n).collect();
         if let Some(target) = boot_tail_shrink_target(tail.len(), tail.capacity()) {

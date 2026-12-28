@@ -5,7 +5,7 @@
 //! store of its own beside its owned shards. The default, `owner`, keeps the
 //! read model on a partition's owner only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -27,11 +27,12 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Pause between two attempts to get a copy from a peer.
 const REFILL_WAIT: Duration = Duration::from_secs(2);
-/// How often a partition's store is proven current for searches.
+/// How often a partition's store is proven current for the metrics. Reads
+/// prove it themselves, each time.
 const VERIFY_EVERY: Duration = Duration::from_secs(1);
 /// Bound on one such proof.
 const VERIFY_WAIT: Duration = Duration::from_secs(4);
-/// How long a proof lets searches use the store.
+/// How long the metrics report such a proof.
 const VERIFIED_FOR: Duration = Duration::from_secs(5);
 /// How often a waiter looks at an owned shard's cursor.
 const OWNED_POLL: Duration = Duration::from_millis(5);
@@ -96,7 +97,7 @@ struct VoterShard {
     owned: Option<Arc<ReadStore>>,
     progress: Mutex<Progress>,
     moved: Condvar,
-    /// When the store was last proven current.
+    /// When the store was last proven current, for the metrics only.
     verified: Mutex<Option<Instant>>,
 }
 
@@ -236,6 +237,9 @@ pub(crate) struct VoterReads {
     /// This node's owned shards and its voter shards together.
     view: Arc<ReadModel>,
     shards: Mutex<BTreeMap<u64, Arc<VoterShard>>>,
+    /// Owned partitions whose boot left Raft entries to the exporter, which
+    /// may hold them for as long as exporting is paused.
+    deferred: BTreeSet<u64>,
     handouts: voter_copy::Handouts,
     running: OnceLock<Running>,
 }
@@ -259,12 +263,15 @@ fn newest_generation(dir: &Path, p: u64) -> Option<u64> {
         .max()
 }
 
-/// Deletes a store file with its write-ahead log.
+/// Deletes a store: its file and its history archive, each with its
+/// write-ahead log.
 fn remove_store(path: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(name));
+    for file in [path, &ReadStore::terminal_archive_path(path)] {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = file.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
     }
 }
 
@@ -307,6 +314,7 @@ impl VoterReads {
             db,
             view: Arc::new(ReadModel::from_shards(owned.shards())),
             shards: Mutex::default(),
+            deferred: owned.partitions_with_deferred_entries(),
             handouts: voter_copy::Handouts::default(),
             running: OnceLock::new(),
         });
@@ -351,20 +359,8 @@ impl VoterReads {
         self.shards().get(&p).cloned()
     }
 
-    /// Whether every one of `partitions` partitions was proven current here
-    /// within [`VERIFIED_FOR`].
-    pub(crate) fn all_verified(&self, partitions: u64) -> Result<(), String> {
-        let shards = self.shards();
-        match (0..partitions).find(|p| !shards.get(p).is_some_and(|s| s.is_verified())) {
-            None => Ok(()),
-            Some(p) => Err(format!(
-                "this node's read model of partition {p} is not known to be complete and current"
-            )),
-        }
-    }
-
-    /// Starts filling incomplete stores from peers and proving stores
-    /// current. Called once, inside the runtime, when the routes exist.
+    /// Starts filling incomplete stores from peers and measuring whether
+    /// stores are current. Called once, inside the runtime, when the routes exist.
     pub(crate) fn start(&self, server: &ServerImpl, router: axum::Router) {
         let running = Running {
             server: server.clone(),
@@ -404,6 +400,8 @@ impl VoterReads {
             .ok_or("this node keeps its read models in memory")?;
         let current = newest_generation(&dir, p).unwrap_or(0);
         let incoming = dir.join(format!("read-model.voter.p{p}.incoming"));
+        // A failed attempt's write-ahead log must not apply to the new file.
+        remove_store(&incoming);
         let node = running
             .runtime
             .block_on(running.server.fetch_read_model(p, &incoming))?;
@@ -450,19 +448,30 @@ impl VoterReads {
     /// store in the view.
     fn project(self: &Arc<Self>, shard: &Arc<VoterShard>) -> Result<(), String> {
         let p = shard.partition;
+        let store = self.start_projection(shard)?;
+        if self.view.replace_shard(p, Arc::clone(&store)).is_none() {
+            self.view.add_shard(p, store);
+        }
+        Ok(())
+    }
+
+    /// Starts `shard`'s projection into `p`'s voter store, which the view
+    /// does not show yet.
+    fn start_projection(
+        self: &Arc<Self>,
+        shard: &Arc<VoterShard>,
+    ) -> Result<Arc<ReadStore>, String> {
+        let p = shard.partition;
         let store = self.open_store(p)?;
         let projector = VoterProjector::new(Arc::clone(&store))
             .map_err(|e| format!("reading the voter read model's cursor failed: {e}"))?;
         shard.publish(&projector);
-        if self.view.replace_shard(p, Arc::clone(&store)).is_none() {
-            self.view.add_shard(p, store);
-        }
         let (worker, voter) = (Arc::clone(shard), Arc::downgrade(self));
         std::thread::Builder::new()
             .name(format!("voter-read-{p}"))
             .spawn(move || worker.run(&voter, projector))
             .map_err(|e| format!("starting the voter projection failed: {e}"))?;
-        Ok(())
+        Ok(store)
     }
 
     /// Feeds `journal`, the replica engine of `p` that is about to start, to
@@ -502,8 +511,10 @@ impl VoterReads {
             shard
         } else {
             // Boot has reconciled the owned shard with the journal, so it
-            // holds everything the engine applied.
+            // holds everything the engine applied, except entries left to the
+            // exporter: those move the cursor when they are projected.
             if let (Some(store), Some(index)) = (&owned, applied)
+                && !self.deferred.contains(&p)
                 && let Err(e) = store.cover_raft_index(index)
             {
                 tracing::error!(
@@ -524,7 +535,9 @@ impl VoterReads {
                     "a snapshot skipped entries this node's own read model needs; it is \
                      replaced by a copy of a complete voter's (#4603)"
                 );
-                if let Err(e) = voter.project(&shard) {
+                // The view keeps the owned shard until the copy replaces it: a
+                // read that was admitted before the gap still finds its rows.
+                if let Err(e) = voter.start_projection(&shard) {
                     tracing::error!(partition = p, "voter read model not started: {e}");
                 }
             });
@@ -536,6 +549,15 @@ impl VoterReads {
         };
         journal.set_voter_tap(Arc::clone(&shard.tap));
         self.shards().insert(p, shard);
+    }
+
+    /// Makes the metrics' proof of every partition a fresh one.
+    #[cfg(test)]
+    pub(crate) fn note_all_verified(&self) {
+        for shard in self.shards().values() {
+            *shard.verified.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            assert!(shard.is_verified());
+        }
     }
 
     /// The `/metrics` lines of this node's voter read models.
@@ -552,8 +574,8 @@ impl VoterReads {
             (
                 "current",
                 "gauge",
-                "Whether searches may use this node's read model of the \
-              partition.",
+                "Whether this node's read model of the partition was \
+              recently proven complete and caught up.",
                 String::new(),
             ),
             (
@@ -763,7 +785,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a directory");
         let db = Some(dir.path().join("read-model.sqlite"));
         let store = Arc::new(ReadStore::open(None).expect("opens"));
-        let owned = ReadModel::from_shards(vec![(0, store)]);
+        let owned = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
         let voter = VoterReads::new(&owned, db.clone());
         let mut journal = Journal::in_memory_partition(0);
         apply(&mut journal, 2);
@@ -780,6 +802,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(needed(&shard), Some(9));
+        // A read admitted before the gap must not end up in an empty store.
+        let shown = voter.view().shard_for_partition(0).expect("a shard");
+        assert!(Arc::ptr_eq(&shown, &store));
         drop(voter);
 
         let voter = VoterReads::new(&owned, db);
@@ -790,6 +815,51 @@ mod tests {
         while needed(&shard).is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(voter.all_verified(1).is_err());
+        assert!(!shard.is_verified());
+    }
+
+    /// A paused exporter holds the boot tail, so its entries are not in the
+    /// store although the engine applied them.
+    #[test]
+    fn entries_boot_left_to_the_exporter_are_not_counted_as_projected() {
+        let marker = Event::RaftEntryApplied {
+            index: 2,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 1,
+        };
+        for (tail, covered) in [
+            (vec![marker], false),
+            (vec![Event::DeploymentInstallStagingCleared {}], true),
+            (Vec::new(), true),
+        ] {
+            let store = Arc::new(ReadStore::open(None).expect("opens"));
+            let owned = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
+            owned.stage_boot_redelivery(0, tail.clone());
+            // The server takes the tail for its exporter first.
+            assert_eq!(owned.take_boot_redelivery(0), tail);
+            let voter = VoterReads::new(&owned, None);
+            let mut journal = Journal::in_memory_partition(0);
+            apply(&mut journal, 2);
+            voter.attach_owned(&mut journal);
+            let shard = voter.shard(0).expect("watched");
+            assert_eq!(shard.wait_covers(Some(2), Duration::ZERO), covered);
+            let refs: Vec<&Event> = tail.iter().collect();
+            store.export(&refs).expect("projects");
+            assert!(shard.wait_covers(Some(2), Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn a_discarded_store_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = generation_path(dir.path(), 1, 3);
+        let store = ReadStore::open(Some(&path)).expect("opens");
+        let files = || std::fs::read_dir(dir.path()).expect("lists").count();
+        assert!(files() > 1, "the store has an archive");
+        assert_eq!(newest_generation(dir.path(), 1), Some(3));
+        drop(store);
+        remove_store(&path);
+        assert_eq!(files(), 0);
     }
 }

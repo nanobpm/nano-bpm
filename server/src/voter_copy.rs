@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::*;
 
-/// Raw bytes per chunk; base64 keeps the frame below a megabyte.
+/// Raw bytes per chunk. The peer channel slices an answer that exceeds its
+/// message limit, so this bounds memory, not the frame.
 const CHUNK_BYTES: u64 = 512 * 1024;
 /// A copy nobody read from for this long is deleted.
 const ABANDONED: Duration = Duration::from_secs(300);
@@ -30,6 +31,8 @@ const REQUEST: Duration = Duration::from_secs(30);
 const PREPARE_POLL: Duration = Duration::from_millis(500);
 /// Bound on writing the copy at the source.
 const PREPARE: Duration = Duration::from_secs(3600);
+/// Room for the frame around a request.
+const REQUEST_ENVELOPE: usize = 1024;
 /// File name prefix of the copies a source hands out.
 pub(crate) const COPY_PREFIX: &str = "read-model.copy.";
 
@@ -145,6 +148,20 @@ impl Handouts {
     }
 }
 
+/// Refuses a request that a peer with the smallest supported message limit
+/// could not receive: sending it would close the connection it shares.
+fn check_request_size(request: &serde_json::Value) -> Result<(), String> {
+    let limit =
+        nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES.saturating_sub(REQUEST_ENVELOPE);
+    let len = request.to_string().len();
+    if len > limit {
+        return Err(format!(
+            "the request is too large to forward to another node: {len} bytes, at most {limit}"
+        ));
+    }
+    Ok(())
+}
+
 fn read_chunk(path: &Path, offset: u64) -> std::io::Result<(Vec<u8>, bool)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -214,6 +231,7 @@ impl ServerImpl {
         request: serde_json::Value,
         timeout: Duration,
     ) -> Result<(u16, Option<serde_json::Value>), String> {
+        check_request_size(&request)?;
         let link = tokio::time::timeout(timeout, self.peers.link(node))
             .await
             .map_err(|_| format!("node {node} did not answer the connection"))?
@@ -307,6 +325,14 @@ mod tests {
         assert!(got == content);
         assert!(!path.exists());
         assert!(handouts.chunk(id, 0).is_err());
+    }
+
+    #[test]
+    fn a_request_no_peer_is_sure_to_accept_is_not_sent() {
+        let of = |n: usize| serde_json::Value::String("x".repeat(n));
+        let min = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES;
+        assert!(check_request_size(&of(min / 2)).is_ok());
+        assert!(check_request_size(&of(min)).is_err());
     }
 
     #[test]

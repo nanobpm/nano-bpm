@@ -1924,8 +1924,12 @@ impl PeerLink {
         request: serde_json::Value,
         timeout: Duration,
     ) -> Result<PeerResult, PeerError> {
-        self.request_within(timeout, |corr| ClientFrame::ReadModelPeer { corr, request })
-            .await
+        self.request_within(timeout, |corr| ClientFrame::ReadModelPeer {
+            corr,
+            request,
+            max_reply_bytes: Some(own_reply_limit()),
+        })
+        .await
     }
 
     /// Forwards a job-retries update to the peer that owns the job's partition.

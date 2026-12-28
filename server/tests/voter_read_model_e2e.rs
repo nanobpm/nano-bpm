@@ -314,6 +314,9 @@ fn a_voter_away_longer_than_the_log_comes_back_complete() {
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20".to_string()),
         ("NANOBPMN_RAFT_KEEP_LOGS", "0".to_string()),
         ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".to_string()),
+        // The smallest supported message limit between nodes: the copy and
+        // the forwarded searches are larger than one message.
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".to_string()),
     ]);
     let mut e = Expected::default();
     load(&c, 20, &mut e);

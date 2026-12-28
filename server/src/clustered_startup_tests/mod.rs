@@ -22996,6 +22996,54 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #4603: a proof made for the metrics or an earlier read admits no later one,
+/// because the projection can have stalled since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
+    use crate::voter_route::Needs;
+    let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
+    // Stores that nothing fills: a projection that stalls right away.
+    let partitions = 0..node0.engine.topology().num_partitions;
+    let stores: Vec<_> = partitions
+        .map(|p| {
+            let store = readstore::ReadStore::open(None).expect("opens");
+            (p, Arc::new(store))
+        })
+        .collect();
+    let owned = readstore::ReadModel::from_shards(stores.clone());
+    let voter = voter_read::VoterReads::new(&owned, None);
+    for (p, _) in &stores {
+        let voter = voter.clone();
+        node0
+            .engine_handle_for(*p)
+            .expect("node 0 holds every partition")
+            .with(move |journal| voter.attach_owned(journal))
+            .await;
+    }
+    node0.voter_reads = Some(voter.clone());
+    node0
+        .create_for_stream(Some("intake".into()), None, Default::default())
+        .await
+        .expect("the create commits");
+    voter.note_all_verified();
+    for needs in [Needs::All, Needs::One(0)] {
+        let refused = node0.voter_stores_current(needs).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("did not reach entry")),
+            "{refused:?}"
+        );
+    }
+    // Projected after all: the same reads are admitted.
+    for (_, store) in &stores {
+        store.cover_raft_index(u64::MAX >> 1).expect("records");
+    }
+    for needs in [Needs::All, Needs::One(0)] {
+        assert_eq!(node0.voter_stores_current(needs).await, Ok(()));
+    }
+}
+
 /// #2054: once its partitions are registered, a Raft node's real tick
 /// body (dispatched by [`tick_path`]) proposes through the Raft log: an
 /// expired lease on the leader is reclaimed via the replicated path.

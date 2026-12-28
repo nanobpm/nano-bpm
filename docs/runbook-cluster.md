@@ -229,10 +229,15 @@ retention is off, and history is in the local SQLite read model. It costs CPU an
 disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 
 **What changes.** Any node answers a `/v2` search, statistic or read by key for
-all partitions, from its own store or through another node whose store is
-complete. If no reachable node can answer completely, the read gets HTTP 503,
-never a shorter result. The console and the MCP tools still read the owner only
-(https://github.com/nanobpm/nano-bpm/issues/4808).
+all partitions, from its own stores or through another node whose stores are
+complete. Before each read the node checks with the leaders that its stores
+have caught up. A search or a read of an instance needs the stores of all
+partitions on one node, because parent instances can be on any partition. A
+read of a definition needs only its own partition. If no reachable node can
+answer completely, the read gets HTTP 503, never a shorter result. Audit log
+reads work as without the setting, because a refused command is recorded only
+on the node that refused it. The console and the MCP tools still read the owner
+only (https://github.com/nanobpm/nano-bpm/issues/4808).
 
 **Turn it on** one node at a time, as in a [rolling upgrade](#rolling-upgrade).
 The stores fill in the background, each from a node that is already switched and
@@ -248,7 +253,7 @@ log says `voter read model filled from node N`.
 
 | Metric | Meaning |
 |---|---|
-| `nanobpm_read_model_voter_current` | `1` when searches may use this node's store. Alert when it stays `0`. |
+| `nanobpm_read_model_voter_current` | `1` when this node's store was recently proven complete and caught up. Alert when it stays `0`. |
 | `nanobpm_read_model_voter_complete` | `0` when entries are missing and a copy from another node is needed. |
 | `nanobpm_read_model_voter_log_overruns_total` | Log cleanup went ahead of a slow projection, after `NANOBPMN_READ_MODEL_LOG_HOLD_MS`. **Alert on any increase**: the disk of this node is too slow for the load. |
 | `nanobpm_read_model_voter_queued_events` | Events waiting for the projection. |
