@@ -5,7 +5,8 @@
 //! Two trees are involved:
 //!
 //! * the **model** flow-scope chain — an element's enclosing sub-processes, read
-//!   off [`crate::model::Element::parent`] ([`element_flow_scope_chain`]);
+//!   off [`crate::model::ProcessDefinition::flow_scope_of`]
+//!   ([`element_flow_scope_chain`]);
 //! * the **runtime** element-instance tree — `ProcessInstance::scopes` maps each
 //!   element instance living in a non-root scope to its enclosing scope element
 //!   instance; `0` is the process-level (root) scope.
@@ -16,20 +17,21 @@ use super::*;
 
 /// The model flow-scope chain of `element_id`: the ids of its enclosing
 /// sub-processes, **innermost first** (empty for a process-level element, or an
-/// unknown id). Bounded by the element count, so a malformed cyclic `parent`
+/// unknown id). A nested ad-hoc container is part of the chain although it is
+/// not in the element graph. Each scope is listed once, so a malformed cyclic `parent`
 /// chain cannot loop forever.
 pub(crate) fn element_flow_scope_chain(
     def: &crate::model::ProcessDefinition,
     element_id: &str,
 ) -> Vec<ElementId> {
     let mut chain = Vec::new();
-    let mut current = def.element(element_id).and_then(|e| e.parent.clone());
+    let mut current = def.flow_scope_of(element_id);
     while let Some(parent) = current {
-        if chain.len() > def.elements.len() || chain.contains(&parent) {
+        if chain.iter().any(|s| s == parent) {
             break;
         }
-        current = def.element(&parent).and_then(|e| e.parent.clone());
-        chain.push(parent);
+        chain.push(parent.to_string());
+        current = def.flow_scope_of(parent);
     }
     chain
 }

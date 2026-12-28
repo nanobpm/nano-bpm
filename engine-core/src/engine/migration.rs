@@ -1663,6 +1663,21 @@ pub(crate) fn compensation_boundary_type_change(
     }
 }
 
+/// The flow scopes a compensation subscription of `activity_id` is nested in,
+/// **innermost first**: its model flow-scope chain plus the `#innerInstance`
+/// level between an ad-hoc container and its activities, which records a scope
+/// subscription of its own (#633).
+fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<ElementId> {
+    let mut chain: Vec<ElementId> = Vec::new();
+    for scope in super::flow_scope::element_flow_scope_chain(def, activity_id) {
+        if is_adhoc_container(def, &scope) {
+            chain.push(super::adhoc::adhoc_inner_instance_id(&scope));
+        }
+        chain.push(scope);
+    }
+    chain
+}
+
 /// The compensation boundary events attached to `activity_id` (sorted by id).
 fn compensation_boundaries_of<'a>(
     def: &'a ProcessDefinition,
@@ -1793,8 +1808,8 @@ pub(crate) fn plan_compensation_migration(
                     .is_some_and(|e| e.multi_instance.is_some())
             })),
         });
-        let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
-        let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
+        let source_chain = compensation_scope_chain(source_def, &sub.element_id);
+        let target_chain = compensation_scope_chain(target_def, target_activity);
         for level in 0..source_chain.len().max(target_chain.len()) {
             match (source_chain.get(level), target_chain.get(level)) {
                 (Some(s), Some(t)) => {

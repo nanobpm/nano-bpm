@@ -10,6 +10,7 @@ fn classifies_adhoc_lifecycle_events() {
             child_key: 3,
             local_variables: Default::default(),
             path_seed: Default::default(),
+            path_root: None,
         }),
         Some("tool_activation")
     );

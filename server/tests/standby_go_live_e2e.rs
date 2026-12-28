@@ -25,6 +25,7 @@ mod ports;
 #[cfg(target_os = "linux")]
 mod power_loss;
 mod server_guard;
+mod standby_write_pause;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -49,8 +50,9 @@ const LEADER: &str = "http://new.example.com";
 /// a standby for the drain.
 const DRAIN_TIMEOUT: &str = "NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS";
 const CRASH: &str = "NANOBPMN_DEBUG_HANDOVER_CRASH";
-/// No periodic snapshot, so no compaction moves events out of the hot journal
-/// and a test can read the whole history from it, however slowly it ran.
+/// No periodic snapshot, so only the go-live's checkpoints move events out of
+/// the hot journal, and [`whole_journal`] finds them all, however slowly a test
+/// ran.
 const WHOLE_JOURNAL: (&str, &str) = ("NANOBPMN_SNAPSHOT_INTERVAL_MS", "0");
 
 /// A source's and a standby's directories, removed at the end.
@@ -264,10 +266,36 @@ struct Node {
     port: u16,
     /// How long one start may take.
     budget: Duration,
+    /// What the server printed to stdout so far.
+    log: Log,
     /// What the server wrote to stderr so far.
     stderr: Arc<Mutex<String>>,
     /// Disconnected once all of stderr is in `stderr`.
     stderr_end: std::sync::mpsc::Receiver<()>,
+}
+
+/// What a process printed so far, line by line, with the time it was read.
+type Log = Arc<Mutex<Vec<(Instant, String)>>>;
+
+/// Collects what `child` prints; the ports it reports are also sent.
+fn watch(child: &mut ServerGuard) -> (Log, std::sync::mpsc::Receiver<u16>) {
+    let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
+    let (tx, ports) = std::sync::mpsc::channel();
+    let log = Log::default();
+    let lines = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while out.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let at = Instant::now();
+            let text = line.trim().to_string();
+            if let Some(p) = text.strip_prefix("LISTENING_PORT=") {
+                let _ = tx.send(p.parse().unwrap());
+            }
+            lines.lock().unwrap().push((at, text));
+            line.clear();
+        }
+    });
+    (log, ports)
 }
 
 impl Node {
@@ -282,6 +310,7 @@ impl Node {
             .env("NANOBPMN_DEBUG_BASE_COPY", "1")
             .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
             .env("NANOBPMN_CLUSTER_SECRET", SECRET)
+            .env("NO_COLOR", "1")
             .envs(env.iter().copied());
         command
     }
@@ -346,22 +375,13 @@ impl Node {
                 line.clear();
             }
         });
-        let mut out = BufReader::new(child.child_mut().stdout.take().unwrap());
-        let (tx, ports) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            while out.read_line(&mut line).is_ok_and(|n| n > 0) {
-                if let Some(p) = line.trim().strip_prefix("LISTENING_PORT=") {
-                    let _ = tx.send(p.parse().unwrap());
-                }
-                line.clear();
-            }
-        });
+        let (log, ports) = watch(&mut child);
         Self {
             child: Some(child),
             ports,
             port: 0,
             budget,
+            log,
             stderr,
             stderr_end,
         }
@@ -627,8 +647,13 @@ fn json(raw: &str) -> serde_json::Value {
 
 /// Creates one instance; its key when the server acknowledged it.
 fn create(port: u16) -> Option<String> {
-    let body = r#"{"processDefinitionId":"demo"}"#;
-    let (status, raw) = request(port, "POST", "/v2/process-instances", body)?;
+    create_of(port, "demo")
+}
+
+/// [`create`] for the process `id`.
+fn create_of(port: u16, id: &str) -> Option<String> {
+    let body = format!(r#"{{"processDefinitionId":"{id}"}}"#);
+    let (status, raw) = request(port, "POST", "/v2/process-instances", &body)?;
     (status == 200).then(|| {
         json(&raw)["processInstanceKey"]
             .as_str()
@@ -645,8 +670,13 @@ fn create_n(port: u16, n: usize) -> BTreeSet<String> {
 
 /// Activates up to `max` jobs and returns their keys.
 fn activate(port: u16, max: usize, lock_ms: u64) -> BTreeSet<String> {
+    activate_of(port, "demo-work", max, lock_ms)
+}
+
+/// [`activate`] for jobs of type `job_type`.
+fn activate_of(port: u16, job_type: &str, max: usize, lock_ms: u64) -> BTreeSet<String> {
     let body = format!(
-        r#"{{"type":"demo-work","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
+        r#"{{"type":"{job_type}","maxJobsToActivate":{max},"timeout":{lock_ms},"requestTimeout":-1}}"#
     );
     let (status, raw) = request(port, "POST", "/v2/jobs/activation", &body).unwrap();
     assert_eq!(status, 200, "{raw}");
@@ -978,9 +1008,9 @@ fn a_go_live_under_load_moves_everything_once() {
 
     // In the journals: one creation per instance, one completion per job.
     drop((source, leader));
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
+    let events = whole_journal(&pair.standby_dir());
     let (mut created, mut completed) = (BTreeSet::new(), BTreeSet::new());
-    for e in &end.events {
+    for e in &events {
         match e {
             Event::ProcessInstanceCreated { instance_key, .. } => {
                 assert!(created.insert(*instance_key));
@@ -1045,7 +1075,7 @@ const TIMER_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>"#;
 
-/// Deploys one BPMN resource and checks that the server accepted it.
+/// Deploys the BPMN model `xml` as the resource `name`.
 fn deploy(port: u16, name: &str, xml: &str) {
     let body = format!(
         "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"{name}\"\r\n\
@@ -1062,6 +1092,19 @@ fn deploy(port: u16, name: &str, xml: &str) {
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+
+/// Every event of `dir` from the first: go-live moves the ones before its
+/// checkpoint to the cold archive.
+fn whole_journal(dir: &Path) -> Vec<Event> {
+    let (mut events, archived) = seglog::read_cold_prefix(dir).unwrap();
+    let (_, hot) = seglog::recover(dir).unwrap();
+    let first = hot.total_events - hot.events.len() as u64;
+    assert!(first <= archived || first == 0, "a gap in the journal");
+    events.truncate(first as usize);
+    events.extend(hot.events);
+    assert_eq!(events.len() as u64, hot.total_events, "the whole journal");
+    events
 }
 
 /// Timers that come due before, during and after the switch each fire once.
@@ -1100,15 +1143,10 @@ fn timers_around_a_go_live_fire_once() {
         Some(Record::Leading { ticket, .. }) => ticket.position as usize,
         other => panic!("{other:?}"),
     };
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
-    assert_eq!(
-        end.events.len() as u64,
-        end.total_events,
-        "the whole journal"
-    );
+    let events = whole_journal(&pair.standby_dir());
     let mut fired = BTreeSet::new();
     let mut before = 0;
-    for (i, e) in end.events.iter().enumerate() {
+    for (i, e) in events.iter().enumerate() {
         if let Event::TimerTriggered { timer_key, .. } = e {
             assert!(fired.insert(*timer_key), "a timer fired twice");
             before += usize::from(i < fence);
@@ -2088,6 +2126,23 @@ fn a_new_comparison_ends_an_unfinished_drain() {
     assert_eq!(pair.leaders(), (true, false));
 }
 
+/// Work that blocks the standby for longer than the source keeps a comparison
+/// nobody asks about, such as a refreshed checkpoint of large data, does not
+/// end the comparison.
+#[test]
+fn a_round_longer_than_the_comparison_lease_does_not_end_it() {
+    let pair = Pair::new("long-round");
+    let mut source = pair.source(&[(CRASH, "source-short-lease")]);
+    create_n(source.port, 1);
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-round-stalls")]);
+    assert!(err.contains("the round stalls"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(pair.leaders(), (false, true));
+}
+
 /// Once the source has compared the histories, no new comparison can take the
 /// retention hold away before the fence is durable.
 #[test]
@@ -3015,16 +3070,11 @@ fn move_a_loaded_node(tag: &str, source_bin: &Path) {
 
     // In the new node's journal: every instance once, and every user task,
     // timer and job settled once.
-    let (_, end) = seglog::recover(&pair.standby_dir()).unwrap();
-    assert_eq!(
-        end.events.len() as u64,
-        end.total_events,
-        "the whole journal"
-    );
+    let events = whole_journal(&pair.standby_dir());
     let (mut created, mut finished) = (BTreeSet::new(), BTreeSet::new());
     // Each settlement, keyed by its own key, to the instance that owns it.
     let (mut fired, mut jobs, mut tasks) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for e in &end.events {
+    for e in &events {
         match e {
             Event::ProcessInstanceCreated { instance_key, .. } => {
                 assert!(created.insert(instance_key.to_string()), "created twice");

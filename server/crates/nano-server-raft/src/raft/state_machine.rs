@@ -1363,7 +1363,12 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
-        write_result.map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        if let Err(e) = write_result {
+            // No pointer names this body yet, so a failed directory barrier must
+            // not leave it behind (#4610).
+            let _ = std::fs::remove_file(&path);
+            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+        }
 
         // Writable: Windows' FlushFileBuffers rejects a read-only handle.
         let file = std::fs::OpenOptions::new()

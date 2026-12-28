@@ -391,6 +391,42 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
     Ok(())
 }
 
+/// Writes a snapshot at the standby's own position and compacts the journal
+/// before it, like the server's periodic checkpoint. A start then replays only
+/// what follows, not everything since the base copy (#4537). `engine` has
+/// applied the whole journal. Events the read model has not projected (from
+/// `projected` on) stay in the journal; `projected` must be durable there
+/// (`ReadStore::sync_exported_position`), or a power loss drops both copies.
+/// It fails when a segment that the snapshot and the read model both cover is
+/// still in the journal, for example because the disk is too full to archive
+/// it: a go-live would replay it inside the write pause.
+pub fn checkpoint(
+    seg: &mut ActiveSegment,
+    engine: &nanobpmn_engine_core::Engine,
+    projected: u64,
+) -> io::Result<()> {
+    let position = seg.seal()?.end;
+    let shared = Arc::clone(seg.shared());
+    if crate::basecopy::latest_snapshot_covered(&shared.dir)? < position {
+        seglog::write_snapshot(&shared.dir, engine.snapshot(), position)?;
+    }
+    let watermark = position.min(projected);
+    seglog::compact(&shared, watermark);
+    // The files, not the count: compaction goes on when one cannot be deleted.
+    // They tile the journal up to `position`, and go oldest first.
+    let left = seglog::list_sealed(&shared.dir)?;
+    if let Some((_, path)) = left.first() {
+        let end = left.get(1).map_or(position, |(start, _)| *start);
+        if end <= watermark {
+            return Err(io::Error::other(format!(
+                "{} is covered up to {watermark} but was not compacted (see the log)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 
