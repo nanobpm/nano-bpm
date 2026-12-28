@@ -169,3 +169,57 @@ async fn large_rpcs_to_a_stalled_follower_are_bounded() {
     );
     parity_shutdown(nodes, serve).await;
 }
+
+/// #4706 review: every inbound snapshot chunk and `/cluster` join probes the
+/// hosted engines. A probe whose caller gave up on a stalled engine counts
+/// towards the engine's cap until the engine reaches it, so retries never grow
+/// its queue, and a refused probe is unknown like a timed-out one. Red before
+/// the fix: every abandoned probe stayed queued.
+#[tokio::test]
+async fn abandoned_feature_probes_of_a_stalled_engine_are_bounded() {
+    use nano_server_runtime::deepthi::MAX_QUEUED_BOUNDED_JOBS;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology);
+    let handle = server.engine_handle_for(0).expect("partition 0 hosted");
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+    handle.spawn_job(move |_journal| {
+        let _ = in_tx.send(());
+        let _ = gate_rx.recv();
+    });
+    in_rx.await.expect("the engine is stalled");
+    let queued = || {
+        handle
+            .stats()
+            .hi_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+
+    // Each caller gives up as soon as its probe is queued.
+    for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+        let probe = std::pin::pin!(server.required_cluster_features());
+        let _ = futures_util::FutureExt::now_or_never(probe);
+    }
+    let held = queued();
+    let refused =
+        futures_util::FutureExt::now_or_never(Box::pin(server.required_cluster_features()));
+    gate_tx.send(()).expect("release the engine");
+    assert_eq!(held, MAX_QUEUED_BOUNDED_JOBS, "abandoned probes are capped");
+    assert_eq!(refused, Some(None), "a refused probe is unknown, at once");
+
+    assert!(eventually(|| queued() == 0).await, "the engine drains");
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(Vec::new()),
+        "a drained engine answers probes again"
+    );
+}
