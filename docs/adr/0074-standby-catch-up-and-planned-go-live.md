@@ -617,8 +617,11 @@ I2 and I3 are split in two, and an end-to-end test of the whole path is https://
   manifest records a base position, a snapshot coverage and a read-model
   digest per partition. Writes wait during the pause. It lasts at most
   500 ms for the shards to catch up, plus the time to pin the stores; if
-  they do not catch up, the copy releases the writer and tries again, for
-  30 s in all.
+  they do not catch up, or a store stays busy, the copy releases the writer
+  and tries again, for 30 s in all.
+- **One layout.** A directory that holds files of the other layout (one
+  partition beside several, or the reverse) is refused: its copy would leave
+  data behind.
 - **Format.** Such a manifest has version 2, which an older release refuses.
   The manifest of a single-partition copy is unchanged (version 1).
 - **Opening it.** The node must run with the source's `NANOBPMN_PARTITIONS`.

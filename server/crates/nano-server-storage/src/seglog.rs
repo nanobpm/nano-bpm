@@ -835,14 +835,25 @@ struct GateState {
 
 impl WriteGate {
     fn wait(&self, blocked: impl Fn(&GateState) -> bool) -> std::sync::MutexGuard<'_, GateState> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_from(self.lock(), blocked)
+    }
+
+    fn wait_from<'a>(
+        &self,
+        state: std::sync::MutexGuard<'a, GateState>,
+        blocked: impl Fn(&GateState) -> bool,
+    ) -> std::sync::MutexGuard<'a, GateState> {
         self.changed
             .wait_while(state, |s| blocked(s))
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn update(&self, change: impl FnOnce(&mut GateState)) {
-        change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        change(&mut self.lock());
         self.changed.notify_all();
     }
 
@@ -850,12 +861,21 @@ impl WriteGate {
     /// when a pause is held: the async writer flushes its acknowledged tail
     /// there, so a pause does not widen its power-loss window.
     pub(crate) fn enter(&self, before_wait: impl FnOnce()) -> WriteCycle<'_> {
-        let paused = self.state.lock().unwrap_or_else(|e| e.into_inner()).pauses > 0;
-        if paused {
+        // One guard from the check to `writing`: a pause arriving in between
+        // would hold the cycle back without `before_wait`.
+        let mut state = self.lock();
+        if state.pauses > 0 {
+            drop(state);
             before_wait();
+            state = self.lock();
         }
-        self.wait(|s| s.pauses > 0).writing = true;
+        self.wait_from(state, |s| s.pauses > 0).writing = true;
         WriteCycle(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.lock().pauses > 0
     }
 
     /// Stops new write cycles and waits for the running one to end. Writes
@@ -1309,7 +1329,7 @@ fn write_pphead(path: &Path, per_partition_active_start: &[u64]) {
     }
 }
 
-fn read_pphead(path: &Path) -> Option<Vec<u64>> {
+pub(crate) fn read_pphead(path: &Path) -> Option<Vec<u64>> {
     decode_counts(&fs::read_to_string(path).ok()?)
 }
 
@@ -7019,6 +7039,40 @@ pub(crate) mod tests {
             next.join().unwrap();
         });
         assert_eq!(written.load(Ordering::Acquire), 2);
+    }
+
+    /// #4343: a cycle that a pause holds back has always flushed first, also
+    /// when the pause arrives while the cycle starts.
+    #[test]
+    fn a_held_back_cycle_has_always_flushed() {
+        for round in 0..5_000 {
+            let gate = WriteGate::default();
+            use std::sync::atomic::AtomicBool;
+            let (flushed, entered) = (AtomicBool::new(false), AtomicBool::new(false));
+            let start = std::sync::Barrier::new(2);
+            let silent = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    let cycle = gate.enter(|| flushed.store(true, Ordering::Release));
+                    entered.store(true, Ordering::Release);
+                    drop(cycle);
+                });
+                start.wait();
+                let pause = gate.pause();
+                let held = std::time::Instant::now();
+                let mut silent = false;
+                while !flushed.load(Ordering::Acquire) && !entered.load(Ordering::Acquire) {
+                    if held.elapsed() > std::time::Duration::from_secs(10) {
+                        silent = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                drop(pause);
+                silent
+            });
+            assert!(!silent, "round {round}: held back without a flush");
+        }
     }
 
     /// #4426: the boot path and `durable_engine_for` rebuild partitions from

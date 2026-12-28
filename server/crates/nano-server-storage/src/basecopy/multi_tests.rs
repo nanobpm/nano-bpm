@@ -234,6 +234,43 @@ fn a_copy_under_load_waits_for_every_shard() {
     }
 }
 
+/// A store that stays busy past the drain limit does not keep the journal
+/// writer paused: the copy lets go and tries again.
+#[test]
+fn a_busy_shard_does_not_hold_the_writer() {
+    let mut node = MultiNode::loaded("multi-busy");
+    let (shared, shards) = (Arc::clone(&node.shared), node.shards.clone());
+    let dest = temp_dir("multi-busy-dest");
+    std::thread::scope(|scope| {
+        let busy = shards[1].1.copy_barrier();
+        let copy = scope.spawn(|| {
+            create_multi_base_copy(
+                &shared,
+                shared.try_checkpoint_permit().unwrap(),
+                &shards,
+                &dest,
+                &BaseCopySources::default(),
+                &|_| {},
+            )
+        });
+        while !shared.write_gate.is_paused() {
+            std::thread::yield_now();
+        }
+        let (wrote, written) = std::sync::mpsc::channel();
+        let writer = scope.spawn(move || {
+            node.instances(0, 1);
+            wrote.send(()).unwrap();
+            node
+        });
+        let in_time = written.recv_timeout(Duration::from_secs(10));
+        drop(busy);
+        writer.join().unwrap().export_all();
+        copy.join().unwrap().unwrap();
+        in_time.expect("the write went through while the shard was busy");
+    });
+    verify_base_copy(&dest).unwrap();
+}
+
 #[test]
 fn a_damaged_shard_or_manifest_is_refused() {
     let node = MultiNode::loaded("multi-damaged");
@@ -252,6 +289,13 @@ fn a_damaged_shard_or_manifest_is_refused() {
     short.partitions.pop();
     write(&short);
     assert!(corrupt(), "a missing partition");
+    // The same with the totals adjusted, as they are when the removed
+    // partition stood at 0: only the copied journal still knows its count.
+    let removed = manifest.partitions[1].base_position;
+    short.base_position -= removed;
+    short.read_model_position -= removed;
+    write(&short);
+    assert!(corrupt(), "a missing partition the totals do not show");
     let mut digest = manifest.clone();
     digest.partitions[1].read_model_digest = digest.partitions[0].read_model_digest.clone();
     write(&digest);
@@ -321,9 +365,23 @@ fn a_copy_needs_every_shard_and_one_layout() {
         &|_| {},
     );
     assert!(single.is_err());
-    // A snapshot of the single-partition layout beside this one.
-    fs::write(node.dir.join("snapshot.00000000000000000001.bin"), b"x").unwrap();
-    let e = copy(&node.shards).unwrap_err().to_string();
-    assert!(e.contains("NANOBPMN_PARTITIONS"), "{e}");
+    // Any one file of the single-partition layout beside this one.
+    for name in [
+        "snapshot.00000000000000000001.bin",
+        "read-model.sqlite",
+        "read-model.sqlite-wal",
+        "read-model.terminal-archive.sqlite",
+        "read-model.terminal-archive.sqlite-journal",
+        "journal.rebase-floor",
+        "journal.backfill-floor",
+    ] {
+        fs::write(node.dir.join(name), b"x").unwrap();
+        let e = copy(&node.shards).unwrap_err().to_string();
+        assert!(
+            e.contains(name) && e.contains("NANOBPMN_PARTITIONS"),
+            "{name}: {e}"
+        );
+        fs::remove_file(node.dir.join(name)).unwrap();
+    }
     assert!(verify_base_copy(&dest).is_err(), "no usable copy is left");
 }

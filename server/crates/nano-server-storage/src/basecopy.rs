@@ -76,7 +76,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::Engine;
-use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::{CopyBarrier, ReadStore};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -260,8 +260,17 @@ fn is_shard_store(name: &str) -> bool {
 /// A file only the other layout writes: such a directory was run both with
 /// one partition and with several, and its copy would leave data behind.
 fn is_other_layout(name: &str, partitioned: bool) -> bool {
+    // A sidecar left without its database belongs to that database's layout.
+    let name = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
     if partitioned {
-        return seglog::is_snap_file(name).is_some();
+        return seglog::is_snap_file(name).is_some()
+            || name == "journal.rebase-floor"
+            || name == "journal.backfill-floor"
+            || name == READ_MODEL_NAME
+            || name == terminal_archive_file(READ_MODEL_NAME);
     }
     name == MULTI_SNAP_NAME
         || name == PPHEAD_NAME
@@ -601,21 +610,19 @@ fn create(
     let pinned = loop {
         {
             // Several partitions: no new events, and every shard at the end of
-            // its own. The shards keep projecting, so their barriers come
-            // after; both guards end with this attempt.
+            // its own. Both guards end with this attempt.
             let paused_at = Instant::now();
             let _pause = (shared.partitions() > 0).then(|| shared.write_gate.pause());
-            let drained = drain(shared, stores);
-            let _barriers: Vec<_> = stores.iter().map(|s| s.copy_barrier()).collect();
+            let barriers = stop_stores(shared, stores);
             let appending = sources
                 .external
                 .iter()
                 .find(|(_, d)| crate::history_archive::in_flight_appends(d) > 0)
                 .map(|(label, _)| format!("an append to the {label} archive is still in flight"));
-            let busy = if drained {
+            let busy = if barriers.is_some() {
                 appending
             } else {
-                Some("the read model has not projected the whole journal".to_string())
+                Some("the read model is busy or has not projected the whole journal".to_string())
             };
             match busy {
                 None => {
@@ -651,21 +658,41 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// (#4343). A longer backlog is worked off over several short pauses.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
-/// Waits, with the writer paused, until every shard has projected all events
-/// of its partition; `false` when that takes longer than [`DRAIN_WAIT`].
-/// Always `true` for a single partition, whose cursor may be anywhere.
-fn drain(shared: &SegShared, stores: &[&ReadStore]) -> bool {
+/// Takes the copy barrier of every store. With several partitions the journal
+/// writer is paused, so this first waits until every shard has projected all
+/// events of its partition, and gives up (`None`) after [`DRAIN_WAIT`]: it only
+/// polls, because a wait for a lock of a busy store has no bound.
+fn stop_stores<'a>(shared: &SegShared, stores: &[&'a ReadStore]) -> Option<Vec<CopyBarrier<'a>>> {
+    if shared.partitions() == 0 {
+        // The cursor may be anywhere, and nothing waits for this.
+        return Some(stores.iter().map(|s| s.copy_barrier()).collect());
+    }
     let give_up = Instant::now() + DRAIN_WAIT;
-    let totals = shared.per_partition_totals();
-    totals.iter().zip(stores).all(|(total, store)| {
-        while (store.exported_position() as u64) < *total {
-            if Instant::now() >= give_up {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+    for (total, store) in shared.per_partition_totals().into_iter().zip(stores) {
+        poll_until(give_up, || {
+            store
+                .try_exported_position()
+                .filter(|at| *at as u64 >= total)
+        })?;
+    }
+    // The shards project until here, so their barriers come after.
+    stores
+        .iter()
+        .map(|store| poll_until(give_up, || store.try_copy_barrier()))
+        .collect()
+}
+
+/// Polls `ready` until it returns a value, or `None` once `give_up` passed.
+fn poll_until<T>(give_up: Instant, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(value) = ready() {
+            return Some(value);
         }
-        true
-    })
+        if Instant::now() >= give_up {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Fails when the WAL of any store still pinned grew past `budget`.
@@ -1733,8 +1760,9 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
     };
     if manifest.version != version {
         return Err(BaseCopyError::Corrupt(format!(
-            "manifest version {} (this build reads {MANIFEST_VERSION})",
-            manifest.version
+            "manifest version {} with {} partition(s) listed (this build expects {version})",
+            manifest.version,
+            manifest.partitions.len()
         )));
     }
     reject_unlisted(dir, &manifest)?;
@@ -1773,6 +1801,16 @@ pub fn verify_base_copy(dir: &Path) -> Result<Manifest, BaseCopyError> {
             digest,
         )?;
     } else {
+        // The copied journal knows how many partitions it has, so a manifest
+        // that lists fewer (even one that stood at 0) is caught here.
+        let counts = seglog::read_pphead(&dir.join(PPHEAD_NAME)).map(|c| c.len());
+        if counts != Some(manifest.partitions.len()) {
+            return Err(BaseCopyError::Corrupt(format!(
+                "the manifest lists {} partitions, {PPHEAD_NAME} holds the counts of {}",
+                manifest.partitions.len(),
+                counts.map_or_else(|| "none".to_string(), |n| n.to_string())
+            )));
+        }
         for (index, p) in (0u64..).zip(&manifest.partitions) {
             if p.partition != index {
                 return Err(BaseCopyError::Corrupt(format!(
