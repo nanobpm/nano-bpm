@@ -42,7 +42,7 @@ pub(super) fn task(id: &str, attrs: &str) -> String {
 }
 
 /// Task `id` with compensation handler `undo-{id}`.
-fn compensable_task(id: &str) -> String {
+pub(super) fn compensable_task(id: &str) -> String {
     format!(
         r#"{}<bpmn:boundaryEvent id="{id}-comp" attachedToRef="{id}"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
            {}<bpmn:association id="{id}-assoc" sourceRef="{id}-comp" targetRef="undo-{id}" />"#,

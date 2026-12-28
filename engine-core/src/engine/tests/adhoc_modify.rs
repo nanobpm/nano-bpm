@@ -2,7 +2,7 @@
 //! container, so the container drains once its other tools finish. Zeebe has no
 //! separate bookkeeping to release: its container counts its active children,
 //! and a terminated path is no longer one.
-use super::adhoc_compensation::{activating, model, task, Run};
+use super::adhoc_compensation::{activating, compensable_task, model, task, Run};
 use super::*;
 
 const AGENT: &str =
@@ -117,6 +117,105 @@ fn a_container_completes_after_a_modification_terminated_one_of_its_tools() {
     }
 }
 
+/// Ending an `#innerInstance` by key nests its tool's termination, and all that
+/// is inside the tool, in its own TERMINATING/TERMINATED pair (depth-first).
+#[test]
+fn terminating_an_inner_instance_terminates_parent_before_child() {
+    let mut run = declarative(r#"["B","sub"]"#, &(task("B", "") + SUB));
+    let work = eik(&run, "work");
+    let tool = scope(&run, work);
+    let inner = scope(&run, tool);
+    let order: Vec<(bool, Key)> = modify(&mut run, &[], &[inner], &[])
+        .iter()
+        .filter_map(|e| match e {
+            Event::ElementTerminating {
+                element_instance_key,
+                ..
+            } => Some((true, *element_instance_key)),
+            Event::ElementTerminated {
+                element_instance_key,
+                ..
+            } => Some((false, *element_instance_key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (true, inner),
+            (true, tool),
+            (true, work),
+            (false, work),
+            (false, tool),
+            (false, inner),
+        ]
+    );
+}
+
+/// `sub`: compensable `A`, then `work`.
+fn compensable_sub() -> String {
+    format!(
+        r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}{}
+             <bpmn:sequenceFlow id="i1" sourceRef="ss" targetRef="A" />
+             <bpmn:sequenceFlow id="i2" sourceRef="A" targetRef="work" /></bpmn:subProcess>"#,
+        compensable_task("A"),
+        task("work", "")
+    )
+}
+
+/// The activities whose completion can still be compensated.
+fn compensable(run: &Run) -> Vec<String> {
+    let instance = run.engine.instance(run.inst).unwrap();
+    let ids = instance.compensable.iter();
+    ids.map(|s| s.element_id.to_string()).collect()
+}
+
+/// A terminated sub-process tool takes the compensation of its completed
+/// activities with it, however the modification names it.
+#[test]
+fn a_terminated_subprocess_tool_is_not_compensable() {
+    for by in ["work", "tool", "inner"] {
+        let mut run = declarative(r#"["B","sub"]"#, &(task("B", "") + &compensable_sub()));
+        run.complete("A");
+        assert_eq!(compensable(&run), ["A"]);
+        let work = eik(&run, "work");
+        let tool = scope(&run, work);
+        let key = match by {
+            "work" => work,
+            "tool" => tool,
+            _ => scope(&run, tool),
+        };
+        modify(&mut run, &[], &[key], &[]);
+        assert!(compensable(&run).is_empty(), "{by}: A's scope is gone");
+        run.complete("B");
+        run.complete("next");
+        assert!(run.done(), "{by}: nothing is compensated");
+    }
+}
+
+/// Ending the inner instance an execution path started in clears what is inside
+/// it, not what the path's still running branch completed.
+#[test]
+fn a_terminated_inner_instance_keeps_the_compensation_of_its_running_path() {
+    let inner = compensable_sub()
+        + &signal_boundary("sub")
+        + &compensable_task("late")
+        + &task("D", "")
+        + r#"<bpmn:sequenceFlow id="lf" sourceRef="late" targetRef="D" />"#;
+    let mut run = Run::start(signal_model(&inner));
+    agent_turn(&mut run, &["sub"]);
+    run.complete("A");
+    broadcast(&mut run);
+    run.complete("late");
+    assert_eq!(compensable(&run), ["A", "late"]);
+    let path_start = scope(&run, scope(&run, eik(&run, "work")));
+    modify(&mut run, &[], &[path_start], &[]);
+    assert_eq!(compensable(&run), ["late"], "D's path is still running");
+    assert_only_live_members(&run);
+    run.complete("D");
+    assert_eq!(run.open("agent").len(), 1);
+}
+
 /// The agent is asked for its next turn when the surviving tool finishes, not
 /// by the termination (Zeebe re-creates the job after a completed path only).
 #[test]
@@ -199,13 +298,9 @@ fn a_container_waits_for_a_tool_a_modification_activated() {
     }
 }
 
-/// Tool `C` with a non-interrupting boundary parked on the activation budget.
-fn parked_boundary() -> Run {
-    let inner = two_tasks()
-        + &task("late", "")
-        + r#"<bpmn:boundaryEvent id="nb" attachedToRef="C" cancelActivity="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:boundaryEvent>
-             <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="late" />"#;
-    let def = crate::bpmn::parse_bpmn(&format!(
+/// An agent container in a model that declares the signal `sig`.
+fn signal_model(inner: &str) -> ProcessDefinition {
+    crate::bpmn::parse_bpmn(&format!(
         r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
           <bpmn:signal id="Sig" name="sig" />
           <bpmn:process id="p"><bpmn:startEvent id="s" />
@@ -216,15 +311,32 @@ fn parked_boundary() -> Run {
         task("next", "")
     ))
     .unwrap()
-    .remove(0);
-    let mut run = Run::start(def);
-    agent_turn(&mut run, &["B", "C"]);
-    run.engine.set_activation_budget_for_test(0);
+    .remove(0)
+}
+
+/// Non-interrupting signal boundary `nb` on tool `host`, handled by `late`.
+fn signal_boundary(host: &str) -> String {
+    format!(
+        r#"<bpmn:boundaryEvent id="nb" attachedToRef="{host}" cancelActivity="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:boundaryEvent>
+           <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="late" />"#
+    )
+}
+
+fn broadcast(run: &mut Run) {
     run.apply(Command::BroadcastSignal {
         signal_key: None,
         signal_name: "sig".into(),
         variables: BTreeMap::new(),
     });
+}
+
+/// Tool `C` with a non-interrupting boundary parked on the activation budget.
+fn parked_boundary() -> Run {
+    let def = signal_model(&(two_tasks() + &task("late", "") + &signal_boundary("C")));
+    let mut run = Run::start(def);
+    agent_turn(&mut run, &["B", "C"]);
+    run.engine.set_activation_budget_for_test(0);
+    broadcast(&mut run);
     run.engine
         .set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
     assert_eq!(run.engine.active_incidents().len(), 1, "nb is parked");

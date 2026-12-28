@@ -1315,17 +1315,41 @@ impl Engine {
                 self.emit(log, event);
             }
         }
-        // An inner instance named for termination takes its tool with it, like
-        // any flow scope; one the cascade reached is already empty.
-        if self.adhoc_path_scope(instance_key, container_key, inner_key) {
-            let members = self.scope_descendants(instance_key, inner_key);
-            if !members.is_empty() {
-                self.torn_down_scopes.insert(inner_key);
-            }
-            for event in self.element_teardown_events(instance_key, &members, None) {
-                self.emit(log, event);
-            }
+    }
+
+    /// What terminating `inner_key` ends inside it when it is an ad-hoc
+    /// `#innerInstance` (#4761): like any flow scope it takes its tool with it,
+    /// and with that the compensation of what completed inside the tool. One the
+    /// cascade reached is already empty. Compensation recorded on `inner_key`
+    /// itself belongs to its execution path, which another branch may still be
+    /// running: [`Self::adhoc_terminated_paths_compensation_cleared`] decides it.
+    pub(super) fn adhoc_inner_scope_teardown(
+        &mut self,
+        instance_key: Key,
+        inner_key: Key,
+    ) -> Vec<Event> {
+        if !self.releases_terminated_adhoc_tools()
+            || !self.adhoc_path_scope(
+                instance_key,
+                self.scope_of(instance_key, inner_key),
+                inner_key,
+            )
+        {
+            return Vec::new();
         }
+        let members = self.scope_descendants(instance_key, inner_key);
+        if members.is_empty() {
+            return Vec::new();
+        }
+        self.torn_down_scopes.insert(inner_key);
+        let mut events = self.element_teardown_events(instance_key, &members, None);
+        if let Some(instance) = self.state.instances.get(&instance_key) {
+            events.extend(Self::compensation_cleared_event(
+                instance,
+                members.into_iter().collect(),
+            ));
+        }
+        events
     }
 
     /// Whether `eik` is an `#innerInstance` of the ad-hoc container `scope`.
