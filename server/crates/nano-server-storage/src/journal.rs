@@ -15166,6 +15166,7 @@ mod tests {
             assert!(!snap.state.settled_orphan_episodes.is_empty());
             snap.state.settled_orphan_episodes.clear();
             crate::seglog::write_snapshot(&dir, snap, covered).expect("write snapshot");
+            crate::seglog::tests::stamp_pre_settlement_format(&dir);
             assert_eq!(
                 crate::seglog::compact(&shared, covered),
                 1,

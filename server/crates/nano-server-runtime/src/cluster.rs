@@ -16,6 +16,7 @@
 //! - `NANOBPMN_NODES` — comma-separated peer base URLs, **index = node id**
 //!   (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset ⇒ single node.
 //! - `NANOBPMN_NODE_ID` — this node's id (index into `NANOBPMN_NODES`). Default 0.
+//!   The server refuses to start when it is not an index into the list.
 //! - `NANOBPMN_RF` — replication factor (default 1). Each partition is hosted by
 //!   `RF` consecutive nodes (the replica set); the first is its leader. RF=1 is
 //!   today's single-homed behaviour. RF is clamped to `[1, num_voters]`.
@@ -129,9 +130,9 @@ impl Topology {
     /// topology (every partition local) when `NANOBPMN_NODES` is unset or names
     /// a single node, so the default deployment is unchanged.
     ///
-    /// An invalid `NANOBPMN_OBSERVERS` is ignored here (logged); the server's
-    /// startup path calls [`try_from_env`](Self::try_from_env) and refuses to
-    /// start on it instead.
+    /// An invalid `NANOBPMN_NODE_ID` (read as 0) or `NANOBPMN_OBSERVERS` is
+    /// ignored here (logged); the server's startup path calls
+    /// [`try_from_env`](Self::try_from_env) and refuses to start on it instead.
     pub fn from_env(num_partitions: u64) -> Self {
         match Self::try_from_env(num_partitions) {
             Ok(t) => t,
@@ -142,8 +143,9 @@ impl Topology {
         }
     }
 
-    /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_OBSERVERS` is an
-    /// error carrying the observer-less topology and the reason.
+    /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_NODE_ID` or
+    /// `NANOBPMN_OBSERVERS` is an error carrying the topology without it and
+    /// the reason.
     pub fn try_from_env(num_partitions: u64) -> Result<Self, (Self, String)> {
         let var = |k: &str| std::env::var(k).ok();
         Self::try_from_config(
@@ -159,7 +161,8 @@ impl Topology {
     /// vars `NANOBPMN_NODES`, `NANOBPMN_NODE_ID`, `NANOBPMN_OBSERVERS`,
     /// `NANOBPMN_RF`), so the parsing is testable without mutating the
     /// process environment. The observer setting is validated on EVERY
-    /// topology, single-node included.
+    /// topology, single-node included; the node id only with peers, because a
+    /// single node does not use it.
     pub fn try_from_config(
         num_partitions: u64,
         nodes: Option<&str>,
@@ -182,11 +185,21 @@ impl Topology {
                 Err(e) => Err((single, e)),
             };
         }
-        let node_id = node_id
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|id| (*id as usize) < peers.len())
-            .unwrap_or(0);
         let num_nodes = peers.len() as u32;
+        let node_id = match node_id.map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(0),
+            Some(raw) => raw
+                .parse::<u32>()
+                .ok()
+                .filter(|id| *id < num_nodes)
+                .ok_or_else(|| {
+                    format!(
+                        "NANOBPMN_NODE_ID={raw} is not a member of this cluster: NANOBPMN_NODES \
+                         lists {num_nodes} nodes, so the id must be a number from 0 to {}",
+                        num_nodes.saturating_sub(1)
+                    )
+                }),
+        };
         let observers = parse_observers(observers_raw, num_nodes);
         let num_voters = num_nodes
             .saturating_sub(observers.as_ref().map_or(0, |o| o.len() as u32))
@@ -196,18 +209,22 @@ impl Topology {
             .unwrap_or(1)
             .clamp(1, num_voters);
         let mut t = Self {
-            node_id,
+            node_id: node_id.as_ref().map_or(0, |id| *id),
             peers,
             num_partitions: num_partitions.max(1),
             replication_factor,
             observers: Vec::new(),
         };
-        match observers {
-            Ok(observers) => {
+        match (node_id, observers) {
+            (Ok(_), Ok(observers)) => {
                 t.observers = observers;
                 Ok(t)
             }
-            Err(e) => Err((t, e)),
+            (Err(e), Ok(observers)) => {
+                t.observers = observers;
+                Err((t, e))
+            }
+            (_, Err(e)) => Err((t, e)),
         }
     }
 
@@ -393,6 +410,23 @@ mod tests {
         }
         let t = Topology::try_from_config(4, None, None, "", None).expect("default is valid");
         assert!(t.is_single_node() && t.observers.is_empty());
+    }
+
+    /// Read as member 0, an invalid id would run a second member 0.
+    #[test]
+    fn a_node_id_outside_the_cluster_is_an_error() {
+        let nodes = Some("http://a,http://b,http://c");
+        for id in ["3", "-1", "one", "0x1"] {
+            let (_, e) = Topology::try_from_config(3, nodes, Some(id), "", None)
+                .expect_err("an invalid node id must be refused");
+            assert!(e.contains("from 0 to 2"), "{id}: {e}");
+        }
+        for (id, want) in [(None, 0), (Some(" "), 0), (Some(" 2 "), 2)] {
+            let t = Topology::try_from_config(3, nodes, id, "", None).expect("valid");
+            assert_eq!(t.node_id, want, "{id:?}");
+        }
+        // Without peers the setting is not used.
+        assert!(Topology::try_from_config(3, None, Some("7"), "", None).is_ok());
     }
 
     #[test]
