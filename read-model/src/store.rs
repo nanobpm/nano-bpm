@@ -59,7 +59,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 57;
+const SCHEMA_VERSION: i64 = 58;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -292,7 +292,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8787337502540007373;
+const SCHEMA_FINGERPRINT: i64 = 5866051499271678441;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -504,6 +504,12 @@ CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date
 -- reads them, and must not scan the retained terminal history to do so.
 CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
     WHERE sweep_retired != 0;
+-- Partial index over the evictable instances only (#4618), in key order:
+-- retention reads its oldest candidates from it, passing neither running
+-- instances nor retirements that may still be undone. The predicate is
+-- `evictable_terminal_predicate`.
+CREATE INDEX idx_process_instances_evictable ON process_instances(key)
+    WHERE state IN (1, 2) AND sweep_retired <= 0;
 CREATE TABLE jobs (
 ",
     jobs_columns!(),
@@ -1214,13 +1220,25 @@ const ACTIVE_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances WHE
 /// also its seed and its fallback.
 const TOTAL_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances";
 
-/// Which of the two triggered counters to read.
+/// The live scan that the triggered evictable-instance counter replaces
+/// (#4618); also its seed and its fallback.
+fn evictable_count_scan() -> String {
+    format!(
+        "SELECT COUNT(*) FROM main.process_instances WHERE {}",
+        evictable_terminal_predicate("state")
+    )
+}
+
+/// Which of the triggered counters to read.
 #[derive(Clone, Copy)]
 enum InstanceCounter {
     /// `state = 0` rows ([`ACTIVE_COUNT_SCAN`]).
     Active,
     /// All rows ([`TOTAL_COUNT_SCAN`]).
     Total,
+    /// Rows retention may delete ([`evictable_count_scan`]).
+    #[cfg(feature = "native")]
+    Evictable,
 }
 
 impl InstanceCounter {
@@ -1228,13 +1246,17 @@ impl InstanceCounter {
         match self {
             Self::Active => "SELECT n FROM temp.nano_active_count",
             Self::Total => "SELECT t FROM temp.nano_active_count",
+            #[cfg(feature = "native")]
+            Self::Evictable => "SELECT e FROM temp.nano_active_count",
         }
     }
 
-    fn scan_sql(self) -> &'static str {
+    fn scan_sql(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Active => ACTIVE_COUNT_SCAN,
-            Self::Total => TOTAL_COUNT_SCAN,
+            Self::Active => ACTIVE_COUNT_SCAN.into(),
+            Self::Total => TOTAL_COUNT_SCAN.into(),
+            #[cfg(feature = "native")]
+            Self::Evictable => evictable_count_scan().into(),
         }
     }
 }
@@ -1250,7 +1272,7 @@ fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
             "read-model instance counter could not be (re)installed; \
              falling back to an O(instances) scan"
         );
-        conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
+        conn.query_row(&which.scan_sql(), [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     })
@@ -1287,7 +1309,8 @@ fn active_counter_installed(conn: &Connection) -> rusqlite::Result<(bool, u64)> 
 /// Installs (once per connection, or again after a rebuild dropped
 /// `process_instances` and with it the triggers) the `TEMP` triggers that keep
 /// `temp.nano_active_count` equal to the number of `state = 0` rows (`n`,
-/// #2850) and to the total row count (`t`, #2921).
+/// #2850), to the total row count (`t`, #2921) and to the number of rows
+/// retention may delete (`e`, #4618).
 /// The check is a lookup in the tiny `temp` schema, so the steady state is
 /// O(1). The triggers live in `temp`, never in [`SCHEMA`], so the on-disk
 /// schema and its version are unchanged. The store never writes
@@ -1298,23 +1321,36 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
     if active_counter_installed(conn)?.0 {
         return Ok(());
     }
+    let evictable_scan = evictable_count_scan();
+    let evictable = |row: &str| {
+        format!(
+            "({} AND {row}.sweep_retired <= 0)",
+            terminal_state_predicate(&format!("{row}.state"))
+        )
+    };
+    let (old_evictable, new_evictable) = (evictable("OLD"), evictable("NEW"));
     let installed = conn.execute_batch(&format!(
         "SAVEPOINT nano_active_counter;
          DROP TRIGGER IF EXISTS temp.nano_active_ins;
          DROP TRIGGER IF EXISTS temp.nano_active_del;
          DROP TRIGGER IF EXISTS temp.nano_active_upd;
          DROP TABLE IF EXISTS temp.nano_active_count;
-         CREATE TEMP TABLE nano_active_count (n INTEGER NOT NULL, t INTEGER NOT NULL);
-         INSERT INTO temp.nano_active_count (n, t)
-             SELECT ({ACTIVE_COUNT_SCAN}), ({TOTAL_COUNT_SCAN});
+         CREATE TEMP TABLE nano_active_count
+             (n INTEGER NOT NULL, t INTEGER NOT NULL, e INTEGER NOT NULL);
+         INSERT INTO temp.nano_active_count (n, t, e)
+             SELECT ({ACTIVE_COUNT_SCAN}), ({TOTAL_COUNT_SCAN}), ({evictable_scan});
          CREATE TEMP TRIGGER nano_active_ins AFTER INSERT ON main.process_instances
-             BEGIN UPDATE nano_active_count SET n = n + (NEW.state = 0), t = t + 1; END;
-         CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
-             BEGIN UPDATE nano_active_count SET n = n - (OLD.state = 0), t = t - 1; END;
-         CREATE TEMP TRIGGER nano_active_upd AFTER UPDATE OF state ON main.process_instances
-             WHEN (OLD.state = 0) <> (NEW.state = 0)
              BEGIN UPDATE nano_active_count
-                 SET n = n + (NEW.state = 0) - (OLD.state = 0); END;
+                 SET n = n + (NEW.state = 0), t = t + 1, e = e + {new_evictable}; END;
+         CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
+             BEGIN UPDATE nano_active_count
+                 SET n = n - (OLD.state = 0), t = t - 1, e = e - {old_evictable}; END;
+         CREATE TEMP TRIGGER nano_active_upd
+             AFTER UPDATE OF state, sweep_retired ON main.process_instances
+             WHEN (OLD.state = 0) <> (NEW.state = 0) OR {old_evictable} <> {new_evictable}
+             BEGIN UPDATE nano_active_count
+                 SET n = n + (NEW.state = 0) - (OLD.state = 0),
+                     e = e + {new_evictable} - {old_evictable}; END;
          RELEASE nano_active_counter;"
     ));
     if installed.is_err() {
@@ -8205,14 +8241,12 @@ fn prune_oldest_terminal_gated(
             );
         }
     }
-    let select = format!(
-        "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
-        evictable_terminal_predicate("state")
-    );
     let keys: Vec<i64> = {
-        let mut stmt = conn.prepare(&select).map_err(nothing_committed)?;
+        let mut stmt = conn
+            .prepare(&oldest_evictable_sql())
+            .map_err(nothing_committed)?;
         let rows = stmt
-            .query_map(params![batch as i64], |r| r.get::<_, i64>(0))
+            .query_map(params![i64::MIN, batch as i64], |r| r.get::<_, i64>(0))
             .map_err(nothing_committed)?;
         rows.collect::<rusqlite::Result<Vec<i64>>>()
             .map_err(nothing_committed)?
@@ -8345,8 +8379,9 @@ fn evict_locked(
 /// Commits a prune chunk and, atomically with respect to readers of the main
 /// connection's `TEMP` instance counter (#2921), applies its delta. The
 /// pruner's connection does not fire the main connection's `TEMP` triggers,
-/// so the delta is applied here: `t -= evicted`. `n` (active) is unchanged
-/// because eviction only selects terminal rows ([`terminal_state_predicate`]).
+/// so the delta is applied here: `t -= evicted` and `e -= evicted`. `n`
+/// (active) is unchanged because eviction only selects evictable rows
+/// ([`evictable_terminal_predicate`]).
 /// The caller holds `counter`'s lock (via [`lock_counter_conn`]) from BEFORE
 /// opening `tx` through commit + update, so a concurrent count never observes
 /// the committed delete with the stale counter, and the pruner never holds
@@ -8366,7 +8401,7 @@ fn commit_reconciling_counter(
         && evicted > 0
         && conn
             .execute(
-                "UPDATE temp.nano_active_count SET t = t - ?1",
+                "UPDATE temp.nano_active_count SET t = t - ?1, e = e - ?1",
                 params![evicted as i64],
             )
             .is_err()
@@ -8421,70 +8456,30 @@ impl RetentionSweep {
     }
 }
 
-/// One `SELECT {cols}` over the evictable instances per terminal state, each a
-/// range of the state index in key order, so a bounded read visits neither the
-/// running instances nor the retained history (#4618).
+/// `SELECT {cols}` over the evictable instances, read from their partial index
+/// in key order, so a bounded read visits no other instance (#4618).
 #[cfg(feature = "native")]
-fn evictable_by_state(cols: &str, and: &str) -> [String; 2] {
-    // `+state`: only the equality may choose the index range.
-    let evictable = evictable_terminal_predicate("+state");
-    TERMINAL_INSTANCE_STATE_CODES.map(|code| {
-        format!(
-            "SELECT {cols} FROM process_instances INDEXED BY idx_process_instances_state \
-             WHERE state = {code} AND {evictable} AND {and}"
-        )
-    })
+fn evictable_sql(cols: &str, and: &str) -> String {
+    format!(
+        "SELECT {cols} FROM process_instances INDEXED BY idx_process_instances_evictable \
+         WHERE {} AND {and}",
+        evictable_terminal_predicate("state")
+    )
 }
 
 /// Selects the oldest `?2` evictable instances with a key above `?1`.
 #[cfg(feature = "native")]
 fn oldest_evictable_sql() -> String {
-    let [a, b] = evictable_by_state("key", "key > ?1 ORDER BY key ASC LIMIT ?2");
-    format!(
-        "SELECT key FROM (SELECT * FROM ({a}) UNION ALL SELECT * FROM ({b})) ORDER BY key ASC LIMIT ?2"
-    )
-}
-
-/// How many instances are evictable ([`evictable_terminal_predicate`]), from
-/// the triggered counters minus the rows that are neither active nor evictable
-/// (read from their indexes), so the retained history is not scanned (#4618).
-#[cfg(feature = "native")]
-fn count_evictable(conn: &Connection) -> rusqlite::Result<usize> {
-    // A counter error must not fall back to 0: that would inflate the excess.
-    let total = counter_on(conn, InstanceCounter::Total)?.0;
-    let active = counter_on(conn, InstanceCounter::Active)?.0;
-    let last_terminal = TERMINAL_INSTANCE_STATE_CODES
-        .into_iter()
-        .max()
-        .unwrap_or_default();
-    let count = |sql: &str| -> rusqlite::Result<usize> {
-        let n: i64 = conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?;
-        Ok(usize::try_from(n).unwrap_or(0))
-    };
-    let transient = count(&format!(
-        "SELECT COUNT(*) FROM process_instances WHERE state > {last_terminal}"
-    ))?;
-    let restorable = count(&format!(
-        "SELECT COUNT(*) FROM ({})",
-        sweep_retired_pending_sql()
-    ))?;
-    Ok(total
-        .saturating_sub(active)
-        .saturating_sub(transient)
-        .saturating_sub(restorable))
+    evictable_sql("key", "key > ?1 ORDER BY key ASC LIMIT ?2")
 }
 
 /// How many evictable instances have a key of at most `key`.
 #[cfg(feature = "native")]
 fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize> {
-    let mut count = 0usize;
-    for sql in evictable_by_state("COUNT(*)", "key <= ?1") {
-        let n: i64 = conn
-            .prepare_cached(&sql)?
-            .query_row(params![key], |r| r.get(0))?;
-        count = count.saturating_add(usize::try_from(n).unwrap_or(0));
-    }
-    Ok(count)
+    let n: i64 = conn
+        .prepare_cached(&evictable_sql("COUNT(*)", "key <= ?1"))?
+        .query_row(params![key], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
@@ -11317,7 +11312,9 @@ impl ReadStore {
             Some(key) => count_evictable_up_to(&conn, key)?,
             None => 0,
         };
-        let excess = count_evictable(&conn)?
+        // An error ends the sweep: a count of 0 or a full scan would be wrong here.
+        let excess = counter_on(&conn, InstanceCounter::Evictable)?
+            .0
             .saturating_sub(max_keep)
             .saturating_sub(passed);
         let want = excess.min(sweep.left).min(EVICT_HOLD_INSTANCES);
@@ -29530,6 +29527,46 @@ mod definition_xml_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4618: the work of a sweep step does not grow with the rows it must not
+    /// evict: running instances, and retirements an activation may still undo.
+    #[test]
+    fn a_sweep_step_costs_the_same_with_a_large_restorable_backlog() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let steps = |restorable: u64| {
+            let store = ReadStore::open(None).unwrap();
+            // Older than every evictable instance, so in front of the sweep.
+            for k in 1..=restorable {
+                store.export(&[&created_event(k)]).unwrap();
+            }
+            let candidates = store.active_instance_candidates();
+            let none = std::collections::BTreeSet::new();
+            let retired = store.reconcile_orphaned_active(&candidates, &none);
+            assert_eq!(retired as u64, restorable);
+            for k in 100_000..100_020u64 {
+                let done = Event::ProcessInstanceCompleted { instance_key: k };
+                store.export(&[&created_event(k), &done]).unwrap();
+            }
+            let ticks = std::sync::Arc::new(AtomicU64::new(0));
+            let seen = ticks.clone();
+            let tick = move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let mut conn = store.conn.lock().unwrap();
+            conn.progress_handler(10, Some(tick)).unwrap();
+            drop(conn);
+            let mut sweep = super::RetentionSweep::new(0);
+            assert_eq!(store.prune_terminal_step(10, &mut sweep).unwrap().count, 10);
+            assert_eq!(store.instance_count() as u64, restorable + 10);
+            ticks.load(Ordering::Relaxed)
+        };
+        let (small, large) = (steps(10), steps(5_000));
+        assert!(
+            large <= small + small / 4,
+            "a step took {small} ticks with 10 restorable rows and {large} with 5000"
+        );
+    }
+
     /// #4618: a sweep step reads neither the retained history nor the running
     /// instances, and its counter-based count equals the canonical predicate.
     #[test]
@@ -29538,6 +29575,7 @@ mod definition_xml_tests {
         for k in 1..=12u64 {
             store.export(&[&created_event(k)]).unwrap();
         }
+        let _ = store.instance_count(); // install the counters
         let conn = store.conn.lock().unwrap();
         // Every state code, each authoritative, settled and restorable.
         conn.execute_batch(
@@ -29546,17 +29584,15 @@ mod definition_xml_tests {
         )
         .unwrap();
         let scanned: i64 = conn
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM process_instances WHERE {}",
-                    super::evictable_terminal_predicate("state")
-                ),
-                [],
-                |r| r.get(0),
-            )
+            .query_row(&super::evictable_count_scan(), [], |r| r.get(0))
             .unwrap();
         assert_eq!(scanned, 4);
-        assert_eq!(super::count_evictable(&conn).unwrap(), 4);
+        let counted = || {
+            super::counter_on(&conn, super::InstanceCounter::Evictable)
+                .unwrap()
+                .0
+        };
+        assert_eq!(counted(), 4);
         assert_eq!(super::count_evictable_up_to(&conn, 6).unwrap(), 3);
         let plan: Vec<String> = conn
             .prepare(&format!(
@@ -29568,15 +29604,24 @@ mod definition_xml_tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let ranges = plan
-            .iter()
-            .filter(|l| l.contains("idx_process_instances_state (state=? AND rowid>?)"))
-            .count();
-        assert_eq!(ranges, 2, "{plan:#?}");
+        assert_eq!(plan.len(), 1, "{plan:#?}");
         assert!(
-            !plan.iter().any(|l| l.contains("SCAN process_instances")),
+            plan[0].contains("idx_process_instances_evictable (key>?)")
+                || plan[0].contains("idx_process_instances_evictable (rowid>?)"),
             "{plan:#?}"
         );
+        // The counter follows a settlement, a reopening and a deletion.
+        for (sql, left) in [
+            (
+                "UPDATE process_instances SET sweep_retired = -1 WHERE key = 10",
+                5,
+            ),
+            ("UPDATE process_instances SET state = 0 WHERE key = 10", 4),
+            ("DELETE FROM process_instances WHERE key = 2", 3),
+        ] {
+            assert_eq!(conn.execute(sql, []).unwrap(), 1);
+            assert_eq!(counted(), left, "{sql}");
+        }
     }
 
     /// A terminal instance with a variable and a raw element-instance row, so
@@ -29868,15 +29913,15 @@ mod definition_xml_tests {
             assert_eq!(left, (kept, HOLD as i64 + 1, INSTANCES as i64));
             assert!(rows_left_for(&store, HOLD).is_empty());
             assert!(rows_left_for(&store, HOLD + 1).contains(&"variables"));
-            let counted: (i64, i64) = store
+            let counted: (i64, i64, i64) = store
                 .conn
                 .lock()
                 .unwrap()
-                .query_row("SELECT n, t FROM temp.nano_active_count", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+                .query_row("SELECT n, t, e FROM temp.nano_active_count", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .unwrap();
-            assert_eq!(counted, (0, kept), "archived: {archived}");
+            assert_eq!(counted, (0, kept, kept), "archived: {archived}");
             assert_eq!(store.instance_count(), kept as usize);
             drop(conn);
             drop(store);
