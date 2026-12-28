@@ -400,8 +400,11 @@ fn rf3_members_agree_on_updated_priorities_after_a_member_loss() {
     let mut activated = [false; PARTITIONS];
     wait_for("the rules to activate", Duration::from_secs(60), || {
         let probe = api.create(&scenario, "unset");
-        let (instance, priority, _) = api.next();
+        let (instance, priority, job) = api.next();
         assert_eq!(instance, probe);
+        // A lease is soft state its leader only shares on a best-effort basis,
+        // so a probe left activated could be served again after the failover.
+        api.ok("POST", &format!("/v2/jobs/{job}/completion"), &json!({}));
         assert!(priority == 0 || priority == 50, "priority {priority}");
         activated[partition_of(probe.parse().unwrap())] |= priority == 0;
         activated == [true; PARTITIONS]
