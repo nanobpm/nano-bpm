@@ -57,7 +57,7 @@ experimental = ["wrapper-scripts"]
 # SIGKILLs and restarts a hand-off receiver (#4405).
 # `binary(promoted_observer_crash_e2e)` boots a real 5-process cluster (three
 # voters, two observers) and SIGKILLs a promoted observer around its marker
-# commit, its Raft snapshots and a superseding adoption (#4231).
+# commit (#4231, #4622), its Raft snapshots and a superseding adoption (#4231).
 #
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale

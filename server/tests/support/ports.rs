@@ -36,6 +36,7 @@ pub fn lease(port: u16) -> Option<File> {
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
         _ => return None,
     }
+    // port-owner: the lease. This only checks that the port is free.
     drop(TcpListener::bind(("127.0.0.1", port)).ok()?);
     Some(lease)
 }
