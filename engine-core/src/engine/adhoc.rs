@@ -3818,8 +3818,12 @@ impl Engine {
     /// reached (a drained turn, a resolved incident, finished `end` listeners):
     /// a tool can be activated from outside while the completion is pending, and
     /// completing around it would orphan the tool and skip its compensation. The
-    /// tool re-drives the completion when it finishes. Always `false` while
-    /// [`Self::adhoc_tracks_completion`] is off.
+    /// tool re-drives the completion when it finishes.
+    ///
+    /// Until the wait is active this must answer exactly as the previous
+    /// release does: recorded paths hold the container open whatever its
+    /// definition says (a migration that removes compensation keeps them), and
+    /// `active` is not consulted.
     fn adhoc_waits_for_tools(&self, instance_key: Key, container_key: Key) -> bool {
         let Some(adhoc) = self
             .state
@@ -3831,10 +3835,10 @@ impl Engine {
         };
         // A tool that failed to activate is in neither record, only on the
         // container's incident.
-        self.adhoc_tracks_completion(instance_key, container_key)
-            && (!adhoc.active.is_empty()
-                || !adhoc.path_roots.is_empty()
-                || self.adhoc_container_blocked_by_incident(instance_key, container_key))
+        !adhoc.path_roots.is_empty()
+            || (self.adhoc_completion_wait_active() && !adhoc.active.is_empty())
+            || (self.adhoc_tracks_completion(instance_key, container_key)
+                && self.adhoc_container_blocked_by_incident(instance_key, container_key))
     }
 
     /// The compensation subscriptions a completing tool records (#633), in the

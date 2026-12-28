@@ -210,27 +210,7 @@ fn a_migration_adding_compensation_carries_no_completing_mark() {
     run.engine.set_adhoc_completion_waits(false);
     run.complete("agent");
     let compensating = task("A", "") + &compensable_task("B");
-    let target = run
-        .apply(Command::DeployProcess(model(
-            "p2",
-            &agent(AUDIT),
-            &compensating,
-            "",
-        )))
-        .iter()
-        .find_map(|e| match e {
-            Event::ProcessDeployed {
-                process_definition_key,
-                ..
-            } => Some(*process_definition_key),
-            _ => None,
-        })
-        .unwrap();
-    run.apply(Command::migrate_instance(
-        run.inst,
-        target,
-        vec![("host".into(), "host".into())],
-    ));
+    migrate_host(&mut run, &agent(AUDIT), &compensating, &[]);
     assert!(!completing(&run), "a previous release records no mark");
     run.engine
         .set_capability_activation_envelope(vec![crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into()]);
@@ -241,6 +221,32 @@ fn a_migration_adding_compensation_carries_no_completing_mark() {
     run.complete("next");
     run.complete("undo-B");
     assert!(run.done());
+}
+
+/// A migration that removes compensation keeps the paths the container
+/// recorded, and a previous release waits for them whatever the definition
+/// says. So must this one, before and after the activation.
+#[test]
+fn a_migration_removing_compensation_still_waits_for_recorded_paths() {
+    for activated in [false, true] {
+        let compensating = task("A", "") + &compensable_task("B");
+        let mut run = Run::start(model("p", &starting_a(AUDIT), &compensating, ""));
+        run.engine.set_adhoc_completion_waits(false);
+        run.complete("A");
+        activate_tool(&mut run, "host", "B");
+        let plain = task("A", "") + &task("B", "");
+        migrate_host(&mut run, &starting_a(AUDIT), &plain, &["B"]);
+        if activated {
+            run.engine.set_capability_activation_envelope(vec![
+                crate::ADHOC_COMPLETION_WAIT_CAPABILITY.into(),
+            ]);
+        }
+        run.complete("audit");
+        assert!(run.open("next").is_empty(), "B still runs ({activated})");
+        run.complete("B");
+        run.complete("audit");
+        finish(run);
+    }
 }
 
 /// The agent's completion is parked on a failing output mapping, before
@@ -294,6 +300,27 @@ fn agent(extra: &str) -> String {
     format!(
         r#"<bpmn:extensionElements><zeebe:taskDefinition type="agent" /><zeebe:adHoc />{extra}</bpmn:extensionElements>"#
     )
+}
+
+/// Migrates the instance to a new process with this container and tools,
+/// mapping the container and `tools` onto themselves.
+fn migrate_host(run: &mut Run, host: &str, inner: &str, tools: &[&str]) {
+    let target = run
+        .apply(Command::DeployProcess(model("p2", host, inner, "")))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    let mappings = std::iter::once("host")
+        .chain(tools.iter().copied())
+        .map(|id| (id.into(), id.into()))
+        .collect();
+    run.apply(Command::migrate_instance(run.inst, target, mappings));
 }
 
 /// The open jobs of `job_type` in the run's own instance.
