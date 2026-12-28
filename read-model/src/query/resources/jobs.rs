@@ -367,6 +367,22 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["state", CREATED_AT_SORT, "(key < 0)", "key"],
         where_clause: Some(CLOSED_WHERE),
     },
+    // A `$eq` plus a time range (#4657): "jobs of type X updated since T"
+    // and "this instance's jobs created since T" seek their matches instead
+    // of walking every job of the `$eq` value. (`type` with `creationTime`
+    // is already flat.)
+    IndexDecl {
+        name: "qx_jobs_type_last_update",
+        table: "jobs",
+        columns: &["job_type", "MAX(last_update_ms, 0)", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_created",
+        table: "jobs",
+        columns: &["instance_key", CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_jobs_instance",
         table: "jobs",
@@ -864,9 +880,11 @@ pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 /// under each `$eq` filter (each was the in-memory fallback before, which
 /// loads every match; closed-state searches sorted by `endTime` are served
 /// by the closed-state end indexes, pinned by their own test).
+/// #4657 lowered it to 184: `qx_jobs_type_last_update` serves `type` sorted
+/// by `lastUpdateTime`.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    185,
+    184,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
@@ -1079,17 +1097,28 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
 /// #4577 raised it from 87 to 88: the guard now also measures a guarded
 /// field's other side, and `hasFailedWithRetriesLeft = 0` with `creationTime`
 /// cannot use the retries-left partial index (it grew before, unmeasured).
+/// #4657 lowered it to 86 with the `$eq` x time composite indexes.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    88,
+    86,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
 /// This family's entries of the `$eq` × range cost ratchet (#4577); see
 /// [`Family::eq_range_cost_ratchet`](super::Family::eq_range_cost_ratchet).
+///
+/// #4657 serves the pairs real requests use (`type` with `creationTime` or
+/// `lastUpdateTime`, `processInstanceKey` with `creationTime`; pinned by
+/// `served_eq_range_pairs_do_not_scale_with_history`) and accepts the rest:
+/// a range on a text column (`type`, `elementId`, `errorCode`,
+/// `errorMessage`) is not a request anyone makes, an open `state` is read
+/// through the open partial indexes (O(open jobs), not history), a closed
+/// `state` with a time is served since #4577, and an index per remaining
+/// `$eq` x time pair would tax every job write, the hottest path, for
+/// filters no client sends.
 pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    300,
+    292,
     "https://github.com/nanobpm/nano-bpm/issues/4657",
 )];
 
