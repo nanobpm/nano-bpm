@@ -901,6 +901,34 @@ fn an_unknown_pin_does_not_release_the_log_of_a_known_one() {
     assert_eq!(bounds(&rig), (5, 5), "nothing completed is left");
 }
 
+/// Both positions the journal is compacted up to keep what a completed
+/// instance needs that is not in the history yet (H5).
+#[test]
+fn the_journal_is_not_compacted_past_what_the_history_needs() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=1);
+    rig.drain();
+    let moved = rig.log.len() as u64;
+    rig.push([created(2, None), completed(2)]);
+    let compactable = |rig: &Rig| {
+        rig.store().refresh_split_log_bound().unwrap();
+        (
+            rig.store().sync_exported_position().unwrap() as u64,
+            rig.store().sync_compaction_watermark().unwrap(),
+        )
+    };
+    assert_eq!(compactable(&rig), (moved, moved), "instance 2 is only hot");
+    rig.drain();
+    let end = rig.log.len() as u64;
+    assert_eq!(compactable(&rig), (end, end));
+
+    for ledger in rig.files("ledger") {
+        std::fs::write(ledger, [b'x'; 8192]).unwrap();
+    }
+    assert!(rig.store().sync_exported_position().is_err());
+    assert!(rig.store().sync_compaction_watermark().is_err());
+}
+
 /// Partition 0 holds the message, partition 1 the instance.
 fn remote(instance: Key, message: Key) -> (Event, Event) {
     let subscription_key = compose_key(0, 700);

@@ -19,14 +19,16 @@
 //     live-Camunda workflow (#1408) passes it, since a skip there would be a
 //     green run that compared nothing.
 //
-// Exit non-zero on any expectation mismatch or cross-backend difference. There
-// are NO retries: a nondeterministic scenario is a driver defect to root-cause.
+// Exit non-zero on any expectation mismatch, cross-backend difference or scenario
+// that could not be played (e.g. a refused deploy). A failing scenario does not
+// stop the run: the rest still run and every failure is listed at the end
+// (https://github.com/nanobpm/nano-bpm/issues/4815). There are NO retries: a nondeterministic scenario is a driver defect to root-cause.
 
 import { readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { NanoBackend } from "./nano-backend.mjs";
-import { CamundaBackend } from "./camunda-backend.mjs";
+import { BackendCleanupError, CamundaBackend } from "./camunda-backend.mjs";
 import { loadScenario, runScenario } from "./driver.mjs";
 import { checkExpectations, diffObservations } from "./observation.mjs";
 
@@ -102,6 +104,87 @@ export function backendEligible(scenario, backend) {
   return !scenario.backends || scenario.backends.includes(backend);
 }
 
+/**
+ * Play every scenario on the given backends (either may be null) and collect
+ * the failures instead of stopping at the first one (#4815): a model one engine
+ * refuses to deploy must not hide the result of every later scenario. The next
+ * scenario's `reset()` cancels whatever a failed one left running.
+ *
+ * The exception is a `BackendCleanupError`: isolation is gone, e.g. because that
+ * `reset()` could not confirm the instance was cancelled, so any later
+ * observation could be wrong. The run stops there and the scenarios it did not
+ * reach are returned in `notRun`.
+ *
+ * Returns `{ failures: [{ scenario, phase, summary }], notRun: [name] }`.
+ */
+export async function runScenarios(scenarios, { nano = null, camunda = null }, out = console) {
+  const failures = [];
+  const fail = (scenario, phase, summary, details) => {
+    failures.push({ scenario: scenario.name, phase, summary });
+    out.error(`FAIL ${scenario.name} [${phase}]`);
+    for (const line of details) out.error(`  ${line}`);
+  };
+  // The observation, or null when the scenario could not be played.
+  const play = async (backend, name, scenario) => {
+    try {
+      return await runScenario(backend, scenario);
+    } catch (err) {
+      const summary = String(err?.message ?? err);
+      fail(scenario, name, summary, String(err?.stack ?? err).split("\n"));
+      if (err instanceof BackendCleanupError) throw err;
+      return null;
+    }
+  };
+
+  for (const [index, scenario] of scenarios.entries()) {
+    try {
+      const nanoObs = nano && (await play(nano, "nano", scenario));
+      if (nanoObs) {
+        const check = checkExpectations(nanoObs, scenario.expect);
+        if (check.ok) {
+          out.log(`ok   ${scenario.name} [nano]`);
+        } else {
+          const details = check.mismatches.map((m) => JSON.stringify(m));
+          fail(scenario, "nano expect", details.join("; "), details);
+        }
+      }
+
+      if (!camunda) continue;
+      // Honor the scenario's backend eligibility: a scenario marked
+      // `backends: ["nano"]` (a non-completing bounded-exhaustive case,
+      // #1246) has no Camunda observation — the bare-gateway backend only
+      // observes an instance through completion, so running it would time out
+      // in `awaitCompletion` even when both engines behave correctly. Skip it
+      // here exactly as exhaustive.mjs's runtimePhase does.
+      if (!backendEligible(scenario, "camunda")) {
+        out.log(
+          `skip ${scenario.name} [camunda] — scenario is backends: ${JSON.stringify(scenario.backends)}`,
+        );
+        continue;
+      }
+      const camundaObs = await play(camunda, "camunda", scenario);
+      if (!camundaObs) continue;
+      out.log(`ok   ${scenario.name} [camunda]`);
+
+      if (!nanoObs) continue;
+      const diff = diffObservations(nanoObs, camundaObs, nano.provides, camunda.provides);
+      const fields = diff.comparedFields.join(", ");
+      if (diff.ok) {
+        out.log(`ok   ${scenario.name} [differential: ${fields}]`);
+      } else {
+        const details = diff.mismatches.map(
+          (m) => `${m.field}: nano=${JSON.stringify(m.a)} camunda=${JSON.stringify(m.b)}`,
+        );
+        fail(scenario, `differential over ${fields}`, details.join("; "), details);
+      }
+    } catch (err) {
+      if (!(err instanceof BackendCleanupError)) throw err;
+      return { failures, notRun: scenarios.slice(index + 1).map((s) => s.name) };
+    }
+  }
+  return { failures, notRun: [] };
+}
+
 function camundaFromEnv() {
   const address = process.env.CAMUNDA_REST_ADDRESS;
   if (!address) return null;
@@ -169,81 +252,23 @@ async function main() {
     if (camunda) await camunda.close();
   });
 
-  let failures = 0;
   try {
-    for (const scenario of scenarios) {
-      const results = {};
-      const provides = {};
-
-      if (nano) {
-        const obs = await runScenario(nano, scenario);
-        results.nano = obs;
-        provides.nano = nano.provides;
-        const check = checkExpectations(obs, scenario.expect);
-        if (!check.ok) {
-          failures++;
-          console.error(`FAIL ${scenario.name} [nano expect]`);
-          for (const m of check.mismatches) {
-            console.error(`  ${JSON.stringify(m)}`);
-          }
-        } else {
-          console.log(`ok   ${scenario.name} [nano]`);
-        }
+    const { failures, notRun } = await runScenarios(scenarios, { nano, camunda });
+    if (failures.length > 0) {
+      // Before the backends close: a failing close must not hide the list.
+      console.error(`\n${failures.length} failure(s):`);
+      for (const f of failures) console.error(`  ${f.scenario} [${f.phase}]: ${f.summary}`);
+      if (notRun.length > 0) {
+        console.error(`${notRun.length} scenario(s) not run: ${notRun.join(", ")}`);
       }
-
-      if (camunda) {
-        // Honor the scenario's backend eligibility: a scenario marked
-        // `backends: ["nano"]` (a non-completing bounded-exhaustive case,
-        // #1246) has no Camunda observation — the bare-gateway backend only
-        // observes an instance through completion, so running it would time out
-        // in `awaitCompletion` even when both engines behave correctly. Skip it
-        // here exactly as exhaustive.mjs's runtimePhase does.
-        if (!backendEligible(scenario, "camunda")) {
-          console.log(
-            `skip ${scenario.name} [camunda] — scenario is backends: ${JSON.stringify(scenario.backends)}`,
-          );
-        } else {
-          const obs = await runScenario(camunda, scenario);
-          results.camunda = obs;
-          provides.camunda = camunda.provides;
-          console.log(`ok   ${scenario.name} [camunda]`);
-        }
-      }
-
-      if (results.nano && results.camunda) {
-        const diff = diffObservations(
-          results.nano,
-          results.camunda,
-          provides.nano,
-          provides.camunda,
-        );
-        if (!diff.ok) {
-          failures++;
-          console.error(
-            `FAIL ${scenario.name} [differential over ${diff.comparedFields.join(", ")}]`,
-          );
-          for (const m of diff.mismatches) {
-            console.error(
-              `  ${m.field}: nano=${JSON.stringify(m.a)} camunda=${JSON.stringify(m.b)}`,
-            );
-          }
-        } else {
-          console.log(
-            `ok   ${scenario.name} [differential: ${diff.comparedFields.join(", ")}]`,
-          );
-        }
-      }
+      process.exitCode = 1;
+    } else {
+      console.log(`\nAll ${scenarios.length} scenario(s) passed.`);
     }
   } finally {
     if (nano) await nano.close();
     if (camunda) await camunda.close();
   }
-
-  if (failures > 0) {
-    console.error(`\n${failures} failure(s).`);
-    process.exit(1);
-  }
-  console.log(`\nAll ${scenarios.length} scenario(s) passed.`);
 }
 
 // Only run when invoked as the CLI entry point, not when imported (e.g. by the

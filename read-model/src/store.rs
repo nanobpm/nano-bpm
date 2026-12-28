@@ -9569,13 +9569,55 @@ impl ReadStore {
     /// survive a power loss. The store commits without a sync
     /// (`synchronous=NORMAL`), because a rewound projection is rebuilt from the
     /// journal. Before the journal is compacted, use this position: the events
-    /// before it are gone afterwards (#4537).
+    /// before it are gone afterwards (#4537). When the history is in separate
+    /// files it is lower: capped by what those need after the loss of this
+    /// store (ADR 0075, H5).
     #[cfg(feature = "native")]
     pub fn sync_exported_position(&self) -> std::io::Result<usize> {
         // The position first: the sync covers every commit before it.
         let position = self.exported_position();
+        Ok(self.sync_releasable(position as u64)? as usize)
+    }
+
+    /// How far the journal may be compacted for this store's sake:
+    /// [`Self::sync_exported_position`], capped by the exporting-pause hold
+    /// (#3276). A power loss can take back neither the position nor the resume
+    /// that lifted a hold (#4694).
+    #[cfg(feature = "native")]
+    pub fn sync_compaction_watermark(&self) -> std::io::Result<u64> {
+        // Both from one moment: a pause after it holds at this position or a
+        // later one, and a resume before it is covered by the sync.
+        let (position, record) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                Self::exported_position_on(&conn),
+                Self::read_exporting_record(&conn).map_err(std::io::Error::other)?,
+            )
+        };
+        let position = self.sync_releasable(position as u64)?;
+        Ok(nanobpmn_engine_core::exporting_compaction_watermark(
+            position,
+            record.hold,
+        ))
+    }
+
+    /// Syncs the store, which has projected up to `position`, and returns how
+    /// much of the journal it can do without. An error if the history files'
+    /// share of that cannot be read.
+    #[cfg(feature = "native")]
+    fn sync_releasable(&self, position: u64) -> std::io::Result<u64> {
+        let bound = self.split_log_bound().map_err(|e| {
+            std::io::Error::other(format!("the history files' log bound cannot be read: {e}"))
+        })?;
+        self.sync_commits()?;
+        Ok(bound.map_or(position, |bound| position.min(bound)))
+    }
+
+    /// Makes every commit so far survive a power loss.
+    #[cfg(feature = "native")]
+    fn sync_commits(&self) -> std::io::Result<()> {
         let Some(wal) = &self.wal_file else {
-            return Ok(position);
+            return Ok(());
         };
         // A commit is in the WAL until a checkpoint, which syncs both files,
         // has copied it. Only the WAL is opened here: closing a descriptor of
@@ -9595,7 +9637,7 @@ impl ReadStore {
             };
             std::fs::File::open(dir)?.sync_all()?;
         }
-        Ok(position)
+        Ok(())
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -47532,6 +47574,7 @@ mod exporting_state_tests {
             wal.push("-wal");
             std::fs::remove_file(wal).unwrap();
             assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+            assert!(s.sync_compaction_watermark().is_err(), "uri: {uri}");
         }
         let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
         assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
@@ -47565,11 +47608,15 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
+            #[cfg(feature = "native")]
+            assert_eq!(s.sync_compaction_watermark().unwrap(), 5);
             s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        #[cfg(feature = "native")]
+        assert_eq!(s.sync_compaction_watermark().unwrap(), 8);
     }
 
     /// Upgrading a store written before #3971 (no `exporting_revision` row):

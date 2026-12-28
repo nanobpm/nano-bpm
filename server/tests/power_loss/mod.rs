@@ -15,6 +15,7 @@
 //! cut here. [`attach`] does the same for the base copy (#4438).
 
 mod attach;
+mod compaction;
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
