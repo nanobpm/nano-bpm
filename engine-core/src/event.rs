@@ -2853,6 +2853,15 @@ pub enum Event {
         instance_key: Key,
         container_key: Key,
     },
+    /// An interrupting event sub-process fired in the container (#4717): from
+    /// now until it closes the container accepts no more tools, also once the
+    /// event sub-process has ended and only `end` listeners or an incident keep
+    /// the container open (Zeebe: an interrupted flow scope activates no
+    /// children). Durable so replay rejects the same activations.
+    AdHocInterrupted {
+        instance_key: Key,
+        container_key: Key,
+    },
     /// An ad-hoc container completed (the agent signalled completion, or no tools
     /// remained and none were requested, or a cancel was requested). Its runtime
     /// state is dropped; the aggregated `output_collection` (when named) is
@@ -3623,6 +3632,7 @@ impl Event {
             | Event::AdHocToolCompleted { instance_key, .. }
             | Event::AdHocIterated { instance_key, .. }
             | Event::AdHocCompletionConditionFulfilled { instance_key, .. }
+            | Event::AdHocInterrupted { instance_key, .. }
             | Event::AdHocCompleted { instance_key, .. }
             | Event::MessageSubscriptionClosing { instance_key, .. }
             | Event::MessageCorrelationAcknowledging { instance_key, .. }
@@ -4380,6 +4390,7 @@ impl Event {
             Event::AdHocActivated { container_key, .. }
             | Event::AdHocIterated { container_key, .. }
             | Event::AdHocCompletionConditionFulfilled { container_key, .. }
+            | Event::AdHocInterrupted { container_key, .. }
             | Event::AdHocCompleted { container_key, .. } => m = m.max(*container_key),
             Event::AdHocToolActivated {
                 container_key,

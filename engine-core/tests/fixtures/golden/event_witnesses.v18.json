@@ -307,6 +307,12 @@
     }
   },
   {
+    "AdHocInterrupted": {
+      "container_key": 24,
+      "instance_key": 23
+    }
+  },
+  {
     "CallerAttributed": {
       "caller": {
         "authorized_tenants": [

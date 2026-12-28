@@ -167,9 +167,12 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
 - **Event sub-processes inside ad-hoc** (#4717): one directly in the container is
   kept in the executable graph with its body, outside the tool catalog, and armed
   on the container's scope. A running one is a child of the container that is not
-  in its `active` set: completion waits for it, and the drain sweep re-drives the
-  completion when it ends. An interrupting one empties the `active` set and cancels
-  the container's job. Gated by the `adhoc-event-subprocess-v1` model capability.
+  in its `active` set. The natural completion of such a container always goes
+  through the drain sweep, never through a queued step: the sweep runs once every
+  armed trigger was evaluated, so an eligible one fires before the container
+  disarms it. An interrupting one empties the `active` set, cancels the container's
+  job and sets a durable marker (`AdHocInterrupted`): the container takes no more
+  tools until it closes. Gated by the `adhoc-event-subprocess-v1` model capability.
 
 ## Phased plan
 

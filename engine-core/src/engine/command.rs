@@ -5892,8 +5892,8 @@ impl Engine {
                         ad_hoc_instance_key,
                     },
                 )?;
-                // An interrupted container only waits for its event sub-process
-                // (#4717); it takes no more tools, but can still be cancelled.
+                // An interrupted container only closes (#4717): it takes no more
+                // tools until then, but can still be cancelled.
                 if !cancel_remaining && self.adhoc_is_interrupted(instance_key, container_key) {
                     return Err(EngineError::AdHocSubProcessNotFound {
                         ad_hoc_instance_key,
@@ -6538,6 +6538,7 @@ impl Engine {
     /// completion events and returning the follow-up activations for its outgoing
     /// flows. Deterministic in `(instance_key, element_instance_key)` order.
     pub(super) fn complete_drained_subprocesses(&mut self, log: &mut Vec<Event>) -> Vec<Step> {
+        let emitted_from = log.len();
         // Only an instance whose tokens moved this command can have a *newly*
         // drained sub-process scope (draining requires consuming a child token,
         // which emits an event), so restrict the sweep to the instances touched in
@@ -6923,8 +6924,13 @@ impl Engine {
                 followups.push(step);
             }
         }
-        // An ad-hoc container waiting only for an event sub-process that has now
-        // ended (#4717).
+        // Then the ad-hoc containers hosting an event sub-process (#4717), one
+        // per pass and only when this pass completed nothing: outputs just
+        // written may satisfy a condition armed on such a container, so the
+        // triggers are evaluated again before it completes and disarms them.
+        if log.len() > emitted_from || !followups.is_empty() {
+            return followups;
+        }
         for instance_key in touched {
             let sweepable = self.state.instances.get(&instance_key).is_some_and(|i| {
                 i.state == ProcessInstanceState::Active && !i.adhoc_instances.is_empty()
@@ -6932,12 +6938,16 @@ impl Engine {
             if !sweepable {
                 continue;
             }
-            for container_key in self.adhoc_containers_drained_by_event_subprocess(instance_key) {
-                followups.push(Step::CompleteAdHoc {
-                    instance_key,
-                    container_key,
-                    cancel: false,
-                });
+            for container_key in self.drained_adhoc_event_hosts(instance_key) {
+                let (events, steps) =
+                    self.complete_adhoc_container_now(instance_key, container_key, false);
+                if events.is_empty() && steps.is_empty() {
+                    continue;
+                }
+                for event in events {
+                    self.emit(log, event);
+                }
+                return steps;
             }
         }
         followups
@@ -7778,6 +7788,13 @@ impl Engine {
                 instance_key,
                 body_key,
             } => self.complete_multi_instance_body(instance_key, body_key),
+            // Queued before an interrupting event sub-process took the
+            // container over (#4717): it activates no more children.
+            Step::ActivateAdHocTool {
+                instance_key,
+                container_key,
+                ..
+            } if self.adhoc_is_interrupted(instance_key, container_key) => (Vec::new(), Vec::new()),
             Step::ActivateAdHocTool {
                 instance_key,
                 container_key,

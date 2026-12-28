@@ -646,3 +646,218 @@ fn a_modification_that_ends_the_last_tool_leaves_it_running() {
     run.complete("H");
     run.finish();
 }
+
+fn conditional(expr: &str) -> String {
+    format!(
+        "<bpmn:conditionalEventDefinition><bpmn:condition>={expr}</bpmn:condition></bpmn:conditionalEventDefinition>"
+    )
+}
+
+/// Review of #4802: the container completes only after its armed triggers had
+/// their chance to fire, however early its own work is done.
+#[test]
+fn an_eligible_trigger_fires_before_a_container_with_nothing_to_do_completes() {
+    let message = r#"<bpmn:messageEventDefinition messageRef="Msg" />"#.to_string();
+    let sync_tool = r#"<bpmn:manualTask id="A" />"#;
+    let latched = "<bpmn:completionCondition>=true</bpmn:completionCondition>";
+    for event in [conditional("true"), message] {
+        for interrupting in [false, true] {
+            for (tools, extra) in [("[]", ""), (r#"["A"]"#, ""), (r#"["A"]"#, latched)] {
+                let inner = sync_tool.to_string() + &handler_esp(interrupting, &event) + extra;
+                let host = adhoc(&declarative(tools), &inner).replace(
+                    r#"id="host""#,
+                    r#"id="host" cancelRemainingInstances="false""#,
+                );
+                let mut run = Run {
+                    engine: Engine::new(),
+                    log: Vec::new(),
+                    inst: 0,
+                };
+                run.apply(Command::DeployProcess(parse(&host)));
+                run.apply(Command::CorrelateMessage {
+                    synchronous_correlation: false,
+                    message_name: "msg".into(),
+                    correlation_key: "k".into(),
+                    variables: BTreeMap::new(),
+                    business_id: None,
+                    message_key: None,
+                    time_to_live: Some(60_000),
+                    deadline: None,
+                    message_id: None,
+                });
+                run.inst = run
+                    .apply(Command::create_instance("p"))
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(run.open("next").is_empty(), "{event} {tools} {extra}");
+                run.complete("H");
+                run.finish();
+            }
+        }
+    }
+}
+
+/// Outputs of the last running event sub-process, or of the last tool, may
+/// satisfy a sibling's condition: it fires before the container completes.
+#[test]
+fn outputs_satisfying_a_sibling_condition_fire_it_before_the_container_completes() {
+    let first = handler_esp(false, NON_INTERRUPTING_SIGNAL).replacen(
+        r#"triggeredByEvent="true">"#,
+        r#"triggeredByEvent="true"><bpmn:extensionElements><zeebe:ioMapping><zeebe:output source="=true" target="flag" /></zeebe:ioMapping></bpmn:extensionElements>"#,
+        1,
+    );
+    for last_is_tool in [false, true] {
+        for interrupting in [false, true] {
+            let inner = job_task("A")
+                + &first
+                + &esp(
+                    "sibling",
+                    interrupting,
+                    &conditional("flag = true"),
+                    "S",
+                    &job_task("S"),
+                );
+            let mut run = Run::start(parse(&adhoc(&declarative(r#"["A"]"#), &inner)));
+            if last_is_tool {
+                let job = run.claim("A");
+                run.apply(Command::complete_job_with(
+                    job,
+                    BTreeMap::from([("flag".to_string(), Value::Bool(true))]),
+                ));
+            } else {
+                run.signal();
+                run.complete("A");
+                run.complete("H");
+            }
+            assert!(run.open("next").is_empty());
+            run.complete("S");
+            run.finish();
+        }
+    }
+}
+
+/// Every way a running one is cancelled takes down what runs inside it too.
+#[test]
+fn cancelling_a_running_one_tears_down_everything_inside_it() {
+    let sub = |inner: &str| {
+        format!(
+            r#"<bpmn:subProcess id="H"><bpmn:startEvent id="h-s" />{inner}<bpmn:endEvent id="h-e" />
+               <bpmn:sequenceFlow id="h1" sourceRef="h-s" targetRef="C" />
+               <bpmn:sequenceFlow id="h2" sourceRef="C" targetRef="h-e" /></bpmn:subProcess>"#
+        )
+    };
+    let catch = |event: &str| {
+        format!(r#"<bpmn:intermediateCatchEvent id="C">{event}</bpmn:intermediateCatchEvent>"#)
+    };
+    let mi = job_task("C").replace(
+        "</bpmn:serviceTask>",
+        r#"<bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=[1,2]" inputElement="x" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics></bpmn:serviceTask>"#,
+    );
+    let nested_adhoc = format!(
+        r#"<bpmn:adHocSubProcess id="C">{}{}</bpmn:adHocSubProcess>"#,
+        declarative(r#"["D"]"#),
+        job_task("D")
+    );
+    let condition = "<bpmn:completionCondition>=true</bpmn:completionCondition>";
+    for body in [
+        catch(NON_INTERRUPTING_SIGNAL),
+        catch(&conditional("never = true")),
+        mi,
+        nested_adhoc,
+    ] {
+        let body = sub(&body);
+        let handler = esp("esp", false, NON_INTERRUPTING_SIGNAL, "H", &body);
+        let inner = job_task("A") + &handler;
+        let check = |run: &mut Run| {
+            let state = run.engine.state();
+            assert!(
+                !state
+                    .conditional_subscriptions
+                    .values()
+                    .any(|s| s.state == crate::state::MessageSubscriptionState::Open),
+                "{body}"
+            );
+            let instance = run.engine.instance(run.inst).unwrap();
+            assert!(instance.multi_instances.is_empty(), "{body}");
+            run.finish();
+        };
+
+        // The container's own early completion.
+        let mut run = Run::start(parse(&adhoc(
+            &declarative(r#"["A"]"#),
+            &(inner.clone() + condition),
+        )));
+        run.signal();
+        run.complete("A");
+        check(&mut run);
+
+        // The early completion of the container it is nested in.
+        let nested = format!(
+            r#"<bpmn:adHocSubProcess id="N">{}{inner}</bpmn:adHocSubProcess>{}{condition}"#,
+            declarative(r#"["A"]"#),
+            job_task("B"),
+        );
+        let mut run = Run::start(parse(&adhoc(&declarative(r#"["N","B"]"#), &nested)));
+        run.signal();
+        run.complete("B");
+        check(&mut run);
+
+        // The early completion of a multi-instance body around the container:
+        // the first child runs its handler, the second has nothing to do and
+        // ends the body.
+        let handler = esp("esp", false, &conditional("i = 1"), "H", &body);
+        let mi_host = job_task("A")
+            + &handler
+            + r#"<bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=[1,2]" inputElement="i" /></bpmn:extensionElements><bpmn:completionCondition>=true</bpmn:completionCondition></bpmn:multiInstanceLoopCharacteristics>"#;
+        let mut run = Run::start(parse(&adhoc(
+            &declarative(r#"if i = 1 then ["A"] else []"#),
+            &mi_host,
+        )));
+        assert!(run.log.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "C"
+        )));
+        check(&mut run);
+    }
+}
+
+/// An interrupted container takes no tools until it closes, also when its
+/// handler has ended and only a listener or an incident keeps it open.
+#[test]
+fn an_interrupted_container_admits_no_tool_until_it_closes() {
+    let listener = r#"<zeebe:executionListeners><zeebe:executionListener eventType="end" type="bye" /></zeebe:executionListeners>"#;
+    let failing = r#"<zeebe:ioMapping><zeebe:output source="=assert(missing, missing != null)" target="out" /></zeebe:ioMapping>"#;
+    for keeps_open in [listener, failing] {
+        let ext = format!(
+            r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' />{keeps_open}</bpmn:extensionElements>"#
+        );
+        let inner = job_task("A") + &handler_esp(true, NON_INTERRUPTING_SIGNAL);
+        let mut run = Run::start(parse(&adhoc(&ext, &inner)));
+        run.signal();
+        run.complete("H");
+        let container = run.container();
+        let refused = run.engine.apply_command(Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: container,
+            activate_elements: vec![crate::model::AdHocActivateElement {
+                element_id: "A".into(),
+                variables: BTreeMap::new(),
+            }],
+            cancel_remaining: false,
+        });
+        assert!(
+            matches!(refused, Err(EngineError::AdHocSubProcessNotFound { .. })),
+            "{keeps_open}: {refused:?}"
+        );
+        assert!(run.open("A").is_empty());
+        if keeps_open == listener {
+            run.complete("bye");
+            run.finish();
+        } else {
+            assert_eq!(run.engine.instance(run.inst).unwrap().incidents.len(), 1);
+        }
+    }
+}

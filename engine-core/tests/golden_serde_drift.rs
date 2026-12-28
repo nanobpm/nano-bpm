@@ -1558,6 +1558,11 @@ fn build_event_witnesses() -> Vec<Event> {
             instance_key: 23,
             generation: 2,
         },
+        // #4717 interrupted ad-hoc container (additive variant).
+        Event::AdHocInterrupted {
+            instance_key: 23,
+            container_key: 24,
+        },
         // #1949 activation latch record (additive variant).
         // The #2700 caller attribution: a command's lead record. One
         // witness with every claim set, so each member's wire name is pinned.

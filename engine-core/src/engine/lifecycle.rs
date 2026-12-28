@@ -1855,10 +1855,15 @@ impl Engine {
                 // A nested container re-driven from a deferred completion. One
                 // that takes part in compensation completes as a container, so
                 // its paths are sealed (#633), or waits for a tool activated
-                // meanwhile. Other containers keep the previous release's events.
+                // meanwhile; one hosting an event sub-process does too, so its
+                // triggers are disarmed (#4717). Other containers keep the
+                // previous release's events.
                 if self
                     .adhoc_def_ref(instance_key, &element_id)
-                    .is_some_and(|d| d.compensation)
+                    .is_some_and(|d| {
+                        d.compensation
+                            || self.adhoc_hosts_event_subprocess(instance_key, element_instance_key)
+                    })
                     && self
                         .state
                         .instances
