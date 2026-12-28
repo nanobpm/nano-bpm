@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nano_server_net::cluster_tls::{AutoTls, upgrade_plaintext_url};
+use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 use nano_server_storage::handover::{self, Record};
 use nano_server_storage::{basecopy_transfer, seglog};
 use nanobpmn_engine_core::Event;
@@ -1899,6 +1901,212 @@ fn a_rollback_after_only_an_activation_is_refused() {
     let (code, _, err) = run(command);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("handed out jobs"), "{err}");
+    assert_eq!(pair.leaders(), (false, true));
+}
+
+/// History that differs on the standby stops the go-live before the fence:
+/// the source names the table and serves on. A fresh attach goes live.
+#[test]
+fn a_changed_or_missing_history_row_stops_the_go_live() {
+    let drifts = [
+        (
+            "UPDATE process_instances SET start_date_ms = start_date_ms + 1 \
+             WHERE key = (SELECT MAX(key) FROM process_instances)",
+            "process_instances",
+        ),
+        (
+            "DELETE FROM jobs WHERE key = (SELECT MAX(key) FROM jobs)",
+            "jobs",
+        ),
+    ];
+    let pair = Pair::new("drift");
+    let mut source = pair.source(&[]);
+    let mut acked = create_n(source.port, 5);
+    for (drift, table) in drifts {
+        pair.attach();
+        // The row that differs arrives by the tail, not with the base copy.
+        acked.extend(create_n(source.port, 3));
+        let (code, _, err) = run(pair.command("follow", &["--until-caught-up"], &[]));
+        assert_eq!(code, 0, "follow: {err}");
+        let db = rusqlite::Connection::open(pair.standby_dir().join("read-model.sqlite")).unwrap();
+        assert_eq!(db.execute(drift, []).unwrap(), 1);
+        drop(db);
+
+        let (code, out, err) = pair.go_live(&[]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            err.contains(&format!("history differs in {table} at the fence")),
+            "{err}"
+        );
+        assert_eq!(pair.leaders(), (true, false));
+        assert_eq!(pair.record(&pair.source_dir()), None, "nothing was fenced");
+        acked.extend(create_n(source.port, 1));
+        std::fs::remove_dir_all(pair.standby_dir()).unwrap();
+    }
+    pair.attach();
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    let leader = Node::boot(&pair.standby_dir(), &[]);
+    holds_all(leader.port, &acked);
+}
+
+/// Instances the source's retention took after the base copy are no
+/// difference, although the standby still has them.
+#[test]
+fn history_the_source_evicted_does_not_stop_the_go_live() {
+    let pair = Pair::new("evicted");
+    let keep = [("NANOBPMN_HISTORY_MAX_INSTANCES", "4")];
+    let mut source = pair.source(&keep);
+    // How many instances the node holds, of those up to `key`.
+    let count = |dir: &Path, key: i64| {
+        let db = dir.join("read-model.sqlite");
+        let db =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        db.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(key), 0) FROM process_instances WHERE key <= ?1",
+            [key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let work = |n: usize| {
+        create_n(source.port, n);
+        for job in activate(source.port, n, 600_000) {
+            assert_eq!(complete(source.port, &job), Some(204));
+        }
+    };
+    work(4);
+    pair.attach();
+    let (copied, last) = count(&pair.standby_dir(), i64::MAX);
+    assert_eq!(copied, 4);
+    // The fixed cap runs once per 64 completed instances.
+    work(80);
+    until("retention evicts the copied instances", || {
+        count(&pair.source_dir(), last).0 == 0
+    });
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 0, "{err}");
+    source.restarted();
+    is_fenced(source.port);
+    assert_eq!(count(&pair.standby_dir(), last).0, copied);
+}
+
+/// The source's retention waits until the go-live is fenced or over, not only
+/// until the write pause: it would delete history that both sides compare.
+#[test]
+fn retention_waits_through_the_write_pause() {
+    let pair = Pair::new("held");
+    let keep = [
+        ("NANOBPMN_HISTORY_RETENTION", "drop"),
+        ("NANOBPMN_HISTORY_RETENTION_MB", "8"),
+    ];
+    let source = pair.source(&keep);
+    create_n(source.port, 5);
+    for job in activate(source.port, 5, 600_000) {
+        assert_eq!(complete(source.port, &job), Some(204));
+    }
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let env = [&keep[..], &[(CRASH, "standby-applied")]].concat();
+    let (code, _, err) = pair.go_live(&env);
+    assert_eq!(code, -1, "killed, {err}");
+
+    let db = rusqlite::Connection::open(pair.source_dir().join("read-model.sqlite")).unwrap();
+    db.busy_timeout(BUDGET).unwrap();
+    let count = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 5);
+    // Past the budget, which the pruner checks every 200 ms.
+    db.execute_batch(
+        "CREATE TABLE test_ballast (b BLOB); INSERT INTO test_ballast VALUES (zeroblob(16777216));",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(), 5, "retention ran before the fence");
+
+    // The restarted standby has no totals, which ends this go-live.
+    let (code, _, err) = pair.go_live(&keep);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("restarted before the fence"), "{err}");
+    until("retention runs again", || count() == 0);
+    assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Asks the source for a new history comparison, as another go-live would.
+fn begin_comparison(pair: &Pair) -> Result<(u16, String), reqwest::Error> {
+    let attached = std::fs::read(pair.standby_dir().join("standby-attached.json")).unwrap();
+    let attached: serde_json::Value = serde_json::from_slice(&attached).unwrap();
+    let body = serde_json::json!({"step": "begin", "journal": attached["journal_id"]}).to_string();
+    let url = format!(
+        "http://127.0.0.1:{}/standby/v1/handover/history",
+        pair.internal
+    );
+    let tls = AutoTls::from_secret(SECRET.as_bytes(), "test").unwrap();
+    let tls = tls.client_config(nano_tls::mode()).unwrap();
+    let client = nano_tls::reqwest_client_builder().use_preconfigured_tls((*tls).clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let answer = client
+            .timeout(BUDGET)
+            .build()?
+            .post(upgrade_plaintext_url(&url).unwrap())
+            .header(CLUSTER_SECRET_HEADER, SECRET)
+            .body(body)
+            .send()
+            .await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    })
+}
+
+/// A new comparison takes over the retention hold, so it ends the go-live that
+/// is drained rather than leave it paused with totals that no longer count.
+#[test]
+fn a_new_comparison_ends_an_unfinished_drain() {
+    let pair = Pair::new("superseded");
+    let source = pair.source(&[]);
+    create_n(source.port, 1);
+    pair.attach();
+    // The source stays paused: its standby dies before it asks for the fence.
+    let (code, _, err) = pair.go_live(&[(CRASH, "standby-applied")]);
+    assert_eq!(code, -1, "killed, {err}");
+    assert!(create(source.port).is_none(), "the source is paused");
+
+    let (status, raw) = begin_comparison(&pair).unwrap();
+    assert_eq!(status, 200, "{raw}");
+    assert!(create(source.port).is_some(), "the source is still paused");
+
+    let (code, _, err) = pair.go_live(&[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("was aborted"), "{err}");
+    assert_eq!(pair.leaders(), (true, false));
+}
+
+/// Once the source has compared the histories, no new comparison can take the
+/// retention hold away before the fence is durable.
+#[test]
+fn no_comparison_begins_while_the_source_fences_itself() {
+    let pair = Pair::new("fencing");
+    let mut source = pair.source(&[(CRASH, "source-fence-stalls")]);
+    create_n(source.port, 1);
+    pair.attach();
+    std::thread::scope(|s| {
+        let go_live = s.spawn(|| pair.go_live(&[]));
+        until("the histories are compared", || {
+            source.stderr.lock().unwrap().contains("the fence stalls")
+        });
+        // Refused, or cut off by the restart of the fenced source.
+        let begun = begin_comparison(&pair);
+        assert!(!matches!(begun, Ok((200, _))), "{begun:?}");
+        let (code, _, err) = go_live.join().unwrap();
+        assert_eq!(code, 0, "{err}");
+    });
+    source.restarted();
+    is_fenced(source.port);
     assert_eq!(pair.leaders(), (false, true));
 }
 
