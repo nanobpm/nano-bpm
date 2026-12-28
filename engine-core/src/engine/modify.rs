@@ -438,8 +438,7 @@ impl Engine {
             // and every descendant until runtime support lands.
             //
             // The walk over the element and its ancestors is cycle-bounded:
-            // `element_flow_scope_chain` caps the chain at the element count and
-            // breaks on a repeated id, so a malformed cyclic `parent` chain
+            // `element_flow_scope_chain` breaks on a repeated id, so a malformed cyclic `parent` chain
             // (accepted by the builder when no event sub-process exists) cannot
             // hang the modification before the bounded scope resolver runs.
             let chain = element_flow_scope_chain(def, &a.element_id);
