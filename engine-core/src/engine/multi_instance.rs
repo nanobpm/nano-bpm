@@ -744,6 +744,13 @@ impl Engine {
                             cancel: false,
                         });
                     }
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                     return Ok((events, followups));
                 }
                 // Zeebe `BpmnJobBehavior.evaluateJobExpressions` per child: a
@@ -801,6 +808,13 @@ impl Engine {
                         scope_key: child_key,
                         variables: catalog_var,
                     });
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                 }
             }
             // A multi-instance child that is an embedded SUB-PROCESS opens its own

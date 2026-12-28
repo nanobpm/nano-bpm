@@ -164,6 +164,12 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   kind (`AdHocToolKind::CompensationThrow`) whose handlers run in its own inner
   instance. Gated per definition by `AdHocSubProcessDef::compensation` and the
   `adhoc-compensation-v1` model capability.
+- **Event sub-processes inside ad-hoc** (#4717): one directly in the container is
+  kept in the executable graph with its body, outside the tool catalog, and armed
+  on the container's scope. A running one is a child of the container that is not
+  in its `active` set: completion waits for it, and the drain sweep re-drives the
+  completion when it ends. An interrupting one empties the `active` set and cancels
+  the container's job. Gated by the `adhoc-event-subprocess-v1` model capability.
 
 ## Phased plan
 

@@ -156,6 +156,12 @@ pub(crate) fn is_adhoc_container(def: &ProcessDefinition, id: &str) -> bool {
     def.adhoc.iter().any(|ad| ad.container_id == id)
 }
 
+/// Whether the instances of `id` are scopes event sub-processes arm in: a
+/// (sub-)process body or an ad-hoc container (#4717).
+fn owns_event_subprocess_scope(def: &ProcessDefinition, id: &str) -> bool {
+    is_adhoc_container(def, id) || def.element(id).is_some_and(|e| e.kind.owns_token_scope())
+}
+
 /// The direct flow scope of a migrated active element id (`None` = the
 /// process): an ad-hoc tool and a container's `#innerInstance` both sit in
 /// their container (#1630); any other element in its enclosing sub-process.
@@ -236,9 +242,7 @@ impl Engine {
         let mut scopes: Vec<(Option<&str>, Option<&str>)> = vec![(None, None)];
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (_, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if owns && seen.insert(source_id.as_str()) {
                 if let Some(t) = mapped.get(source_id) {
                     scopes.push((Some(source_id.as_str()), Some(t.as_str())));
@@ -1087,9 +1091,7 @@ impl Engine {
         // instance (embedded / event sub-process) with its mapped target.
         let mut scopes: Vec<(Key, Option<ElementId>, Option<ElementId>)> = vec![(0, None, None)];
         for (eik, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if !owns {
                 continue;
             }
@@ -1685,7 +1687,11 @@ fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<E
         if chain.contains(&parent) {
             break;
         }
-        if def.adhoc.iter().any(|d| d.container_id == parent) {
+        // An event sub-process runs in the container itself (#4717).
+        let in_container = def
+            .element(&current)
+            .is_some_and(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }));
+        if !in_container && def.adhoc.iter().any(|d| d.container_id == parent) {
             chain.push(super::adhoc::adhoc_inner_instance_id(&parent));
         }
         chain.push(parent.clone());

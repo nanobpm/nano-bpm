@@ -5892,6 +5892,13 @@ impl Engine {
                         ad_hoc_instance_key,
                     },
                 )?;
+                // An interrupted container only waits for its event sub-process
+                // (#4717); it takes no more tools, but can still be cancelled.
+                if !cancel_remaining && self.adhoc_is_interrupted(instance_key, container_key) {
+                    return Err(EngineError::AdHocSubProcessNotFound {
+                        ad_hoc_instance_key,
+                    });
+                }
                 // Same target validation as the agent-job path (unknown id →
                 // NOT_FOUND, atomic), then drive the same activation turn.
                 Self::validate_adhoc_activation_targets(&def, instance_key, &activate_elements)?;
@@ -6914,6 +6921,23 @@ impl Engine {
                     self.emit(log, event);
                 }
                 followups.push(step);
+            }
+        }
+        // An ad-hoc container waiting only for an event sub-process that has now
+        // ended (#4717).
+        for instance_key in touched {
+            let sweepable = self.state.instances.get(&instance_key).is_some_and(|i| {
+                i.state == ProcessInstanceState::Active && !i.adhoc_instances.is_empty()
+            }) && !self.cancel_is_pending(instance_key);
+            if !sweepable {
+                continue;
+            }
+            for container_key in self.adhoc_containers_drained_by_event_subprocess(instance_key) {
+                followups.push(Step::CompleteAdHoc {
+                    instance_key,
+                    container_key,
+                    cancel: false,
+                });
             }
         }
         followups

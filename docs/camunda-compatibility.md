@@ -120,11 +120,23 @@ container therefore compensates only its own execution path, and a throw in the
 enclosing scope reaches every tool once the container has completed. Cancelled
 paths, and an interrupted container, drop their subscriptions. An
 `isForCompensation` activity wired to a compensation boundary is a handler, not a
-tool: it cannot be activated by id. A compensation throw nested in an event
-sub-process directly inside the container is rejected at deploy. During a rolling
+tool: it cannot be activated by id. During a rolling
 upgrade, a definition using any of this is refused with a retryable `503` until
 every member advertises `adhoc-compensation-v1`. Pinned by
 `engine/tests/adhoc_compensation.rs`.
+
+An event sub-process directly inside an ad-hoc sub-process is **executed**
+(https://github.com/nanobpm/nano-bpm/issues/4717). As in Camunda it is not a tool:
+neither it nor its body can be activated by id. Its trigger is armed while the
+container is active, per multi-instance child, and a running one keeps the
+container open. A non-interrupting one runs next to the agent and the tools; an
+interrupting one cancels the container's job and tools and resolves their
+incidents, and the container completes when it ends. Errors and escalations of
+the tools reach it before the container's own boundary events. Cancelling the
+remaining instances (the default when the completion condition is met) cancels a
+running one too. Compensation and escalation throws are allowed inside it. During
+a rolling upgrade, such a definition needs every member to advertise
+`adhoc-event-subprocess-v1`. Pinned by `engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |
 |---|---|---|

@@ -29,7 +29,11 @@ use crate::model::{ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[
+    RECEIVE_TASK_CAPABILITY,
+    ADHOC_COMPENSATION_CAPABILITY,
+    ADHOC_EVENT_SUBPROCESS_CAPABILITY,
+];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -42,6 +46,10 @@ pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
 /// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
 /// neither decode its compensation-throw tool nor replay its execution paths.
 pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
+
+/// An event sub-process directly inside an ad-hoc sub-process (#4717): an older
+/// peer never arms it and would complete the container around it.
+pub const ADHOC_EVENT_SUBPROCESS_CAPABILITY: &str = "adhoc-event-subprocess-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -135,6 +143,13 @@ pub fn collect_definition_capabilities(
     }
     if def.adhoc.iter().any(|d| d.compensation) {
         push_unique(out, ADHOC_COMPENSATION_CAPABILITY);
+    }
+    if def
+        .adhoc
+        .iter()
+        .any(|d| def.hosts_event_subprocess(&d.container_id))
+    {
+        push_unique(out, ADHOC_EVENT_SUBPROCESS_CAPABILITY);
     }
 }
 
@@ -365,7 +380,11 @@ mod tests {
     fn every_released_shape_needs_no_capability() {
         assert_eq!(
             MODEL_CAPABILITIES,
-            &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY]
+            &[
+                RECEIVE_TASK_CAPABILITY,
+                ADHOC_COMPENSATION_CAPABILITY,
+                ADHOC_EVENT_SUBPROCESS_CAPABILITY
+            ]
         );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());

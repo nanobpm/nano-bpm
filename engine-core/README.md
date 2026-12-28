@@ -262,7 +262,9 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   with Zeebe's validation messages. Inside an **ad-hoc sub-process** (#633) each
   activated tool's execution path is a compensation scope of its own, nested in
   the container's: a throw in the container compensates its own path only, a throw
-  in the enclosing scope every tool of the completed container.
+  in the enclosing scope every tool of the completed container. An event
+  sub-process directly inside one is armed while the container is active and keeps
+  it open while it runs (#4717).
 - **Terminate end events** (`<endEvent>` with a `<terminateEventDefinition>`)
   don't merely consume their own token: reaching one **kills every other active
   token in its enclosing scope** — parallel-split sibling branches, pending

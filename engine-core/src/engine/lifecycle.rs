@@ -1298,6 +1298,13 @@ impl Engine {
                         scope,
                         &element_id,
                     )?;
+                    // The container scope opens: arm its event sub-processes.
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        element_instance_key,
+                        Some(&element_id),
+                        &element_vars,
+                    )?);
                     return Ok((events, followups));
                 }
                 // Zeebe `BpmnJobBehavior.evaluateJobExpressions`: a failed
@@ -1368,6 +1375,16 @@ impl Engine {
                     scope,
                     &element_id,
                 )?;
+                // An ad-hoc container is a scope: arm its event sub-processes
+                // (#4717).
+                if adhoc_def.is_some() {
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        element_instance_key,
+                        Some(&element_id),
+                        &element_vars,
+                    )?);
+                }
             }
             // A user task creates a user task record and parks the token; a
             // CompleteUserTask releases it. The assignment/scheduling/priority

@@ -2129,7 +2129,6 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         "Jokes_API",
         "Fetch_URL",
         "AskHumanToSendEmail",
-        "Handle_Message",
     ] {
         assert!(
             cat.tools.iter().any(|t| t.element_id == tool),
@@ -2143,6 +2142,19 @@ fn should_retain_the_tool_catalog_from_the_camunda_golden_fixture() {
         ElementKind::ServiceTask { .. }
     ));
     assert!(def.element("Search_Recipe").is_none());
+    // The event sub-process is no tool, and neither is its body: the agent
+    // cannot activate them, its message does (#4717).
+    for id in ["Event_Sub_Process", "On_Message", "Handle_Message"] {
+        assert!(!cat.tools.iter().any(|t| t.element_id == id), "{id}");
+        assert!(def.element(id).is_some(), "{id} is executable");
+    }
+    assert!(matches!(
+        def.element("Event_Sub_Process").unwrap().kind,
+        ElementKind::EventSubProcess {
+            interrupting: false,
+            ..
+        }
+    ));
 }
 
 #[test]

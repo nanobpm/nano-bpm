@@ -2156,6 +2156,14 @@ impl ProcessDefinition {
         matched.into_iter()
     }
 
+    /// Whether an event sub-process sits directly in `scope`.
+    pub fn hosts_event_subprocess(&self, scope: &str) -> bool {
+        self.elements.values().any(|e| {
+            e.parent.as_deref() == Some(scope)
+                && matches!(e.kind, ElementKind::EventSubProcess { .. })
+        })
+    }
+
     /// Upgrades the historical agent-only model shape without changing event
     /// frames or minting runtime state. Called for legacy deployments and snapshots.
     pub fn normalize_legacy_agent_tasks(&mut self) {
@@ -3549,7 +3557,11 @@ impl ProcessBuilder {
 
         // Apply sub-process containment.
         for (child, parent) in &self.parents {
-            if !elements.contains_key(parent) {
+            // A nested ad-hoc container lives only in the tool catalog of the
+            // container around it; what stays in the graph below it (an event
+            // sub-process, #4717) still names it as its scope.
+            let is_container = || self.adhoc.iter().any(|d| d.container_id == *parent);
+            if !elements.contains_key(parent) && !is_container() {
                 return Err(BuildError::UnknownParent {
                     child: child.clone(),
                     parent: parent.clone(),

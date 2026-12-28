@@ -685,6 +685,12 @@ pub const FEATURE_RECEIVE_TASK: &str =
 pub const FEATURE_ADHOC_COMPENSATION: &str =
     nanobpmn_engine_core::model_capability::ADHOC_COMPENSATION_CAPABILITY;
 
+/// Event sub-processes directly inside an ad-hoc sub-process (#4717): this
+/// binary arms them with the container and keeps it open while one runs.
+/// Gated through the model-capability registry like the features above.
+pub const FEATURE_ADHOC_EVENT_SUBPROCESS: &str =
+    nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+
 /// Paged collection frames (#3374): this binary answers a
 /// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
 /// `ListDecisionEvaluations` frame carrying a `page` request with one
@@ -819,6 +825,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
     FEATURE_ADHOC_COMPENSATION,
+    FEATURE_ADHOC_EVENT_SUBPROCESS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
