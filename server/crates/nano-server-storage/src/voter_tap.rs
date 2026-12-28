@@ -112,15 +112,20 @@ struct Pause {
 }
 
 impl Queue {
-    /// Exporting is in `phase` after entry `index`.
-    fn set_phase(&mut self, index: Option<u64>, phase: ExportingPhase, revision: u64) {
+    /// Exporting is in `phase` after entry `index`. `seen`: every entry up to
+    /// it passed through here, so no resume can have gone unnoticed.
+    fn set_phase(&mut self, index: Option<u64>, phase: ExportingPhase, revision: u64, seen: bool) {
         if revision < self.phase_revision {
             return;
         }
         self.phase_revision = revision;
         if phase == ExportingPhase::Paused {
-            // Pausing again keeps the boundary of the pause in effect.
-            let index = self.pause.map_or(index, |p| p.index);
+            // Pausing again keeps the boundary of the pause in effect. With
+            // entries unseen, only the same request is surely the same pause.
+            let index = self
+                .pause
+                .filter(|p| seen || p.revision == revision)
+                .map_or(index, |p| p.index);
             self.pause = Some(Pause { revision, index });
         } else {
             self.pause = None;
@@ -189,8 +194,22 @@ impl VoterTap {
     /// Records the partition's exporting phase as of its applied entry
     /// `index`, for changes that never pass through here as entries.
     pub fn sync_phase(&self, index: Option<u64>, phase: ExportingPhase, revision: u64) {
-        self.lock().set_phase(index, phase, revision);
+        self.lock().set_phase(index, phase, revision, false);
         self.ready.notify_all();
+    }
+
+    /// Restores where pause `revision` began, which the store recorded: a
+    /// snapshot taken during a pause tells only that there is one. Ignored
+    /// when a newer request was seen.
+    pub fn restore_pause(&self, index: u64, revision: u64) {
+        let mut q = self.lock();
+        if revision > q.phase_revision {
+            q.phase_revision = revision;
+            q.pause = Some(Pause {
+                revision,
+                index: Some(index),
+            });
+        }
     }
 
     /// The revision of the hard pause in effect after the newest entry.
@@ -201,8 +220,13 @@ impl VoterTap {
     /// The revision of the hard pause in effect, once a store that ends at
     /// `cursor` holds everything before it.
     pub fn pause_reached(&self, cursor: Option<u64>) -> Option<u64> {
+        self.reached_pause(cursor).map(|(revision, _)| revision)
+    }
+
+    /// [`Self::pause_reached`] with the last entry before the pause.
+    pub(crate) fn reached_pause(&self, cursor: Option<u64>) -> Option<(u64, Option<u64>)> {
         let pause = self.lock().pause?;
-        (cursor >= pause.index).then_some(pause.revision)
+        (cursor >= pause.index).then_some((pause.revision, pause.index))
     }
 
     /// Whether a hard pause keeps entry `index` from being projected.
@@ -244,7 +268,7 @@ impl VoterTap {
             return;
         }
         for (phase, revision) in phase_changes(&events) {
-            q.set_phase(Some(index), phase, revision);
+            q.set_phase(Some(index), phase, revision, true);
         }
         if let Some(watch) = &mut q.watch {
             watch.last = Some(index);
@@ -281,7 +305,7 @@ impl VoterTap {
         if q.closed {
             return;
         }
-        q.set_phase(index, phase, revision);
+        q.set_phase(index, phase, revision, false);
         let mut on_gap = None;
         if let Some(watch) = q.watch.take() {
             if index <= watch.last {

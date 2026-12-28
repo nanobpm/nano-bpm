@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -22,7 +22,9 @@ use crate::*;
 /// message limit, so this bounds memory, not the frame.
 const CHUNK_BYTES: u64 = 512 * 1024;
 /// A copy nobody read from for this long is deleted.
-const ABANDONED: Duration = Duration::from_secs(300);
+pub(crate) const ABANDONED: Duration = Duration::from_secs(300);
+/// How often abandoned copies are looked for.
+pub(crate) const REAP_EVERY: Duration = Duration::from_secs(60);
 /// How long the source may take to prove its own store is current.
 const SOURCE_CURRENT: Duration = Duration::from_secs(20);
 /// Bound on one request to the source.
@@ -78,16 +80,20 @@ impl Handouts {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Registers a new copy in `dir` and drops the abandoned ones.
-    fn begin(&self, dir: &Path) -> (u64, PathBuf) {
-        let mut guard = self.lock();
-        guard.1.retain(|_, h| {
-            let keep = matches!(h.state, State::Preparing) || h.touched.elapsed() < ABANDONED;
+    /// Deletes the copies nobody read from for `abandoned`.
+    fn reap(&self, abandoned: Duration) {
+        self.lock().1.retain(|_, h| {
+            let keep = matches!(h.state, State::Preparing) || h.touched.elapsed() < abandoned;
             if !keep {
                 let _ = std::fs::remove_file(&h.path);
             }
             keep
         });
+    }
+
+    /// Registers a new copy in `dir`.
+    fn begin(&self, dir: &Path) -> (u64, PathBuf) {
+        let mut guard = self.lock();
         guard.0 += 1;
         let id = guard.0;
         let path = dir.join(format!("{COPY_PREFIX}{id}.sqlite"));
@@ -145,6 +151,23 @@ impl Handouts {
             data: Some(BASE64.encode(data)),
             last,
         })
+    }
+}
+
+/// Deletes abandoned copies for as long as `voter` lives: a requester that
+/// died asks for nothing that could trigger it.
+pub(crate) async fn reap_abandoned(
+    voter: Weak<voter_read::VoterReads>,
+    every: Duration,
+    abandoned: Duration,
+) {
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(voter) = voter.upgrade() else {
+            return;
+        };
+        // Deleting a large file can block.
+        let _ = tokio::task::spawn_blocking(move || voter.handouts().reap(abandoned)).await;
     }
 }
 
@@ -325,6 +348,44 @@ mod tests {
         assert!(got == content);
         assert!(!path.exists());
         assert!(handouts.chunk(id, 0).is_err());
+    }
+
+    /// The requester died: nothing is asked of this node again.
+    #[tokio::test]
+    async fn an_abandoned_copy_is_deleted_without_another_request() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let voter = voter_read::VoterReads::new(&ReadModel::from_shards(Vec::new()), None);
+        let copy = |result| {
+            let (id, path) = voter.handouts().begin(dir.path());
+            std::fs::write(&path, b"rows").expect("writes");
+            if let Some(result) = result {
+                voter.handouts().finish(id, result);
+            }
+            path
+        };
+        let ready = copy(Some(Ok(())));
+        let failed = copy(Some(Err("disk full".to_string())));
+        let preparing = copy(None);
+        voter.handouts().reap(ABANDONED);
+        assert!(ready.exists() && failed.exists(), "still wanted");
+        let reaper = tokio::spawn(reap_abandoned(
+            Arc::downgrade(&voter),
+            Duration::from_millis(5),
+            Duration::ZERO,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ready.exists() || failed.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the abandoned copies are deleted");
+        assert!(preparing.exists(), "it is still being written");
+        drop(voter);
+        tokio::time::timeout(Duration::from_secs(10), reaper)
+            .await
+            .expect("the reaper ends with the read models")
+            .expect("it does not panic");
     }
 
     #[test]

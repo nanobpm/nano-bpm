@@ -147,7 +147,13 @@ impl VoterShard {
         self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn publish(&self, projector: &VoterProjector) {
+    fn publish(&self, projector: &mut VoterProjector) {
+        if let Err(e) = projector.record_pause(&self.tap) {
+            tracing::warn!(
+                partition = self.partition,
+                "recording the exporting pause in the voter read model failed, retrying: {e}"
+            );
+        }
         *self.lock() = Progress {
             cursor: projector.cursor(),
             missing: projector.missing(),
@@ -238,7 +244,7 @@ impl VoterShard {
         let mut reported = None;
         while !self.tap.is_closed() {
             match projector.step(&self.tap, STEP_EVENTS, STEP_WAIT) {
-                Ok(_) => self.publish(&projector),
+                Ok(_) => self.publish(&mut projector),
                 Err(e) => {
                     tracing::warn!(partition, "voter projection failed, retrying: {e}");
                     std::thread::sleep(RETRY_WAIT);
@@ -276,7 +282,7 @@ impl VoterShard {
                         cursor = projector.cursor(),
                         "voter read model filled from node {node}"
                     );
-                    self.publish(&projector);
+                    self.publish(&mut projector);
                 }
                 Err(e) => {
                     if first {
@@ -310,6 +316,8 @@ pub(crate) struct VoterReads {
     /// The pause signals of the exporters of this node's owned shards.
     exporters: BTreeMap<u64, Arc<ExportSignals>>,
     handouts: voter_copy::Handouts,
+    /// The operator accepts owned stores that miss finished history.
+    accept_loss: bool,
     running: OnceLock<Running>,
 }
 
@@ -408,6 +416,11 @@ impl VoterReads {
     }
 
     pub(crate) fn new(owned: &ReadModel, db: Option<PathBuf>) -> Arc<Self> {
+        let accept_loss = nano_server_storage::seglog::read_model_lossy_rebuild_enabled();
+        Self::with_loss(owned, db, accept_loss)
+    }
+
+    fn with_loss(owned: &ReadModel, db: Option<PathBuf>, accept_loss: bool) -> Arc<Self> {
         let voter = Arc::new(Self {
             db,
             view: Arc::new(ReadModel::from_shards(owned.shards())),
@@ -419,6 +432,7 @@ impl VoterReads {
                 .filter_map(|(p, _)| Some((*p, owned.export_signals(*p)?)))
                 .collect(),
             handouts: voter_copy::Handouts::default(),
+            accept_loss,
             running: OnceLock::new(),
         });
         if let Some(dir) = voter.dir() {
@@ -472,6 +486,13 @@ impl VoterReads {
         };
         if self.running.set(running).is_err() {
             return;
+        }
+        if let Some(voter) = &server.voter_reads {
+            tokio::spawn(voter_copy::reap_abandoned(
+                Arc::downgrade(voter),
+                voter_copy::REAP_EVERY,
+                voter_copy::ABANDONED,
+            ));
         }
         for p in 0..server.engine.topology().num_partitions {
             let server = server.clone();
@@ -571,7 +592,10 @@ impl VoterReads {
         if self.db.is_some() {
             projector.await_copy_if_empty();
         }
-        shard.publish(&projector);
+        projector
+            .restore_pause(&shard.tap)
+            .map_err(|e| format!("reading the voter read model's pause failed: {e}"))?;
+        shard.publish(&mut projector);
         let (worker, voter) = (Arc::clone(shard), Arc::downgrade(self));
         std::thread::Builder::new()
             .name(format!("voter-read-{p}"))
@@ -595,6 +619,39 @@ impl VoterReads {
         Ok(())
     }
 
+    /// Whether `p`, which this node owns, is served from a voter store instead
+    /// of its owned shard: the shard misses history for good. An operator who
+    /// accepts that takes the shard back, unless a copy already replaced it.
+    fn owned_is_replaced(&self, p: u64, owned: Option<&ReadStore>) -> bool {
+        let generation = self
+            .dir()
+            .and_then(|dir| Some(generation_path(&dir, p, newest_generation(&dir, p)?)));
+        let Some(path) = generation else {
+            return owned.is_some_and(|store| misses_history(p, store, self.accept_loss));
+        };
+        let Some(store) = owned.filter(|_| self.accept_loss) else {
+            return true;
+        };
+        match ReadStore::open(Some(&path)).and_then(|copy| copy.raft_cursor()) {
+            Ok(None) => {}
+            Ok(Some(_)) => return true,
+            Err(e) => {
+                tracing::error!(partition = p, "reading the voter read model failed: {e}");
+                return true;
+            }
+        }
+        if misses_history(p, store, true) {
+            return true;
+        }
+        tracing::warn!(
+            partition = p,
+            "NANOBPMN_READ_MODEL_LOSSY_REBUILD is set and no copy ever arrived: this node's own \
+             read model answers again (#4603)"
+        );
+        remove_store(&path);
+        false
+    }
+
     /// Watches the partition `journal` runs, which this node owns. Its
     /// exporter fills the owned shard; when the engine adopts a snapshot that
     /// skips entries, the owned shard misses them for good, so the partition
@@ -604,27 +661,18 @@ impl VoterReads {
         let p = journal.partition_id();
         let applied = journal.raft_applied().map(|(index, _)| index);
         let owned = self.view.shard_for_partition(p);
-        let replaced = self
-            .dir()
-            .is_some_and(|dir| newest_generation(&dir, p).is_some())
-            || owned.as_ref().is_some_and(|store| {
-                misses_history(
-                    p,
-                    store,
-                    nano_server_storage::seglog::read_model_lossy_rebuild_enabled(),
-                )
-            });
-        let shard = if replaced {
+        let shard = if self.owned_is_replaced(p, owned.as_deref()) {
             let shard = VoterShard::new(p, VoterTap::new(DEFAULT_QUEUE_EVENTS));
+            // First the store, which knows where a pause in effect began.
+            if let Err(e) = self.project(&shard) {
+                tracing::error!(partition = p, "voter read model not started: {e}");
+                return;
+            }
             shard.tap.push_adopted(
                 applied,
                 journal.engine().exporting_phase(),
                 journal.engine().exporting_revision(),
             );
-            if let Err(e) = self.project(&shard) {
-                tracing::error!(partition = p, "voter read model not started: {e}");
-                return;
-            }
             shard
         } else {
             // Boot has reconciled the owned shard with the journal, so it
@@ -1079,6 +1127,85 @@ mod tests {
         assert!(misses_history(0, &store, false));
         assert!(!misses_history(0, &store, true));
         assert!(!misses_history(0, &store, false), "accepted for good");
+    }
+
+    /// The first start leaves an empty voter store behind. Accepting the loss
+    /// at the next one must still work, but never discard a copy.
+    #[test]
+    fn accepting_the_loss_on_a_later_start_takes_the_owned_store_back() {
+        for copied in [false, true] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let db = Some(dir.path().join("read-model.sqlite"));
+            let store = Arc::new(ReadStore::open(None).expect("opens"));
+            store.set_history_incomplete(true).expect("records");
+            let owned = ReadModel::from_shards(vec![(0, Arc::clone(&store))]);
+            let start = |accept_loss| {
+                let voter = VoterReads::with_loss(&owned, db.clone(), accept_loss);
+                let mut journal = Journal::in_memory_partition(0);
+                apply(&mut journal, 5);
+                voter.attach_owned(&mut journal);
+                voter
+            };
+            drop(start(false));
+            let generation = generation_path(dir.path(), 0, 1);
+            assert!(generation.exists());
+            if copied {
+                let copy = ReadStore::open(Some(&generation)).expect("opens");
+                copy.cover_raft_index(5).expect("records");
+            }
+            let voter = start(true);
+            let shard = voter.shard(0).expect("attached");
+            assert!(shard.wait_covers(Some(5), Duration::from_secs(10)));
+            assert_eq!(shard.intact_owned().is_some(), !copied);
+            assert_eq!(generation.exists(), copied);
+            drop(voter);
+            // Accepted for good.
+            let voter = start(false);
+            let shard = voter.shard(0).expect("attached");
+            assert!(shard.wait_covers(Some(5), Duration::from_secs(10)));
+        }
+    }
+
+    /// The store of a voter that restarts from a snapshot taken during a
+    /// pause still answers as of the pause.
+    #[test]
+    fn a_restart_from_a_snapshot_taken_during_a_pause_keeps_the_store_complete() {
+        for owned in [false, true] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let db = Some(dir.path().join("read-model.sqlite"));
+            let path = generation_path(dir.path(), 1, 1);
+            let copy = ReadStore::open(Some(&path)).expect("opens");
+            copy.cover_raft_index(1).expect("records");
+            drop(copy);
+            let attach = |voter: &Arc<VoterReads>, journal: &mut Journal| {
+                if owned {
+                    voter.attach_owned(journal);
+                } else {
+                    voter.attach(1, journal).expect("attaches");
+                }
+                voter.shard(1).expect("projected")
+            };
+            let model = || ReadModel::from_shards(Vec::new());
+
+            let voter = VoterReads::new(&model(), db.clone());
+            let mut journal = Journal::in_memory_partition(1);
+            apply(&mut journal, 1);
+            let shard = attach(&voter, &mut journal);
+            phase(&mut journal, 5, 7, true);
+            apply(&mut journal, 9);
+            assert!(shard.wait_covers(Some(9), Duration::from_secs(10)));
+            assert_eq!(shard.current_progress().cursor, Some(5));
+            drop(voter);
+
+            // The engine starts at entry 9, without the entries before it.
+            let voter = VoterReads::new(&model(), db);
+            let shard = attach(&voter, &mut journal);
+            apply(&mut journal, 10);
+            std::thread::sleep(STEP_WAIT * 2);
+            assert_eq!(shard.current_progress().missing, None, "owned: {owned}");
+            assert!(shard.wait_covers(Some(10), Duration::ZERO));
+            assert_eq!(voter.pause_acknowledged(1), Some(7));
+        }
     }
 
     /// Replaying the log gives other dates than a store an earlier release

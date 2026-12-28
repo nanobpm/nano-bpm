@@ -21,6 +21,12 @@ use nanobpmn_read_model::ReadStore;
 
 use crate::voter_tap::{Follows, TapItem, VoterTap, follows};
 
+/// Store values: the newest hard pause the store stopped at (the request's
+/// revision) and the last entry before it. A snapshot taken during the pause
+/// has only the revision.
+const PAUSE_REVISION: &str = "voter_pause_revision";
+const PAUSE_INDEX: &str = "voter_pause_index";
+
 /// Why a store does not hold everything up to its partition's applied entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingEntries {
@@ -39,6 +45,8 @@ pub struct VoterProjector {
     missing: Option<MissingEntries>,
     /// The entry a hard pause keeps from being projected.
     held: Option<u64>,
+    /// The pause last recorded in the store: revision and boundary.
+    recorded_pause: Option<(u64, u64)>,
 }
 
 impl VoterProjector {
@@ -50,7 +58,43 @@ impl VoterProjector {
             pending: VecDeque::new(),
             missing: None,
             held: None,
+            recorded_pause: None,
         })
+    }
+
+    /// Tells `tap` where the pause this store stopped at began. Call before
+    /// the engine's phase reaches the tap.
+    pub fn restore_pause(&mut self, tap: &VoterTap) -> rusqlite::Result<()> {
+        let read = |key| -> rusqlite::Result<Option<u64>> {
+            Ok(self
+                .store
+                .voter_meta(key)?
+                .and_then(|v| u64::try_from(v).ok()))
+        };
+        if let (Some(revision), Some(index)) = (read(PAUSE_REVISION)?, read(PAUSE_INDEX)?) {
+            tap.restore_pause(index, revision);
+            self.recorded_pause = Some((revision, index));
+        }
+        Ok(())
+    }
+
+    /// Records in the store the pause it stopped at, for a restart. A pause
+    /// from an older release has no revision (0) and cannot be recognized.
+    pub fn record_pause(&mut self, tap: &VoterTap) -> rusqlite::Result<()> {
+        let Some((revision, Some(index))) = tap.reached_pause(self.cursor) else {
+            return Ok(());
+        };
+        if self.missing.is_some() || revision == 0 || self.recorded_pause == Some((revision, index))
+        {
+            return Ok(());
+        }
+        let as_value = |v| i64::try_from(v).unwrap_or(i64::MAX);
+        self.store.set_voter_meta(&[
+            (PAUSE_REVISION, as_value(revision)),
+            (PAUSE_INDEX, as_value(index)),
+        ])?;
+        self.recorded_pause = Some((revision, index));
+        Ok(())
     }
 
     pub fn store(&self) -> &Arc<ReadStore> {
@@ -87,6 +131,7 @@ impl VoterProjector {
         self.store = store;
         self.missing = None;
         self.held = None;
+        self.recorded_pause = None;
         Ok(())
     }
 
@@ -392,6 +437,43 @@ mod tests {
         tap.push_entry(Some(9), 10, phase_entry(10, ExportingPhase::Exporting, 8));
         step(&mut p, &tap);
         assert_eq!(p.missing().map(|m| m.needed), Some(9));
+    }
+
+    /// A snapshot taken during the pause, at entry 9, says that exporting is
+    /// paused but not since when: the store itself knows (entry 1).
+    #[test]
+    fn a_restart_from_a_snapshot_taken_during_the_pause_keeps_the_boundary() {
+        let restarted = |revision| {
+            let store = store();
+            let tap = VoterTap::new(100);
+            let mut p = VoterProjector::new(Arc::clone(&store)).expect("opens");
+            tap.push_entry(None, 1, phase_entry(1, ExportingPhase::Paused, 7));
+            step(&mut p, &tap);
+            p.record_pause(&tap).expect("records");
+            // Paused again while paused.
+            tap.push_entry(Some(1), 2, phase_entry(2, ExportingPhase::Paused, 8));
+            step(&mut p, &tap);
+            p.record_pause(&tap).expect("records");
+
+            let tap = VoterTap::new(100);
+            let mut p = VoterProjector::new(store).expect("opens");
+            p.restore_pause(&tap).expect("reads");
+            tap.push_adopted(Some(9), ExportingPhase::Paused, revision);
+            tap.push_entry(Some(9), 10, entry(10));
+            step(&mut p, &tap);
+            (p, tap)
+        };
+        let (mut p, tap) = restarted(8);
+        assert_eq!((p.cursor(), p.missing()), (Some(1), None));
+        assert_eq!(tap.pause_reached(p.cursor()), Some(8));
+        tap.push_entry(Some(10), 11, phase_entry(11, ExportingPhase::Exporting, 9));
+        step(&mut p, &tap);
+        assert_eq!(p.missing().map(|m| m.needed), Some(9));
+
+        // A later request: exporting may have been resumed in between.
+        let (p, tap) = restarted(12);
+        assert_eq!(p.missing().map(|m| m.needed), Some(9));
+        assert_eq!(tap.pause_reached(p.cursor()), None);
     }
 
     /// The resume can be inside a snapshot instead of an entry.

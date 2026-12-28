@@ -23000,7 +23000,6 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
 /// because the projection can have stalled since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
-    use crate::voter_route::Needs;
     let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
     // Stores that nothing fills: a projection that stalls right away.
     let partitions = 0..node0.engine.topology().num_partitions;
@@ -23021,27 +23020,28 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
             .await;
     }
     node0.voter_reads = Some(voter.clone());
-    node0
-        .create_for_stream(Some("intake".into()), None, Default::default())
-        .await
-        .expect("the create commits");
+    // Creates rotate over the partitions: each gets an entry its store lacks
+    // (one without entries has nothing to miss).
+    for _ in &stores {
+        node0
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await
+            .expect("the create commits");
+    }
     voter.note_all_verified();
-    for needs in [Needs::All, Needs::One(0)] {
-        let refused = node0.voter_stores_current(needs).await;
+    // A read is refused until every store caught up: a definition is in all of
+    // them, and a lookup can meet the one that lags.
+    for (_, store) in &stores {
+        let refused = node0.voter_stores_current().await;
         assert!(
             refused
                 .as_ref()
                 .is_err_and(|e| e.contains("did not reach entry")),
             "{refused:?}"
         );
-    }
-    // Projected after all: the same reads are admitted.
-    for (_, store) in &stores {
         store.cover_raft_index(u64::MAX >> 1).expect("records");
     }
-    for needs in [Needs::All, Needs::One(0)] {
-        assert_eq!(node0.voter_stores_current(needs).await, Ok(()));
-    }
+    assert_eq!(node0.voter_stores_current().await, Ok(()));
     // A replica that changed while the read waited: the applied position came
     // from another engine or another log than the one the store follows.
     let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
@@ -23057,7 +23057,7 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
     });
     for replace in [promoted, retired] {
         let refused = voter_read::VOTER_READ_BEFORE_RECHECK
-            .scope(replace, node0.voter_stores_current(Needs::One(0)))
+            .scope(replace, node0.voter_stores_current())
             .await;
         assert!(
             refused.as_ref().is_err_and(|e| e.contains("was replaced")),

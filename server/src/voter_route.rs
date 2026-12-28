@@ -62,15 +62,6 @@ impl AsRef<ServerImpl> for ReadRouted {
     }
 }
 
-/// The partitions a read needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Needs {
-    /// The one partition of a definition's key.
-    One(u64),
-    /// Every partition: a search, a statistic, or a row of an instance.
-    All,
-}
-
 /// The resources whose rows a partition's read model holds and Raft
 /// replicates. Audit entries are not among them: the node that refuses a
 /// command records that in its own store only.
@@ -92,48 +83,30 @@ const PROJECTED: [&str; 15] = [
     "variables",
 ];
 
-/// The resources whose rows name nothing on another partition. Every other
-/// row belongs to an instance, and its parents and its root, which answers
-/// include, can be on any partition.
-const SELF_CONTAINED: [&str; 5] = [
-    "decision-definitions",
-    "decision-requirements",
-    "forms",
-    "process-definitions",
-    "resources",
-];
-
-/// What the read `method path` needs; `None` when it is not a read of
-/// projected data.
-fn needs(method: &Method, path: &str) -> Option<Needs> {
-    let mut segments = path.strip_prefix("/v2/")?.trim_end_matches('/').split('/');
-    let resource = segments.next()?;
-    if !PROJECTED.contains(&resource) {
-        return None;
+/// Whether `method path` reads projected data. Such a read needs the stores of
+/// EVERY partition. A search or statistic covers them all, and the parents and
+/// the root of an instance can be on any. A definition, form or resource is on
+/// all of them, and a lookup takes it from the first store that has it, so a
+/// store that lags could answer with an old version.
+fn is_projected_read(method: &Method, path: &str) -> bool {
+    let Some(path) = path.strip_prefix("/v2/") else {
+        return false;
+    };
+    let mut segments = path.trim_end_matches('/').split('/');
+    if !segments.next().is_some_and(|r| PROJECTED.contains(&r)) {
+        return false;
     }
     let rest: Vec<&str> = segments.collect();
     if rest.contains(&"audit-logs") {
-        return None;
+        return false;
     }
-    let search = rest.last() == Some(&"search") || rest.contains(&"statistics");
-    let read = *method == Method::GET || (*method == Method::POST && search);
-    if !read {
-        return None;
-    }
-    if search {
-        return Some(Needs::All);
+    if rest.last() == Some(&"search") || rest.contains(&"statistics") {
+        return *method == Method::GET || *method == Method::POST;
     }
     // `<key>-<n>` names one decision evaluation; anything else is not a key,
     // and the handler refuses it without a lookup.
-    let key = rest.first()?.split('-').next()?.parse::<u64>().ok()?;
-    // A definition names its start form by id, which another partition can hold.
-    Some(
-        if SELF_CONTAINED.contains(&resource) && rest.last() != Some(&"form") {
-            Needs::One(partition_of(key))
-        } else {
-            Needs::All
-        },
-    )
+    let key = rest.first().and_then(|k| k.split('-').next());
+    *method == Method::GET && key.is_some_and(|k| k.parse::<u64>().is_ok())
 }
 
 /// Who answers a read.
@@ -201,10 +174,10 @@ pub(crate) fn layer(app: axum::Router, server: &ServerImpl) -> axum::Router {
 }
 
 async fn answer(State(server): State<ServerImpl>, req: Request, next: Next) -> Response {
-    let Some(needs) = needs(req.method(), req.uri().path()) else {
+    if !is_projected_read(req.method(), req.uri().path()) {
         return next.run(req).await;
-    };
-    let local = server.voter_stores_current(needs).await;
+    }
+    let local = server.voter_stores_current().await;
     let forwarded = req.extensions().get::<Forwarded>().is_some();
     match route(local.is_ok(), forwarded) {
         Answer::Local => FROM_VOTER_STORES.scope((), next.run(req)).await,
@@ -218,22 +191,13 @@ fn unavailable(detail: &str, instance: &str) -> Response {
 }
 
 impl ServerImpl {
-    /// Proves, for this one read, that the stores it needs hold everything
-    /// committed before it. A proof is never reused: a projection can stall
-    /// and a store can be replaced right after it.
-    pub(crate) async fn voter_stores_current(&self, needs: Needs) -> Result<(), String> {
-        match needs {
-            Needs::One(p) if p < self.engine.topology().num_partitions => {
-                self.voter_read_is_current(p, LOCAL_WAIT).await
-            }
-            // No such partition: every node answers alike.
-            Needs::One(_) => Ok(()),
-            Needs::All => {
-                let proofs = (0..self.engine.topology().num_partitions)
-                    .map(|p| Box::pin(self.voter_read_is_current(p, LOCAL_WAIT)));
-                futures_util::future::try_join_all(proofs).await.map(|_| ())
-            }
-        }
+    /// Proves, for this one read, that the stores of all partitions hold
+    /// everything committed before it. A proof is never reused: a projection
+    /// can stall and a store can be replaced right after it.
+    pub(crate) async fn voter_stores_current(&self) -> Result<(), String> {
+        let proofs = (0..self.engine.topology().num_partitions)
+            .map(|p| Box::pin(self.voter_read_is_current(p, LOCAL_WAIT)));
+        futures_util::future::try_join_all(proofs).await.map(|_| ())
     }
 
     /// Sends a client's read to the first peer that can answer it.
@@ -329,7 +293,7 @@ impl ServerImpl {
         let body = BASE64.decode(&read.body).map_err(|e| e.to_string())?;
         let mut req = req.body(Body::from(body)).map_err(|e| e.to_string())?;
         // Only reads: a peer never runs a write this way.
-        if needs(req.method(), req.uri().path()).is_none() {
+        if !is_projected_read(req.method(), req.uri().path()) {
             return Err("not a read of projected data".to_string());
         }
         req.extensions_mut().insert(Forwarded);
@@ -441,7 +405,7 @@ mod tests {
         for (method, path, op) in crate::optional_body_guard::spec_operations(false) {
             let read =
                 method == Method::GET || op.starts_with("search") || path.contains("/statistics");
-            if !read || needs(&method, &path).is_some() || path.contains("audit-logs") {
+            if !read || is_projected_read(&method, &path) || path.contains("audit-logs") {
                 continue;
             }
             let family = path.split('/').nth(2).unwrap_or_default();
@@ -453,70 +417,47 @@ mod tests {
     }
 
     #[test]
-    fn reads_of_projected_data_are_routed_by_key_or_to_every_partition() {
+    fn only_reads_of_projected_data_are_routed() {
         let key = (2u64 << nanobpmn_engine_core::LOCAL_BITS) | 7;
-        let one = Some(Needs::One(2));
-        let all = Some(Needs::All);
-        let get = |path: String| needs(&Method::GET, &path);
-        let post = |path: String| needs(&Method::POST, &path);
+        let get = |path: String| is_projected_read(&Method::GET, &path);
+        let post = |path: String| is_projected_read(&Method::POST, &path);
         for resource in ["process-definitions", "decision-definitions"] {
-            assert_eq!(get(format!("/v2/{resource}/{key}")), one);
-            assert_eq!(get(format!("/v2/{resource}/{key}/xml")), one);
+            assert!(get(format!("/v2/{resource}/{key}")));
+            assert!(get(format!("/v2/{resource}/{key}/xml")));
         }
         for path in ["forms/K", "resources/K", "resources/K/content/binary"] {
-            assert_eq!(
-                get(format!("/v2/{}", path.replace('K', &key.to_string()))),
-                one
-            );
+            assert!(get(format!("/v2/{}", path.replace('K', &key.to_string()))));
         }
-        assert_eq!(get(format!("/v2/process-definitions/{key}/form")), all);
-        assert_eq!(post("/v2/resources/search".into()), all);
-        assert_eq!(post(format!("/v2/resources/{key}/deletion")), None);
-        assert_eq!(get(format!("/v2/agent-instances/{key}")), all);
-        assert_eq!(post("/v2/agent-instances/search".into()), all);
-        assert_eq!(
-            post(format!("/v2/agent-instances/{key}/history/search")),
-            all
-        );
+        assert!(get(format!("/v2/process-definitions/{key}/form")));
+        assert!(post("/v2/resources/search".into()));
+        assert!(!post(format!("/v2/resources/{key}/deletion")));
+        assert!(get(format!("/v2/agent-instances/{key}")));
+        assert!(post("/v2/agent-instances/search".into()));
+        assert!(post(format!("/v2/agent-instances/{key}/history/search")));
         // An instance's parents and root can be on other partitions.
-        assert_eq!(get(format!("/v2/process-instances/{key}")), all);
-        assert_eq!(
-            get(format!("/v2/process-instances/{key}/call-hierarchy")),
-            all
-        );
-        assert_eq!(get(format!("/v2/variables/{key}")), all);
-        assert_eq!(get(format!("/v2/decision-instances/{key}-1")), all);
-        assert_eq!(
-            get(format!(
-                "/v2/process-instances/{key}/statistics/element-instances"
-            )),
-            all
-        );
-        assert_eq!(post(format!("/v2/user-tasks/{key}/variables/search")), all);
-        assert_eq!(post("/v2/process-instances/search".into()), all);
-        assert_eq!(post("/v2/jobs/statistics/by-types".into()), all);
-        assert_eq!(get("/v2/jobs/statistics/global".into()), all);
-        assert_eq!(
-            post(format!(
-                "/v2/process-definitions/{key}/statistics/element-instances"
-            )),
-            all
-        );
+        assert!(get(format!("/v2/process-instances/{key}")));
+        assert!(get(format!("/v2/process-instances/{key}/call-hierarchy")));
+        assert!(get(format!("/v2/variables/{key}")));
+        assert!(get(format!("/v2/decision-instances/{key}-1")));
+        assert!(get(format!(
+            "/v2/process-instances/{key}/statistics/element-instances"
+        )));
+        assert!(post(format!("/v2/user-tasks/{key}/variables/search")));
+        assert!(post("/v2/process-instances/search".into()));
+        assert!(post("/v2/jobs/statistics/by-types".into()));
+        assert!(get("/v2/jobs/statistics/global".into()));
+        assert!(post(format!(
+            "/v2/process-definitions/{key}/statistics/element-instances"
+        )));
         // Writes and data that is not projected per partition stay put.
-        assert_eq!(post("/v2/process-instances".into()), None);
-        assert_eq!(
-            post(format!("/v2/process-instances/{key}/cancellation")),
-            None
-        );
+        assert!(!post("/v2/process-instances".into()));
+        assert!(!post(format!("/v2/process-instances/{key}/cancellation")));
         // A refused command is audited on the node that refused it only.
-        assert_eq!(get(format!("/v2/audit-logs/{key}")), None);
-        assert_eq!(post("/v2/audit-logs/search".into()), None);
-        assert_eq!(
-            post(format!("/v2/user-tasks/{key}/audit-logs/search")),
-            None
-        );
-        assert_eq!(post("/v2/users/search".into()), None);
-        assert_eq!(get("/v2/topology".into()), None);
-        assert_eq!(get("/v2/process-instances/abc".into()), None);
+        assert!(!get(format!("/v2/audit-logs/{key}")));
+        assert!(!post("/v2/audit-logs/search".into()));
+        assert!(!post(format!("/v2/user-tasks/{key}/audit-logs/search")));
+        assert!(!post("/v2/users/search".into()));
+        assert!(!get("/v2/topology".into()));
+        assert!(!get("/v2/process-instances/abc".into()));
     }
 }

@@ -232,9 +232,8 @@ disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 **What changes.** Any node answers a `/v2` search, statistic or read by key for
 all partitions, from its own stores or through another node whose stores are
 complete. Before each read the node checks with the leaders that its stores
-have caught up. A search or a read of an instance needs the stores of all
-partitions on one node, because parent instances can be on any partition. A
-read of a definition needs only its own partition. If no reachable node can
+have caught up. Every such read needs the stores of all partitions on one node:
+parent instances can be on any partition, and a definition is in every store. If no reachable node can
 answer completely, the read gets HTTP 503, never a shorter result. Audit log
 reads work as without the setting, because a refused command is recorded only
 on the node that refused it. The console and the MCP tools still read the owner
@@ -255,7 +254,7 @@ miss finished history. It answers nothing from that store and copies a complete
 one. If no node has a complete store, for example because this happened on an
 owner before you turned the setting on, reads stay at 503. To accept the loss,
 restart that owner once with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then
-counts as complete, and the other nodes copy it.
+counts as complete, and the other nodes copy it. A copy that already replaced it is kept.
 
 **While exporting is [paused](exporting-pause.md)** the stores of all nodes stop
 at the pause, and searches answer as of the pause. The exporting status
