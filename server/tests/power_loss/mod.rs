@@ -77,7 +77,7 @@ impl Moment {
 const CUT: &str = "PL_CUT";
 /// The smallest segment size; one [`create_large`] fills it.
 const SEAL: (&str, &str) = ("NANOBPMN_JOURNAL_SEGMENT_BYTES", "1048576");
-const DRAIN: (&str, &str) = ("NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS", "3000");
+const DRAIN: (&str, &str) = (DRAIN_TIMEOUT, "3000");
 
 /// A [`Pair`] on two hosts that can lose power.
 struct Hosts {

@@ -852,7 +852,7 @@ fn a_throw_tool_reads_what_its_handlers_wrote_to_the_seeded_path() {
     }
 }
 
-fn adhoc_key(run: &Run, container: &str) -> Key {
+pub(super) fn adhoc_key(run: &Run, container: &str) -> Key {
     run.engine
         .instance(run.inst)
         .unwrap()
@@ -863,7 +863,7 @@ fn adhoc_key(run: &Run, container: &str) -> Key {
         .unwrap()
 }
 
-fn activate_tool(run: &mut Run, container: &str, tool: &str) {
+pub(super) fn activate_tool(run: &mut Run, container: &str, tool: &str) {
     let ad_hoc_instance_key = adhoc_key(run, container);
     run.apply(Command::ActivateAdHocActivities {
         ad_hoc_instance_key,

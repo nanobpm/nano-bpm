@@ -142,6 +142,8 @@ pub const IDX_INCIDENT_KEY: &str = "qx_ei_incident_key";
 pub const IDX_TENANT: &str = "qx_ei_tenant";
 pub const IDX_START: &str = "qx_ei_start";
 /// Covering index of [`instance_statistics`]: the `GROUP BY` reads it alone.
+/// The key sits before the counted columns (#4182), so `processInstanceKey` +
+/// `elementId` reads its page in key order.
 pub const IDX_INSTANCE_STATS: &str = "qx_ei_instance_stats";
 /// Covering index of [`definition_statistics`]'s element side: each running
 /// instance's rows of one definition, read without a table lookup.
@@ -393,7 +395,14 @@ pub const INDEXES: &[IndexDecl] = &[
     ),
     by(
         IDX_INSTANCE_STATS,
-        &["instance_key", "element_id", "state", "has_incident"],
+        &[
+            "instance_key",
+            "element_id",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "state",
+            "has_incident",
+        ],
     ),
     by(
         IDX_DEFINITION_STATS,
@@ -663,7 +672,7 @@ pub const ADMITTED_SHAPES: &[QueryShape] = &[
 /// [`Family::unbounded_ratchet`](super::Family::unbounded_ratchet).
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    107,
+    106,
     "https://github.com/nanobpm/nano-bpm/issues/4001",
 )];
 
@@ -673,9 +682,16 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
+///
+/// #4182 serves `processInstanceKey` with `elementId` or `state` (39 to 37).
+/// Accepted as residual cost: any other filter beside `processInstanceKey`
+/// (costs that instance's elements) or `incidentKey` (a handful of rows), and
+/// the coarse filters (`processDefinitionKey`, `processDefinitionId`,
+/// `elementId`, `type`, `state`, `hasIncident`, `tenantId`) with each other:
+/// clients narrow by instance first, and this is the most written table.
 pub const PAIR_COST_RATCHET: &[(&str, usize, &str)] = &[(
     "element_instances",
-    39,
+    37,
     "https://github.com/nanobpm/nano-bpm/issues/4182",
 )];
 
@@ -987,8 +1003,8 @@ mod tests {
                             f.name
                         ),
                         None if f.name == "processInstanceKey" => assert!(
-                            plan_uses_index(&plan, "idx_element_instances_instance")
-                                || plan_uses_index(&plan, IDX_INSTANCE_STATS),
+                            // Any `instance_key`-leading index (#4182).
+                            plan.iter().any(|l| l.contains("(instance_key=?")),
                             "processInstanceKey {op:?}: {plan:?}"
                         ),
                         // The key is the rowid: a primary-key search.

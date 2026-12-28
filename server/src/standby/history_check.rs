@@ -31,7 +31,7 @@ use nanobpmn_read_model::history_tracker::{
 };
 
 use super::handover::{
-    Refusal, conflict, detached, internal, parse, post, post_async, without_drain,
+    REQUEST_TIMEOUT, Refusal, conflict, detached, internal, parse, post, post_async, without_drain,
 };
 use super::*;
 
@@ -430,7 +430,7 @@ impl Renewal {
             let request = Request::Poll { id };
             loop {
                 tokio::time::sleep(RENEW).await;
-                let answer = post_async(&remote, HISTORY_PATH, &request).await;
+                let answer = post_async(&remote, HISTORY_PATH, &request, REQUEST_TIMEOUT).await;
                 // The comparison failed or is over, or a drain has taken it.
                 // The rounds report a failure; any other error may pass.
                 if matches!(answer, Err((Some(StatusCode::CONFLICT), _))) {
@@ -467,7 +467,14 @@ impl<'a> Follower<'a> {
     }
 
     fn ask(&self, request: &Request) -> Result<Reply, String> {
-        let raw = post(self.remote, self.handle, HISTORY_PATH, request).map_err(|(_, e)| e)?;
+        let raw = post(
+            self.remote,
+            self.handle,
+            HISTORY_PATH,
+            request,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(|(_, e)| e)?;
         serde_json::from_slice(&raw).map_err(|e| e.to_string())
     }
 
