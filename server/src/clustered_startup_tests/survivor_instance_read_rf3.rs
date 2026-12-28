@@ -87,6 +87,15 @@ async fn a_gateway_serves_a_completed_instance_from_the_other_survivor() {
         }
         other => panic!("the other survivor answers the call hierarchy, got {other:?}"),
     }
+    // The same survivor must not authorize the projection-backed reads: only the
+    // owner has their rows, so its outage is an error, not an empty `200`.
+    let only =
+        nanobpmn_engine_core::identity::read_scope::ReadScope::Only(["auto".to_string()].into());
+    let readable = n1.instance_readable(&only, key).await;
+    assert!(
+        readable.is_err(),
+        "the owner is down, so the read authorization is an error, got {readable:?}"
+    );
     n1.owned_partitions_raft_fence_fault.store(false, SeqCst);
     parity_shutdown(nodes, serve).await;
 }
