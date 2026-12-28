@@ -32,11 +32,15 @@
 //! tasks (#2751) are the first gated shape; their per-element predicates
 //! (`carries_receive_task`) are derived from this table, not hand-matched.
 
-use crate::model::{ElementKind, ProcessDefinition};
+use crate::model::{AdHocSubProcessDef, AdHocToolKind, ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY];
+pub const MODEL_CAPABILITIES: &[&str] = &[
+    RECEIVE_TASK_CAPABILITY,
+    ADHOC_COMPENSATION_CAPABILITY,
+    NESTED_ADHOC_SUBPROCESS_CAPABILITY,
+];
 
 /// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
 /// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
@@ -49,6 +53,11 @@ pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
 /// [`crate::model::AdHocSubProcessDef::compensation`]): an older peer can
 /// neither decode its compensation-throw tool nor replay its execution paths.
 pub const ADHOC_COMPENSATION_CAPABILITY: &str = "adhoc-compensation-v1";
+
+/// An embedded sub-process tool of a *nested* ad-hoc container (#4729): an
+/// older peer decodes the shape but takes the tool's flow scope to be the outer
+/// container, so it would plan a modification or migration of it differently.
+pub const NESTED_ADHOC_SUBPROCESS_CAPABILITY: &str = "adhoc-nested-subprocess-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -140,9 +149,32 @@ pub fn collect_definition_capabilities(
             push_unique(out, cap);
         }
     }
-    if def.adhoc.iter().any(|d| d.compensation) {
-        push_unique(out, ADHOC_COMPENSATION_CAPABILITY);
+    for container in &def.adhoc {
+        for cap in adhoc_container_capabilities(def, container) {
+            push_unique(out, cap);
+        }
     }
+}
+
+/// The capabilities the shape of one ad-hoc `container` of `def` needs. Empty =
+/// released baseline: an older peer may hold it, so a command on it must be
+/// decided as that peer decides it, or behind a replicated marker.
+pub(crate) fn adhoc_container_capabilities(
+    def: &ProcessDefinition,
+    container: &AdHocSubProcessDef,
+) -> impl Iterator<Item = &'static str> {
+    // A nested container is pruned from the graph and lives in the catalog only.
+    let nested_subprocess_tool = !def.elements.contains_key(&container.container_id)
+        && container
+            .tools
+            .iter()
+            .any(|t| matches!(t.kind, AdHocToolKind::SubProcess { .. }));
+    [
+        (container.compensation, ADHOC_COMPENSATION_CAPABILITY),
+        (nested_subprocess_tool, NESTED_ADHOC_SUBPROCESS_CAPABILITY),
+    ]
+    .into_iter()
+    .filter_map(|(needed, cap)| needed.then_some(cap))
 }
 
 /// The capabilities every definition in `defs` needs, in first-seen order.
@@ -372,7 +404,11 @@ mod tests {
     fn every_released_shape_needs_no_capability() {
         assert_eq!(
             MODEL_CAPABILITIES,
-            &[RECEIVE_TASK_CAPABILITY, ADHOC_COMPENSATION_CAPABILITY]
+            &[
+                RECEIVE_TASK_CAPABILITY,
+                ADHOC_COMPENSATION_CAPABILITY,
+                NESTED_ADHOC_SUBPROCESS_CAPABILITY
+            ]
         );
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());
