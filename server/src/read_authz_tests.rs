@@ -1107,7 +1107,8 @@ async fn migrated_instance_sequence_flows_follow_their_own_process() {
 
 /// #2704 (R9048, #4207): after `pa` -> `pb`, a `pa`-only reader still sees
 /// the flows taken under `pa`: each flow is authorized by its own origin,
-/// not gated on the instance's current process.
+/// not gated on the instance's current process (no token waits at a join,
+/// so no flow is re-stamped).
 #[tokio::test]
 async fn migrated_instance_source_only_reader_sees_source_flows() {
     let f = fixture().await;
