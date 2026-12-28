@@ -371,6 +371,103 @@ fn a_base_copy_taken_under_load_recovers_the_source_at_b() {
     assert_eq!(status, 200, "{body}");
 }
 
+/// A node with several partitions (#4343): the copy taken under load holds
+/// every partition at one journal position. It recovers from the source's
+/// journal up to there, each read-model shard is the source's as it stood
+/// there, and only a node with as many partitions starts on the copy.
+#[test]
+fn a_base_copy_of_several_partitions_recovers_each_at_its_base() {
+    const PARTITIONS: usize = 3;
+    let scratch = Scratch::new("partitions");
+    let data = scratch.0.join("source");
+    std::fs::create_dir_all(&data).unwrap();
+    let reference_db = scratch.0.join("reference.sqlite");
+    let partitions = ("NANOBPMN_PARTITIONS", Path::new("3"));
+    let mut server = Server::boot_with(
+        &data,
+        &[
+            partitions,
+            ("NANOBPMN_DEBUG_BASE_COPY_REFERENCE", &reference_db),
+        ],
+    );
+    for _ in 0..40 {
+        create_instance(&server);
+    }
+    complete_jobs(&server, 20);
+    let stop = Arc::new(AtomicBool::new(false));
+    let load = spawn_load(server.port, Arc::clone(&stop));
+    std::thread::sleep(Duration::from_millis(300));
+    let dest = scratch.0.join("copy");
+    let (status, fields, body) = base_copy(&server, &dest);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    assert!(load.join().unwrap() > 0, "the load ran");
+    assert_eq!(status, 200, "base copy: {body}");
+    let b: u64 = fields["base_position"].parse().unwrap();
+
+    let listing_before = listing(&dest);
+    let status = common::server_command()
+        .env("NANOBPMN_JOURNAL", dest.join("journal.jsonl"))
+        .env("NANOBPMN_PARTITIONS", "1")
+        .env("PORT", "0")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run a node with one partition");
+    assert_eq!(status.code(), Some(2), "another partition count is refused");
+    assert_eq!(listing(&dest), listing_before, "and nothing is changed");
+
+    let (recovery, manifest) =
+        basecopy::recover_multi_base_copy(&dest, None, |_| Ok(None)).unwrap();
+    assert_eq!(recovery.total_events, b);
+    assert_eq!(manifest.partitions.len(), PARTITIONS);
+
+    server.kill();
+    let owned: Vec<u64> = (0..PARTITIONS as u64).collect();
+    let source = seglog::recover_multi(&data, &owned, PARTITIONS, None).unwrap();
+    assert_eq!(source.first_index, 0, "no compaction in this run");
+    assert!(source.total_events > b, "the load wrote past B");
+    assert_eq!(recovery.tagged[..], source.tagged[..b as usize]);
+    assert_eq!(recovery.engines.len(), PARTITIONS);
+    for base in &manifest.partitions {
+        let p = base.partition;
+        let events = source.tagged[..b as usize]
+            .iter()
+            .filter(|(q, _)| *q == p)
+            .count() as u64;
+        assert_eq!(events, base.base_position, "partition {p}");
+        assert!(events > 0, "partition {p} took part");
+        let shard = basecopy::shard_file(p);
+        let copied = dump(&dest.join(&shard));
+        assert!(
+            copied
+                .get("process_instances")
+                .is_some_and(|(_, r)| !r.is_empty()),
+            "history of partition {p} copied"
+        );
+        assert_eq!(
+            copied,
+            dump(&scratch.0.join(shard.replace("read-model", "reference"))),
+            "the shard of partition {p} at its base, row for row"
+        );
+    }
+
+    // A node with the source's partitions starts on the copy, serves its
+    // history and takes new work.
+    let on_copy = Server::boot_with(&dest, &[partitions]);
+    let (status, body) = on_copy.call(
+        "POST",
+        "/v2/process-instances/search",
+        Some(r#"{"page":{"limit":1}}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    let found: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        found["page"]["totalItems"].as_u64().unwrap() >= 40,
+        "{body}"
+    );
+    create_instance(&on_copy);
+}
+
 /// Killing the source in the middle of a copy leaves its directory valid,
 /// releases the compaction hold (a new copy after the restart succeeds), and
 /// the cut-off copy is refused: by verification, and by a node started on it,
