@@ -71,9 +71,11 @@ async fn a_stalled_partition_sheds_by_key_mutations_and_creates() {
 /// command: it keeps the admission mark across its plain `tokio::spawn`.
 #[tokio::test]
 async fn the_detached_identity_owner_keeps_the_admission_mark() {
-    let mut server = ServerImpl::default();
-    // Observe the owner's own answer, not the caller's shorter wait limit.
-    server.resource_deletion_proposal_limit = DEFAULT_MAX_QUEUE_WAIT * 2;
+    let server = ServerImpl {
+        // Observe the owner's own answer, not the caller's shorter wait limit.
+        resource_deletion_proposal_limit: DEFAULT_MAX_QUEUE_WAIT * 2,
+        ..ServerImpl::default()
+    };
     let command = IdentityCommand::CreateRole {
         role_id: "shed".into(),
         name: "shed".into(),

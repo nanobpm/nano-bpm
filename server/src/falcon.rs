@@ -1518,7 +1518,6 @@ async fn reader_loop(
                             let client = origin.is_client_command(&frame);
                             (origin.caller, client)
                         }
-
                         Err(e) => {
                             conn.send(reject_frame(&frame, &e));
                             continue;

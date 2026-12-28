@@ -505,14 +505,26 @@ fn every_ingress_marks_its_work_as_a_client_command() {
     );
     let falcon = include_str!("falcon.rs");
     let frame = concat!(
-        "nano_server_raft::caller::ingress(\n                    caller,\n",
-        "                    handle_client_frame("
+        "nano_server_raft::caller::ingress_as(\n                    caller,\n",
+        "                    client,\n                    handle_client_frame("
     );
     assert!(
         falcon.contains(frame),
-        "the Falcon frame handler must run frames as client commands"
+        "the Falcon frame handler must say whether a frame is a client command"
     );
+    // #4043: every client frame is one; a peer's frame only if it is not
+    // internal work.
+    assert!(falcon.contains(
+        "Channel::Client => (principal.and_then(crate::security_gate::caller_of), true),"
+    ));
+    assert!(falcon.contains("let client = origin.is_client_command(&frame);"));
     let main = include_str!("main.rs");
+    // #4043: a detached owner restores the whole captured context; `scope`
+    // alone would restore the caller and silently bypass admission.
+    assert!(
+        !main.contains("caller_scope::scope("),
+        "use caller_scope::capture() and Captured::run in main.rs"
+    );
     let owner = concat!("\n    async fn apply_job_command_direct", "_with<");
     let start = main.find(owner).unwrap();
     let rest_of = &main[start + owner.len()..];
