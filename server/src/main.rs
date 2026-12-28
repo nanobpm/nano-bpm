@@ -26573,8 +26573,7 @@ impl ServerImpl {
                     None => {}
                 }
             }
-            // #4684: the longest reachable history takes over, not the first
-            // reachable replica.
+            // #4684: the longest reachable history takes over, not the first.
             let successor = match &view {
                 Some(view) => !self.hold_if_only_on_disk(p) && self.may_take_over(p, view),
                 None => self.designated_successor(p).await == Some(me as u32),
@@ -26907,9 +26906,7 @@ impl ServerImpl {
             return None;
         };
 
-        // The directory the fresh lineage forms in: durable for an observer
-        // promotion, and for a leader-durable one (#4684) so the lineage
-        // survives this node's restart; `None` is a volatile log.
+        // Where the lineage forms (#4684: durably); `None` is a volatile log.
         let log_dir = if require_seeded {
             self.raft_member_dir(p)
         } else {
