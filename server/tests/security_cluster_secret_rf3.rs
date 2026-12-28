@@ -426,6 +426,8 @@ fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &s
         c.stop(o);
     }
     let target = internal_port(c.port(others[0]));
+    // port-owner: this function, until the capture ends. The port is leased to
+    // the stopped peer, which binds it again.
     let listener = std::net::TcpListener::bind(("127.0.0.1", target)).expect("bind capture port");
     listener.set_nonblocking(true).unwrap();
     let header = nano_server_net::secret::CLUSTER_SECRET_HEADER.to_ascii_lowercase();

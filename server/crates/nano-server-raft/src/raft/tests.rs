@@ -119,6 +119,170 @@ fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
     assert_eq!(lane.depth.load(Ordering::Relaxed), 0);
 }
 
+/// #4043: at the final proposal boundary an expired or withdrawn command is
+/// answered `Overloaded` and left out, the survivors keep their own response
+/// slot, and a claimed command can no longer be withdrawn.
+#[test]
+fn claim_for_proposal_keeps_commands_and_responders_paired() {
+    let now = std::time::Instant::now();
+    let later = Some(now + std::time::Duration::from_secs(60));
+    let (mut subs, mut rxs, mut claims) = (vec![], vec![], vec![]);
+    // 0: live, 1: expired, 2: withdrawn, 3: engine work without a deadline.
+    for (key, deadline) in [(0, later), (1, Some(now)), (2, later), (3, None)] {
+        let item = ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: key,
+                terminate_suspended: false,
+            },
+            0,
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sub = Submission::with_admission(item, tx, now, deadline, None);
+        claims.push(sub.claim());
+        subs.push(sub);
+        rxs.push(rx);
+    }
+    assert!(claims[2].try_cancel());
+    let (items, subs) = claim_for_proposal(subs);
+    let keys: Vec<u64> = items
+        .iter()
+        .map(|i| match i.command {
+            Command::CancelInstance { instance_key, .. } => instance_key,
+            _ => u64::MAX,
+        })
+        .collect();
+    assert_eq!(keys, [0, 3]);
+    for shed in [1, 2] {
+        assert!(matches!(
+            rxs[shed].try_recv(),
+            Ok(Err(ProposeError::Overloaded))
+        ));
+    }
+    assert!(
+        !claims[0].try_cancel(),
+        "a proposed command is not withdrawn"
+    );
+    for sub in subs {
+        sub.reject(ProposeError::Leader);
+    }
+    for kept in [0, 3] {
+        assert!(matches!(
+            rxs[kept].try_recv(),
+            Ok(Err(ProposeError::Leader))
+        ));
+    }
+}
+
+/// #4043: withdrawing a queued command frees it while its lane entry is still
+/// stuck behind a stalled write, and the batcher then answers and skips the
+/// entry, before or after the gates.
+#[test]
+fn a_withdrawn_submission_holds_no_command_and_is_never_batched() {
+    let submission = || {
+        let item = ReplicatedCommand::new(deploy_command(), 0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Submission::new(item, tx), rx)
+    };
+    let (sub, mut rx) = submission();
+    assert!(sub.claim().try_cancel());
+    assert_eq!(sub.bytes(), None, "the command is gone from the lane");
+    let mut subs = Vec::new();
+    assert_eq!(admit_submission(sub, u64::MAX, &mut subs), 0);
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+
+    // Withdrawn between its admission and the proposal.
+    let (kept, _kept_rx) = submission();
+    let (sub, mut rx) = submission();
+    let claim = sub.claim();
+    assert!(admit_submission(sub, u64::MAX, &mut subs) > 0);
+    assert!(admit_submission(kept, u64::MAX, &mut subs) > 0);
+    assert!(claim.try_cancel());
+    let (items, subs) = claim_for_proposal(subs);
+    assert_eq!((items.len(), subs.len()), (1, 1));
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+}
+
+/// #4043: stamping waits on the engine actor, so it is bounded by the queue
+/// deadline that started before it, and refuses the command unapplied.
+#[tokio::test]
+async fn stamping_behind_a_stalled_engine_is_bounded_by_the_deadline() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    engine.spawn_job(move |_| {
+        let _ = gate_rx.recv();
+    });
+    let command = Command::CancelInstance {
+        instance_key: 1,
+        terminate_suspended: false,
+    };
+    assert!(nanobpmn_engine_core::Engine::command_may_cascade_soft_jobs(
+        &command
+    ));
+    let policy = nano_server_runtime::command_admission::CommandAdmission {
+        max_wait_ms: 30,
+        max_depth: 0,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    let stamped = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stamp_for_proposal(&engine, command, policy, Some(deadline)),
+    )
+    .await
+    .expect("answered while the engine is still stalled");
+    assert!(matches!(stamped, Err(ProposeError::Overloaded)));
+    gate_tx.send(()).expect("release");
+}
+
+/// #4043: a client command queued behind a stalled `client_write` is answered
+/// `Overloaded` at its deadline, not when the batcher gets back to the lane,
+/// and is never applied afterwards.
+#[tokio::test]
+async fn a_stalled_raft_write_never_delays_the_overload_answer() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = Arc::new(
+        RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+            .await
+            .expect("bootstrap single-voter raft"),
+    );
+    let deploy = |id: &str| {
+        let proc = ProcessBuilder::new(id)
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        Command::DeployProcess(proc)
+    };
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    engine.spawn_job(move |_| {
+        let _ = gate_rx.recv();
+    });
+    // Engine-generated work occupies the batcher: its apply is stalled.
+    let first = tokio::spawn({
+        let (part, command) = (part.clone(), deploy("first"));
+        async move { part.propose_result(command, 1).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let budget = nano_server_runtime::command_admission::DEFAULT_MAX_QUEUE_WAIT;
+    let shed = tokio::time::timeout(
+        budget * 3,
+        nano_server_storage::caller_scope::ingress(None, part.propose_result(deploy("shed"), 2)),
+    )
+    .await
+    .expect("answered while the write is still stalled");
+    assert!(matches!(shed, Err(ProposeError::Overloaded)));
+    assert!(!first.is_finished(), "the earlier write is still stalled");
+    gate_tx.send(()).expect("release");
+    first.await.expect("join").expect("engine work is not shed");
+    part.propose_result(deploy("last"), 3)
+        .await
+        .expect("the batcher resumes");
+    let deployed = engine
+        .with(|j| ["first", "shed", "last"].map(|id| j.state().processes.contains_key(id)))
+        .await;
+    assert_eq!(deployed, [true, false, true]);
+}
+
 #[test]
 fn admit_submission_rejects_commands_over_the_limit() {
     let cmd = ReplicatedCommand::new(
@@ -13548,8 +13712,11 @@ fn submission_reject_delivers_the_error_to_the_caller() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let sub = Submission::new(ReplicatedCommand::new(deploy_command(), 1), tx);
     assert_eq!(
-        submission_bytes(sub.item()),
-        submission_bytes(&ReplicatedCommand::new(deploy_command(), 1))
+        sub.bytes(),
+        Some(submission_bytes(&ReplicatedCommand::new(
+            deploy_command(),
+            1
+        )))
     );
     sub.reject(ProposeError::Other("too big".to_string()));
     match rx.try_recv() {
@@ -14266,6 +14433,17 @@ async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspensio
 /// log. Red before the fix: the hold was only checked before the enqueue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_submission_queued_before_the_hold_is_refused() {
+    refuses_a_submission_queued_before_the_hold(true).await;
+}
+
+/// The same with the core still running and leading, so only the batcher's own
+/// hold check can refuse the submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_queued_before_a_hold_on_a_live_leader_is_refused() {
+    refuses_a_submission_queued_before_the_hold(false).await;
+}
+
+async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let part = Arc::new(
         RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
@@ -14292,7 +14470,11 @@ async fn a_submission_queued_before_the_hold_is_refused() {
     // The batcher reads the stalled engine before it writes the entry.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(part.raft.metrics().borrow().last_log_index, before);
-    part.suspend().await.expect("the core stops");
+    if suspend {
+        part.suspend().await.expect("the core stops");
+    } else {
+        part.hold_proposals();
+    }
     let _ = unstall_tx.send(());
     stall.await.ok();
     assert!(matches!(

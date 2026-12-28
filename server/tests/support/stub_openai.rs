@@ -312,6 +312,7 @@ pub struct StubModel {
 impl StubModel {
     /// Starts the stub on a free localhost port.
     pub fn start() -> StubModel {
+        // port-owner: the accept thread, until the process exits.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let observed = Arc::new(Mutex::new(Observed::default()));

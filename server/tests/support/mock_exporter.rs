@@ -22,6 +22,7 @@ pub struct MockExporter {
 impl MockExporter {
     /// Serves until the test process exits.
     pub fn start() -> Self {
+        // port-owner: the accept thread, until the process exits.
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the mock exporter");
         let port = listener.local_addr().unwrap().port();
         let ingested = Arc::new(AtomicUsize::new(0));
