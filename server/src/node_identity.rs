@@ -121,6 +121,11 @@ fn needs_identity(dir: &Path, topology: &Topology) -> Result<bool, String> {
     }
 }
 
+/// The cluster id and the directory id stored in `root`, if it has an identity.
+pub(crate) fn cluster_and_directory(root: &Path) -> Result<Option<(String, String)>, String> {
+    Ok(read(root)?.map(|s| (s.cluster_id.to_string(), s.directory_id.to_string())))
+}
+
 /// Checks the identity of the data directory `root` against the settings, and
 /// writes it on a clustered node's first start. `dirs` are all directories the
 /// node opens store files in ([`crate::serving_lock_dirs`]): `NANOBPMN_READ_DB`
@@ -130,10 +135,12 @@ fn needs_identity(dir: &Path, topology: &Topology) -> Result<bool, String> {
 /// `topology` must come from valid settings ([`Topology::try_from_config`]), so
 /// that its node id is the configured one. An `Err` is the reason to refuse the
 /// start; nothing was written then, unless the write itself failed.
+/// `before_record` runs after the checks on a first start, before the write.
 pub(crate) fn check_or_record(
     root: &Path,
     dirs: &[PathBuf],
     topology: &Topology,
+    before_record: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let record = needs_identity(root, topology)?;
     for dir in dirs {
@@ -144,6 +151,7 @@ pub(crate) fn check_or_record(
         return sync_dir(root)
             .map_err(|e| format!("cannot sync the data directory {}: {e}", root.display()));
     }
+    before_record()?;
     let identity = StoredIdentity {
         format: FORMAT,
         cluster_id: initial_cluster_id(&topology.peers),
@@ -181,7 +189,7 @@ mod tests {
     const NODES: &str = "http://a.example.com,http://b.example.com,http://c.example.com";
 
     fn check(root: &Path, nodes: &str, id: &str) -> Result<(), String> {
-        check_or_record(root, &[root.to_path_buf()], &topology(nodes, id))
+        check_or_record(root, &[root.to_path_buf()], &topology(nodes, id), || Ok(()))
     }
 
     fn stored(root: &Path) -> StoredIdentity {
@@ -223,7 +231,7 @@ mod tests {
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains("NANOBPMN_NODE_ID is 2"), "{e}");
         // Without peers the node would run as member 0.
-        let e = check_or_record(dir.path(), &[], &Topology::single(3)).unwrap_err();
+        let e = check_or_record(dir.path(), &[], &Topology::single(3), || Ok(())).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
     }
@@ -231,7 +239,7 @@ mod tests {
     #[test]
     fn a_single_node_gets_no_identity() {
         let dir = tempfile::tempdir().unwrap();
-        check_or_record(dir.path(), &[], &Topology::single(3)).unwrap();
+        check_or_record(dir.path(), &[], &Topology::single(3), || Ok(())).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -244,18 +252,18 @@ mod tests {
         let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
 
         check(other.path(), NODES, "1").unwrap();
-        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2"), || Ok(())).unwrap_err();
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains(&other.path().display().to_string()), "{e}");
-        let e = check_or_record(root.path(), &dirs, &Topology::single(3)).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &Topology::single(3), || Ok(())).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         std::fs::write(path(other.path()), "{").unwrap();
-        check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap_err();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2"), || Ok(())).unwrap_err();
         assert_eq!(files(root.path()), 0, "a refused start records nothing");
 
         // A directory without an identity is accepted, and gets none.
         std::fs::remove_file(path(other.path())).unwrap();
-        check_or_record(root.path(), &dirs, &topology(NODES, "2")).unwrap();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2"), || Ok(())).unwrap();
         assert_eq!(stored(root.path()).member_id, 2);
         assert_eq!(files(other.path()), 0);
     }

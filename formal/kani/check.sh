@@ -143,6 +143,7 @@ ALL_HARNESSES=(
   genesis_voter_slots_are_distinct
   genesis_placement_is_total
   may_start_on_layout_runs_only_on_genesis
+  first_layout_voters_only_from_an_agreeing_majority
   may_vote_only_from_the_known_directory
   identity_at_start_never_takes_another_members_directory
 )
@@ -163,6 +164,7 @@ harness_crate() {
       split_batches_tiles | select_documents_never_sends_an_event_before_its_documents) echo server/crates/nano-server-storage ;;
     takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof | \
       genesis_voter_slots_are_distinct | genesis_placement_is_total | may_start_on_layout_runs_only_on_genesis | \
+      first_layout_voters_only_from_an_agreeing_majority | \
       may_vote_only_from_the_known_directory | identity_at_start_never_takes_another_members_directory) echo server/crates/nano-server-runtime ;;
     *) echo engine-core ;;
   esac

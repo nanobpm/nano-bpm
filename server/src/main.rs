@@ -45,6 +45,7 @@ mod instance_collection_tests;
 mod instance_statistics;
 mod journal_compaction;
 mod keep_alive;
+mod layout_group;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
 #[cfg(test)]
@@ -2331,6 +2332,7 @@ type TestHook = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    pub(crate) layout_group: layout_group::Slot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
@@ -3668,6 +3670,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            layout_group: Arc::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
@@ -42703,9 +42706,11 @@ async fn main() {
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
     // Another member's directory (ADR 0076), the read model's included, is
     // refused before anything below opens or changes a file in it.
+    let mut layout_start = None;
     if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
         let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
-        node_identity::check_or_record(root, &data_dirs, &topology)
+        let (stores, mode) = ([journal, db], replication_mode_from_env());
+        layout_start = layout_group::check_data_dirs(root, &data_dirs, &stores, &topology, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
     }
     // Not before those checks: they refuse a node whose documents are gone.
@@ -43746,6 +43751,7 @@ async fn main() {
     // Env-gated (NANOBPMN_RAFT): bring up this node's per-partition Raft groups
     // over the Falcon protocol and form the ones it leads. No-op by default.
     server.spawn_raft_bootstrap();
+    server.start_layout_group(layout_start);
 
     // #933: re-arm the process-local `retryBackOff` wakes a restart dropped.
     // The deadline is journaled on the `JobFailed` event (so replay restores
@@ -43971,6 +43977,7 @@ async fn main() {
     let mcp_server = server.clone();
     let alias_server = server.clone();
     let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
+    let layout_router = layout_group::router(server.layout_group.clone());
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -43979,6 +43986,7 @@ async fn main() {
     let mut app =
         nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
             .merge(cs_router)
+            .merge(layout_router)
             .merge(default_tenant_public_alias_router(alias_server))
             .route(
                 "/debug/raft",

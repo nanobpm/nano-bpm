@@ -255,6 +255,29 @@ or job was lost. A large data set takes longer.
 that lacks writes it had already confirmed. Let it copy the current state from
 the others.
 
+### The stored cluster layout
+
+The nodes of a **new** cluster agree on a cluster layout: the members, and which
+of them hold each partition. Each node stores it in its data directory, in
+`layout.json`. The nodes make it once, when all of them have started for the first
+time and more than half of the voting nodes have the same settings. A node with
+other settings stores no layout until you correct them and restart it. It then
+follows the layout, but is not one of its `voters`. So check that the settings are
+the same on all nodes before the first start. Ask a node for it with:
+
+```bash
+curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout
+```
+
+`layout` is `null` until the nodes have agreed. `leader` is `null` on
+a node that sees no leader. A leader that lost the majority of the `voters` still
+names itself, but its `millisSinceQuorumAck` keeps growing. **The partitions do not wait for the layout**:
+they start and keep serving without it.
+
+The answer is `null` on a single node, and on a node whose data directory is older
+than this feature. Those run without a stored layout. **Do not delete or edit
+`layout.json`.** A node with an unreadable file refuses to start.
+
 ### The node refuses to start: wrong data directory
 
 Each node records its node id in its data directory on its first start, in
