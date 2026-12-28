@@ -19,6 +19,33 @@ fn heartbeat() -> RaftRpcRequest {
     })
 }
 
+type Sent = tokio::task::JoinHandle<Result<serde_json::Value, (u16, String)>>;
+
+/// Sends `cap` RPCs to `node`, whose core is stalled, then one more per probe
+/// until `full` sees every slot held. A probe takes a slot for a moment and can
+/// so refuse a sender, which the next one makes up for. The senders are
+/// detached, as the peer socket's reader spawns them.
+async fn fill(
+    node: &ServerImpl,
+    (rpc, zip): (&str, bool),
+    cap: usize,
+    full: impl AsyncFn() -> bool,
+) -> (Vec<Sent>, bool) {
+    let send = || {
+        let (node, rpc) = (node.clone(), rpc.to_owned());
+        tokio::spawn(async move { node.dispatch_raft_rpc(0, &rpc, zip).await })
+    };
+    let mut sent: Vec<Sent> = (0..cap).map(|_| send()).collect();
+    for _ in 0..1500 {
+        if full().await {
+            return (sent, true);
+        }
+        sent.push(send());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (sent, false)
+}
+
 async fn eventually(cond: impl Fn() -> bool) -> bool {
     for _ in 0..1500 {
         if cond() {
@@ -52,15 +79,10 @@ async fn heartbeats_to_a_stalled_follower_are_bounded() {
         let _ = gate_rx.recv();
     });
     in_rx.await.expect("the core is stalled");
-    // Detached, as the peer socket's reader spawns them. The leader's own
-    // heartbeats share the lane, so a few of these may already be refused.
-    let sent: Vec<_> = (0..MAX_OUTSTANDING_INBOUND_RPCS)
-        .map(|_| {
-            let (node, rpc) = (n0.clone(), rpc.clone());
-            tokio::spawn(async move { node.dispatch_raft_rpc(0, &rpc, zip).await })
-        })
-        .collect();
-    let full = eventually(|| part.admit_inbound(&heartbeat()).is_err()).await;
+    let (sent, full) = fill(&n0, (&rpc, zip), MAX_OUTSTANDING_INBOUND_RPCS, async || {
+        part.admit_inbound(&heartbeat()).is_err()
+    })
+    .await;
     let refused =
         tokio::time::timeout(Duration::from_secs(5), n0.dispatch_raft_rpc(0, &rpc, zip)).await;
     let vote = part.admit_inbound(&RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
@@ -120,29 +142,18 @@ async fn large_rpcs_to_a_stalled_follower_are_bounded() {
         let _ = gate_rx.recv();
     });
     in_rx.await.expect("the core is stalled");
-    let sent: Vec<_> = (0..MAX_LARGE_INBOUND_RPCS)
-        .map(|_| {
-            let (node, rpc) = (n0.clone(), rpc.clone());
-            tokio::spawn(async move { node.dispatch_raft_rpc(0, &rpc, zip).await })
-        })
-        .collect();
-    let mut refused = false;
-    for _ in 0..1500 {
-        // Decoded and dropped at once while a slot is free.
-        refused = matches!(
+    let (sent, full) = fill(&n0, (&rpc, zip), MAX_LARGE_INBOUND_RPCS, async || {
+        matches!(
             part.decode_inbound(&rpc, zip).await,
             Err(DecodeError::Refused)
-        );
-        if refused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        )
+    })
+    .await;
     let extra =
         tokio::time::timeout(Duration::from_secs(5), n0.dispatch_raft_rpc(0, &rpc, zip)).await;
     let control = part.admit_inbound(&heartbeat());
     gate_tx.send(()).expect("release the core");
-    assert!(refused, "the queued large RPCs hold every slot");
+    assert!(full, "the queued large RPCs hold every slot");
     assert!(
         matches!(extra, Ok(Err((503, _)))),
         "refused at once: {extra:?}"
