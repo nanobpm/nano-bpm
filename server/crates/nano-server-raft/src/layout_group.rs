@@ -13,17 +13,21 @@
 //! # How a fresh cluster forms it
 //!
 //! Members exchange [`Hello`]s until the group is complete. Each has the member's
-//! data directory id and the *record* it agreed to: version 1 of the layout, with
-//! the directory id of every member and the first voters.
+//! data directory id, the layout its own settings describe, and the *record* it
+//! agreed to: version 1 of the layout, with the directory id of every member and
+//! the first voters.
 //!
 //! 1. The lowest voting member makes the record, once **every** member has
 //!    answered and none holds one. It needs all of them for their directory ids.
+//!    The first voters are members with the same settings, which must be a
+//!    majority of the voting members.
 //! 2. A member agrees to a record if it computes the same one from its own
 //!    settings and the record names its own directory. It writes the record to
 //!    disk first, and never agrees to another one.
-//! 3. When a majority of the voting members holds the record, its first voters
-//!    initialize the group with the voters in the record. All of them may do so,
-//!    because they use the same ones.
+//! 3. When a majority of the voting members holds the record, each member writes
+//!    the first membership to its log and only then runs its Raft node. A member
+//!    that gets a Raft message first does the same: its sender saw the majority.
+//!    So no vote is ever stored without the voters it belongs to.
 //! 4. The leader commits the record as version 1 and adds the learners.
 //!
 //! Two majorities share a member, and a member agrees once, so two groups
@@ -37,8 +41,8 @@ use std::time::Duration;
 
 use nano_server_runtime::cluster::Topology;
 use nano_server_runtime::cluster_layout::{
-    LayoutStance, MemberRole, MemberState, PartitionPlacement, first_layout_voters,
-    genesis_placement,
+    LayoutStance, MAX_LAYOUT_VOTERS, MemberRole, MemberState, PartitionPlacement,
+    first_layout_voters, genesis_placement, is_majority,
 };
 use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -144,8 +148,13 @@ pub struct LayoutSettings {
 }
 
 impl LayoutSettings {
-    /// Version 1 for these settings, given the directory id of every member.
-    fn genesis(&self, directories: &[String]) -> Option<ClusterLayout> {
+    /// Version 1 for these settings, given the directory id of every member and
+    /// which voting members agree. `None` when they are no majority.
+    fn genesis(
+        &self,
+        directories: &[String],
+        agrees: impl Fn(u32) -> bool,
+    ) -> Option<ClusterLayout> {
         let t = &self.topology;
         let is_observer: Vec<bool> = (0u32..)
             .take(t.peers.len())
@@ -153,11 +162,12 @@ impl LayoutSettings {
             .collect();
         let rf = t.replication_factor;
         let layout = genesis_placement(&is_observer, u32::try_from(t.num_partitions).ok()?, rf)?;
-        let stances: Vec<LayoutStance> = is_observer
-            .iter()
-            .map(|&observer| match observer {
+        let stances: Vec<LayoutStance> = (0u32..)
+            .zip(&is_observer)
+            .map(|(id, &observer)| match observer {
                 true => LayoutStance::Observer,
-                false => LayoutStance::Agreed,
+                false if agrees(id) => LayoutStance::Agreed,
+                false => LayoutStance::Silent,
             })
             .collect();
         if directories.len() != t.peers.len() {
@@ -187,6 +197,12 @@ impl LayoutSettings {
         })
     }
 
+    /// Everything version 1 takes from the settings alone. Members with an equal
+    /// draft agree to the same record.
+    fn draft(&self) -> Option<ClusterLayout> {
+        self.genesis(&vec![String::new(); self.topology.peers.len()], |_| true)
+    }
+
     /// Why this member cannot agree to `record`, if it cannot.
     fn objection(&self, record: &ClusterLayout) -> Option<&'static str> {
         let directories: Vec<String> = record
@@ -194,9 +210,15 @@ impl LayoutSettings {
             .iter()
             .map(|m| m.directory_id.clone())
             .collect();
+        // Only the proposer knows who agreed. The voters are possible if they
+        // follow from some majority: all others below the last voter did not agree,
+        // and those above it may have only if the list is full.
+        let voters = &record.layout_voters;
+        let full = voters.len() == MAX_LAYOUT_VOTERS;
+        let agrees = |id| voters.contains(&id) || (full && voters.iter().all(|&v| v < id));
         if record.directory_of(self.topology.node_id) != Some(self.directory_id.as_str()) {
             Some("the cluster layout knows another data directory for this member")
-        } else if self.genesis(&directories).as_ref() != Some(record) {
+        } else if self.genesis(&directories, agrees).as_ref() != Some(record) {
             Some("the settings of this member differ from those the cluster layout was made from")
         } else {
             None
@@ -210,6 +232,8 @@ impl LayoutSettings {
 pub struct Hello {
     pub member: u32,
     pub directory_id: String,
+    /// The [`LayoutSettings::draft`] of its settings.
+    pub draft: Option<ClusterLayout>,
     pub record: Option<ClusterLayout>,
 }
 
@@ -428,6 +452,7 @@ impl LayoutGroup {
         Hello {
             member: self.member(),
             directory_id: self.settings.directory_id.clone(),
+            draft: self.settings.draft(),
             record: self.store.record(),
         }
     }
@@ -444,11 +469,12 @@ impl LayoutGroup {
             self.make_record(&hellos).await?;
         }
         let record = self.store.record().ok_or("no record yet")?;
-        let raft = self.raft(&record).await?;
         let missing = self.note_holders(&record, &hellos);
-        if !raft.is_initialized().await.map_err(|e| e.to_string())? {
-            self.initialize(raft, &record).await?;
+        // Once started, only the group's own quorum counts.
+        if !self.store.is_started() && !self.majority_holds(&record) {
+            return Err("no majority of the voting members has agreed yet".into());
         }
+        let raft = self.raft(&record).await?;
         self.lead(raft, &record).await?;
         if self.store.layout().is_none() {
             return Err("version 1 is not committed yet".into());
@@ -530,10 +556,20 @@ impl LayoutGroup {
         if first != Some(self.member()) {
             return Err("the first member has not proposed it".into());
         }
+        let draft = self
+            .settings
+            .draft()
+            .ok_or("these settings describe no layout")?;
+        let agrees = |id| {
+            id == self.member()
+                || hellos
+                    .iter()
+                    .any(|h| h.member == id && h.draft.as_ref() == Some(&draft))
+        };
         let record = self
             .settings
-            .genesis(&directories)
-            .ok_or("these settings describe no layout")?;
+            .genesis(&directories, agrees)
+            .ok_or("no majority of the voting members has the settings of this member")?;
         self.store
             .agree(record)
             .await
@@ -560,13 +596,19 @@ impl LayoutGroup {
     }
 
     /// The Raft node of this member. It runs only from the data directory the
-    /// record names, so an emptied member never votes.
+    /// record names, so an emptied member never votes. The first membership is on
+    /// disk before it runs: openraft counts a member with a vote but no membership
+    /// as initialized, and such a member could never start an election.
     async fn raft(&self, record: &ClusterLayout) -> Result<&LayoutRaft, String> {
         if record.directory_of(self.member()) != Some(self.settings.directory_id.as_str()) {
             return Err("the cluster layout knows another data directory for this member".into());
         }
         self.raft
             .get_or_try_init(|| async {
+                self.store
+                    .start(record.layout_voters.iter().map(|&v| v.into()).collect())
+                    .await
+                    .map_err(|e| format!("cannot write the cluster layout: {e}"))?;
                 let config = Config {
                     cluster_name: "layout".into(),
                     // Rare entries: slow timers cost nothing, and a busy disk
@@ -597,37 +639,15 @@ impl LayoutGroup {
             .await
     }
 
-    /// Initializes the group once a majority of the voting members holds the
-    /// record.
-    async fn initialize(&self, raft: &LayoutRaft, record: &ClusterLayout) -> Result<(), String> {
-        let stances: Vec<LayoutStance> = {
-            let holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
-            record
-                .members
-                .iter()
-                .map(|m| match m.role {
-                    MemberRole::Observer => LayoutStance::Observer,
-                    MemberRole::Voting if holders.contains(&m.id) => LayoutStance::Agreed,
-                    MemberRole::Voting => LayoutStance::Silent,
-                })
-                .collect()
-        };
-        if first_layout_voters(&stances).is_none() {
-            return Err("no majority of the voting members has agreed yet".into());
-        }
-        if !record.layout_voters.contains(&self.member()) {
-            return Err("the first voters have not started it".into());
-        }
-        let voters: BTreeSet<NodeId> = record
-            .layout_voters
+    /// Whether a majority of the voting members is known to hold `record`.
+    fn majority_holds(&self, record: &ClusterLayout) -> bool {
+        let holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        let voting = record
+            .members
             .iter()
-            .map(|&v| NodeId::from(v))
-            .collect();
-        match raft.initialize(voters).await {
-            // Another first voter was faster.
-            Ok(()) | Err(RaftError::APIError(_)) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+            .filter(|m| m.role == MemberRole::Voting);
+        let holding = voting.clone().filter(|m| holders.contains(&m.id)).count();
+        is_majority(holding, voting.count())
     }
 
     /// If this member leads: commits version 1, then adds the learners.

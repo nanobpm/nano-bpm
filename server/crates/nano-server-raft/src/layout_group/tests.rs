@@ -25,7 +25,7 @@ fn directories(nodes: u32) -> Vec<String> {
 
 pub(super) fn record(nodes: u32) -> ClusterLayout {
     settings(nodes, &[], 0)
-        .genesis(&directories(nodes))
+        .genesis(&directories(nodes), |_| true)
         .unwrap()
 }
 
@@ -77,6 +77,14 @@ impl Cluster {
 
     fn start_with(&mut self, settings: LayoutSettings) {
         let member = settings.topology.node_id;
+        let group = self.open(settings);
+        self.tasks
+            .insert(member, tokio::spawn(async move { group.run().await }));
+    }
+
+    /// A member that answers requests, but takes no step of its own.
+    fn open(&self, settings: LayoutSettings) -> Arc<LayoutGroup> {
+        let member = settings.topology.node_id;
         let dir = self.root.path().join(member.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         LayoutStore::create(&dir).unwrap();
@@ -87,12 +95,13 @@ impl Cluster {
             Arc::new(From(self.wire.clone())),
         ));
         self.wire.0.lock().unwrap().insert(member, group.clone());
-        self.tasks
-            .insert(member, tokio::spawn(async move { group.run().await }));
+        group
     }
 
     async fn stop(&mut self, member: u32) {
-        self.tasks.remove(&member).unwrap().abort();
+        if let Some(task) = self.tasks.remove(&member) {
+            task.abort();
+        }
         let group = self.wire.0.lock().unwrap().remove(&member).unwrap();
         if let Some(raft) = group.raft.get() {
             raft.shutdown().await.unwrap();
@@ -128,9 +137,13 @@ impl Cluster {
         panic!("timed out: {what}: {all:#?}");
     }
 
-    /// Every member in `members` has the layout on disk.
+    /// Every member in `members` has the layout on disk, and answers with it (the
+    /// file is replaced first).
     fn stored(&self, members: &[u32]) -> bool {
         members.iter().all(|&m| {
+            if self.group(m).store.layout().is_none() {
+                return false;
+            }
             let dir = self.root.path().join(m.to_string());
             LayoutStore::open(&dir)
                 .unwrap()
@@ -141,13 +154,19 @@ impl Cluster {
 
 #[test]
 fn the_record_is_genesis_with_at_most_five_voters() {
-    let r = settings(8, &[1, 7], 0).genesis(&directories(8)).unwrap();
+    let r = settings(8, &[1, 7], 0)
+        .genesis(&directories(8), |_| true)
+        .unwrap();
     assert_eq!((r.generation, r.version), (1, 1));
     assert_eq!(r.layout_voters, [0, 2, 3, 4, 5]);
     assert_eq!(r.partitions[0].voters, [0, 2]);
     assert_eq!(r.partitions[0].learners, [1, 7]);
     assert_eq!(r.members[7].role, MemberRole::Observer);
-    assert!(settings(3, &[], 0).genesis(&directories(2)).is_none());
+    assert!(
+        settings(3, &[], 0)
+            .genesis(&directories(2), |_| true)
+            .is_none()
+    );
 }
 
 #[test]
@@ -160,9 +179,17 @@ fn a_member_agrees_only_to_its_own_settings_and_directory() {
     let mut other = settings(3, &[], 1);
     other.topology.num_partitions = 4;
     assert!(other.objection(&r).unwrap().contains("settings"));
-    let mut fewer = r;
-    fewer.layout_voters = vec![0];
-    assert!(settings(3, &[], 1).objection(&fewer).is_some());
+    for (voters, possible) in [
+        (vec![0, 2], true),
+        (vec![0], false),
+        (vec![2, 0], false),
+        (vec![0, 3], false),
+    ] {
+        let mut other = r.clone();
+        other.layout_voters = voters.clone();
+        let objection = settings(3, &[], 1).objection(&other);
+        assert_eq!(objection.is_none(), possible, "{voters:?}");
+    }
 }
 
 /// Five voters, and learners for the rest, observers included. All have the
@@ -180,7 +207,7 @@ async fn every_member_stores_the_same_first_layout() {
         s["voters"] == json!([0, 2, 3, 4, 5]) && s["learners"] == json!([1, 6])
     })
     .await;
-    let expected = settings(7, &[1], 0).genesis(&directories(7));
+    let expected = settings(7, &[1], 0).genesis(&directories(7), |_| true);
     for m in all {
         assert_eq!(c.group(m).store.layout(), expected, "member {m}");
     }
@@ -264,4 +291,100 @@ async fn a_member_with_other_settings_does_not_agree() {
     })
     .await;
     assert!(!c.stored(&[2]));
+}
+
+/// Members 1, 2 and 3 of seven have other settings. The other four are a
+/// majority, so they alone are the first voters: a group with voters that cannot
+/// take part would have no quorum. A corrected member joins as a learner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_members_that_agree_are_first_voters() {
+    let mut c = Cluster::new(7, &[]);
+    for m in 0..7 {
+        let mut s = settings(7, &[], m);
+        if (1..=3).contains(&m) {
+            s.topology.replication_factor = 3;
+        }
+        c.start_with(s);
+    }
+    c.wait("those that agree store the layout", |c| {
+        c.stored(&[0, 4, 5, 6])
+    })
+    .await;
+    assert_eq!(
+        c.group(0).store.layout().unwrap().layout_voters,
+        [0, 4, 5, 6]
+    );
+    assert!(!c.stored(&[1]));
+    c.stop(1).await;
+    c.start(1);
+    c.wait("the corrected member stores it", |c| c.stored(&[1]))
+        .await;
+}
+
+/// Member 0 asks for votes and is gone before it replicates anything. The two
+/// that stored its vote still know the voters, also after a restart, and elect
+/// a leader without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
+    let mut c = Cluster::new(3, &[]);
+    let r = record(3);
+    let request = serde_json::to_value(LayoutRequest::Raft {
+        group: r.group_id(),
+        message: RaftMessage::Vote(VoteRequest::new(
+            openraft::Vote::new(1, 0),
+            Some(openraft::LogId::default()),
+        )),
+    })
+    .unwrap();
+    for m in [1, 2] {
+        let group = c.open(settings(3, &[], m));
+        group.store.agree(r.clone()).await.unwrap();
+        let answer = group.handle(request.clone()).await.unwrap();
+        assert_eq!(answer["vote_granted"], true, "{answer}");
+    }
+    for m in [1, 2] {
+        c.stop(m).await;
+        c.start(m);
+    }
+    c.wait("1 and 2 store the layout", |c| c.stored(&[1, 2]))
+        .await;
+}
+
+/// A member accepts exactly the voters that some agreeing majority gives, for
+/// every set of agreeing members of an 8-member cluster with one observer.
+#[test]
+fn every_choice_of_first_voters_is_accepted() {
+    let mut made = 0;
+    for mask in 0u32..1 << 8 {
+        let agrees = |id: u32| mask & (1 << id) != 0;
+        let Some(r) = settings(8, &[1], 0).genesis(&directories(8), agrees) else {
+            continue;
+        };
+        made += 1;
+        assert!(r.layout_voters.iter().all(|&v| v != 1 && agrees(v)));
+        assert_eq!(settings(8, &[1], 6).objection(&r), None, "{mask:b}");
+    }
+    assert!(made > 0);
+}
+
+/// The first member does not seal a record that no majority can agree to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_member_with_other_settings_makes_no_record() {
+    let mut c = Cluster::new(3, &[]);
+    let mut other = settings(3, &[], 0);
+    other.topology.num_partitions = 9;
+    c.start_with(other);
+    c.start(1);
+    c.start(2);
+    c.wait("0 says why it waits", |c| {
+        c.group(0).status()["waitingFor"]
+            .as_str()
+            .is_some_and(|w| w.contains("no majority"))
+    })
+    .await;
+    assert!(c.group(0).store.record().is_none());
+    c.stop(0).await;
+    c.start(0);
+    c.wait("all store the layout", |c| c.stored(&[0, 1, 2]))
+        .await;
 }

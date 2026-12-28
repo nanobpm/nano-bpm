@@ -7,18 +7,19 @@
 //! After a failed write it is unknown what the disk holds. The store then
 //! refuses every later write, which stops the group on this member.
 
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use nano_server_storage::basecopy_transfer::write_atomic;
+use nano_server_storage::basecopy_transfer::write_atomic_proven;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
-    BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, OptionalSend,
-    RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError, StoredMembership,
-    Vote,
+    BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, Membership,
+    OptionalSend, RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError,
+    StoredMembership, Vote,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,12 @@ impl Default for Doc {
     }
 }
 
+impl Doc {
+    fn is_started(&self) -> bool {
+        !self.log.is_empty() || self.purged.is_some() || self.applied.is_some()
+    }
+}
+
 struct Shared {
     dir: PathBuf,
     /// Held for a whole write, so writes are ordered. `true` after a failure.
@@ -77,7 +84,7 @@ pub struct LayoutStore(Arc<Shared>);
 
 fn write_doc(dir: &Path, doc: &Doc) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-    write_atomic(dir, LAYOUT_FILE, &bytes)
+    write_atomic_proven(dir, LAYOUT_FILE, &bytes)
 }
 
 impl LayoutStore {
@@ -195,6 +202,27 @@ impl LayoutStore {
                 return false;
             }
             doc.record = Some(record);
+            true
+        })
+        .await
+    }
+
+    /// Whether the log has, or had, the first membership of the group.
+    pub fn is_started(&self) -> bool {
+        self.doc().is_started()
+    }
+
+    /// Writes the first membership to an empty log, durably. It is the entry that
+    /// `Raft::initialize` appends, so it is the same on every member.
+    pub async fn start(&self, voters: BTreeSet<NodeId>) -> std::io::Result<()> {
+        self.update(move |doc| {
+            if doc.is_started() {
+                return false;
+            }
+            doc.log.push(Entry {
+                log_id: LogId::default(),
+                payload: EntryPayload::Membership(Membership::new(vec![voters], None)),
+            });
             true
         })
         .await
@@ -449,6 +477,17 @@ mod tests {
         store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
         std::fs::create_dir(&data).unwrap();
         store.save_vote(&Vote::new(2, 0)).await.unwrap_err();
+        assert_eq!(store.read_vote().await.unwrap(), None);
+    }
+
+    /// On a filesystem that may lose a rename, no vote is acknowledged.
+    #[tokio::test]
+    async fn an_unproven_filesystem_refuses_the_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        LayoutStore::create(dir.path()).unwrap();
+        let mut store = LayoutStore::open(dir.path()).unwrap().unwrap();
+        let _unproven = nano_server_storage::durable_fs::sync_fault::unproven(dir.path());
+        store.save_vote(&Vote::new(1, 0)).await.unwrap_err();
         assert_eq!(store.read_vote().await.unwrap(), None);
     }
 }

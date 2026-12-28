@@ -30,6 +30,20 @@ fn status(c: &Cluster, id: usize) -> Option<Value> {
     serde_json::from_str(&body).ok()
 }
 
+/// Whether member `id` reports that no quorum backs the group. A member that was
+/// elected before the others stopped keeps naming itself the leader, so a leader
+/// alone says nothing: only an acknowledgement younger than this does.
+fn has_no_quorum(c: &Cluster, id: usize) -> bool {
+    const FRESH_MILLIS: u64 = 5_000;
+    status(c, id).is_some_and(|s| {
+        s["leader"].is_null()
+            || (s["leader"] == json!(id)
+                && s["millisSinceQuorumAck"]
+                    .as_u64()
+                    .is_none_or(|ms| ms > FRESH_MILLIS))
+    })
+}
+
 /// The committed layout in member `id`'s data directory.
 fn stored(c: &Cluster, id: usize) -> Option<Value> {
     let bytes = std::fs::read(c.members[id].data.join("layout.json")).ok()?;
@@ -96,21 +110,20 @@ fn a_partition_serves_while_the_layout_group_has_no_quorum() {
     start_all(&mut c);
     c.deploy(0, "work.bpmn", &service_task_bpmn("work"));
 
-    // Keep a member that does not lead the group: it sees the leader go.
-    let leader = status(&c, 0).unwrap()["leader"].as_u64().unwrap();
-    let kept = usize::from(leader == 0);
-    for id in (0..3).filter(|&id| id != kept) {
+    // Any member may be the last one, also the leader of the group.
+    let kept = 0;
+    for id in [1, 2] {
         c.stop(id);
     }
     for round in ["after the loss", "after a restart"] {
-        wait_for("the layout group has no leader", LIMIT, || {
-            status(&c, kept).is_some_and(|s| s["leader"].is_null())
+        wait_for("the layout group has no quorum", LIMIT, || {
+            has_no_quorum(&c, kept)
         });
         wait_for(&format!("a new instance {round}"), LIMIT, || {
             c.try_create(kept, "work")
                 .is_ok_and(|key| partition_of(key) == kept)
         });
-        assert!(status(&c, kept).unwrap()["leader"].is_null(), "{round}");
+        assert!(has_no_quorum(&c, kept), "{round}");
         c.stop(kept);
         c.start(kept);
     }

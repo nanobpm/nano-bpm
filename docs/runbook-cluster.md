@@ -260,7 +260,10 @@ the others.
 The nodes of a **new** cluster agree on a cluster layout: the members, and which
 of them hold each partition. Each node stores it in its data directory, in
 `layout.json`. The nodes make it once, when all of them have started for the first
-time with the same settings. Ask a node for it with:
+time and more than half of the voting nodes have the same settings. A node with
+other settings stores no layout until you correct them and restart it. It then
+follows the layout, but is not one of its `voters`. So check that the settings are
+the same on all nodes before the first start. Ask a node for it with:
 
 ```bash
 curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout
