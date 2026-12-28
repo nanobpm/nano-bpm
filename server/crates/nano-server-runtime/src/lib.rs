@@ -33,6 +33,7 @@ pub mod activation;
 pub mod backlog_cap;
 pub mod backpressure;
 pub mod cluster;
+pub mod cluster_layout;
 pub mod cmd_profile;
 pub mod command_admission;
 pub mod deepthi;
