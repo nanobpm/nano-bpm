@@ -1508,20 +1508,27 @@ async fn reader_loop(
                 // `caller` member a client sends is never read. On the
                 // authenticated cluster channel it is the ORIGINAL caller the
                 // forwarding peer carried on the frame, never the peer.
-                let caller = match channel {
-                    Channel::Client => principal.and_then(crate::security_gate::caller_of),
-                    _ => match nano_falcon_protocol::decode_frame_caller(&text) {
-                        Ok(caller) => caller,
+                //
+                // #4043: a peer's internal frames (routing, partition copies)
+                // are not a client's command and must never be shed here.
+                let (caller, client) = match channel {
+                    Channel::Client => (principal.and_then(crate::security_gate::caller_of), true),
+                    _ => match nano_falcon_protocol::decode_frame_origin(&text) {
+                        Ok(origin) => {
+                            let client = origin.is_client_command(&frame);
+                            (origin.caller, client)
+                        }
                         Err(e) => {
                             conn.send(reject_frame(&frame, &e));
                             continue;
                         }
                     },
                 };
-                // #4020: a frame is a client's inbound command, so every
-                // queue in front of the engine bounds its wait.
-                nano_server_raft::caller::ingress(
+                // #4020: every queue in front of the engine bounds the wait
+                // of a client's inbound command.
+                nano_server_raft::caller::ingress_as(
                     caller,
+                    client,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
                 .await;

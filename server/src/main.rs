@@ -174,6 +174,7 @@ use http::StatusCode;
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{fence, peer, raft, raft_logstore, raft_net};
+use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
     backlog_cap, backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
     recovery_throttle, runtime_config,
@@ -228,7 +229,7 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::DeepthiHandle;
+use crate::deepthi::{Admitted, DeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
 use crate::partition::Partitions;
 use crate::read_authz::ReadFamily;
@@ -7276,9 +7277,9 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 ///
 /// A round trip that yields `Admitted::Overloaded` never applied the command:
 /// bounded command admission refused or shed it (#4020), so the caller gets
-/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
-/// possibly mid-apply) promises nothing about application, so it answers the
-/// same round-trip failure as an owner that died.
+/// the retryable overload `503` at once. A dead actor (`Admitted::Dead`, or
+/// `Admitted::DiedRunning` mid-apply) answers the same round-trip failure as
+/// an owner that died.
 async fn bound_direct_job_round_trip(
     round_trip: impl std::future::Future<
         Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
@@ -7307,9 +7308,13 @@ async fn bound_direct_job_round_trip(
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
         }
-        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
-            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-        }
+        Ok(
+            Ok(
+                nano_server_runtime::deepthi::Admitted::Dead
+                | nano_server_runtime::deepthi::Admitted::DiedRunning,
+            )
+            | Err(_),
+        ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
@@ -7319,9 +7324,10 @@ async fn bound_direct_job_round_trip(
                 Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
                     Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
                 }
-                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
-                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
-                }
+                Ok(
+                    nano_server_runtime::deepthi::Admitted::Dead
+                    | nano_server_runtime::deepthi::Admitted::DiedRunning,
+                ) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -15070,14 +15076,19 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> RoutedApply {
-        let (result, commit) = handle
-            .with(move |journal| {
+        let applied = handle
+            .try_with_admitted(move |journal| {
                 match journal.apply_command_ref_at(command, now_millis(), operation_reference) {
                     Ok((events, commit)) => (Ok(events), commit),
                     Err(error) => (Err(error), Commit::ready()),
                 }
             })
-            .await;
+            .await
+            .ran_or_unavailable();
+        let (result, commit) = match applied {
+            Ok(applied) => applied,
+            Err((status, message)) => return RoutedApply::Failed(status, message),
+        };
         // Only a durable apply counts as delivered: its follow-ups are routed
         // onward with keys peers dedup on, so they must never outrun it (#1582).
         if !commit.wait_durable().await {
@@ -15329,7 +15340,17 @@ impl ServerImpl {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         nano_server_storage::caller_scope::spawn(async move {
-            let mut outcome = engine.with_low(apply).await;
+            // #4043: bounded admission on the create lane. A create that was
+            // refused or shed never ran, so it is safe to retry.
+            let mut outcome = match engine
+                .try_with_admitted_priority(crate::deepthi::Priority::Low, apply)
+                .await
+            {
+                Admitted::Ran(outcome) => outcome,
+                Admitted::Overloaded => Err(E::from((503, OVERLOADED_DETAIL.to_string()))),
+                // Dropping `tx` tells the observer the actor died.
+                Admitted::Dead | Admitted::DiedRunning => return,
+            };
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
             // admission charge is released here, not when the caller leaves.
@@ -18756,10 +18777,12 @@ impl ServerImpl {
                 crate::deepthi::Priority::High
             };
             let (events, commit) = handle
-                .with_priority(priority, move |journal| {
+                .try_with_admitted_priority(priority, move |journal| {
                     journal.apply_command_at(command, now_millis())
                 })
                 .await
+                .ran_or_unavailable()
+                .map_err(Other)?
                 .map_err(|error| Other(crate::raft::engine_error_status(&error)))?;
             // `wait()` also resolves when the journal writer dies unacked;
             // only a durable write may be acknowledged (or have its
@@ -19124,16 +19147,12 @@ impl ServerImpl {
             .by_key(key)
             // #3850: `try_with`, not `with` — a dead engine actor answers the
             // retryable 503 instead of unwinding this request task.
-            .try_with(move |journal| {
+            // #4043: bounded admission for a client's command.
+            .try_with_admitted(move |journal| {
                 journal.apply_command_ref_at(command, now_millis(), operation_reference)
             })
             .await
-            .ok_or_else(|| {
-                (
-                    503,
-                    "the partition engine is unavailable; retry the request".to_string(),
-                )
-            })?
+            .ran_or_unavailable()?
             .map_err(|error| crate::raft::engine_error_status(&error))?;
         // Mirror the Raft path: wait for durability, then route any
         // cross-partition subscription follow-ups the command produced and record
@@ -19216,7 +19235,7 @@ impl ServerImpl {
         let rt = tokio::runtime::Handle::current();
         // #4020: bounded admission. `Overloaded` when the command was refused
         // or shed before it ran (the caller answers the retryable overload);
-        // `Dead` when the actor died, possibly mid-apply (no promise either way).
+        // `Dead` when the actor died before it, `DiedRunning` mid-apply (unknown).
         self.engine
             .by_key(job_key)
             .try_with_admitted(move |journal| {
@@ -19273,6 +19292,9 @@ impl ServerImpl {
                 }
                 nano_server_runtime::deepthi::Admitted::Dead => {
                     nano_server_runtime::deepthi::Admitted::Dead
+                }
+                nano_server_runtime::deepthi::Admitted::DiedRunning => {
+                    nano_server_runtime::deepthi::Admitted::DiedRunning
                 }
             }
         };
@@ -21699,7 +21721,7 @@ impl ServerImpl {
         // scope, so capture it here. Only the authoritative deciding
         // `DeleteResource` runs as the caller (its SUCCESS or FAIL audit
         // entry); the attempt, fences and partition copies stay unattributed.
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
@@ -21795,7 +21817,7 @@ impl ServerImpl {
                     resource_key,
                     drain,
                     delete_history,
-                    caller.as_ref(),
+                    request.caller(),
                 )
                 .await?;
             // Open the attempt on the deployment partition first (#2447): it
@@ -21848,11 +21870,9 @@ impl ServerImpl {
                 delete_history,
                 drain,
             };
-            let events = match nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition(command, operation_reference),
-            )
-            .await
+            let events = match request
+                .run(owner.apply_on_deploy_partition(command, operation_reference))
+                .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -21937,10 +21957,10 @@ impl ServerImpl {
                     .await
                     .map(|(evs, _)| evs.iter().cloned().collect());
             }
-            let (evs, commit) = self
+            let applied = self
                 .engine
                 .deploy_partition()
-                .with(move |journal: &mut Journal| {
+                .try_with_admitted(move |journal: &mut Journal| {
                     journal
                         .apply_command_ref_at(command, now_millis(), operation_reference)
                         .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
@@ -21949,7 +21969,21 @@ impl ServerImpl {
                             (kind.status(), e.to_string(), Some(kind))
                         })
                 })
-                .await?;
+                .await;
+            let (evs, commit) = match applied {
+                Admitted::Ran(applied) => applied?,
+                Admitted::Overloaded => return Err((503, OVERLOADED_DETAIL.to_string(), None)),
+                Admitted::Dead => {
+                    return Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string(), None));
+                }
+                Admitted::DiedRunning => {
+                    return Err((
+                        ambiguous_status,
+                        PARTITION_OUTCOME_UNKNOWN.to_string(),
+                        None,
+                    ));
+                }
+            };
             // A non-durable write must not report success (#2447 review):
             // the abort's caller then releases other partitions' fences.
             if !commit.wait_durable().await {
@@ -22043,7 +22077,7 @@ impl ServerImpl {
         // caller: carry it into the authoritative apply only, so the command
         // is journaled with its caller while the partition copies stay
         // unattributed (as for a resource deletion).
-        let caller = nano_server_storage::caller_scope::current();
+        let request = nano_server_storage::caller_scope::capture();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             // #2803: decided under the pipeline lock, so no proposal queued
@@ -22058,9 +22092,8 @@ impl ServerImpl {
             if owner.engine.partition_count() > 1 && !identity_command_removes(&command) {
                 owner.identity_sync_admission(&command).await?;
             }
-            let applied = nano_server_storage::caller_scope::scope(
-                caller,
-                owner.apply_on_deploy_partition_kinded(
+            let applied = request
+                .run(owner.apply_on_deploy_partition_kinded(
                     Command::Identity {
                         command,
                         // Camunda's `isCamundaUsersEnabled`: false, because no
@@ -22076,9 +22109,8 @@ impl ServerImpl {
                     // Unbounded: a timed-out caller must not stop the
                     // apply nor its distribution below (#2702 review).
                     None,
-                ),
-            )
-            .await;
+                ))
+                .await;
             let events = match applied {
                 Ok(events) => Arc::new(events),
                 Err((status, message, kind)) => {
@@ -46467,6 +46499,34 @@ async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) ->
         fut.await
     }
 }
+
+/// The detail of a command whose partition engine actor is gone.
+const PARTITION_ENGINE_UNAVAILABLE: &str = "the partition engine is unavailable; retry the request";
+
+/// The detail of a command its partition engine actor died running.
+const PARTITION_OUTCOME_UNKNOWN: &str = "the partition engine died while applying the command; \
+     its outcome is unknown, so check whether it applied before sending it again";
+
+/// The one HTTP mapping of a direct apply that did not run to an answer
+/// (#4043): the retryable `503` only when the command provably never ran, else
+/// a `500` naming the unknown outcome, since a retry could apply it twice.
+trait AdmittedExt<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)>;
+}
+
+impl<R> AdmittedExt<R> for Admitted<R> {
+    fn ran_or_unavailable(self) -> Result<R, (u16, String)> {
+        match self {
+            Admitted::Ran(outcome) => Ok(outcome),
+            Admitted::Overloaded => Err((503, OVERLOADED_DETAIL.to_string())),
+            Admitted::Dead => Err((503, PARTITION_ENGINE_UNAVAILABLE.to_string())),
+            Admitted::DiedRunning => Err((500, PARTITION_OUTCOME_UNKNOWN.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_admission_tests;
 
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
