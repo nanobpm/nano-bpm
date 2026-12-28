@@ -329,7 +329,7 @@ impl Engine {
             members.push(esp);
             members.sort_unstable();
             events.extend(self.element_teardown_events(instance_key, &members, index));
-            self.push_scoped_compensation_cleared(&mut events, instance_key, esp);
+            self.push_scoped_compensation_cleared(&mut events, instance_key, esp, &members);
         }
         events
     }
