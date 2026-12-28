@@ -439,11 +439,7 @@ fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
 /// The post-rename directory barrier: fsync the directory holding `path`.
 /// Off Unix std cannot open a directory handle, so there is nothing to sync.
 pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(sync_dir_of(path))?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    crate::seglog::fsync_dir(sync_dir_of(path))
 }
 
 /// [`promote_snapshot`] with an injectable directory barrier (for tests).
@@ -475,7 +471,7 @@ fn promote_snapshot_with(
     path: &Path,
     mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
-    f.sync_all()?;
+    crate::seglog::sync_file(&f)?;
     ensure_path_names_handle(tmp, &f)?;
     let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
     std::fs::rename(tmp, path)?;
@@ -580,10 +576,8 @@ fn ensure_path_names_handle(path: &Path, f: &File) -> std::io::Result<()> {
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
 /// yields `Some("")` for a bare filename (and `None` for a root), neither of
 /// which `File::open` accepts, so both map to the current directory (#3925
-/// review). Unix-or-test only: off Unix the production caller is compiled
-/// out, and an ungated helper would be `dead_code` under deny-warnings.
-#[cfg(any(unix, test))]
-fn sync_dir_of(path: &Path) -> &Path {
+/// review).
+pub(crate) fn sync_dir_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
