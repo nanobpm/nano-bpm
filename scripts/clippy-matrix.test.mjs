@@ -323,12 +323,20 @@ test('RED→GREEN: a feature that gates code must also be linted OFF, after dev-
     'pub const S: &str = "#[cfg(feature = \\"hooks\\")]";\n',
     '#[cfg_attr(test, doc = r#"cfg(feature = "hooks")"#)]\npub fn f() {}\n',
     'pub fn f() { let feature = "hooks"; g(feature); }\n',
+    // The condition ends at its own delimiter; indexing a `cfg` binding is not a macro.
+    'pub fn f() { if cfg![test] { let feature = "hooks"; g(feature); } }\n',
+    'pub fn f() { if cfg! { test } { let feature = "hooks"; g(feature); } }\n',
+    'pub fn f() { cfg[{ let feature = "hooks"; g(feature) }]; }\n',
   ]) {
     assert.deepEqual(mk(lib, [ws]), [], lib);
   }
   // Every real cfg form does: the macro, and a cfg nested in a cfg_attr payload.
   for (const lib of [
     'pub fn f() -> bool { cfg!(feature = "hooks") }\n',
+    'pub fn f() -> bool { cfg![feature = "hooks"] }\n',
+    'pub fn f() -> bool { cfg! { feature = "hooks" } }\n',
+    'pub fn f() -> bool { cfg ! [any(test, feature = "hooks")] }\n',
+    'pub fn f() -> bool { cfg!(feature = r"hooks") || cfg!(feature = r#"hooks"#) }\n',
     '#[cfg_attr(all(), cfg(any(test, feature="hooks")))]\npub fn f() {}\n',
     'pub const S: &str = r#"x"#;\n#[cfg(any(test, feature = "hooks"))]\npub fn f() {}\n',
   ]) {

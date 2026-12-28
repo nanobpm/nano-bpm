@@ -333,7 +333,8 @@ export function cfgPredicates(source) {
 
 /**
  * Every feature named in a real cfg condition in `source`: `#[cfg(…)]`,
- * `#[cfg_attr(…)]` (payload included) and `cfg!(…)`. Structure is read with
+ * `#[cfg_attr(…)]` (payload included) and the `cfg!` macro, which takes any of
+ * `(…)`, `[…]` and `{…}` (attributes take only `(…)`). Structure is read with
  * comments and string literals blanked, so cfg text quoted inside a literal or
  * a comment never counts.
  */
@@ -341,15 +342,17 @@ export function cfgFeatures(source) {
   const text = stripComments(source);
   const code = stripComments(source, { strings: true }); // same offsets as `text`
   const out = new Set();
-  for (const m of code.matchAll(/\bcfg(?:_attr|\s*!)?\s*\(/g)) {
+  for (const m of code.matchAll(/\bcfg(?:(?:_attr)?\s*\(|\s*!\s*[([{])/g)) {
     const from = m.index + m[0].length;
+    const open = m[0].at(-1);
+    const close = { '(': ')', '[': ']', '{': '}' }[open];
     let end = from;
     for (let d = 1; end < code.length && d > 0; end++) {
-      if (code[end] === '(') d++;
-      else if (code[end] === ')') d--;
+      if (code[end] === open) d++;
+      else if (code[end] === close) d--;
     }
     for (const k of code.slice(from, end).matchAll(/\bfeature\s*=/g)) {
-      const v = text.slice(from + k.index, end).match(/^feature\s*=\s*"([^"]+)"/);
+      const v = text.slice(from + k.index, end).match(/^feature\s*=\s*(?:r#*)?"([^"]+)"/);
       if (v) out.add(v[1]);
     }
   }
