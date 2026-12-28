@@ -183,11 +183,18 @@ impl<T> QueueClaim<T> {
 
     /// Reads the command while it is pending, `None` once it is settled.
     pub fn peek<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.update(|command| read(command))
+    }
+
+    /// Edits the command in place while it is pending, `None` once it is
+    /// settled. The consumer prepares a queued command through this rather
+    /// than through a copy, which would outlive a withdrawal.
+    pub fn update<R>(&self, edit: impl FnOnce(&mut T) -> R) -> Option<R> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(read)
+            .as_mut()
+            .map(edit)
     }
 }
 
@@ -285,7 +292,9 @@ mod tests {
     fn a_queue_claim_is_settled_exactly_once() {
         let started = QueueClaim::new(7);
         assert_eq!(started.peek(|c| *c), Some(7));
-        assert_eq!(started.try_start(), Some(7));
+        assert_eq!(started.update(|c| *c += 1), Some(()));
+        assert_eq!(started.try_start(), Some(8), "it runs as last edited");
+        assert_eq!(started.update(|c| *c += 1), None);
         assert!(!started.try_cancel(), "running work is never withdrawn");
         assert_eq!(started.try_start(), None);
         assert_eq!(started.peek(|c| *c), None);

@@ -309,45 +309,44 @@ fn refuse_unbound(subs: Vec<Submission>) {
     }
 }
 
-/// Copies each submission's command for the batch's gates to stamp, answering
-/// [`ProposeError::Overloaded`] to one withdrawn since it was admitted.
-/// `items` and `subs` are paired by index.
-pub(super) fn batch_items(subs: Vec<Submission>) -> (Vec<ReplicatedCommand>, Vec<Submission>) {
-    let mut items = Vec::with_capacity(subs.len());
-    let mut kept = Vec::with_capacity(subs.len());
+/// Whether any still pending command of the batch satisfies `test`.
+fn any_command(subs: &[Submission], test: impl Fn(&ReplicatedCommand) -> bool) -> bool {
+    subs.iter().any(|s| s.claim.peek(&test).unwrap_or(false))
+}
+
+/// Applies one gate's decision to every still pending command of the batch.
+///
+/// In place: until [`claim_for_proposal`] the claims hold the ONLY copy of each
+/// command, so a deadline that passes while a gate is stalled frees the command
+/// before its caller releases the byte accounting (#4043). Never keep a copy
+/// across a gate's `await`.
+fn stamp_commands(subs: &[Submission], stamp: impl Fn(&mut ReplicatedCommand)) {
     for s in subs {
-        match s.claim.peek(ReplicatedCommand::clone) {
+        let _ = s.claim.update(&stamp);
+    }
+}
+
+/// The final proposal boundary (#4043): takes every command out of its claim
+/// for the entry about to be written. A client command that outlived its queue
+/// deadline while the batch was being gated, or that its waiter already
+/// withdrew, is answered [`ProposeError::Overloaded`] and left out. The returned
+/// commands and submissions are paired by index.
+pub(super) fn claim_for_proposal(
+    subs: Vec<Submission>,
+) -> (Vec<ReplicatedCommand>, Vec<Submission>) {
+    let now = std::time::Instant::now();
+    let mut items = Vec::with_capacity(subs.len());
+    let mut claimed = Vec::with_capacity(subs.len());
+    for s in subs {
+        match s.claim.try_start_before(s.deadline, now) {
             Some(item) => {
                 items.push(item);
-                kept.push(s);
+                claimed.push(s);
             }
             None => s.reject(ProposeError::Overloaded),
         }
     }
-    (items, kept)
-}
-
-/// The final proposal boundary (#4043): claims every command for the entry
-/// about to be written. A client command that outlived its queue deadline
-/// while the batch was being gated, or that its waiter already withdrew, is
-/// answered [`ProposeError::Overloaded`] and left out. `items` and `subs` stay
-/// paired by index.
-pub(super) fn claim_for_proposal(
-    items: Vec<ReplicatedCommand>,
-    subs: Vec<Submission>,
-) -> (Vec<ReplicatedCommand>, Vec<Submission>) {
-    let now = std::time::Instant::now();
-    let mut claimed_items = Vec::with_capacity(items.len());
-    let mut claimed_subs = Vec::with_capacity(subs.len());
-    for (item, s) in items.into_iter().zip(subs) {
-        if s.claim.try_start_before(s.deadline, now).is_some() {
-            claimed_items.push(item);
-            claimed_subs.push(s);
-        } else {
-            s.reject(ProposeError::Overloaded);
-        }
-    }
-    (claimed_items, claimed_subs)
+    (items, claimed)
 }
 
 /// One batch's verdict for every [`LATCHABLE_FEATURES`] gate (#4237): open
@@ -675,10 +674,6 @@ impl Batcher {
                         Err(_) => break,
                     }
                 }
-                let (mut items, mut subs) = batch_items(subs);
-                if subs.is_empty() {
-                    continue;
-                }
                 // #4237: the latchable gates, open for good once the
                 // partition activated the capability, so a member that
                 // restarts or is down no longer switches it back off.
@@ -688,24 +683,20 @@ impl Batcher {
                 // review): a member that does not advertise the capability
                 // would ignore them and diverge, so strip until every member
                 // does (the pre-#1570 behaviour: `deadline: None` everywhere).
-                if items.iter().any(|i| !i.terminal_deadlines.is_empty())
+                if any_command(&subs, |i| !i.terminal_deadlines.is_empty())
                     && !latchable
                         .open(nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::strip_terminal_deadlines);
+                    stamp_commands(&subs, ReplicatedCommand::strip_terminal_deadlines);
                 }
                 // Rolling-upgrade gate for cancelling a SUSPENDED root (#1863):
                 // an older member rejects it, so keep the old behaviour on
                 // every replica until every member advertises the capability.
-                if items.iter().any(ReplicatedCommand::terminates_suspended)
+                if any_command(&subs, ReplicatedCommand::terminates_suspended)
                     && !latchable
                         .open(nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::strip_terminate_suspended);
+                    stamp_commands(&subs, ReplicatedCommand::strip_terminate_suspended);
                 }
                 // Rolling-upgrade gate for ack-paced remote buffered delivery
                 // (#1949): a member still on the local-only buffering binary
@@ -724,9 +715,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_remote_buffered_delivery);
+                    stamp_commands(&subs, ReplicatedCommand::enable_remote_buffered_delivery);
                 }
                 // Rolling-upgrade gate for the event-gateway runtime (#2004):
                 // a pre-#2004 member runs the legacy race, so the leader lets
@@ -740,9 +729,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_event_gateway_runtime);
+                    stamp_commands(&subs, ReplicatedCommand::enable_event_gateway_runtime);
                 }
                 // Rolling-upgrade gate for the boundary `canceling`-listener
                 // deferral (#3464): a pre-#3464 member interrupts
@@ -757,9 +744,10 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
+                    stamp_commands(
+                        &subs,
+                        ReplicatedCommand::enable_boundary_canceling_listeners,
+                    );
                 }
                 // Rolling-upgrade gate for the canonical subscription's
                 // process id (#3927): a routed opening carries it only once
@@ -776,9 +764,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_subscription_process_id);
+                    stamp_commands(&subs, ReplicatedCommand::enable_subscription_process_id);
                 }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
@@ -790,9 +776,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_message_correlation_ack_v2);
+                    stamp_commands(&subs, ReplicatedCommand::enable_message_correlation_ack_v2);
                 }
                 // Rolling-upgrade boundary of the durable start-dispatch
                 // acknowledgement protocol (#2404), committed through the log:
@@ -807,18 +791,14 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_start_dispatch_ack);
+                    stamp_commands(&subs, ReplicatedCommand::enable_start_dispatch_ack);
                 }
                 // Rolling-upgrade boundary of the #2390 input bounds: an
                 // entry is applied under them only once every member, of this
                 // group and of the cluster, enforces them too. Until then
                 // every replica applies the previous release's limits.
                 if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS) {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_stored_value_bounds);
+                    stamp_commands(&subs, ReplicatedCommand::enable_stored_value_bounds);
                 }
                 // Rolling-upgrade boundary of the #2608 shared DMN evaluation
                 // budget: v0.18.0 already applies `stored_value_bounds`
@@ -828,9 +808,7 @@ impl Batcher {
                 if latchable
                     .open(nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_stored_value_bounds_v2);
+                    stamp_commands(&subs, ReplicatedCommand::enable_stored_value_bounds_v2);
                 }
                 // #4237 audit: not latched. A false close (a member down) runs
                 // the entry unbounded, as the previous release did; no data or
@@ -845,9 +823,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_fanout_bounds);
+                    stamp_commands(&subs, ReplicatedCommand::enable_fanout_bounds);
                 }
                 // Rolling-upgrade boundary of the #632 ad-hoc tool-boundary
                 // semantics (`CLUSTER_VERSION` 8): an entry runs the new
@@ -855,9 +831,7 @@ impl Batcher {
                 // every replica applies the previous release's routing.
                 if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
+                    stamp_commands(&subs, ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
                 // #4237 audit: not latched. A false close delivers count-capped
                 // chunks only (and, below, the recipient output whole); the
@@ -873,9 +847,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_fanout_byte_bounds);
+                    stamp_commands(&subs, ReplicatedCommand::enable_fanout_byte_bounds);
                     // Rolling-upgrade boundary of the #3611 staged signal
                     // recipient output (`CLUSTER_VERSION` 21, #4052): a
                     // broadcast journals `SignalOutputStaged` records only
@@ -888,9 +860,7 @@ impl Batcher {
                     )
                     .await
                     {
-                        items
-                            .iter_mut()
-                            .for_each(ReplicatedCommand::enable_signal_output_staging);
+                        stamp_commands(&subs, ReplicatedCommand::enable_signal_output_staging);
                     }
                 }
                 // Rolling-upgrade boundary of the #2906 ad-hoc script-tool
@@ -900,9 +870,7 @@ impl Batcher {
                 // then every replica applies the previous release's routing
                 // and an entry carrying a script tool is refused pre-log.
                 if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS) {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_adhoc_script_tools);
+                    stamp_commands(&subs, ReplicatedCommand::enable_adhoc_script_tools);
                 }
                 // Rolling-upgrade boundary of the #3080 reused-definition
                 // record (`CLUSTER_VERSION` 13): an identical redeployment
@@ -912,9 +880,10 @@ impl Batcher {
                 if latchable
                     .open(nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_deployment_reused_definition);
+                    stamp_commands(
+                        &subs,
+                        ReplicatedCommand::enable_deployment_reused_definition,
+                    );
                 }
                 // Rolling-upgrade boundary of the #4222 ad-hoc container
                 // output mappings (`CLUSTER_VERSION` 22): a completing ad-hoc
@@ -928,9 +897,7 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_adhoc_container_outputs);
+                    stamp_commands(&subs, ReplicatedCommand::enable_adhoc_container_outputs);
                 }
                 // Rolling-upgrade boundary of the #3606 ordered configuration
                 // distribution (#3733, `CLUSTER_VERSION` 19): a
@@ -938,13 +905,11 @@ impl Batcher {
                 // a copy ordered) only once every member does too. Until then
                 // every replica journals the previous release's records, so
                 // an older follower's digest chain agrees.
-                if items.iter().any(|item| item.command.is_config_lifecycle())
+                if any_command(&subs, |item| item.command.is_config_lifecycle())
                     && latchable
                         .open(nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_config_distribution);
+                    stamp_commands(&subs, ReplicatedCommand::enable_config_distribution);
                 }
                 // #4237 audit: not latched. A false close tears down inline (and,
                 // below, announces at once); the outcome is the same.
@@ -960,9 +925,10 @@ impl Batcher {
                 )
                 .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_fanout_teardown_continuations);
+                    stamp_commands(
+                        &subs,
+                        ReplicatedCommand::enable_fanout_teardown_continuations,
+                    );
                     // Rolling-upgrade boundary of the #3698 staged scope-
                     // teardown announcements (`CLUSTER_VERSION` 20): a scope
                     // teardown stages its containers' announcements within
@@ -975,9 +941,7 @@ impl Batcher {
                     )
                     .await
                     {
-                        items
-                            .iter_mut()
-                            .for_each(ReplicatedCommand::enable_scope_teardown_stages);
+                        stamp_commands(&subs, ReplicatedCommand::enable_scope_teardown_stages);
                     }
                 }
                 // #3278: an assignment journals its `assigned_at` only once
@@ -986,9 +950,7 @@ impl Batcher {
                 // chain would diverge and fail-stop it; until then every
                 // replica journals the legacy timestamp-free assignment.
                 if latchable.open(nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS) {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_usage_assigned_at);
+                    stamp_commands(&subs, ReplicatedCommand::enable_usage_assigned_at);
                 }
                 // #3597: a policy-bearing entry takes the #3455 policy stamp
                 // only once the partition's replicated downgrade fence is
@@ -1002,16 +964,12 @@ impl Batcher {
                 // admits the fence itself (the leader tick, keyed on the
                 // distinct fence capability). Read only for a policy-bearing
                 // batch, so other entries pay no engine round trip.
-                if items
-                    .iter()
-                    .any(|item| item.command.carries_enforcement_policy())
+                if any_command(&subs, |item| item.command.carries_enforcement_policy())
                     && fence_engine
                         .with(|journal| journal.engine().enforcement_policy_fenced())
                         .await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::enable_enforcement_policy_fenced);
+                    stamp_commands(&subs, ReplicatedCommand::enable_enforcement_policy_fenced);
                 }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
@@ -1025,29 +983,26 @@ impl Batcher {
                 // everything committed, so a committed but not yet applied
                 // policy entry counts; when that cannot be established the
                 // attributed commands are refused (retryable), not stripped.
-                if items.iter().any(|item| item.caller.is_some())
+                if any_command(&subs, |item| item.caller.is_some())
                     && !latchable
                         .open(nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
                 {
                     let policy = applied_policy_in_force(&raft, &fence_engine).await;
                     match super::caller_gate::caller_decision(true, false, policy) {
                         super::caller_gate::CallerDecision::Strip => {
-                            items.iter_mut().for_each(ReplicatedCommand::strip_caller);
+                            stamp_commands(&subs, ReplicatedCommand::strip_caller);
                         }
                         super::caller_gate::CallerDecision::Keep => {}
                         super::caller_gate::CallerDecision::Refuse => {
-                            let mut kept_items = Vec::with_capacity(items.len());
-                            let mut kept_subs = Vec::with_capacity(subs.len());
-                            for (item, s) in items.into_iter().zip(subs) {
-                                if item.caller.is_some() {
-                                    let _ = s.resp.send(Err(ProposeError::Leader));
+                            let mut kept = Vec::with_capacity(subs.len());
+                            for s in subs {
+                                if s.claim.peek(|i| i.caller.is_some()).unwrap_or(false) {
+                                    s.reject(ProposeError::Leader);
                                 } else {
-                                    kept_items.push(item);
-                                    kept_subs.push(s);
+                                    kept.push(s);
                                 }
                             }
-                            items = kept_items;
-                            subs = kept_subs;
+                            subs = kept;
                         }
                     }
                 }
@@ -1063,9 +1018,7 @@ impl Batcher {
                 // the same on every replica and on replay, and an older
                 // leader's entry needs no flag.
                 if !latchable.open(SEQUENCE_FLOW_IDS_FEATURE) {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::strip_sequence_flow_ids);
+                    stamp_commands(&subs, ReplicatedCommand::strip_sequence_flow_ids);
                 }
                 // #4237 audit: not latched. A false close admits starts under disk
                 // pressure, as the previous release did; an operational guard only.
@@ -1073,13 +1026,11 @@ impl Batcher {
                 // once, before the log — from this leader's own disk, and
                 // applied as written on every replica. Only while every
                 // member honours the stamp; an older peer would ignore it.
-                if items.iter().any(|item| {
+                if any_command(&subs, |item| {
                     nanobpmn_engine_core::Engine::command_may_start_instances(&item.command)
                 }) && start_admission_shed_gate(&raft, transport.as_ref()).await
                 {
-                    items
-                        .iter_mut()
-                        .for_each(ReplicatedCommand::shed_engine_starts);
+                    stamp_commands(&subs, ReplicatedCommand::shed_engine_starts);
                 }
                 // #4295: a pre-log rejection is permanent for its caller, so it
                 // needs current verdicts as much as a proposal does.
@@ -1092,23 +1043,17 @@ impl Batcher {
                 // decoder's recursion limit, so once persisted it would wedge
                 // replication and log recovery before the engine's apply-time
                 // guard ever ran. Pre-log, so no replica sees the entry.
-                let (items, subs) = {
-                    let mut kept_items = Vec::with_capacity(items.len());
-                    let mut kept_subs = Vec::with_capacity(subs.len());
-                    for (item, s) in items.into_iter().zip(subs) {
-                        match pre_log_rejection(&item) {
-                            Some(rejected) => {
-                                let _ = s.resp.send(Ok(rejected));
-                            }
-                            None => {
-                                kept_items.push(item);
-                                kept_subs.push(s);
-                            }
+                let mut kept = Vec::with_capacity(subs.len());
+                for s in subs {
+                    match s.claim.peek(pre_log_rejection).flatten() {
+                        Some(rejected) => {
+                            let _ = s.resp.send(Ok(rejected));
                         }
+                        None => kept.push(s),
                     }
-                    (kept_items, kept_subs)
-                };
-                if items.is_empty() {
+                }
+                let subs = kept;
+                if subs.is_empty() {
                     continue;
                 }
                 // #4237 audit: not latched. A false close pauses the divergence
@@ -1178,7 +1123,7 @@ impl Batcher {
                 // #4043: the gates above await peers and the engine, so a
                 // command may have expired since it was dequeued. Nothing
                 // awaits between this claim and the write.
-                let (mut items, subs) = claim_for_proposal(items, subs);
+                let (mut items, subs) = claim_for_proposal(subs);
                 let n = items.len();
                 if n == 0 {
                     continue;

@@ -126,7 +126,7 @@ fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
 fn claim_for_proposal_keeps_commands_and_responders_paired() {
     let now = std::time::Instant::now();
     let later = Some(now + std::time::Duration::from_secs(60));
-    let (mut items, mut subs, mut rxs, mut claims) = (vec![], vec![], vec![], vec![]);
+    let (mut subs, mut rxs, mut claims) = (vec![], vec![], vec![]);
     // 0: live, 1: expired, 2: withdrawn, 3: engine work without a deadline.
     for (key, deadline) in [(0, later), (1, Some(now)), (2, later), (3, None)] {
         let item = ReplicatedCommand::new(
@@ -137,14 +137,13 @@ fn claim_for_proposal_keeps_commands_and_responders_paired() {
             0,
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let sub = Submission::with_admission(item.clone(), tx, now, deadline, None);
+        let sub = Submission::with_admission(item, tx, now, deadline, None);
         claims.push(sub.claim());
-        items.push(item);
         subs.push(sub);
         rxs.push(rx);
     }
     assert!(claims[2].try_cancel());
-    let (items, subs) = claim_for_proposal(items, subs);
+    let (items, subs) = claim_for_proposal(subs);
     let keys: Vec<u64> = items
         .iter()
         .map(|i| match i.command {
@@ -176,7 +175,7 @@ fn claim_for_proposal_keeps_commands_and_responders_paired() {
 
 /// #4043: withdrawing a queued command frees it while its lane entry is still
 /// stuck behind a stalled write, and the batcher then answers and skips the
-/// entry at either step before the gates.
+/// entry, before or after the gates.
 #[test]
 fn a_withdrawn_submission_holds_no_command_and_is_never_batched() {
     let submission = || {
@@ -191,14 +190,14 @@ fn a_withdrawn_submission_holds_no_command_and_is_never_batched() {
     assert_eq!(admit_submission(sub, u64::MAX, &mut subs), 0);
     assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
 
-    // Withdrawn between its admission and the copy the gates stamp.
+    // Withdrawn between its admission and the proposal.
     let (kept, _kept_rx) = submission();
     let (sub, mut rx) = submission();
     let claim = sub.claim();
     assert!(admit_submission(sub, u64::MAX, &mut subs) > 0);
     assert!(admit_submission(kept, u64::MAX, &mut subs) > 0);
     assert!(claim.try_cancel());
-    let (items, subs) = batch_items(subs);
+    let (items, subs) = claim_for_proposal(subs);
     assert_eq!((items.len(), subs.len()), (1, 1));
     assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
 }
