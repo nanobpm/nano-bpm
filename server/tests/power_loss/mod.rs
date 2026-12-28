@@ -12,7 +12,9 @@
 //! file sync, between the rename and the directory sync, and after the
 //! directory sync. [`every_handover_write_is_cut`] and
 //! [`every_write_of_an_aborted_go_live_is_cut`] fail when a new write has no
-//! cut here.
+//! cut here. [`attach`] does the same for the base copy (#4438).
+
+mod attach;
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
