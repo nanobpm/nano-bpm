@@ -44,6 +44,10 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
+#[cfg(any(test, feature = "console"))]
+mod owner_incident_lookup;
+#[cfg(test)]
+mod owner_incident_lookup_tests;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -11569,12 +11573,13 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let parked = match self.parked_job_of_incident(incident_key).await {
+            Ok(parked) => parked,
+            // The owner lookup itself failed (e.g. the owner is down): surface that,
+            // not the engine's refusal, so a retryable 503 stays retryable.
+            Err(outcome) => return outcome,
+        };
+        let Some(job_key) = parked else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
