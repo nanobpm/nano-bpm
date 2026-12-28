@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS split_correlation_pins (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, pin INTEGER NOT NULL,
     PRIMARY KEY (message_key, subscription_key)
 );
+CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(pin);
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
 
@@ -281,6 +282,9 @@ fn check_terminal_pins(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The log position the oldest remote correlation still here needs.
+pub(super) const CORRELATION_PIN: &str = "SELECT MIN(pin) FROM split_correlation_pins";
+
 /// The ownership record, with the tombstones and expiries newer than `since`;
 /// `None` for none at all.
 pub(super) fn ownership(conn: &Connection, since: Option<u64>) -> rusqlite::Result<Ownership> {
@@ -299,14 +303,11 @@ pub(super) fn ownership_in_batch(
     let cursor = exported(conn)?;
     // Terminal rows only this store has. Unknown pins cannot hold the log.
     let (unknown, pinned) = terminal_pins(conn)?;
-    let queued: Option<i64> =
-        conn.query_row("SELECT MIN(position) - 1 FROM split_changes", [], |r| {
-            r.get(0)
-        })?;
-    let correlations: Option<i64> =
-        conn.query_row("SELECT MIN(pin) FROM split_correlation_pins", [], |r| {
-            r.get(0)
-        })?;
+    let least = |sql| -> rusqlite::Result<Option<i64>> {
+        conn.prepare_cached(sql)?.query_row([], |r| r.get(0))
+    };
+    let queued = least("SELECT MIN(position) - 1 FROM split_changes")?;
+    let correlations = least(CORRELATION_PIN)?;
     let log_bound = [pinned, queued, correlations]
         .into_iter()
         .flatten()

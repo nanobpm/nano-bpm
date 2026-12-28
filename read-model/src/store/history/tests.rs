@@ -284,6 +284,11 @@ impl Rig {
         assert_eq!(got, want, "{context}");
     }
 
+    fn query(&self, sql: &str) -> i64 {
+        let conn = self.store().conn.lock().unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
     fn var(&self, key: Key) -> String {
         let view = self.store().split_view(Scope::Instance(key)).unwrap();
         format!("{:?}", view.read(UnitId::Instance(key)).unwrap().unwrap().1)
@@ -1478,6 +1483,26 @@ fn the_log_bound_seeks_in_an_index() {
     assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
 }
 
+/// So does the bound of the correlations, however many wait for an answer. The
+/// plan calls an unindexed minimum a search too, so the index must be named.
+#[test]
+fn the_correlation_bound_seeks_in_an_index() {
+    let rig = Rig::new();
+    let conn = rig.store().conn.lock().unwrap();
+    let sql = super::hot::CORRELATION_PIN;
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        matches!(&plan[..], [l] if l.starts_with("SEARCH") && l.contains("idx_split_correlation_pins")),
+        "{plan:?}"
+    );
+}
+
 /// The hot store holds what runs, so neither its size nor the pages one
 /// completion writes to it may depend on how many instances completed before.
 #[test]
@@ -2452,4 +2477,84 @@ fn a_file_is_synced_through_a_handle_that_may_write() {
     std::fs::write(&file, "x").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
     sqlite::sync_file(&file).unwrap();
+}
+
+/// A directory that cannot be synced is an error on every system. Windows once
+/// took this for a success without doing anything.
+#[test]
+fn a_directory_that_cannot_be_synced_is_an_error() {
+    let rig = Rig::new();
+    sqlite::sync_parent(&rig.dir.join("file")).unwrap();
+    assert!(sqlite::sync_parent(&rig.dir.join("missing").join("file")).is_err());
+}
+
+/// After a rollback of the log a key can name another instance. The copy of the
+/// one before it says nothing about its ancestors, in the same file or another,
+/// and whether or not that copy was removed before the ancestor's deletion.
+#[test]
+fn a_reused_key_does_not_inherit_the_ancestors_of_the_lost_instance() {
+    for (segment_instances, removed) in [(100, true), (100, false), (1, true), (1, false)] {
+        let context = format!("{segment_instances} per file, old copy removed: {removed}");
+        let mut rig = Rig::with(SplitConfig {
+            segment_instances,
+            ..SplitConfig::default()
+        });
+        rig.push([created(1, None), created(2, Some(1)), completed(2)]);
+        rig.drain();
+        assert_eq!(rig.places()[&2], Place::History, "{context}");
+        // The log lost the child. Its key goes to an instance without a parent.
+        rig.log.truncate(1);
+        rig.rebuild().unwrap();
+        rig.push([created(2, None), completed(2)]);
+        if !removed {
+            *rig.store().split.as_ref().unwrap().on_step.lock().unwrap() = Some(Box::new(|name| {
+                if name == "removals mirrored, not applied" {
+                    return Err(HistoryError::Database("crash".into()));
+                }
+                Ok(())
+            }));
+            assert!(rig.store().move_completed().is_err());
+            rig.crash();
+        } else {
+            rig.drain();
+        }
+        assert_eq!(rig.places()[&2], Place::History, "{context}");
+        rig.push([completed(1), deleted(1)]);
+        rig.check(&format!("{context}, deleted"));
+        rig.drain();
+        rig.check(&format!("{context}, drained"));
+        rig.crash();
+        rig.check(&format!("{context}, restarted"));
+    }
+}
+
+/// The write lock is held meanwhile, so an exchange opens the files once and
+/// not once per answer.
+#[test]
+fn an_exchange_opens_the_history_once() {
+    let messages = only_correlations(SplitConfig::default(), 3);
+    let answers = (0..20)
+        .map(|i| super::CorrelationAnswer {
+            message_key: compose_key(0, 900 + i),
+            subscription_key: compose_key(0, 700),
+            instance_key: compose_key(1, 9_000 + i),
+            definition: Some("42".to_string()),
+            ancestors: Vec::new(),
+        })
+        .collect();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    messages.on_step(move |name| {
+        if name == "history opened for an exchange" {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let update = super::exchange::PeerUpdate {
+        answers,
+        ..Default::default()
+    };
+    messages.store().split_receive(&update).unwrap();
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+    let taken = messages.query("SELECT COUNT(*) FROM split_answers_in");
+    assert_eq!(taken, 20);
 }

@@ -121,7 +121,7 @@ leaves the search results once it has moved.
 
 | Variable | Meaning |
 |---|---|
-| `NANOBPMN_HISTORY_SPLIT` | `1`, `true`, `on` or `yes` turns it on. It needs a read model on disk and the segmented journal; otherwise the node refuses to start. |
+| `NANOBPMN_HISTORY_SPLIT` | `1`, `true`, `on` or `yes` turns it on. It needs a read model on disk and the segmented journal; otherwise the node refuses to start. On Windows the read model must be on NTFS: no other filesystem there is known to keep a renamed file through a power failure. |
 | `NANOBPMN_HISTORY_SPLIT_FILE_INSTANCES` | A history file is sealed at this many instances. |
 | `NANOBPMN_HISTORY_SPLIT_FILE_MB` | A history file is sealed at this many MiB. |
 | `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` | Lets a node start although it cannot prove which history it owns. Set it only after you accept that loss. |

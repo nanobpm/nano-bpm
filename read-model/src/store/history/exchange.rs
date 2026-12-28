@@ -7,7 +7,7 @@
 use nanobpmn_engine_core::Key;
 use rusqlite::{OptionalExtension, params};
 
-use super::projection::holds_correlation;
+use super::projection::HistoryNow;
 use super::sqlite::{answer_row, put_answer};
 use super::{CorrelationAnswer, HistoryError, UnitId, codec, hot};
 use crate::store::{ReadStore, partition_of};
@@ -116,6 +116,8 @@ impl ReadStore {
                         hot::delete_tree(tx, *k)?;
                     }
                 }
+                // Most updates need it, but one of deletions alone does not.
+                let mut history = None;
                 for a in &update.answers {
                     let id = UnitId::Correlation(a.message_key, a.subscription_key);
                     if hot::tombstoned(tx, a.instance_key, &a.ancestors)? {
@@ -123,9 +125,15 @@ impl ReadStore {
                         hot::tombstone(tx, a.instance_key)?;
                         codec::delete_rows(tx, id)?;
                         hot::unpin_correlation(tx, id)?;
-                    } else if !hot::expired(tx, id)? && !holds_correlation(tx, split, id)? {
-                        // It may come before the correlation itself.
-                        put_answer(tx, "split_answers_in", a)?;
+                    } else if !hot::expired(tx, id)? {
+                        let history = match &mut history {
+                            Some(h) => h,
+                            none => none.insert(HistoryNow::open(tx, split)?),
+                        };
+                        if !history.holds(tx, id)? {
+                            // It may come before the correlation itself.
+                            put_answer(tx, "split_answers_in", a)?;
+                        }
                     }
                 }
                 Ok(())

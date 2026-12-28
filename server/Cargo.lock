@@ -1991,6 +1991,7 @@ dependencies = [
  "serde_json",
  "sqlite-wasm-rs",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

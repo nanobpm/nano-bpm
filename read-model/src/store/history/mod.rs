@@ -311,8 +311,8 @@ pub trait HistoryView: Send {
     fn batches(&self, after: u64, last: u64, limit: usize) -> Result<Vec<HeldUnit>, HistoryError>;
     /// The copies of one unit.
     fn find(&self, id: UnitId) -> Result<Vec<HeldUnit>, HistoryError>;
-    /// The instances with a copy here that descend from `ancestor`.
-    fn descendants(&self, ancestor: Key) -> Result<Vec<Key>, HistoryError>;
+    /// The copies here, void ones included, that descend from `ancestor`.
+    fn descendants(&self, ancestor: Key) -> Result<Vec<HeldUnit>, HistoryError>;
     /// Visits the instance copies that may have rows in `table` with one of
     /// `values` in `column`, or any row there without `narrow`, each with all
     /// its rows of that table. The caller applies the condition again.

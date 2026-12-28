@@ -347,15 +347,26 @@ fn note_lineage(conn: &Connection, event: &Event) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Whether the history owns correlation `id`.
-pub(super) fn holds_correlation(
-    conn: &Connection,
-    split: &Split,
-    id: UnitId,
-) -> Result<bool, HistoryError> {
-    let own = hot::ownership_in_batch(conn, None)?;
-    let view = split.store.view(&own, Scope::All)?;
-    Ok(matches!(pick(conn, &own, view.as_ref(), id)?, Held::Yes(_)))
+/// The history as of one transaction that moves nothing. Opened once, however
+/// many lookups follow.
+pub(super) struct HistoryNow {
+    own: Ownership,
+    view: Box<dyn HistoryView>,
+}
+
+impl HistoryNow {
+    pub(super) fn open(conn: &Connection, split: &Split) -> Result<Self, HistoryError> {
+        split.step("history opened for an exchange")?;
+        let own = hot::ownership_in_batch(conn, None)?;
+        let view = split.store.view(&own, Scope::All)?;
+        Ok(Self { own, view })
+    }
+
+    /// Whether the history owns correlation `id`.
+    pub(super) fn holds(&self, conn: &Connection, id: UnitId) -> Result<bool, HistoryError> {
+        let held = pick(conn, &self.own, self.view.as_ref(), id)?;
+        Ok(matches!(held, Held::Yes(_)))
+    }
 }
 
 /// The one copy of `id` the history owns.

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use nanobpmn_engine_core::Key;
 use rusqlite::{Connection, params};
 
-use super::split::{Split, audit_settled, is_movable, read_hot};
+use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
     codec, hot,
@@ -341,7 +341,11 @@ impl ReadStore {
                         Err(e) => return Err(e),
                     };
                     for k in own.tombstones.keys() {
-                        descendants.extend(view.descendants(*k)?);
+                        // A void copy says nothing: the log lost that
+                        // instance, or the hot store has it.
+                        let copies = view.descendants(*k)?.into_iter();
+                        descendants
+                            .extend(copies.filter(|h| is_owned(&own, h)).map(|h| h.instance_key));
                     }
                 }
             }

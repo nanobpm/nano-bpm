@@ -21,6 +21,7 @@ on:
       - '.github/workflows/raft-windows.yml'
       - 'server/crates/nano-server-raft/**'
       - 'read-model/src/store/history/**'
+      - 'read-model/src/dir_sync.rs'
       - 'server/crates/nano-server-storage/src/durable_fs.rs'
       - 'server/crates/nano-server-storage/src/seglog.rs'
       - 'server/crates/nano-server-storage/src/snapstream.rs'
@@ -99,6 +100,7 @@ jobs:
           TESTS: >-
             completed_instances_move_and_running_ones_stay
             what_only_the_archive_holds_is_kept_apart_until_a_user_deletes_it
+            a_directory_that_cannot_be_synced_is_an_error
         run: |
           set -euo pipefail
           read -ra names <<<"$TESTS"

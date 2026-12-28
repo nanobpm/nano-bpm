@@ -41,10 +41,13 @@ CREATE TABLE IF NOT EXISTS split_units (
 CREATE INDEX IF NOT EXISTS idx_split_units_instance ON split_units(instance_key, seq);
 CREATE INDEX IF NOT EXISTS idx_split_units_seq ON split_units(seq);
 CREATE INDEX IF NOT EXISTS idx_split_units_replaced ON split_units(kind) WHERE body IS NOT NULL;
+-- Per copy: after a rollback of the log a key can name another instance, and
+-- the void copy of the one before it may still be here.
 CREATE TABLE IF NOT EXISTS split_unit_ancestors (
-    instance_key INTEGER NOT NULL, ancestor INTEGER NOT NULL,
-    PRIMARY KEY (instance_key, ancestor)
-);
+    kind INTEGER NOT NULL, key INTEGER NOT NULL, sub INTEGER NOT NULL, seq INTEGER NOT NULL,
+    ancestor INTEGER NOT NULL,
+    PRIMARY KEY (kind, key, sub, seq, ancestor)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_split_unit_ancestors ON split_unit_ancestors(ancestor);
 ";
 
@@ -105,19 +108,15 @@ pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
         .sync_all()
 }
 
-/// Makes a file created, renamed or deleted at `path` durable.
+/// Makes a file created, renamed or deleted at `path` durable. Fails where the
+/// filesystem is not known to do that.
 pub(super) fn sync_parent(path: &Path) -> Result<(), HistoryError> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    // Elsewhere a directory cannot be opened as a file.
-    if cfg!(unix) {
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| HistoryError::Database(format!("sync {}: {e}", dir.display())))?;
-    }
-    Ok(())
+    crate::dir_sync::sync_dir_proven(dir)
+        .map_err(|e| HistoryError::Database(format!("sync {}: {e}", dir.display())))
 }
 
 /// Opens an existing file; never creates one.
@@ -334,8 +333,8 @@ impl SqliteHistory {
             )?;
             for a in &u.ancestors {
                 tx.execute(
-                    "INSERT OR IGNORE INTO split_unit_ancestors VALUES (?1, ?2)",
-                    params![u.instance_key as i64, *a as i64],
+                    "INSERT OR IGNORE INTO split_unit_ancestors VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![kind, key, sub, batch.seq as i64, *a as i64],
                 )?;
             }
         }
@@ -355,13 +354,20 @@ fn delete_copies(conn: &Connection, id: UnitId, lo: i64, hi: i64) -> rusqlite::R
     if current {
         codec::delete_rows(conn, id)?;
     }
-    let n = conn.execute(
-        "DELETE FROM split_units WHERE kind = ?1 AND key = ?2 AND sub = ?3 \
-         AND seq > ?4 AND seq <= ?5",
-        params![kind, key, sub, lo, hi],
-    )?;
-    Ok(n > 0)
+    let delete = |table: &str| {
+        conn.prepare_cached(&format!(
+            "DELETE FROM {table} WHERE kind = ?1 AND key = ?2 AND sub = ?3 \
+             AND seq > ?4 AND seq <= ?5"
+        ))?
+        .execute(params![kind, key, sub, lo, hi])
+    };
+    delete("split_unit_ancestors")?;
+    Ok(delete("split_units")? > 0)
 }
+
+/// Selects the copies that descend from `?1`.
+const DESCENDS: &str = "(kind, key, sub, seq) IN \
+                        (SELECT kind, key, sub, seq FROM split_unit_ancestors WHERE ancestor = ?1)";
 
 fn units_where(
     conn: &Connection,
@@ -647,19 +653,13 @@ impl HistoryStore for SqliteHistory {
         for k in own.tombstones.keys() {
             let doomed = units_where(
                 &tx,
-                "instance_key = ?1 OR instance_key IN \
-                 (SELECT instance_key FROM split_unit_ancestors WHERE ancestor = ?1)",
+                &format!("instance_key = ?1 OR {DESCENDS}"),
                 &[*k as i64],
             )?;
             for (unit, seq) in doomed {
                 removed |= delete_copies(&tx, unit, seq - 1, seq)?;
             }
         }
-        tx.execute(
-            "DELETE FROM split_unit_ancestors WHERE NOT EXISTS (SELECT 1 FROM split_units u \
-             WHERE u.instance_key = split_unit_ancestors.instance_key)",
-            [],
-        )?;
         if removed {
             put(&tx, "split_meta", "removed_version", own.version as i64)?;
         }
@@ -862,11 +862,13 @@ pub(super) fn held(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut ancestors = conn.prepare_cached(
-        "SELECT ancestor FROM split_unit_ancestors WHERE instance_key = ?1 ORDER BY ancestor",
+        "SELECT ancestor FROM split_unit_ancestors \
+         WHERE kind = ?1 AND key = ?2 AND sub = ?3 AND seq = ?4 ORDER BY ancestor",
     )?;
     for u in &mut out {
+        let (kind, key, sub) = u.id.parts();
         u.ancestors = ancestors
-            .query_map([u.instance_key as i64], |r| {
+            .query_map([kind, key, sub, u.seq as i64], |r| {
                 r.get::<_, i64>(0).map(|k| k as u64)
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -915,16 +917,14 @@ impl HistoryView for SqliteView {
         Ok(out)
     }
 
-    fn descendants(&self, ancestor: Key) -> Result<Vec<Key>, HistoryError> {
+    fn descendants(&self, ancestor: Key) -> Result<Vec<HeldUnit>, HistoryError> {
         let mut out = Vec::new();
         for conn in &self.segments {
-            let keys = conn
-                .prepare_cached(
-                    "SELECT instance_key FROM split_unit_ancestors WHERE ancestor = ?1",
-                )?
-                .query_map([ancestor as i64], |r| r.get::<_, i64>(0).map(|k| k as Key))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            out.extend(keys);
+            out.extend(held(
+                conn,
+                &format!("WHERE {DESCENDS}"),
+                &[ancestor as i64],
+            )?);
         }
         Ok(out)
     }

@@ -66,6 +66,8 @@ impl ReadStore {
         log: LogRange,
         history: Box<dyn HistoryStore>,
     ) -> Result<Self, HistoryError> {
+        // Before anything changes: every hand-off relies on it.
+        sqlite::sync_parent(path)?;
         let split = Split::new(history, config, log);
         if !is_split_file(path)? {
             incomplete::take_over_archive(path, &split)?;
