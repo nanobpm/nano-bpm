@@ -731,6 +731,7 @@ impl Engine {
                             container_key: child_key,
                             element_id: id.clone(),
                             variables: BTreeMap::new(),
+                            path_root: None,
                         });
                     }
                     // An empty collection has nothing to run: the container

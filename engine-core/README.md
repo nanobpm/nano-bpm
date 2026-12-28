@@ -259,7 +259,10 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   Deploy rejects an `activityRef` that doesn't exist, that has neither a
   compensation boundary event nor is a sub-process, or that is not in the
   throw's scope (an event sub-process throw may reference its enclosing scope),
-  with Zeebe's validation messages.
+  with Zeebe's validation messages. Inside an **ad-hoc sub-process** (#633) each
+  activated tool's execution path is a compensation scope of its own, nested in
+  the container's: a throw in the container compensates its own path only, a throw
+  in the enclosing scope every tool of the completed container.
 - **Terminate end events** (`<endEvent>` with a `<terminateEventDefinition>`)
   don't merely consume their own token: reaching one **kills every other active
   token in its enclosing scope** — parallel-split sibling branches, pending

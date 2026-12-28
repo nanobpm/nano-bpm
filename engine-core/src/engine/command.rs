@@ -2582,6 +2582,7 @@ impl Engine {
                         } else if let Some(state::IoMappingRedrive::AdHocToolJobType {
                             element_id: tool_element_id,
                             variables,
+                            path_root,
                         }) = &redrive
                         {
                             // An ad-hoc tool whose job-type expression failed
@@ -2604,6 +2605,7 @@ impl Engine {
                                 container_key: element_instance_key,
                                 element_id: tool_element_id.clone(),
                                 variables,
+                                path_root: *path_root,
                             });
                         } else if let Some(state::IoMappingRedrive::AdHocContainerCompletion {
                             cancel,
@@ -2913,11 +2915,13 @@ impl Engine {
                             Some(state::IoMappingRedrive::AdHocToolActivation {
                                 element_id: tool_element_id,
                                 variables,
+                                path_root,
                             }) => Some(Step::ActivateAdHocTool {
                                 instance_key,
                                 container_key: element_instance_key,
                                 element_id: tool_element_id,
                                 variables,
+                                path_root,
                             }),
                             // Call-activity input: re-attempt the child-process spawn
                             // (boundary events stay armed; not re-emitted).
@@ -2984,6 +2988,7 @@ impl Engine {
                             Some(state::IoMappingRedrive::AdHocToolJobType {
                                 element_id: tool_element_id,
                                 variables,
+                                path_root,
                             }) => Some(Step::ActivateAdHocTool {
                                 instance_key,
                                 container_key: element_instance_key,
@@ -2993,6 +2998,7 @@ impl Engine {
                                     element_instance_key,
                                     variables,
                                 ),
+                                path_root,
                             }),
                             // Call-activity output: re-project the captured child
                             // result through the output mappings and complete.
@@ -7076,6 +7082,17 @@ impl Engine {
                 instance_key,
                 body_key,
             } => (*instance_key, None, None, Some(*body_key)),
+            Step::AdHocCompensationThrow {
+                instance_key,
+                element_instance_key,
+                inner_key,
+                ..
+            } => (
+                *instance_key,
+                Some(*inner_key),
+                Some(*element_instance_key),
+                None,
+            ),
             Step::ActivateAdHocTool {
                 instance_key,
                 container_key,
@@ -7742,7 +7759,33 @@ impl Engine {
                 container_key,
                 element_id,
                 variables,
-            } => self.activate_adhoc_tool(instance_key, container_key, element_id, variables, &[]),
+                path_root,
+            } => self.activate_adhoc_tool(
+                instance_key,
+                container_key,
+                element_id,
+                variables,
+                path_root,
+                &[],
+            ),
+            Step::AdHocCompensationThrow {
+                instance_key,
+                element_instance_key,
+                element_id,
+                activity_ref,
+                inner_key,
+                path_root,
+            } => self.trigger_compensation(
+                instance_key,
+                element_instance_key,
+                element_id,
+                activity_ref,
+                super::compensation_escalation::CompensationScopes {
+                    wait: inner_key,
+                    plan: path_root,
+                    run: inner_key,
+                },
+            ),
             Step::ReleaseAdHocTool {
                 instance_key,
                 container_key,

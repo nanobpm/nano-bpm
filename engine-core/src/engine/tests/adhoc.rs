@@ -7912,6 +7912,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
         child_key: 3,
         local_variables: BTreeMap::new(),
         path_seed: BTreeMap::new(),
+        path_root: None,
     };
     assert!(!empty.carries_adhoc_script_tools());
 }

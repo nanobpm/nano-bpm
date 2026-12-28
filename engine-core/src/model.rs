@@ -1718,6 +1718,11 @@ pub enum AdHocToolKind {
     /// catalog entry), so it runs by ordinary token flow within the tool's
     /// scope (tasks, gateways, boundary events, nested scopes).
     SubProcess { start_event: ElementId },
+    /// A compensation throw event (#633): activating it compensates the
+    /// completed activities of its own execution path (Zeebe: of its
+    /// `#innerInstance`), and it completes once every triggered handler has.
+    /// `activity_ref` narrows it to one activity.
+    CompensationThrow { activity_ref: Option<ElementId> },
     /// Any other element kind usable as a tool.
     Other,
 }
@@ -1828,6 +1833,16 @@ pub struct AdHocSubProcessDef {
     /// silently dropping it. Empty when the container's tools are unconnected.
     #[cfg_attr(feature = "serde", serde(default))]
     pub inner_flows: Vec<AdHocInnerFlow>,
+    /// Whether the container takes part in compensation (#633): it holds, at
+    /// any depth, a compensation boundary, throw or handler, or carries a
+    /// compensation boundary itself. Gates the ad-hoc compensation semantics
+    /// and the `adhoc-compensation-v1` model capability, so a definition
+    /// persisted before the field existed keeps its behaviour.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub compensation: bool,
 }
 
 /// The result a JOB_WORKER ad-hoc sub-process agent returns when it completes
@@ -2101,7 +2116,7 @@ impl ProcessDefinition {
     /// [`ProcessBuilder::build`] runs this; deployment re-runs it for
     /// definitions handed straight to `DeployProcess`.
     pub fn validate_compensation_references(&self) -> Result<(), BuildError> {
-        validate_compensation_references(&self.elements)
+        validate_compensation_references(&self.elements, &self.adhoc)
     }
 
     /// Enumerates the event sub-processes ([`ElementKind::EventSubProcess`])
@@ -2476,6 +2491,8 @@ pub struct ProcessBuilder {
     /// the built [`ProcessDefinition::name`]. Set via [`ProcessBuilder::name`].
     name: Option<String>,
     elements: Vec<Element>,
+    /// The ad-hoc container catalogs, set via [`ProcessBuilder::adhoc`].
+    adhoc: Vec<AdHocSubProcessDef>,
     edges: Vec<(ElementId, SequenceFlow)>,
     /// Recorded `(child, parent sub-process)` containment, applied in [`build`].
     ///
@@ -2524,6 +2541,7 @@ impl ProcessBuilder {
             id: id.into(),
             name: None,
             elements: Vec::new(),
+            adhoc: Vec::new(),
             edges: Vec::new(),
             parents: Vec::new(),
             ios: Vec::new(),
@@ -2541,6 +2559,14 @@ impl ProcessBuilder {
     /// the process definition `name`). Distinct from the executable `id`.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Sets the ad-hoc container catalogs. The compensation-reference check in
+    /// [`build`](Self::build) needs them: an ad-hoc tool is not an element of
+    /// the executable graph (#633).
+    pub fn adhoc(mut self, adhoc: Vec<AdHocSubProcessDef>) -> Self {
+        self.adhoc = adhoc;
         self
     }
 
@@ -3609,7 +3635,7 @@ impl ProcessBuilder {
             }
         }
         validate_event_subprocesses(&elements)?;
-        validate_compensation_references(&elements)?;
+        validate_compensation_references(&elements, &self.adhoc)?;
 
         // The process-level start event is a start event that is not contained in
         // any sub-process (sub-process inner start events have a parent and start
@@ -3652,7 +3678,7 @@ impl ProcessBuilder {
             // Programmatically built definitions have no source XML; parse_bpmn
             // overwrites this with the verbatim resource for parsed deployments.
             xml: String::new(),
-            adhoc: Vec::new(),
+            adhoc: self.adhoc,
             start_form_id: None,
         })
     }
@@ -3667,40 +3693,81 @@ impl ProcessBuilder {
 /// sub-process, in the event sub-process's scope.
 pub(crate) fn validate_compensation_references(
     elements: &BTreeMap<ElementId, Element>,
+    adhoc: &[AdHocSubProcessDef],
 ) -> Result<(), BuildError> {
-    for throw in elements.values() {
-        let ElementKind::CompensationActivityThrowEvent { activity_ref } = &throw.kind else {
-            continue;
-        };
+    // A pruned ad-hoc tool lives only in its container's catalog (#633).
+    let tool = |id: &str| {
+        adhoc.iter().find_map(|d| {
+            let t = d.tools.iter().find(|t| t.element_id == id)?;
+            Some((d.container_id.as_str(), t))
+        })
+    };
+    let is_container = |id: &str| adhoc.iter().any(|d| d.container_id == id);
+    let element_throws = elements.values().filter_map(|e| {
+        let activity_ref = e.kind.compensation_activity_ref()?;
+        Some((e.id.as_str(), activity_ref, e.parent.as_deref()))
+    });
+    let tool_throws = adhoc.iter().flat_map(|d| {
+        d.tools.iter().filter_map(|t| match &t.kind {
+            AdHocToolKind::CompensationThrow {
+                activity_ref: Some(r),
+            } => Some((
+                t.element_id.as_str(),
+                r.as_str(),
+                Some(d.container_id.as_str()),
+            )),
+            _ => None,
+        })
+    });
+    for (throw_id, activity_ref, throw_scope) in element_throws.chain(tool_throws) {
         let invalid = |reason: String| BuildError::InvalidCompensationReference {
-            id: throw.id.clone(),
+            id: throw_id.to_string(),
             reason,
         };
-        let Some(referenced) = elements.get(activity_ref).filter(|e| e.kind.is_activity()) else {
-            return Err(invalid(format!(
-                "The referenced compensation activity '{activity_ref}' doesn't exist"
-            )));
+        // `(flow scope, is a sub-process)`. Embedded, event AND ad-hoc
+        // sub-processes record a scope subscription.
+        let referenced = match (elements.get(activity_ref), tool(activity_ref)) {
+            (Some(e), _) if e.kind.is_activity() => Some((
+                e.parent.as_deref(),
+                e.kind.owns_token_scope() || is_container(activity_ref),
+            )),
+            (None, Some((container, t)))
+                if !matches!(
+                    t.kind,
+                    AdHocToolKind::CompensationThrow { .. } | AdHocToolKind::Other
+                ) || is_container(activity_ref) =>
+            {
+                Some((Some(container), is_container(activity_ref)))
+            }
+            _ => None,
         };
         let has_compensation_boundary = elements.values().any(|b| {
             matches!(&b.kind, ElementKind::CompensationBoundaryEvent { attached_to, .. }
                 if attached_to == activity_ref)
         });
-        // Embedded AND event sub-processes record a scope subscription
-        // (`owns_token_scope`, the same classification the runtime uses).
-        let is_subprocess = referenced.kind.owns_token_scope();
+        // A tool of an otherwise unmodelled kind (`Other`) is an activity when
+        // a compensation boundary is attached to it.
+        let referenced = referenced.or_else(|| {
+            let (container, _) = tool(activity_ref)?;
+            has_compensation_boundary.then_some((Some(container), false))
+        });
+        let Some((referenced_scope, is_subprocess)) = referenced else {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' doesn't exist"
+            )));
+        };
         if !has_compensation_boundary && !is_subprocess {
             return Err(invalid(format!(
                 "The referenced compensation activity '{activity_ref}' must have either a \
                  compensation boundary event or be a subprocess"
             )));
         }
-        let throw_scope = throw.parent.as_ref();
         let esp_scope = throw_scope
             .and_then(|p| elements.get(p))
             .filter(|p| matches!(p.kind, ElementKind::EventSubProcess { .. }))
-            .map(|esp| esp.parent.as_ref());
-        let same_scope = referenced.parent.as_ref() == throw_scope
-            || esp_scope.is_some_and(|s| referenced.parent.as_ref() == s);
+            .map(|esp| esp.parent.as_deref());
+        let same_scope =
+            referenced_scope == throw_scope || esp_scope.is_some_and(|s| referenced_scope == s);
         if !same_scope {
             return Err(invalid(format!(
                 "The referenced compensation activity '{activity_ref}' must be in the same \

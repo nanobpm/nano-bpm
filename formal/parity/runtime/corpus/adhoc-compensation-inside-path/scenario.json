@@ -1,0 +1,47 @@
+{
+  "name": "adhoc-compensation-inside-path",
+  "bpmn": "process.bpmn",
+  "processId": "parity-adhoc-compensation-inside",
+  "variables": {},
+  "steps": [
+    {
+      "op": "activateAndComplete",
+      "jobType": "a",
+      "expectJobs": 1,
+      "variables": {
+        "result": "A"
+      }
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "undoA",
+      "expectJobs": 1
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "b",
+      "expectJobs": 1,
+      "variables": {
+        "result": "B"
+      }
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "undoB",
+      "expectJobs": 1
+    }
+  ],
+  "expect": {
+    "completed": true,
+    "variables": {
+      "aResult": "A",
+      "bResult": "B"
+    },
+    "jobsCreated": {
+      "a": 1,
+      "undoA": 1,
+      "b": 1,
+      "undoB": 1
+    }
+  }
+}
