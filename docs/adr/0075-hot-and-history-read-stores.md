@@ -230,15 +230,27 @@ failover.
 
 | Configuration | Who projects and keeps history | After a leader change |
 |---|---|---|
-| No sink (default) | The owner only, as today | Local history is not highly available. It returns with the owner |
+| No sink (default) | **Every voter** (amended, see below) | Searches go to a voter that is complete and caught up |
 | Sink, quorum replication | **Every voter**. Only the leader sends | The new leader reads the sink's cursor and continues |
 | Sink, `leader-durable` | The owner only | No guarantee for unacknowledged history, matching that tier |
+
+**Amendment, 2026-12-27 (https://github.com/nanobpm/nano-bpm/issues/4603).** Without a sink the table said "the owner
+only". The maintainer decided that every voter keeps the searchable data of its partitions, with today's combined read
+model as well as after the split. Until its measured cost is accepted as the default, `NANOBPMN_READ_MODEL_REPLICAS=voters`
+turns it on. How it works:
+
+- Each voter projects the entries its replica applied. The store records the last Raft index in the same transaction.
+- An entry that does not follow the recorded index is a gap. The voter then answers nothing from that store until it has
+  a copy from a complete voter. This includes a partition's owner that received a snapshot.
+- A read goes to this node if its store is proven current, else to a peer, else it is refused with 503.
+- The projection has its own bounded queue and thread, so it never delays a commit. Log cleanup waits for it up to
+  `NANOBPMN_READ_MODEL_LOG_HOLD_MS`, and then goes ahead and raises an alert.
 
 The leader replicates `acked`, and a follower deletes only up to it. A voter that rejoins through a snapshot copies a
 peer's stores (L3) before it may export (S6). Observers keep no history and never export. The cost is roughly RF times
 the read-model CPU and disk writes, paid only with a sink.
-S2 requires deterministic projection, which does not hold today: the projector stamps `endDate` from its own clock
-(ADR 0074, section 3). Whether locally minted values such as variable keys are identical is **(open)**.
+S2 requires deterministic projection. Since #4603 each Raft entry carries its instant, and every projected date comes from
+it. All voters give the same answers at the same index, which `server/tests/voter_read_model_e2e.rs` checks.
 
 ## Consequences
 
