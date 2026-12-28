@@ -68,7 +68,6 @@ impl ServerImpl {
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
         require_seeded: bool,
-        evict_terminal: bool,
     ) -> anyhow::Result<crate::raft::RaftPartition> {
         let log_dir = if require_seeded {
             self.raft_member_dir(p)
@@ -78,25 +77,12 @@ impl ServerImpl {
         match log_dir {
             Some(dir) => {
                 crate::raft::RaftPartition::bootstrap_fresh_durable_member(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    dir,
-                    evict_terminal,
+                    me, p, engine, transport, dir,
                 )
                 .await
             }
             None => {
-                crate::raft::RaftPartition::bootstrap_member(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    None,
-                    evict_terminal,
-                )
-                .await
+                crate::raft::RaftPartition::bootstrap_member(me, p, engine, transport, None).await
             }
         }
     }
@@ -198,8 +184,7 @@ impl ServerImpl {
         root: Option<&Path>,
         (me, generation, n): (u64, u64, u64),
         promoted_parts: &[(u64, u64, Arc<crate::raft::RaftPartition>)],
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         staged: StagedObserverLineages,
     ) -> Result<(), ObserverPromotionError> {
         let mut failed = None;
@@ -234,7 +219,7 @@ impl ServerImpl {
                  this promotion still reserves (#3703, #3772)"
             );
             let rolled_back = self
-                .roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+                .roll_back_observer_promotion_locked(&locks, undo, root)
                 .await;
             return Err(ObserverPromotionError::Failed {
                 partition: p,
@@ -463,16 +448,10 @@ impl ServerImpl {
         // AppendEntries by their payload, never an InstallSnapshot. Nothing
         // is sent to a peer until the recovered requirements are latched
         // below and the lineage is validated.
-        let part = crate::raft::RaftPartition::bootstrap_member_held(
-            me,
-            p,
-            engine,
-            transport,
-            Some(dir),
-            true,
-        )
-        .await
-        .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
+        let part =
+            crate::raft::RaftPartition::bootstrap_member_held(me, p, engine, transport, Some(dir))
+                .await
+                .map_err(|e| format!("partition {p}: cannot resume the promoted lineage: {e}"))?;
         let voters = match part.effective_voter_ids().await {
             Ok(v) => v,
             Err(e) => {
@@ -551,12 +530,11 @@ impl ServerImpl {
     pub(crate) async fn roll_back_observer_promotion(
         &self,
         last: u64,
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         root: Option<&Path>,
     ) -> Vec<u64> {
         let locks = self.lock_partition_rebuilds(last.saturating_add(1)).await;
-        self.roll_back_observer_promotion_locked(&locks, epochs, reserved, root)
+        self.roll_back_observer_promotion_locked(&locks, undo, root)
             .await
     }
 
@@ -564,7 +542,8 @@ impl ServerImpl {
     /// partitions `0..locks.len()`) and that still holds this promotion's
     /// reservation is rebuilt as a leaderless receiver, every reservation is
     /// released, and a staged durable lineage under `root` is discarded
-    /// (#3703). Returns the partitions rebuilt.
+    /// (#3703). Only when that discard succeeded are the formed-epoch
+    /// watermarks lowered again (#4231). Returns the partitions rebuilt.
     ///
     /// The reservation is read under the lock that also covers the rebuild
     /// (#3772): a superseding announcement either installed its receiver
@@ -573,12 +552,11 @@ impl ServerImpl {
     async fn roll_back_observer_promotion_locked(
         &self,
         locks: &[tokio::sync::OwnedMutexGuard<()>],
-        epochs: &[u64],
-        reserved: &[(u64, u64, (u64, u64))],
+        undo: &promoted_lineage::PromotionRollback,
         root: Option<&Path>,
     ) -> Vec<u64> {
         let mut rolled_back = Vec::new();
-        for ((q, &epoch_q), lock) in (0u64..).zip(epochs).zip(locks) {
+        for ((q, &epoch_q), lock) in (0u64..).zip(&undo.epochs).zip(locks) {
             // A newer lineage adopted meanwhile is preserved: only a
             // partition still holding this promotion's reservation is rolled
             // back.
@@ -592,18 +570,118 @@ impl ServerImpl {
                 rolled_back.push(q);
             }
         }
-        for &(q, epoch, prev) in reserved {
+        for &(q, epoch, prev) in &undo.reserved {
             self.release_recovery_epoch(q, epoch, prev);
         }
         // The receivers replicate onto volatile logs again, so the staged
-        // directories are unused; a failure leaves them to the boot-time
-        // cleanup (no marker was committed).
+        // directories are unused. The marker may already be published (its
+        // rename landed, its directory sync failed), and the next boot
+        // resumes the lineage it names only at a matching watermark. So the
+        // watermarks are lowered only once the marker's removal is durable
+        // (#4231 review); on a failure they stay raised.
         if let Some(root) = root
             && let Err(e) = promoted_lineage::abort_staging(root)
         {
-            tracing::warn!("observer promotion: cannot discard the staged lineage: {e}");
+            tracing::error!(
+                "observer promotion: cannot discard the staged lineage: {e}; keeping the raised \
+                 formed epochs. If its marker survived, the next boot resumes that lineage; \
+                 otherwise the next boot discards it, and a retry needs a generation at or above \
+                 this one"
+            );
+            return rolled_back;
+        }
+        for (q, &epoch_q) in (0u64..).zip(&undo.epochs) {
+            if let Some(&prior) = undo.priors.get(&q) {
+                self.restore_formed_watermark(q, epoch_q, prior);
+            }
         }
         rolled_back
+    }
+
+    /// Captures the formed-epoch watermark of partitions `0..n` before a
+    /// manual observer promotion raises it (#4231), for
+    /// [`Self::restore_formed_watermark`]. An unreadable watermark fails the
+    /// promotion before anything changes, and so does a durable promotion
+    /// whose epoch (`epochs`, indexed by partition) is below a retained
+    /// watermark, left by a rollback that could not restore it or by a crash
+    /// before the marker commit: the next boot would refuse that lineage
+    /// ([`crate::fence::admit_over_formed`]).
+    pub(crate) fn capture_formed_watermarks(
+        &self,
+        epochs: &[u64],
+    ) -> Result<promoted_lineage::FormedPriors, ObserverPromotionError> {
+        let mut priors = promoted_lineage::FormedPriors::new();
+        let formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (p, &epoch) in (0u64..).zip(epochs) {
+            let mem = formed.get(&p).copied();
+            let disk = match self.formed_epoch_marker(p) {
+                Some(m) => {
+                    let disk = read_formed_epoch_file(&m)
+                        .map_err(|e| ObserverPromotionError::Persist(e.to_string()))?;
+                    crate::fence::admit_over_formed(epoch, mem.max(disk))
+                        .map_err(ObserverPromotionError::Generation)?;
+                    disk
+                }
+                None => None,
+            };
+            priors.insert(p, (mem, disk));
+        }
+        Ok(priors)
+    }
+
+    /// Restores the formed-epoch watermark of `p` a rolled-back manual
+    /// observer promotion raised to `staged` to its `(in memory, on disk)`
+    /// value before the promotion (#4231; see
+    /// [`promoted_lineage::restores_formed_watermark`]): the file first, then
+    /// the in-memory value. A failure keeps the raised watermark and is
+    /// logged; [`Self::capture_formed_watermarks`] then refuses every later
+    /// promotion below it.
+    fn restore_formed_watermark(
+        &self,
+        p: u64,
+        staged: u64,
+        (mem, disk): (Option<u64>, Option<u64>),
+    ) {
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = self.formed_epoch_marker(p);
+        let current = match restart_safe_formed_epoch(formed.get(&p).copied(), marker.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "observer promotion: cannot read the formed epoch to restore: {e}"
+                );
+                return;
+            }
+        };
+        if !promoted_lineage::restores_formed_watermark(mem.max(disk), staged, current) {
+            return;
+        }
+        let res = match (marker.as_deref(), disk) {
+            (Some(m), Some(d)) => promoted_lineage::write_atomic(m, format!("{d}\n").as_bytes()),
+            (Some(m), None) => promoted_lineage::remove_file_if_present(m).and_then(|()| {
+                m.parent()
+                    .map_or(Ok(()), promoted_lineage::sync_dir_if_present)
+            }),
+            (None, _) => Ok(()),
+        };
+        if let Err(e) = res {
+            tracing::error!(
+                partition = p,
+                "observer promotion: cannot restore the formed epoch after a rollback: {e}"
+            );
+            return;
+        }
+        match mem {
+            Some(v) => formed.insert(p, v),
+            None => formed.remove(&p),
+        };
     }
 
     /// Fences partition `p` after a marker retirement whose persistence is
@@ -1512,7 +1590,6 @@ impl ServerImpl {
         adopted: adopted_lineage::AdoptedPartition,
         engine: DeepthiHandle,
         transport: Arc<dyn crate::raft_net::RaftTransport>,
-        evict_terminal: bool,
     ) {
         let me = u64::from(self.engine.topology().node_id);
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
@@ -1548,12 +1625,7 @@ impl ServerImpl {
                     match crate::discard_member_dir(&dir) {
                         Ok(()) => {
                             crate::raft::RaftPartition::bootstrap_fresh_durable_receiver(
-                                me,
-                                p,
-                                engine,
-                                transport,
-                                dir,
-                                evict_terminal,
+                                me, p, engine, transport, dir,
                             )
                             .await
                         }
@@ -1568,12 +1640,7 @@ impl ServerImpl {
                 // (a crash between pointer publication and adoption).
                 Ok(crate::raft::HandoffTargetDir::Seeded(_)) => {
                     crate::raft::RaftPartition::bootstrap_handoff_target_member(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
+                        me, p, engine, transport, dir,
                     )
                     .await
                 }
@@ -1584,14 +1651,8 @@ impl ServerImpl {
                 )),
             },
             None => {
-                crate::raft::RaftPartition::bootstrap_receiver_healing(
-                    me,
-                    p,
-                    engine,
-                    transport,
-                    evict_terminal,
-                )
-                .await
+                crate::raft::RaftPartition::bootstrap_receiver_healing(me, p, engine, transport)
+                    .await
             }
         };
         match hosted {
@@ -1901,5 +1962,20 @@ impl ServerImpl {
         ) {
             self.discard_adopted_voting_log(p);
         }
+    }
+}
+
+/// The formed-epoch watermark file's value (#4231): `None` when it is absent,
+/// an error when it is unreadable or torn.
+fn read_formed_epoch_file(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse::<u64>().map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }

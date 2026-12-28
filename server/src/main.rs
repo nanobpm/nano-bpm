@@ -44,6 +44,10 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
+#[cfg(any(test, feature = "console"))]
+mod owner_incident_lookup;
+#[cfg(test)]
+mod owner_incident_lookup_tests;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -85,6 +89,7 @@ mod falcon;
 mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
+mod mark_origin;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
@@ -92,6 +97,7 @@ mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
 mod promotion_lineage_discovery;
+use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
 };
@@ -2753,7 +2759,7 @@ pub struct ServerImpl {
     /// multi-way split that produces two equal-epoch promotions still reconverges to
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
-    promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    promotion_epoch: Arc<std::sync::Mutex<PromotionRegister>>,
     /// Node-wide guard of a manual observer promotion (#3590). Held from the
     /// preflight through the announcement or rollback, so two overlapping
     /// requests can never interleave their per-partition rebuilds; holds the
@@ -11581,12 +11587,13 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let parked = match self.parked_job_of_incident(incident_key).await {
+            Ok(parked) => parked,
+            // The owner lookup itself failed (e.g. the owner is down): surface that,
+            // not the engine's refusal, so a retryable 503 stays retryable.
+            Err(outcome) => return outcome,
+        };
+        let Some(job_key) = parked else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
@@ -12298,17 +12305,15 @@ impl ServerImpl {
     /// when the partition was never app-promoted).
     fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
         let term = part.raft.metrics().borrow().current_term;
-        let epoch = self
+        let register = self
             .promotion_epoch
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&p)
-            .copied()
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|e| e.into_inner());
+        let lineage = promotion_lineage(&register, p);
         ReadLineage {
             term,
-            epoch: epoch.0,
-            promoter: epoch.1,
+            epoch: lineage.epoch,
+            promoter: lineage.promoter,
         }
     }
 
@@ -25291,13 +25296,8 @@ impl ServerImpl {
                 {
                     continue;
                 }
-                // A partition this node OWNS is served + exported locally; its
-                // exporter drives terminal-instance eviction. A partition this
-                // node only REPLICATES (follower under RF>1) has no exporter, so
-                // the state machine must evict terminal shells itself or they
-                // grow without bound (the RF>1 hot-state leak).
                 let owned = server.engine.local_for_partition(p);
-                let evict_terminal = owned.is_none();
+                let follows = owned.is_none();
                 let engine = match owned {
                     Some(owned) => owned.clone(),
                     None => match server.replica_engine_for(p).await {
@@ -25315,7 +25315,7 @@ impl ServerImpl {
                 }
                 if let Some(entry) = adopted.get(&p) {
                     server
-                        .host_adopted_receiver(p, *entry, engine, transport.clone(), evict_terminal)
+                        .host_adopted_receiver(p, *entry, engine, transport.clone())
                         .await;
                     continue;
                 }
@@ -25343,9 +25343,9 @@ impl ServerImpl {
                 // shedding the never-resumed durable follower journal). In quorum
                 // mode the follower is a voter whose durable log backs the write
                 // quorum, so it must resume on disk (purge-hole aware).
-                let log_dir = if evict_terminal {
+                let log_dir = if follows {
                     if followed_partition_hosts_fresh(
-                        evict_terminal,
+                        follows,
                         follower_is_disposable_learner(
                             leader_durable,
                             topology.is_local_observer(),
@@ -25400,7 +25400,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         dir.clone(),
-                        evict_terminal,
                         server.legacy_deploy_source(),
                     )
                     .await
@@ -25411,7 +25410,6 @@ impl ServerImpl {
                         engine,
                         transport.clone(),
                         log_dir,
-                        evict_terminal,
                     )
                     .await
                 };
@@ -25524,7 +25522,6 @@ impl ServerImpl {
                             p,
                             engine,
                             transport.clone(),
-                            false,
                         )
                         .await
                     } else {
@@ -25542,7 +25539,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                 )
                                 .await
                             }
@@ -25553,7 +25549,6 @@ impl ServerImpl {
                                     engine,
                                     transport.clone(),
                                     dir,
-                                    false,
                                     server.legacy_deploy_source(),
                                 )
                                 .await
@@ -26878,11 +26873,8 @@ impl ServerImpl {
         // node as the sole voter so it elects itself immediately, then add the
         // reachable survivors as learners so new writes ship to them.
         let transport = self.raft_transport_for_start().await;
-        // No local exporter unless this node statically owns `p`; a promoted
-        // replica must evict terminal shells itself (see bootstrap_member).
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let built = self
-            .bootstrap_promotion_member(me, p, engine, transport, require_seeded, evict_terminal)
+            .bootstrap_promotion_member(me, p, engine, transport, require_seeded)
             .await;
         let part = match built {
             Ok(part) => Arc::new(part),
@@ -27108,6 +27100,12 @@ impl ServerImpl {
         }
 
         let me = u64::from(topology.node_id);
+        // #4231: remember the watermarks a rollback must restore.
+        let mut undo = crate::promoted_lineage::PromotionRollback {
+            priors: self.capture_formed_watermarks(&epochs)?,
+            epochs,
+            reserved: Vec::new(),
+        };
         // #3703: stage the durable lineage before any lineage changes.
         let root = self.stage_promoted_lineage(n)?;
         // Phase 1, LOCAL only: promote every partition without telling any
@@ -27115,11 +27113,10 @@ impl ServerImpl {
         // partition is left promoted and writable next to an unpromoted one.
         let mut out = Vec::new();
         let mut promoted_parts = Vec::new();
-        let mut reserved = Vec::new();
         // Every lineage staged in phase 1 stays hidden from peers until phase
         // 2 publishes it; dropped on every exit path.
         let staged = StagedObserverLineages::new(self.staged_observer_lineages.clone());
-        for (p, &epoch) in (0..n).zip(epochs.iter()) {
+        for (p, epoch) in (0..n).zip(undo.epochs.clone()) {
             // The recovery point: the last entry the observer applied on the
             // lost lineage (the fresh lineage restarts its own log).
             let applied_index = self
@@ -27138,7 +27135,7 @@ impl ServerImpl {
                 None
             };
             if let Some(prev) = prev {
-                reserved.push((p, epoch, prev));
+                undo.reserved.push((p, epoch, prev));
             }
             tracing::warn!(
                 "observer promotion: node {me} promoting itself sole voter of partition {p} \
@@ -27201,7 +27198,7 @@ impl ServerImpl {
                     // it unseeded (`rebuild_engine_for_receiver`), so the
                     // preflight refuses it until a leader reseeds it.
                     let rolled_back = self
-                        .roll_back_observer_promotion(p, &epochs, &reserved, root.as_deref())
+                        .roll_back_observer_promotion(p, &undo, root.as_deref())
                         .await;
                     return Err(ObserverPromotionError::Failed {
                         partition: p,
@@ -27217,8 +27214,7 @@ impl ServerImpl {
             root.as_deref(),
             (me, generation, n),
             &promoted_parts,
-            &epochs,
-            &reserved,
+            &undo,
             staged,
         )
         .await?;
@@ -29035,10 +29031,6 @@ impl ServerImpl {
         }
 
         let transport = self.raft_transport_for_start().await;
-        // A partition this node does not statically own has no exporter, so its
-        // state machine must evict terminal shells itself (the RF>1 hot-state
-        // leak guard); an owned partition keeps shells for its read path.
-        let evict_terminal = self.engine.local_for_partition(p).is_none();
         let i_own = topology.leader_of(p) == topology.node_id;
         // Read the dead core's last-known leader BEFORE the swap: a live peer
         // leader means we rejoin as its receiver (fresh log); anything else
@@ -29179,15 +29171,8 @@ impl ServerImpl {
         let rebuilt = match (log_dir, fresh_durable_dir) {
             (None, Some(dir)) => match discard_member_dir(&dir) {
                 Ok(()) => {
-                    RaftPartition::bootstrap_fresh_durable_receiver(
-                        me,
-                        p,
-                        engine,
-                        transport,
-                        dir,
-                        evict_terminal,
-                    )
-                    .await
+                    RaftPartition::bootstrap_fresh_durable_receiver(me, p, engine, transport, dir)
+                        .await
                 }
                 Err(e) => Err(anyhow::anyhow!(
                     "cannot discard the superseded member directory {}: {e}",
@@ -29195,11 +29180,10 @@ impl ServerImpl {
                 )),
             },
             (None, None) => {
-                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport, evict_terminal)
-                    .await
+                RaftPartition::bootstrap_receiver_healing(me, p, engine, transport).await
             }
             (dir @ Some(_), _) => {
-                RaftPartition::bootstrap_member(me, p, engine, transport, dir, evict_terminal).await
+                RaftPartition::bootstrap_member(me, p, engine, transport, dir).await
             }
         };
         match rebuilt {
@@ -30577,22 +30561,39 @@ impl ServerImpl {
         // best-effort: under load its fire-and-forget frames are dropped, so a
         // follower's replica engine only ever reaps a fraction and the rest leak as
         // never-retired `Active` shells. For every partition we lead, broadcast an
-        // authoritative low-water mark (the smallest key still `Active` on us);
-        // each follower drops every resident replica instance below it. This is
-        // idempotent and re-sent every tick, so a follower converges to the owner's
-        // live set regardless of dropped per-key frames.
-        for p in self.led_partitions() {
+        // authoritative low-water mark (the smallest key still `Active` on us) and
+        // the Raft index up to which every ended instance is projected; each
+        // follower drops the ended instances both cover. This is idempotent and
+        // re-sent every tick, so a follower converges to the owner's live set
+        // regardless of dropped per-key frames.
+        //
+        // Only the member that PROJECTS a partition sends it, leading or not
+        // (#4517): an elected leader without the partition's read model cannot
+        // know what the read model holds yet.
+        let origins = self.mark_origins();
+        for p in self.projected_partitions() {
+            // Read before the engine turn and again inside it, so the index is
+            // never attributed to a later term or log than it was read in.
+            let Some(origin) = origins.read(p) else {
+                continue;
+            };
+            let origins = origins.clone();
             let handle = match self.engine_handle_for(p) {
                 Some(h) => h,
                 None => continue,
             };
-            let low_water = match tokio::time::timeout(
+            let (low_water, projected) = match tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                handle.try_with(|journal| journal.retirement_low_water()),
+                handle.try_with(move |journal| {
+                    let projected = journal
+                        .projected_through()
+                        .filter(|_| origins.read(p) == Some(origin));
+                    (journal.retirement_low_water(), projected)
+                }),
             )
             .await
             {
-                Ok(Some(lw)) => lw,
+                Ok(Some(marks)) => marks,
                 // The owned engine actor DIED with the watermark read queued:
                 // skip this partition this round (the supervisor rebuilds it)
                 // rather than panicking the whole broadcast loop (#1473 review).
@@ -30604,6 +30605,7 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
+            let projected = projected.map(|index| origin.mark(index));
             // Every follower AND observer (ADR 0072): an observer replica
             // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
@@ -30616,7 +30618,9 @@ impl ServerImpl {
             for follower in followers {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a dropped mark only delays convergence a tick.
-                    let _ = link.send_retirement_watermark(p, low_water).await;
+                    let _ = link
+                        .send_retirement_watermark(p, low_water, projected)
+                        .await;
                 }
             }
         }
@@ -30659,7 +30663,17 @@ impl ServerImpl {
     /// working set is authoritative) or does not replicate it. Bounded per call so a
     /// large accumulated backlog is drained across ticks without stalling the actor;
     /// the owner re-broadcasts the mark every tick, so the follower converges.
-    pub fn apply_retirement_watermark(&self, p: u64, low_water: Key) {
+    ///
+    /// An instance that still awaits projection is kept (#4517). `projected` is
+    /// ignored unless this member follows the same leader in the same term on the
+    /// same promotion lineage: a member on another log counts other entries by the
+    /// same index.
+    pub fn apply_retirement_watermark(
+        &self,
+        p: u64,
+        low_water: Key,
+        projected: Option<nano_falcon_protocol::ProjectedThrough>,
+    ) {
         // Cap per-tick reaping so draining a multi-hundred-thousand backlog does
         // not stall the single-writer replica actor against live create replication.
         // Tunable via NANOBPMN_RETIRE_MAX_PER_TICK for soak sweeps. Parsed once and
@@ -30682,9 +30696,14 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .cloned();
+        let origins = self.mark_origins();
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
-                journal.retire_below(low_water, max_remove);
+                // Validated inside the actor turn that retires (#4517 review): a
+                // snapshot adoption, rehost, promotion or new term between the receipt and
+                // this job would otherwise apply the mark to another log.
+                let projected = projected.and_then(|mark| origins.read(p)?.covered_index(mark));
+                journal.retire_projected(projected, low_water, max_remove);
             });
         }
     }
@@ -42646,6 +42665,12 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Not before those checks: they refuse a node whose documents are gone.
+    if let Err(e) = documents::store().create_dir() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
@@ -45807,7 +45832,6 @@ async fn host_legacy_partition_owner(
     engine: DeepthiHandle,
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
-    evict_terminal: bool,
     deploy_source: Option<(u64, DeepthiHandle)>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
     let seed_target = engine.clone();
@@ -45817,7 +45841,6 @@ async fn host_legacy_partition_owner(
         engine,
         transport,
         Some(dir.clone()),
-        evict_terminal,
     )
     .await?;
     // A legacy SIBLING's definitions reached it out of the log (#2284 round
@@ -46115,10 +46138,10 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
 ///
 /// A **quorum-mode** follower is a voter whose durable log backs the write quorum,
 /// so it must NEVER be hosted fresh — that would discard committed, quorum-counted
-/// entries. An **owned** partition (`evict_terminal == false`) is likewise never
+/// entries. An **owned** partition (`follows == false`) is likewise never
 /// hosted fresh here (it has no other snapshot source in this loop).
-fn followed_partition_hosts_fresh(evict_terminal: bool, disposable_learner: bool) -> bool {
-    evict_terminal && disposable_learner
+fn followed_partition_hosts_fresh(follows: bool, disposable_learner: bool) -> bool {
+    follows && disposable_learner
 }
 
 /// Whether this node's followed replicas are DISPOSABLE non-voting learners

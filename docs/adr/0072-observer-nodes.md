@@ -92,7 +92,9 @@ never promotes itself.
   lower node id would win, leaving the later recovery unable to fence the earlier one. The
   operator therefore gives every promotion a generation higher than every earlier one in the
   cluster; the highest wins. A generation whose epoch does not supersede the register the
-  observer already saw is refused (409) before anything changes, naming the minimum. A repeated
+  observer already saw is refused (409) before anything changes, naming the minimum. So is one
+  below the formed-epoch watermark a failed or crashed earlier attempt left on the observer's disk,
+  because a restart could not resume that lineage. A repeated
   request with the same generation returns the completed report while that promotion is still
   live. Once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
   operator re-runs the command with a higher generation, but only on a node without a durable

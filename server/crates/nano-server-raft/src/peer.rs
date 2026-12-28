@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use futures_util::stream::StreamExt;
-use nano_falcon_protocol::{ClientFrame, ReadKind, ServerFrame, UserTaskOp};
+use nano_falcon_protocol::{ClientFrame, ProjectedThrough, ReadKind, ServerFrame, UserTaskOp};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -963,17 +963,19 @@ impl PeerLink {
     }
 
     /// Fire-and-forget the retirement low-water mark to this peer (a follower
-    /// replica), which drops every resident replica instance below it. The
+    /// replica), which drops the ended replica instances it covers. The
     /// loss-tolerant reconciliation backstop for the per-key retirement digest.
     /// See [`ClientFrame::RetirementWatermark`].
     pub async fn send_retirement_watermark(
         &self,
         partition: u64,
         low_water: u64,
+        projected: Option<ProjectedThrough>,
     ) -> Result<(), PeerError> {
         self.try_send_oneway(ClientFrame::RetirementWatermark {
             partition,
             low_water,
+            projected,
         })
     }
 
@@ -4093,7 +4095,7 @@ mod tests {
         let sends = async {
             let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
             let b = link.send_retirement_digest(0, vec![1]).await;
-            let c = link.send_retirement_watermark(0, 1).await;
+            let c = link.send_retirement_watermark(0, 1, None).await;
             (a, b, c)
         };
         let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(5), sends)
