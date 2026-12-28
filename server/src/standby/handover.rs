@@ -80,24 +80,33 @@ struct DrainRequest {
 
 impl DrainRequest {
     /// Refuses a standby that the source, at `events` and `documents`, is too
-    /// far ahead of: writes would be paused until it caught up on both.
-    fn check_lag(&self, events: u64, documents: Option<u64>) -> Result<(), Refusal> {
+    /// far ahead of: writes would be paused until it caught up on both. They
+    /// would also be paused until the source's own read model, at `projected`,
+    /// reached the last event (#4537).
+    fn check_lag(
+        &self,
+        events: u64,
+        documents: Option<u64>,
+        projected: u64,
+    ) -> Result<(), Refusal> {
+        let unprojected = events.saturating_sub(projected);
         let events = events.saturating_sub(self.position);
         let documents = match (documents, self.documents) {
             (Some(head), Some(applied)) => head.saturating_sub(applied),
             _ => 0,
         };
-        if events.saturating_add(documents) <= self.max_lag_events {
-            return Ok(());
-        }
-        Err((
-            StatusCode::TOO_EARLY,
+        let max = self.max_lag_events;
+        let why = if events.saturating_add(documents) > max {
             format!(
                 "the standby is {events} events and {documents} document changes behind (at \
-                 most {} together)\n",
-                self.max_lag_events
-            ),
-        ))
+                 most {max} together)\n"
+            )
+        } else if unprojected > max {
+            format!("the source's read model is {unprojected} events behind (at most {max})\n")
+        } else {
+            return Ok(());
+        };
+        Err((StatusCode::TOO_EARLY, why))
     }
 }
 
@@ -317,7 +326,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     };
     // Nothing is paused yet: the standby follows on and asks again.
     let documents = documents::store().tail().map(|t| t.head());
-    req.check_lag(events(), documents)?;
+    req.check_lag(events(), documents, shard.exported_position() as u64)?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     let (commit, comparison) = {
         let mut state = DRAIN.lock().await;
@@ -1075,9 +1084,34 @@ fn report_leading(ticket: &Ticket) {
     let _ = io::Write::flush(&mut io::stdout());
 }
 
+/// The most events the new leader replays after this go-live's checkpoint.
+const CHECKPOINT_TAIL_EVENTS: u64 = 10_000;
+
+/// Whether the standby is close enough to the source to drain it: with writes
+/// paused, the drain waits for all that `round` still lacks. The read model
+/// must cover the whole journal: a checkpoint keeps the segments it has not
+/// projected, and the new leader would replay them inside the pause (#4537).
+fn caught_up(round: &Round<'_>, max_lag_events: u64) -> bool {
+    round.lag_events.saturating_add(round.lag_documents) <= max_lag_events
+        && round.store.exported_position() as u64 >= round.position
+}
+
+/// Whether to write a checkpoint at `position`, the last one being at `last`.
+fn checkpoint_due(last: Option<u64>, position: u64) -> bool {
+    last.is_none_or(|at| position.saturating_sub(at) > CHECKPOINT_TAIL_EVENTS)
+}
+
 pub(super) fn post(
     remote: &Remote,
     handle: &tokio::runtime::Handle,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
+    handle.block_on(post_async(remote, path, body))
+}
+
+pub(super) async fn post_async(
+    remote: &Remote,
     path: &str,
     body: &impl serde::Serialize,
 ) -> Result<bytes::Bytes, (Option<StatusCode>, String)> {
@@ -1086,7 +1120,7 @@ pub(super) fn post(
         .timeout(DRAIN_TIMEOUT)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(body).map_err(|e| (None, e.to_string()))?);
-    handle.block_on(remote.send_status(req))
+    remote.send_status(req).await
 }
 
 /// Test hook: a standby whose replay lost its key allocator's position or a
@@ -1122,6 +1156,9 @@ fn apply_through_fence(
     let mut history = Vec::new();
     let mut comparison = Follower::new(remote, handle, journal.clone());
     let mut at_fence = State::default();
+    // The position of this go-live's latest checkpoint.
+    let mut checkpointed: Option<u64> = None;
+    let mut stall = handover::hooked("standby-round-stalls");
     let documents_dir = basecopy::documents_dir(dir);
     // While the tail goes on and the source still serves. What is applied
     // meanwhile is checked as it arrives.
@@ -1136,29 +1173,48 @@ fn apply_through_fence(
             locks_at,
         }) = &drained
         else {
-            // The drain waits for both, with writes paused.
-            let lag = round.lag_events.saturating_add(round.lag_documents);
-            let close = lag <= go.max_lag_events;
+            let close = caught_up(round, go.max_lag_events);
             if !close {
                 ready_since = None;
             }
-            // The source's retention waits from here on, so not before the
-            // standby is close for the first time.
-            if !close && !comparison.begun() {
-                return Ok(false);
+            // While the source still serves: the start as the new leader
+            // replays only what comes after this, inside the pause (#4537).
+            // The first one moves everything since the base copy, which can
+            // take long, and the source's retention waits for the comparison.
+            // So it comes before the comparison, which in turn does not begin
+            // before the standby is close for the first time.
+            if !comparison.begun() {
+                if !close {
+                    return Ok(Next::Follow);
+                }
+                if checkpoint_due(checkpointed, round.position) {
+                    checkpointed = Some(round.position);
+                    return Ok(Next::Checkpoint);
+                }
             }
             let compared = comparison.advance(round.store, round.position);
             let Some(compared) = compared.map_err(other)? else {
-                return Ok(false);
+                return Ok(Next::Follow);
             };
             if !close {
-                return Ok(false);
+                return Ok(Next::Follow);
+            }
+            // Test hook: this round's work outlasts the source's lease.
+            if std::mem::take(&mut stall) {
+                eprintln!("nanobpm: the round stalls");
+                std::thread::sleep(Duration::from_secs(12));
+            }
+            // Refreshed when following (the comparison, a lag reset or a
+            // refused drain) let the tail behind it grow past its budget.
+            if checkpoint_due(checkpointed, round.position) {
+                checkpointed = Some(round.position);
+                return Ok(Next::Checkpoint);
             }
             if ready_since.get_or_insert_with(Instant::now).elapsed() < go.ready {
-                return Ok(false);
+                return Ok(Next::Follow);
             }
             if contents.as_ref().is_some_and(|c| !c.is_finished()) {
-                return Ok(false);
+                return Ok(Next::Follow);
             }
             if let Some(checked) = contents.take() {
                 let suspects = checked
@@ -1189,7 +1245,7 @@ fn apply_through_fence(
                 // The source wrote more in the meantime.
                 Err((Some(StatusCode::TOO_EARLY), _)) => {
                     ready_since = None;
-                    return Ok(false);
+                    return Ok(Next::Follow);
                 }
                 Err((_, e)) => return Err(other(e)),
             };
@@ -1197,7 +1253,7 @@ fn apply_through_fence(
             println!("STANDBY_DRAINED position={}", answer.ticket.position);
             drained = Some(answer);
             crash_point("standby-draining");
-            return Ok(false);
+            return Ok(Next::Follow);
         };
         if round.position > t.position {
             return Err(other(format!(
@@ -1206,11 +1262,11 @@ fn apply_through_fence(
             )));
         }
         if round.position < t.position || (round.store.exported_position() as u64) < t.position {
-            return Ok(false);
+            return Ok(Next::Follow);
         }
         match (round.documents, t.documents) {
             (None, None) => {}
-            (Some(applied), Some(last)) if applied < last => return Ok(false),
+            (Some(applied), Some(last)) if applied < last => return Ok(Next::Follow),
             (Some(applied), Some(last)) if applied == last => {
                 document_tail::sync_dirs(&documents_dir, dir).map_err(|e| other(e.to_string()))?;
                 let inventory = document_tail::inventory(&documents_dir);
@@ -1229,7 +1285,7 @@ fn apply_through_fence(
         }
         .map_err(|e| other(e.to_string()))?;
         history = comparison.totals(t.position).map_err(other)?;
-        Ok(true)
+        Ok(Next::Stop)
     });
     match (followed, drained.map(|d| d.ticket)) {
         (Ok(()), Some(ticket)) => Ok(FenceRequest::new(ticket, Some(at_fence), history)),
@@ -1455,6 +1511,40 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_checkpoint_is_refreshed_once_the_tail_outgrows_its_budget() {
+        assert!(checkpoint_due(None, 0));
+        assert!(!checkpoint_due(Some(5), 5 + CHECKPOINT_TAIL_EVENTS));
+        assert!(checkpoint_due(Some(5), 6 + CHECKPOINT_TAIL_EVENTS));
+        // A position behind the checkpoint never triggers one.
+        assert!(!checkpoint_due(Some(5), 0));
+    }
+
+    /// A checkpoint taken while the read model trails the journal keeps the
+    /// segments it has not projected, and a quiet source never makes another
+    /// one due, so the new leader would replay them inside the pause (#4537).
+    #[test]
+    fn a_read_model_behind_the_journal_is_not_caught_up() {
+        let engine = nanobpmn_engine_core::Engine::default();
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let round = |lag_events, lag_documents| Round {
+            position: 10,
+            lag_events,
+            lag_documents,
+            documents: None,
+            idle: true,
+            engine: &engine,
+            store: &store,
+        };
+        store.advance_exported(9).unwrap();
+        assert!(!caught_up(&round(0, 0), 5), "one event is not projected");
+        store.advance_exported(1).unwrap();
+        assert!(caught_up(&round(0, 0), 0));
+        assert!(caught_up(&round(2, 3), 5));
+        assert!(!caught_up(&round(3, 3), 5), "events and documents add up");
+        assert!(!caught_up(&round(u64::MAX, 1), 5));
+    }
+
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
     }
@@ -1487,25 +1577,38 @@ mod tests {
         }
     }
 
+    /// A drain request at event 90 that accepts a lag of 10.
+    fn drain_request(documents: &str) -> DrainRequest {
+        let json = format!(
+            r#"{{"journal":"j","standby_id":"s","new_leader":"n","position":90,"max_lag_events":10,"comparison":"c","retention":{{"mode":"off"}}{documents}}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
     /// #4548: the pause lasts until the standby applied what it lacks, and that
     /// is documents too.
     #[test]
     fn a_drain_counts_the_documents_the_standby_lacks() {
-        let req = |documents: &str| -> DrainRequest {
-            let json = format!(
-                r#"{{"journal":"j","standby_id":"s","new_leader":"n","position":90,"max_lag_events":10,"comparison":"c","retention":{{"mode":"off"}}{documents}}}"#
-            );
-            serde_json::from_str(&json).unwrap()
-        };
-        let at = req(r#","documents":5"#);
-        assert!(at.check_lag(100, Some(5)).is_ok());
-        assert!(at.check_lag(95, Some(10)).is_ok());
+        let at = drain_request(r#","documents":5"#);
+        assert!(at.check_lag(100, Some(5), 100).is_ok());
+        assert!(at.check_lag(95, Some(10), 95).is_ok());
         for (events, documents) in [(101, 5), (90, 16), (96, 10)] {
-            let (code, _) = at.check_lag(events, Some(documents)).unwrap_err();
+            let (code, why) = at.check_lag(events, Some(documents), events).unwrap_err();
             assert_eq!(code, StatusCode::TOO_EARLY, "{events} {documents}");
+            assert!(why.contains("the standby is"), "{why}");
         }
-        assert!(at.check_lag(100, None).is_ok());
-        assert!(req("").check_lag(100, Some(50)).is_ok());
+        assert!(at.check_lag(100, None, 100).is_ok());
+        assert!(drain_request("").check_lag(100, Some(50), 100).is_ok());
+    }
+
+    /// #4537: the pause also lasts until the source's read model is caught up.
+    #[test]
+    fn a_drain_waits_for_the_read_model() {
+        let at = drain_request("");
+        assert!(at.check_lag(100, None, 90).is_ok());
+        let (code, why) = at.check_lag(100, None, 89).unwrap_err();
+        assert_eq!(code, StatusCode::TOO_EARLY);
+        assert!(why.contains("read model is 11 events behind"), "{why}");
     }
 
     /// The handover messages of the release before #4548, frozen: an upgrade

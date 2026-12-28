@@ -22,8 +22,10 @@
 //! All flow-scope tree walks go through [`super::flow_scope`].
 
 use super::flow_scope::{element_flow_scope_chain, FlowScopeResolution};
+use super::migration::is_adhoc_container;
 use super::*;
 use crate::command::{ActivateElementInstruction, MoveInstruction, VariableInstruction};
+use crate::model_capability::adhoc_container_capabilities;
 
 /// One validated activation: where it lands and which variables go where.
 struct PlannedActivation {
@@ -438,8 +440,7 @@ impl Engine {
             // and every descendant until runtime support lands.
             //
             // The walk over the element and its ancestors is cycle-bounded:
-            // `element_flow_scope_chain` caps the chain at the element count and
-            // breaks on a repeated id, so a malformed cyclic `parent` chain
+            // `element_flow_scope_chain` breaks on a repeated id, so a malformed cyclic `parent` chain
             // (accepted by the builder when no event sub-process exists) cannot
             // hang the modification before the bounded scope resolver runs.
             let chain = element_flow_scope_chain(def, &a.element_id);
@@ -483,11 +484,37 @@ impl Engine {
             if let Some(container) = resolution
                 .to_create
                 .iter()
-                .find(|s| def.adhoc.iter().any(|ad| &ad.container_id == *s))
+                .find(|s| is_adhoc_container(def, s))
             {
                 return Err(not_activatable(format!(
                     "The activation of elements inside an ad-hoc sub-process '{container}' \
                      that has no active instance is not supported"
+                )));
+            }
+
+            // Likewise for an element placed DIRECTLY in an active container,
+            // as the target or as a scope created on the way to it: only
+            // `activate_adhoc_tool` gives it an inner instance and registers it,
+            // and without that its completion skips the container's inner flows
+            // and output collection (#4729). Inside a running tool is fine.
+            // Only for a container whose shape fences off older peers: they
+            // accept this for every other one, and a replica that rejected the
+            // same Raft entry would diverge from them.
+            if let Some((tool, container)) = resolution
+                .to_create
+                .iter()
+                .chain([&a.element_id])
+                .filter_map(|id| Some((id, def.flow_scope_of(id)?)))
+                .find(|(_, scope)| {
+                    def.adhoc.iter().any(|ad| {
+                        ad.container_id == *scope
+                            && adhoc_container_capabilities(def, ad).next().is_some()
+                    })
+                })
+            {
+                return Err(not_activatable(format!(
+                    "The activation of '{tool}' directly inside the ad-hoc sub-process \
+                     '{container}' is not supported by a modification"
                 )));
             }
 
@@ -504,7 +531,9 @@ impl Engine {
                 match scope_id.as_deref() {
                     None | Some("") => global.push(variables.clone()),
                     Some(id) if id == process_id => global.push(variables.clone()),
-                    Some(id) if def.element(id).is_none() => {
+                    // An element with a flow scope is known too: a nested ad-hoc
+                    // container is in the catalog only (#4729).
+                    Some(id) if def.element(id).is_none() && def.flow_scope_of(id).is_none() => {
                         return Err(invalid(
                             instance_key,
                             &process_id,
@@ -924,15 +953,28 @@ impl Engine {
         }
 
         let mut terminated_any = false;
+        let mut ended_paths = BTreeMap::new();
         for eik in plan.terminations {
             let Some(element_id) = self.element_id_of_instance(instance_key, eik) else {
                 continue;
             };
             let parent = self.scope_of(instance_key, eik);
             self.release_mi_child(log, instance_key, eik, parent);
+            self.note_ended_adhoc_path(instance_key, eik, &mut ended_paths);
             self.terminate_element_instance(log, instance_key, eik, &element_id);
             terminated_any = true;
-            self.terminate_drained_flow_scopes(log, instance_key, parent, &required);
+            self.terminate_drained_flow_scopes(
+                log,
+                instance_key,
+                parent,
+                &required,
+                &mut ended_paths,
+            );
+        }
+        if let Some(event) =
+            self.adhoc_terminated_paths_compensation_cleared(instance_key, &ended_paths)
+        {
+            self.emit(log, event);
         }
 
         // The terminations drained the last token and nothing replaces it: the
@@ -1254,6 +1296,22 @@ impl Engine {
         }
     }
 
+    /// Records the execution path of `eik`, about to be terminated, when it is
+    /// an ad-hoc inner instance (#633).
+    fn note_ended_adhoc_path(
+        &self,
+        instance_key: Key,
+        eik: Key,
+        ended_paths: &mut BTreeMap<Key, BTreeSet<(Key, Key)>>,
+    ) {
+        if let Some((container, root)) = self.adhoc_path_of(instance_key, eik) {
+            ended_paths
+                .entry(container)
+                .or_default()
+                .insert((root, eik));
+        }
+    }
+
     /// Zeebe `terminateFlowScopes`: starting at `scope`, terminate each flow
     /// scope instance left without active children (and not `required` by an
     /// activation of this command), walking up to — but excluding — the root.
@@ -1263,6 +1321,7 @@ impl Engine {
         instance_key: Key,
         mut scope: Key,
         required: &[Key],
+        ended_paths: &mut BTreeMap<Key, BTreeSet<(Key, Key)>>,
     ) {
         while scope != 0 && !required.contains(&scope) {
             let Some(instance) = self.state.instances.get(&instance_key) else {
@@ -1280,6 +1339,7 @@ impl Engine {
             };
             let parent = self.scope_of(instance_key, scope);
             self.release_mi_child(log, instance_key, scope, parent);
+            self.note_ended_adhoc_path(instance_key, scope, ended_paths);
             self.terminate_element_instance(log, instance_key, scope, &element_id);
             scope = parent;
         }

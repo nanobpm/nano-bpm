@@ -125,9 +125,19 @@ impl Cluster {
     }
 
     pub fn start(&mut self, id: usize) {
+        assert!(
+            self.members[id].guard.is_none(),
+            "node {id} already running"
+        );
+        let mut cmd = self.command(id);
+        self.members[id].guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+    }
+
+    /// The command [`start`](Self::start) runs for member `id`, for harnesses
+    /// that start one with a changed setting.
+    pub fn command(&self, id: usize) -> std::process::Command {
         let size = self.size();
-        let m = &mut self.members[id];
-        assert!(m.guard.is_none(), "node {id} already running");
+        let m = &self.members[id];
         let mut cmd = server_command();
         // Keep the member's output (#4633): an unexpected exit is reported
         // with its status and the log tail, not a bare "exited".
@@ -170,7 +180,21 @@ impl Cluster {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+        cmd
+    }
+
+    /// The identity file in member `id`'s data directory.
+    pub fn identity(&self, id: usize) -> serde_json::Value {
+        let path = self.members[id].data.join("node-identity.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Stops member `id` and deletes everything in its data directory.
+    pub fn empty_data_dir(&mut self, id: usize) {
+        self.stop(id);
+        let data = &self.members[id].data;
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::create_dir_all(data).unwrap();
     }
 
     pub fn stop(&mut self, id: usize) {
@@ -278,6 +302,20 @@ impl Cluster {
             ok
         });
         agreed
+    }
+
+    /// The active instances member `id` holds in its own engines (at most 20
+    /// per partition), whichever member owns or leads the partition. A read
+    /// over the API does not show this: a member forwards it to the owner.
+    pub fn held_instances(&self, id: usize) -> Option<Vec<u64>> {
+        let (200, body) = request(self.port(id), "GET", "/debug/instances", None)? else {
+            return None;
+        };
+        let keys = body.split_whitespace();
+        Some(
+            keys.filter_map(|kv| kv.strip_prefix("inst=")?.parse().ok())
+                .collect(),
+        )
     }
 
     /// Deploys `bpmn` (named `name`) through `via` (multipart), retrying until
