@@ -24,10 +24,15 @@ pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
     }
 }
 
-/// Every row of `id` in `conn`; tables without one are left out.
+/// Tracking of the tokens that wait at a join (#4207). An ended instance has
+/// none waiting, and the row keys are only unique within one store, so a row
+/// that moved could not always come back. It is deleted, never moved.
+const NOT_MOVED: &str = "join_waiting_flows";
+
+/// Every row of `id` in `conn` that moves; tables without one are left out.
 pub(super) fn read_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<Vec<TableRows>> {
     let mut out = Vec::new();
-    for part in parts_of(id) {
+    for part in parts_of(id).into_iter().filter(|(t, ..)| *t != NOT_MOVED) {
         out.extend(read_part(conn, part)?);
     }
     Ok(out)

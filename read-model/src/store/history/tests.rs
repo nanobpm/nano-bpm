@@ -2018,3 +2018,38 @@ fn a_deletion_finds_the_incomplete_records() {
     assert_eq!(keys(&rig), [1]);
     assert!(rig.store().try_process_instance_any(8).unwrap().is_none());
 }
+
+/// An instance can end with tokens parked at a join. Their keys are used again
+/// after a reseed, so they must not come back with the instance.
+#[test]
+fn a_late_change_brings_no_parked_tokens_back() {
+    let mut rig = Rig::with(SplitConfig::default());
+    let park = |rig: &Rig, instance: Key| {
+        let conn = rig.store().conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO join_waiting_flows VALUES (-1, ?1, ?1, 'join', 'a', 0, 'f', '42', 0)",
+            [instance as i64],
+        )
+        .unwrap();
+    };
+    rig.push([created(1, None), evaluated(1, 101), created(2, None)]);
+    park(&rig, 1);
+    rig.push([completed(1)]);
+    rig.drain();
+    assert_eq!(rig.places()[&1], Place::History);
+    park(&rig, 2);
+    rig.push([Event::DecisionInstanceDeleted {
+        decision_evaluation_key: 101,
+        instance_key: 1,
+    }]);
+    assert_eq!(rig.places()[&1], Place::Hot);
+    let conn = rig.store().conn.lock().unwrap();
+    let parked: Vec<i64> = conn
+        .prepare("SELECT instance_key FROM join_waiting_flows")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(parked, [2]);
+}

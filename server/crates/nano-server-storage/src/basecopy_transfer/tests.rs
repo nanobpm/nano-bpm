@@ -428,6 +428,7 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
         attempt: "a1".into(),
         position: 1,
         standby_id: "s1".into(),
+        documents: None,
     };
     crate::handover::store(
         &dest,
@@ -435,6 +436,7 @@ fn serving_an_attached_standby_invalidates_the_attachment() {
             ticket,
             source_unreachable: false,
             activated: false,
+            documents_changed: false,
         },
     )
     .unwrap();
@@ -463,10 +465,15 @@ fn a_resumed_directory_is_checked_only_if_it_took_over() {
             attempt: "a1".into(),
             position: 1,
             standby_id: "s1".into(),
+            documents: None,
         };
         crate::handover::store(
             &dest,
-            &crate::handover::Record::Resumed { ticket, took_over },
+            &crate::handover::Record::Resumed {
+                ticket,
+                took_over,
+                took_documents: false,
+            },
         )
         .unwrap();
         let other = || Err(BaseCopyError::Adoption("other stores".into()));

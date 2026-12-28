@@ -1499,6 +1499,13 @@ async fn attach_and_pull(args: AttachArgs) -> Result<(u64, HistoryCoverage), Str
         // comparison from here on leaves out.
         let coverage = history_coverage_of(&manifest, &dest.join("read-model.sqlite"))
             .map_err(PullError::Io)?;
+        // The copy brings no empty directory. From the record below on, a
+        // missing one means its documents are lost (#4548).
+        if manifest.documents_seq.is_some() {
+            let documents = basecopy::documents_dir(&dest);
+            std::fs::create_dir_all(&documents).map_err(PullError::Io)?;
+            document_tail::sync_dirs(&documents, &dest).map_err(PullError::Io)?;
+        }
         // `standby follow` requires the attach record (#4455 review), and
         // refuses it while the recovery record is there. The attach record
         // comes first: removing the recovery record is the last durable step,
@@ -1561,6 +1568,9 @@ struct Round<'a> {
     position: u64,
     lag_events: u64,
     lag_documents: u64,
+    /// The source's last document change applied, durably; `None` when the
+    /// source keeps no local document store.
+    documents: Option<u64>,
     /// This round received neither records nor document changes.
     idle: bool,
     engine: &'a nanobpmn_engine_core::Engine,
@@ -1714,6 +1724,7 @@ fn follow_blocking(
             position,
             lag_events,
             lag_documents,
+            documents: docs_seq,
             idle: records.is_empty() && !new_documents,
             engine: &engine,
             store: &store,
@@ -1740,8 +1751,7 @@ fn apply_documents(
     let other = |e: &dyn std::fmt::Display| FollowError::Other(e.to_string());
     let mut last =
         seq.ok_or_else(|| other(&"the source sent documents but the base copy had none"))?;
-    let to = basecopy::documents_dir(dir);
-    std::fs::create_dir_all(&to).map_err(|e| other(&e))?;
+    let to = basecopy::existing_documents_dir(dir).map_err(|e| other(&e))?;
     for change in changes {
         if last.checked_add(1) != Some(change.seq) {
             return Err(other(&format!(
@@ -1749,6 +1759,9 @@ fn apply_documents(
                 change.seq
             )));
         }
+        last = change.seq;
+    }
+    let fetch = |change: &standby_tail::DocumentChange| {
         let mut content = Vec::new();
         let size = change.put.as_ref().map_or(0, |p| p.bytes);
         while (content.len() as u64) < size {
@@ -1766,9 +1779,9 @@ fn apply_documents(
             }
             content.extend_from_slice(&chunk);
         }
-        document_tail::apply(&to, change, &content).map_err(|e| other(&e))?;
-        last = change.seq;
-    }
+        Ok(content)
+    };
+    document_tail::apply_all(&to, changes, fetch, |e| other(&e))?;
     if !changes.is_empty() {
         document_tail::sync_dirs(&to, dir).map_err(|e| other(&e))?;
     }

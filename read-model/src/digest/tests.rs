@@ -314,6 +314,10 @@ fn digests_match_across_a_read_model_migration() {
     let is_latest = NotCompared::Column("process_definitions".into(), "is_latest".into());
     assert_eq!(is_latest.to_string(), "process_definitions.is_latest");
     let mut not_compared = BTreeSet::from([is_latest]);
+    not_compared.extend(PROJECTION_CHANGES.iter().map(|c| match c.scope {
+        ChangeScope::Column(t, c) => NotCompared::Column(t.to_string(), c.to_string()),
+        other => panic!("not a column: {other:?}"),
+    }));
     not_compared.extend(
         UNGATED_REPAIRS
             .iter()
@@ -493,7 +497,7 @@ fn every_declared_table_and_column_exists_in_the_schema() {
     let path = dir.file("s.sqlite");
     drop(ReadStore::open(Some(&path)).unwrap());
     let info = schema_info(&open_for_digest(&path).unwrap()).unwrap();
-    for change in MIGRATION_CHANGES {
+    for change in MIGRATION_CHANGES.iter().chain(PROJECTION_CHANGES) {
         match change.scope {
             ChangeScope::Column(t, c) => assert!(
                 info.tables.get(t).is_some_and(|cols| cols.contains(c)),
@@ -752,6 +756,190 @@ fn a_cross_version_plan_leaves_out_every_ungated_repair() {
         );
     }
     assert!(plan.tables["incidents"].contains("key"));
+}
+
+/// #4207: from schema 57 a migration re-stamps the taken flows parked at a
+/// join, which an older source projecting the same events does not. That is no
+/// divergence, and the stamp is named as not compared; the flow itself is
+/// still compared.
+#[test]
+fn a_migration_restamping_waiting_flows_matches_an_older_source() {
+    use nanobpmn_engine_core::{Event, IncomingFlow, ProcessBuilder};
+    let deployed = |id: &str, key: u64| Event::ProcessDeployed {
+        deployment_key: key + 1,
+        process_definition_key: key,
+        version: 1,
+        process: ProcessBuilder::new(id)
+            .start_event("a")
+            .parallel_gateway("join")
+            .end_event("e")
+            .connect("a", "join")
+            .connect("join", "e")
+            .build()
+            .unwrap(),
+    };
+    let events = [
+        deployed("A", 500),
+        deployed("B", 600),
+        Event::ProcessInstanceCreated {
+            instance_key: 1,
+            process_id: "A".to_string(),
+            process_definition_key: 500,
+            version: 1,
+            variables: Default::default(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        },
+        Event::SequenceFlowTaken {
+            instance_key: 1,
+            from: "a".to_string(),
+            to: "join".to_string(),
+            flow_id: Some("f_a".to_string()),
+        },
+        Event::ParallelJoinTokenArrived {
+            instance_key: 1,
+            element_id: "join".to_string(),
+            scope: Some(0),
+            flow: Some(IncomingFlow {
+                from: "a".to_string(),
+                ordinal: 0,
+            }),
+        },
+        Event::ProcessInstanceMigrated {
+            instance_key: 1,
+            target_process_id: "B".to_string(),
+            target_process_definition_key: 600,
+            element_mappings: vec![],
+            migrated_flow_scopes: vec![],
+            subscriptions: vec![],
+            child_instances: vec![],
+            join_scoped: true,
+            compensation_subscriptions: vec![],
+            compensation_migrated: true,
+        },
+    ];
+    let dir = TempDir::new("restamp");
+    let (old, new) = (dir.file("old.sqlite"), dir.file("new.sqlite"));
+    let store = ReadStore::open(Some(&new)).unwrap();
+    store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(
+        store.sequence_flow_ids_taken(1)[0].process_definition_id,
+        "B"
+    );
+    drop(store);
+    // What a schema-56 release stores for the same events.
+    copy_store(&new, &old);
+    exec(
+        &old,
+        "UPDATE sequence_flow_ids_taken SET process_definition_id = 'A'; \
+         DROP TABLE join_waiting_flows; DROP TABLE join_last_take; \
+         UPDATE meta SET v = 56 WHERE k = 'schema_version';",
+    );
+    let (a, b) = digest_pair(&old, &new);
+    assert_eq!(a.mismatches(&b), Vec::<String>::new());
+    assert!(a.not_compared.contains(&NotCompared::Column(
+        "sequence_flow_ids_taken".to_string(),
+        "process_definition_id".to_string()
+    )));
+    exec(&new, "UPDATE sequence_flow_ids_taken SET flow_id = 'other'");
+    let (a, b) = digest_pair(&old, &new);
+    assert_eq!(a.mismatches(&b), vec!["sequence_flow_ids_taken"]);
+}
+
+/// #4207 review: which take came last and which tokens are parked at a join
+/// is per-store tracking: a store that reseeded forgets the take and re-keys
+/// (or drops) the tokens. At one schema version its history still equals that
+/// of a peer that never reseeded.
+#[test]
+fn reseeding_one_store_does_not_change_its_flow_history() {
+    use nanobpmn_engine_core::{Engine, Event, IncomingFlow, ProcessBuilder};
+    let arrival = |from: &str| Event::ParallelJoinTokenArrived {
+        instance_key: 1,
+        element_id: "join".to_string(),
+        scope: Some(0),
+        flow: Some(IncomingFlow {
+            from: from.to_string(),
+            ordinal: 0,
+        }),
+    };
+    let take = |from: &str, id: &str| Event::SequenceFlowTaken {
+        instance_key: 1,
+        from: from.to_string(),
+        to: "join".to_string(),
+        flow_id: Some(id.to_string()),
+    };
+    let events = [
+        Event::ProcessDeployed {
+            deployment_key: 501,
+            process_definition_key: 500,
+            version: 1,
+            process: ProcessBuilder::new("A")
+                .start_event("a")
+                .parallel_gateway("join")
+                .end_event("e")
+                .connect("a", "join")
+                .connect("join", "e")
+                .build()
+                .unwrap(),
+        },
+        Event::ProcessInstanceCreated {
+            instance_key: 1,
+            process_id: "A".to_string(),
+            process_definition_key: 500,
+            version: 1,
+            variables: Default::default(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        },
+        take("a", "f_a"),
+        arrival("a"),
+        Event::ParallelJoinOpened {
+            instance_key: 1,
+            element_instance_key: 9001,
+            element_id: "join".to_string(),
+            scope: Some(0),
+        },
+    ];
+    let dir = TempDir::new("reseeded-peer");
+    let (live, reseeded) = (dir.file("live.sqlite"), dir.file("reseeded.sqlite"));
+    for path in [&live, &reseeded] {
+        let store = ReadStore::open(Some(path)).unwrap();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        if path == &reseeded {
+            let engine = Engine::replay(events.iter().cloned());
+            store.reset_for_reseed().unwrap();
+            store.seed_from_engine_state(engine.state()).unwrap();
+            store.advance_exported(events.len()).unwrap();
+        }
+    }
+    let (a, b) = digest_pair(&live, &reseeded);
+    assert_eq!(a.exported_position, b.exported_position);
+    let flow_tables = |d: &HistoryDigest| -> Vec<TableDigest> {
+        d.tables
+            .iter()
+            .filter(|t| t.table.contains("flow"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(flow_tables(&a), flow_tables(&b));
+    // Not about flows: a reseed also retains the XML of live definitions
+    // (#3206), which a peer holds only once the definition is deleted.
+    exec(&reseeded, "DELETE FROM retained_definition_xml");
+    let (a, b) = digest_pair(&live, &reseeded);
+    assert_eq!(a.mismatches(&b), Vec::<String>::new());
+    // The flow history itself is still compared.
+    exec(
+        &reseeded,
+        "UPDATE sequence_flow_ids_taken SET flow_id = 'x'",
+    );
+    let (a, b) = digest_pair(&live, &reseeded);
+    assert_eq!(a.mismatches(&b), vec!["sequence_flow_ids_taken"]);
 }
 
 #[test]

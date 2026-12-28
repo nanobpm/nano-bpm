@@ -14,8 +14,9 @@
 //!   this release has not opened yet still matches.
 //! * **Normalized** (different schema versions or hashing rules): only the tables and columns
 //!   both schemas define, minus the columns a migration between the two
-//!   versions rewrites or backfills ([`MIGRATION_CHANGES`]). The newer side ran
-//!   that migration and the older side did not, so those values cannot be
+//!   versions rewrites or backfills ([`MIGRATION_CHANGES`]) and those the newer
+//!   release projects differently ([`PROJECTION_CHANGES`]). The newer side ran
+//!   that code and the older side did not, so those values cannot be
 //!   compared; every other value is still compared exactly. What the plan
 //!   leaves out is carried into the result ([`NotCompared`]), so agreement is
 //!   [`HistoryComparison::PartialMatch`], never a full match. The base copy
@@ -132,6 +133,15 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     col(54, "process_definitions", "is_latest"),
 ];
 
+/// Every change in what the *projection* stores, by the first schema version
+/// that stores it: the same events leave another value in a store of an older
+/// release. No migration rewrites the existing rows, so these are not in
+/// [`MIGRATION_CHANGES`], but a cross-version plan leaves them out the same way.
+pub const PROJECTION_CHANGES: &[MigrationChange] = &[
+    // An instance migration re-stamps the taken flows parked at a join (#4207).
+    col(57, "sequence_flow_ids_taken", "process_definition_id"),
+];
+
 /// A column the read model repairs on every open, whatever the stored schema
 /// version (`normalize_legacy_created_timestamps` in `store.rs`). A build
 /// before the saturating insert stored a `u64` instant past `i64::MAX` as a
@@ -242,6 +252,10 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         // The ownership record of the history split (ADR 0075): where a row
         // is, never what it says.
         || name.starts_with("split_")
+        // #4207: which take came last and which tokens are parked at a join is
+        // per-store tracking, dropped or re-keyed by a gap or a reseed.
+        || name == "join_last_take"
+        || name == "join_waiting_flows"
         || name.starts_with("sqlite_")
         || name.starts_with("__")
         || name.starts_with(DERIVED_PREFIX)
@@ -377,6 +391,7 @@ impl DigestPlan {
         let (low, high) = (a.version.min(b.version), a.version.max(b.version));
         let changes: Vec<&ChangeScope> = MIGRATION_CHANGES
             .iter()
+            .chain(PROJECTION_CHANGES)
             .filter(|c| c.version > low && c.version <= high)
             .map(|c| &c.scope)
             .collect();
