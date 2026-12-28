@@ -53,6 +53,13 @@ pub const HOLD_BUDGET_ENV: &str = "NANOBPMN_STANDBY_HOLD_BYTES";
 /// log, or before the source recorded projection times.
 pub const RECOPY_REQUIRED: &str = "standby must take a new base copy";
 
+/// The standby source's durable journal identity and segment hold, in its
+/// data directory (#4543). Never part of a base copy: a copy is a new
+/// journal with its own identity.
+pub const SOURCE_STATE_NAME: &str = "standby-source.json";
+/// Where [`SOURCE_STATE_NAME`] is staged before its atomic rename.
+pub const SOURCE_STATE_STAGING_NAME: &str = "standby-source.json.tmp";
+
 /// The hold budget configured on the source.
 pub fn hold_budget_from_env() -> u64 {
     std::env::var(HOLD_BUDGET_ENV)
