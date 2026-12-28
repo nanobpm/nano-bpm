@@ -12153,48 +12153,85 @@ fn commands_carrying(process: nanobpmn_engine_core::ProcessDefinition) -> Vec<Co
     commands
 }
 
-/// #4730: every entry carrying an ad-hoc compensation definition is stamped
-/// past v0.30.1 (which supports 23 and checks the stamp before decoding), and
-/// reloads here; only the stamp a build before #4730 wrote is accepted beside
-/// it. The same container without compensation stays unstamped, so the previous
-/// release still reads it.
+/// A nested ad-hoc container with an embedded sub-process tool (#4729), whose
+/// body carries a compensation boundary when `compensating`.
+fn nested_adhoc_process(compensating: bool) -> nanobpmn_engine_core::ProcessDefinition {
+    let compensation = if compensating {
+        r#"<bpmn:boundaryEvent id="c" attachedToRef="t"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+        <bpmn:serviceTask id="undo" isForCompensation="true"><bpmn:extensionElements><zeebe:taskDefinition type="undo" /></bpmn:extensionElements></bpmn:serviceTask>
+        <bpmn:association id="a" sourceRef="c" targetRef="undo" />"#
+    } else {
+        ""
+    };
+    nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host"><bpmn:adHocSubProcess id="in1">
+        <bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask>
+        {compensation}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="t" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess></bpmn:adHocSubProcess>
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+/// #4730: every entry carrying a gated ad-hoc definition is stamped with the
+/// newest version its shapes need, past v0.30.1 (which supports 23 and checks
+/// the stamp before decoding), and reloads here; only the stamp a build before
+/// #4730 wrote is accepted beside it. A container without such a shape stays
+/// unstamped, so the previous release still reads it.
 #[test]
-fn adhoc_compensation_entries_are_stamped_past_the_previous_release() {
+fn gated_adhoc_entries_are_stamped_past_the_previous_release() {
     const V0_30_1_SUPPORTED_CLUSTER_VERSION: u32 = 23;
-    const { assert!(CLUSTER_VERSION_ADHOC_COMPENSATION > V0_30_1_SUPPORTED_CLUSTER_VERSION) };
-    let current = format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_COMPENSATION}"#);
     assert_eq!(
-        current.len() as u64,
-        MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
+        nested_adhoc_process(true)
+            .required_model_capabilities()
+            .len(),
+        2,
+        "the last case needs both shapes"
     );
-    for command in commands_carrying(adhoc_process(true)) {
-        let entry = ReplicatedCommand::new(command.clone(), 1);
-        let json = serde_json::to_string(&entry).unwrap();
-        assert_eq!(json.matches(&current).count(), 1, "{json}");
-        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.command, command);
-
-        // Written before #4730: no stamp.
-        let unstamped = json.replace(&current, "");
-        let back: ReplicatedCommand = serde_json::from_str(&unstamped).unwrap();
-        assert_eq!(back.command, command);
-        for other in
-            (1..=SUPPORTED_CLUSTER_VERSION + 1).filter(|v| *v != CLUSTER_VERSION_ADHOC_COMPENSATION)
-        {
-            let forged = json.replace(&current, &format!(r#","cluster_version":{other}"#));
-            assert!(
-                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
-                "{forged}"
-            );
-        }
-
-        // The model shape outranks the older latches.
-        let mut activating = entry.clone();
-        activating.activate_capabilities = vec!["terminal-deadlines-v1".into()];
+    for (process, version) in [
+        (adhoc_process(true), CLUSTER_VERSION_ADHOC_COMPENSATION),
+        (
+            nested_adhoc_process(false),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+        (
+            nested_adhoc_process(true),
+            CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        ),
+    ] {
+        assert!(version > V0_30_1_SUPPORTED_CLUSTER_VERSION);
+        let current = format!(r#","cluster_version":{version}"#);
         assert_eq!(
-            activating.cluster_version_latches().stamp(),
-            CLUSTER_VERSION_ADHOC_COMPENSATION
+            current.len() as u64,
+            MODEL_SHAPE_CLUSTER_VERSION_FIELD_BYTES
         );
+        for command in commands_carrying(process) {
+            let entry = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&entry).unwrap();
+            assert_eq!(json.matches(&current).count(), 1, "{json}");
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+
+            // Written before #4730: no stamp.
+            let unstamped = json.replace(&current, "");
+            let back: ReplicatedCommand = serde_json::from_str(&unstamped).unwrap();
+            assert_eq!(back.command, command);
+            for other in (1..=SUPPORTED_CLUSTER_VERSION + 1).filter(|v| *v != version) {
+                let forged = json.replace(&current, &format!(r#","cluster_version":{other}"#));
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+
+            // The model shape outranks the older latches.
+            let mut activating = entry.clone();
+            activating.activate_capabilities = vec!["terminal-deadlines-v1".into()];
+            assert_eq!(activating.cluster_version_latches().stamp(), version);
+        }
     }
     for command in commands_carrying(adhoc_process(false)) {
         let json = serde_json::to_string(&ReplicatedCommand::new(command, 1)).unwrap();
@@ -12261,7 +12298,11 @@ fn fanout_cluster_version_is_single_sourced() {
     );
     assert_eq!(
         SUPPORTED_CLUSTER_VERSION,
-        CLUSTER_VERSION_ADHOC_COMPENSATION
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS
+    );
+    assert_eq!(
+        CLUSTER_VERSION_NESTED_ADHOC_SUBPROCESS,
+        CLUSTER_VERSION_ADHOC_COMPENSATION + 1
     );
     assert_eq!(
         CLUSTER_VERSION_ADHOC_COMPENSATION,
