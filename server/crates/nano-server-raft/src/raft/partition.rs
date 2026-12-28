@@ -95,12 +95,29 @@ pub struct RaftPartition {
     published_builds: Arc<AtomicU64>,
     /// The halt seam shared with this member's state machine (#4497).
     sm_halt: Arc<super::halt::SmHalt>,
+    /// The capped read-index checks of this group (#4706 review).
+    read_index: super::read_index::ReadIndexGate,
     /// Stop-and-join handle of the durable log store's background flusher
     /// (#4497); `None` for an in-memory log.
     log_flusher: Option<Arc<crate::raft_logstore::FlusherStop>>,
 }
 
 impl RaftPartition {
+    /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
+    /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
+    /// checks are outstanding (#4706 review).
+    pub async fn read_log_id(
+        &self,
+    ) -> Result<(Option<LogId<NodeId>>, Option<LogId<NodeId>>), String> {
+        self.read_index.read_log_id().await
+    }
+
+    /// [`read_log_id`](Self::read_log_id), then wait until this member applied
+    /// through it. The caller bounds the wait.
+    pub async fn ensure_linearizable(&self) -> Result<Option<LogId<NodeId>>, String> {
+        self.read_index.ensure_linearizable().await
+    }
+
     /// Holds every proposal on this member (#3590), client or internal: each
     /// is refused at the batcher's submission boundary with the retryable
     /// [`ProposeError::Leader`] until
@@ -199,6 +216,7 @@ impl RaftPartition {
         members.insert(node_id, BasicNode::new(addr));
         raft.initialize(members).await?;
 
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -224,6 +242,7 @@ impl RaftPartition {
             outbound_open,
             published_builds,
             sm_halt,
+            read_index,
         })
     }
 
@@ -298,6 +317,7 @@ impl RaftPartition {
             raft.initialize(members).await?;
         }
 
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -323,6 +343,7 @@ impl RaftPartition {
             outbound_open,
             published_builds,
             sm_halt,
+            read_index,
         };
         // The durable log append runs on the blocking pool (#4590), so the
         // sole voter's self-election may still be in flight here. Wait for it
@@ -603,6 +624,7 @@ impl RaftPartition {
                 (raft, Arc::new(AtomicI64::new(0)), None)
             }
         };
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         let batcher = Batcher::spawn(raft.clone(), stamp_engine, digest.clone(), transport);
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
@@ -627,6 +649,7 @@ impl RaftPartition {
             outbound_open,
             published_builds,
             sm_halt,
+            read_index,
         })
     }
 

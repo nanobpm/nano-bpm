@@ -655,7 +655,7 @@ impl ServerImpl {
         if leader == Some(me) {
             let before = self.local_read_lineage(&part, p);
             let adopting_before = self.promotion_adoption_pending(p);
-            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+            match tokio::time::timeout(timeout, part.ensure_linearizable()).await {
                 Ok(Ok(_)) => {
                     // #3479 review: the barrier only proves this group's
                     // own log. A promotion adopted (or a rebuild) around
