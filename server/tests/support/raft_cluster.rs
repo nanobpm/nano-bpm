@@ -249,6 +249,20 @@ impl Cluster {
         agreed
     }
 
+    /// The active instances member `id` holds in its own engines (at most 20
+    /// per partition), whichever member owns or leads the partition. A read
+    /// over the API does not show this: a member forwards it to the owner.
+    pub fn held_instances(&self, id: usize) -> Option<Vec<u64>> {
+        let (200, body) = request(self.port(id), "GET", "/debug/instances", None)? else {
+            return None;
+        };
+        let keys = body.split_whitespace();
+        Some(
+            keys.filter_map(|kv| kv.strip_prefix("inst=")?.parse().ok())
+                .collect(),
+        )
+    }
+
     /// Deploys `bpmn` (named `name`) through `via` (multipart), retrying until
     /// a leader accepts it.
     pub fn deploy(&self, via: usize, name: &str, bpmn: &str) {

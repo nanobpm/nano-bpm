@@ -88,6 +88,20 @@ fn wait_status(c: &Cluster, what: &str, keys: &[u64], want: u16) {
     }
 }
 
+/// Each member in `ids` holds every instance in its own copy of the partition.
+fn wait_held(c: &Cluster, what: &str, ids: &[usize], keys: &[u64]) {
+    for &id in ids {
+        wait_for(
+            &format!("{what}: node {id} to hold {keys:?}"),
+            Duration::from_secs(60),
+            || {
+                c.held_instances(id)
+                    .is_some_and(|held| keys.iter().all(|k| held.contains(k)))
+            },
+        );
+    }
+}
+
 #[test]
 fn an_emptied_voter_copies_the_state_from_a_healthy_majority() {
     let mut c = started();
@@ -103,12 +117,17 @@ fn an_emptied_voter_copies_the_state_from_a_healthy_majority() {
     assert_eq!(returned["clusterId"], identity["clusterId"]);
     assert_eq!(returned["memberId"], identity["memberId"]);
     assert_ne!(returned["directoryId"], identity["directoryId"]);
-    // Without node 0 the emptied member is half of every majority, so the
-    // answers below rest on what it copied and on its vote.
+    wait_held(&c, "copied from the healthy majority", &[1, 2], &keys);
+
+    // Without node 0 the emptied member is half of every majority: no leader
+    // and no write without its vote.
+    c.stop(0);
+    let leaders = c.wait_converged("the emptied member and node 2 to elect leaders");
+    assert!(leaders.iter().all(|&l| l != 0), "{leaders:?}");
     let more = create(&c, 1, 3);
     c.assert_running();
-    wait_status(&c, "after the return", &keys, 200);
-    wait_status(&c, "after the return", &more, 200);
+    wait_held(&c, "copied, after the election", &[1, 2], &keys);
+    wait_held(&c, "written with the emptied member", &[1, 2], &more);
 }
 
 #[test]
@@ -116,6 +135,8 @@ fn an_emptied_voter_elects_a_leader_without_an_acknowledged_write() {
     let mut c = started();
     let before = create(&c, 0, 6);
     wait_status(&c, "before the outage", &before, 200);
+    // Node 2 must hold them itself: it is their only copy later on.
+    wait_held(&c, "before the outage", &[2], &before);
 
     // Node 2 misses these writes. Nodes 0 and 1 acknowledge them: a majority.
     c.stop(2);
@@ -132,7 +153,7 @@ fn an_emptied_voter_elects_a_leader_without_an_acknowledged_write() {
     let leaders = c.wait_converged("the emptied member and the stale one to elect leaders");
     assert!(leaders.iter().all(|&l| l != 0), "{leaders:?}");
     c.assert_running();
-    wait_status(&c, "known to node 2", &before, 200);
+    wait_held(&c, "known to node 2", &[1, 2], &before);
     for id in c.running() {
         for &key in &acknowledged {
             // A miss on partition 0 is asked of its owner, the stopped node 0.

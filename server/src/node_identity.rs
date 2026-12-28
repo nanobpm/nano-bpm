@@ -64,7 +64,14 @@ fn read(root: &Path) -> Result<Option<StoredIdentity>, String> {
     };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Also the answer for a symlink whose target is gone, for example on an
+        // unmounted disk. Only a missing entry means there is no identity.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(&path) {
+                Err(entry) if entry.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(unusable(&e)),
+            };
+        }
         Err(e) => return Err(unusable(&e)),
     };
     // The format first: a later one may have other fields.
@@ -86,35 +93,13 @@ fn read(root: &Path) -> Result<Option<StoredIdentity>, String> {
         .map_err(|e| unusable(&e))
 }
 
-/// `NANOBPMN_NODE_ID` as this node uses it. `Topology` reads an invalid value
-/// as member 0. That must not be written down as this node's identity, nor
-/// pass as a match for member 0's directory, so a clustered node refuses it.
-fn configured_member(topology: &Topology, raw: Option<&str>) -> Result<u32, String> {
-    let raw = raw.map(str::trim).filter(|v| !v.is_empty());
-    if let Some(raw) = raw
-        && !topology.is_single_node()
-        && raw.parse::<u32>().ok() != Some(topology.node_id)
-    {
-        return Err(format!(
-            "NANOBPMN_NODE_ID={raw} is not a member of this cluster: NANOBPMN_NODES lists {} \
-             nodes, so the id must be a number from 0 to {}",
-            topology.num_nodes(),
-            topology.num_nodes().saturating_sub(1)
-        ));
-    }
-    Ok(topology.node_id)
-}
-
 /// Checks the identity of the data directory `root` against the settings, and
-/// writes it on a clustered node's first start. `raw_node_id` is
-/// `NANOBPMN_NODE_ID`. An `Err` is the reason to refuse the start; nothing was
+/// writes it on a clustered node's first start. `topology` must come from
+/// valid settings ([`Topology::try_from_config`]), so that its node id is the
+/// configured one. An `Err` is the reason to refuse the start; nothing was
 /// written then, unless the write itself failed.
-pub(crate) fn check_or_record(
-    root: &Path,
-    topology: &Topology,
-    raw_node_id: Option<&str>,
-) -> Result<(), String> {
-    let configured = configured_member(topology, raw_node_id)?;
+pub(crate) fn check_or_record(root: &Path, topology: &Topology) -> Result<(), String> {
+    let configured = topology.node_id;
     let stored = read(root)?;
     let clustered = !topology.is_single_node();
     match identity_at_start(stored.as_ref().map(|s| s.member_id), configured, clustered) {
@@ -181,7 +166,7 @@ mod tests {
     const NODES: &str = "http://a.example.com,http://b.example.com,http://c.example.com";
 
     fn check(root: &Path, nodes: &str, id: &str) -> Result<(), String> {
-        check_or_record(root, &topology(nodes, id), Some(id))
+        check_or_record(root, &topology(nodes, id))
     }
 
     fn stored(root: &Path) -> StoredIdentity {
@@ -223,28 +208,15 @@ mod tests {
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains("NANOBPMN_NODE_ID is 2"), "{e}");
         // Without peers the node would run as member 0.
-        let e = check_or_record(dir.path(), &Topology::single(3), Some("1")).unwrap_err();
+        let e = check_or_record(dir.path(), &Topology::single(3)).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
     }
 
     #[test]
-    fn an_invalid_node_id_is_never_recorded_as_member_0() {
-        let dir = tempfile::tempdir().unwrap();
-        for id in ["3", "-1", "one"] {
-            let e = check(dir.path(), NODES, id).unwrap_err();
-            assert!(e.contains("from 0 to 2"), "{e}");
-        }
-        assert_eq!(read(dir.path()).unwrap(), None);
-        // Unset stays the documented default.
-        check_or_record(dir.path(), &topology(NODES, ""), None).unwrap();
-        assert_eq!(stored(dir.path()).member_id, 0);
-    }
-
-    #[test]
     fn a_single_node_gets_no_identity() {
         let dir = tempfile::tempdir().unwrap();
-        check_or_record(dir.path(), &Topology::single(3), Some("0")).unwrap();
+        check_or_record(dir.path(), &Topology::single(3)).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -256,5 +228,18 @@ mod tests {
             check(dir.path(), NODES, "1").unwrap_err();
             assert_eq!(std::fs::read_to_string(path(dir.path())).unwrap(), bad);
         }
+    }
+
+    /// An entry whose target is gone is not an absent identity.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_identity_symlink_is_refused_and_not_replaced() {
+        let (dir, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = store.path().join("identity.json");
+        std::os::unix::fs::symlink(&target, path(dir.path())).unwrap();
+        let e = check(dir.path(), NODES, "1").unwrap_err();
+        assert!(e.contains("cannot read the identity"), "{e}");
+        assert_eq!(std::fs::read_link(path(dir.path())).unwrap(), target);
+        assert!(!target.exists());
     }
 }

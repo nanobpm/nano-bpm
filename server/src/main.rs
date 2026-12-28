@@ -42632,9 +42632,7 @@ async fn main() {
     // opens or changes a file in it.
     if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
         let topology = topology_from_env_or_refuse(partition_count_from_env() as u64);
-        let node_id = std::env::var("NANOBPMN_NODE_ID").ok();
-        node_identity::check_or_record(root, &topology, node_id.as_deref())
-            .unwrap_or_else(|e| refuse_to_start(&e));
+        node_identity::check_or_record(root, &topology).unwrap_or_else(|e| refuse_to_start(&e));
     }
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {

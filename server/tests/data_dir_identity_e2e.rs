@@ -15,10 +15,46 @@ mod ports;
 mod raft_cluster;
 mod server_guard;
 
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use raft_cluster::{Cluster, wait_for};
+
+/// Runs `cmd` until it exits, and checks that it refused to start for `reason`.
+fn assert_refused(mut cmd: Command, reason: &str) {
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the node did not refuse to start, expected: {reason}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(code, Some(2), "{reason}: {stderr}");
+    assert!(stderr.contains("refusing to start"), "{stderr}");
+    assert!(stderr.contains(reason), "expected {reason}: {stderr}");
+}
+
+/// Without a data directory there is no identity, but the id must still name a
+/// member: read as 0, it would run a second member 0.
+#[test]
+fn an_in_memory_node_with_an_invalid_id_refuses_to_start() {
+    let c = Cluster::new::<3>(3, &[]);
+    let mut cmd = c.command(1);
+    cmd.env_remove("NANOBPMN_DATA_DIR")
+        .env_remove("NANOBPMN_JOURNAL")
+        .env("NANOBPMN_RAFT", "0")
+        .env("NANOBPMN_NODE_ID", "7");
+    assert_refused(cmd, "from 0 to 2");
+}
 
 #[test]
 fn a_node_with_another_members_data_directory_refuses_to_start() {
@@ -39,27 +75,8 @@ fn a_node_with_another_members_data_directory_refuses_to_start() {
         ("NANOBPMN_NODE_ID", "7", "from 0 to 2"),
     ] {
         let mut cmd = c.command(1);
-        cmd.env(key, value)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let code = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status.code();
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{key}={value}: the node did not refuse to start");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let mut stderr = String::new();
-        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
-        assert_eq!(code, Some(2), "{key}={value}: {stderr}");
-        assert!(stderr.contains("refusing to start"), "{stderr}");
-        assert!(stderr.contains(setting), "{key}={value}: {stderr}");
+        cmd.env(key, value);
+        assert_refused(cmd, setting);
         assert_eq!(c.identity(1), identity, "{key}={value}");
     }
 
