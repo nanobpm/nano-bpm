@@ -223,25 +223,57 @@ impl ServerImpl {
                 format!("User task key '{raw}' is not a valid key."),
             )));
         };
-        // #4136: a user task's entries follow the task get. The spec declares
-        // no 403 here, so `engine_forbidden::guard` sets the status.
-        if !self.user_task_read_scope().await.is_all() {
-            use apis::user_task::GetUserTaskResponse as Task;
-            // Boxed: the get is a large future to hold inline here.
-            let task = Box::pin(self.get_user_task_impl(&models::GetUserTaskPathParams {
-                user_task_key: raw.clone(),
-            }))
-            .await?;
-            let refusal = match task {
-                Task::Status200_TheUserTaskIsSuccessfullyReturned(_) => None,
-                Task::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Some(p),
-                // Refused, or unknown (fail closed).
-                _ => Some(crate::read_authz::user_task_forbidden()),
-            };
-            if let Some(p) = refusal {
-                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
-            }
+        if let Some(p) = self.user_task_audit_refusal(raw).await? {
+            return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
         }
+        #[cfg(test)]
+        super::agent_wait::interleave::reach(
+            super::agent_wait::interleave::Point::UserTaskAuditAuthorized,
+        );
+        let response = self.read_user_task_audit_logs(key, body)?;
+        // #4136 review: authorize again after the read. The task may have been
+        // reassigned since the first check; every entry read above existed
+        // before this one, so the caller gets only entries recorded while (or
+        // before) they could read the task.
+        if let Some(p) = self.user_task_audit_refusal(raw).await? {
+            return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
+        }
+        Ok(response)
+    }
+
+    /// Why the caller may not read the audit entries of user task
+    /// `user_task_key`, or `None`. The entries follow the task get (#4136).
+    /// The spec declares no 403 for them, so `engine_forbidden::guard` sets
+    /// the status.
+    async fn user_task_audit_refusal(
+        &self,
+        user_task_key: &str,
+    ) -> Result<Option<models::ProblemDetail>, ()> {
+        use apis::user_task::GetUserTaskResponse as Task;
+        if self.user_task_read_scope().await.is_all() {
+            return Ok(None);
+        }
+        // Boxed: the get is a large future to hold inline here.
+        let task = Box::pin(self.get_user_task_impl(&models::GetUserTaskPathParams {
+            user_task_key: user_task_key.to_string(),
+        }))
+        .await?;
+        Ok(match task {
+            Task::Status200_TheUserTaskIsSuccessfullyReturned(_) => None,
+            Task::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Some(p),
+            // Refused, or unknown (fail closed).
+            _ => Some(crate::read_authz::user_task_forbidden()),
+        })
+    }
+
+    /// The unauthorized read of
+    /// [`Self::search_user_task_audit_logs_impl`], its only caller.
+    fn read_user_task_audit_logs(
+        &self,
+        key: Key,
+        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
+        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
         let started = std::time::Instant::now();
         match audit_logs_layer::search_user_task(&self.read_source(), key, body.as_ref()) {
             Ok(Some((result, stats))) => {

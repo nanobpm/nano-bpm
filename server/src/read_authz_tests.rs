@@ -1776,6 +1776,98 @@ async fn audit_logs_follow_the_category_and_user_task_scopes() {
     assert_eq!(as_alice(audit_log_status(s, &resource_entry)).await, 200);
 }
 
+/// #4136 review: an assignee-only reader whose task is reassigned while the
+/// audit search runs gets `403`, never the entries recorded after the
+/// reassignment, on the query-layer and the in-memory path.
+#[tokio::test]
+async fn a_reassignment_during_a_task_audit_search_never_reveals_later_entries() {
+    use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
+    use nanobpmn_engine_core::{Command, Event};
+
+    use crate::search::agent_wait::interleave::{self, Point};
+
+    let in_memory = serde_json::json!({ "sort": [{ "field": "category", "order": "ASC" }] });
+    for body in [None, Some(in_memory)] {
+        let f = fixture().await;
+        let s = &f.server;
+        let instance = f.instances["ta"];
+        let task = s
+            .store
+            .user_tasks()
+            .into_iter()
+            .find(|t| t.instance_key == instance)
+            .expect("the user task")
+            .key;
+        let assigned = |assignee: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "UserTaskAssigned": {
+                    "user_task_key": task,
+                    "instance_key": instance,
+                    "assignee": assignee,
+                }
+            }))
+            .expect("an assignment event")
+        };
+        let store = Arc::clone(&s.store.shards()[0].1);
+        let audit = {
+            let store = Arc::clone(&store);
+            move || {
+                assert!(store.record_audit_rejection(
+                    &Command::assign_user_task(task, "x"),
+                    &CallerClaims::user("bob"),
+                    None,
+                    now_millis()
+                ));
+            }
+        };
+        store.export(&[&assigned("alice")]).expect("projects");
+        audit();
+        grant(
+            s,
+            AuthorizationResourceType::UserTask,
+            ResourceMatcher::Property("assignee".into()),
+            PermissionType::Read,
+        )
+        .await;
+        let query = body
+            .clone()
+            .map(|b| serde_json::from_value(b).expect("a query"));
+        let params = models::SearchUserTaskAuditLogsPathParams {
+            user_task_key: task.to_string(),
+        };
+        // While she is the assignee, she reads the task's entries.
+        let before = as_alice(s.search_user_task_audit_logs_impl(&params, &query)).await;
+        assert!(
+            matches!(
+                &before,
+                Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(r)) if r.items.len() == 1
+            ),
+            "{body:?}: {before:?}"
+        );
+
+        let reassigned = assigned("bob");
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&reached);
+        let hook = interleave::install(move |point| {
+            if point == Point::UserTaskAuditAuthorized && !seen.replace(true) {
+                store.export(&[&reassigned]).expect("projects");
+                audit();
+            }
+        });
+        let during = as_alice(s.search_user_task_audit_logs_impl(&params, &query)).await;
+        drop(hook);
+        assert!(reached.get(), "{body:?}: the reassignment was interleaved");
+        assert!(
+            matches!(
+                &during,
+                Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p))
+                    if p.status == 403
+            ),
+            "{body:?}: {during:?}"
+        );
+    }
+}
+
 /// The batch operations and items the searches count, and the get statuses.
 async fn batch_view(s: &ServerImpl, keys: [u64; 2]) -> (usize, usize, [u16; 2]) {
     use apis::batch_operation::{

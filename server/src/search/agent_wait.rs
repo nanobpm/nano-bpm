@@ -15,8 +15,8 @@ use crate::*;
 /// so one chunk never holds a read connection for an unbounded scan.
 const WAIT_STATE_MAX_CHUNK: usize = 1_024;
 
-/// Test-only interleaving points of the wait-states search, so a test can
-/// project an event between two of its reads (#4136 review).
+/// Test-only interleaving points of the searches, so a test can project an
+/// event between two reads of one request (#4136 review).
 #[cfg(test)]
 pub(crate) mod interleave {
     use std::cell::RefCell;
@@ -30,6 +30,9 @@ pub(crate) mod interleave {
         /// After a search read open message subscription rows, before it
         /// turns them into entries.
         OpenSubscriptionsRead,
+        /// After a user task's audit search authorized the task, before it
+        /// reads the task's entries.
+        UserTaskAuditAuthorized,
     }
 
     type Hook = Box<dyn FnMut(Point)>;
