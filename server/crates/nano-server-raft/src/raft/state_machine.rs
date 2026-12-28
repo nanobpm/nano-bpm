@@ -81,26 +81,8 @@ pub struct PartitionStateMachine {
     /// base AND the crash-durable marker is cleared — after which the member
     /// continues as a normal replica.
     recovering: Arc<AtomicBool>,
-    /// This node's id, compared against [`leader`](Self::leader) so `apply` can
-    /// tell whether it is currently the leader of this partition.
+    /// This node's id, for metrics and logs.
     node_id: NodeId,
-    /// Whether this member is *eligible* to evict terminal instances in `apply`:
-    /// `true` only for a partition this node REPLICATES but does not statically
-    /// own (a follower under RF>1), which has no read-model exporter to drive
-    /// eviction. Combined with the dynamic leadership check below.
-    evict_eligible: bool,
-    /// The partition's current Raft leader node id (`u64::MAX` = none), kept live
-    /// by a metrics watcher spawned in [`bootstrap_member`](RaftPartition::bootstrap_member).
-    ///
-    /// Eviction is gated on `evict_eligible && leader != node_id`: a follower
-    /// reclaims each instance's hot-state shell the moment it turns terminal
-    /// (it has no exporter, so otherwise terminal shells accumulate without
-    /// bound — the RF>1 leak). But the instant this member *becomes* the leader
-    /// (elected or promoted after a failover) it STOPS evicting, because it now
-    /// serves reads/status straight from its engine — exactly the ADR-0012
-    /// reason a statically-owned leader keeps the shell resident (its exporter
-    /// drives eviction there instead).
-    leader: Arc<AtomicU64>,
     /// Test-only barrier (#1405): signalled by an adoption the instant it is
     /// about to wait on the checkpoint permit, so a test can deterministically
     /// observe that adoption reached the wait BEFORE touching the engine.
@@ -132,8 +114,6 @@ impl PartitionStateMachine {
         snapshot_dir: PathBuf,
         journal_durable_dir: Option<PathBuf>,
         node_id: NodeId,
-        evict_eligible: bool,
-        leader: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&snapshot_dir)?;
         // Restore from the durable current-snapshot pointer if one is present.
@@ -220,8 +200,6 @@ impl PartitionStateMachine {
             recovering: Arc::default(),
             snapshot_dir,
             node_id,
-            evict_eligible,
-            leader,
             #[cfg(test)]
             adoption_permit_waiting: Arc::default(),
             epoch,
@@ -377,8 +355,7 @@ impl PartitionStateMachine {
     }
 
     /// [`new`](Self::new) with a fresh temp snapshot directory. Used by the
-    /// in-memory (volatile-log) bootstraps and the unit tests. Never eligible to
-    /// evict (owned/serving semantics), so the leader flag is inert.
+    /// in-memory (volatile-log) bootstraps and the unit tests.
     #[cfg(test)]
     pub(super) fn new_temp(engine: DeepthiHandle, partition_id: u64) -> std::io::Result<Self> {
         Self::new(
@@ -387,8 +364,6 @@ impl PartitionStateMachine {
             Self::temp_snapshot_dir(partition_id),
             None,
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
     }
 
@@ -407,8 +382,6 @@ impl PartitionStateMachine {
             self.snapshot_dir.clone(),
             self.journal_durable_dir.clone(),
             self.node_id,
-            false,
-            Arc::clone(&self.leader),
         )?;
         member.recv_idx = AtomicU64::new(self.recv_idx.load(Ordering::Relaxed));
         member.in_flight_snapshots = Arc::clone(&self.in_flight_snapshots);
@@ -1886,25 +1859,14 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
 
                     // Build the per-command responses.
                     let mut items = Vec::with_capacity(outcomes.len());
-                    // A follower replica has no read-model exporter to drive
-                    // hot-state eviction, so reclaim each instance's shell (+ its
-                    // completed job records) the moment it reaches a terminal
-                    // state. But only while this member is NOT the partition
-                    // leader: the instant it wins leadership (elected or promoted
-                    // after a failover) it serves reads/status from this engine,
-                    // so it must keep terminal shells resident — exactly the
-                    // ADR-0012 reason an owned leader defers to its exporter.
-                    let evict_terminal =
-                        self.evict_eligible && self.leader.load(Ordering::Relaxed) != self.node_id;
-                    let mut terminal: Vec<nanobpmn_engine_core::Key> = Vec::new();
+                    // An instance ending here keeps its shell on EVERY replica
+                    // (#4517): any of them may lead next and serve the snapshot
+                    // the projecting member catches up from. The journal's
+                    // projection ledger recorded it, and the retirement
+                    // broadcast reaps it once it is projected.
                     for outcome in outcomes {
                         match outcome {
                             (_, Ok((events, deployment, job_error))) => {
-                                if evict_terminal {
-                                    terminal.extend(
-                                        events.iter().filter_map(|e| e.terminal_instance_key()),
-                                    );
-                                }
                                 items.push(ReplicatedItem {
                                     events: events.to_vec(),
                                     error: None,
@@ -1922,11 +1884,6 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(rejected_item(kind, &e));
                             }
                         }
-                    }
-                    if !terminal.is_empty() {
-                        self.engine.spawn_job(move |journal| {
-                            journal.evict_instances(&terminal);
-                        });
                     }
                     self.inner
                         .lock()
