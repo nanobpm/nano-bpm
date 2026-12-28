@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::adhoc_completion::{closes_after_listeners, event_host_drained, HostFacts};
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
 use crate::event::Event;
@@ -337,10 +338,8 @@ impl Engine {
     }
 
     /// Whether the live container `container_key`, which hosts an event
-    /// sub-process, has nothing left to do (#4717): no child, job or incident
-    /// will drive it any more. An open agent job does not count once the
-    /// completion condition was met: the container completes without another
-    /// turn, and cancels it. A listener's job always does.
+    /// sub-process, has nothing left to do (#4717): gathers the facts for
+    /// [`event_host_drained`], which decides.
     pub(super) fn adhoc_event_host_drained(
         &mut self,
         instance_key: Key,
@@ -352,20 +351,31 @@ impl Engine {
         let Some(adhoc) = instance.adhoc_instances.get(&container_key) else {
             return false;
         };
-        let fulfilled = adhoc.completion_condition_fulfilled;
-        if self
-            .drain_watch
-            .children_of(instance_key, &instance.scopes)
-            .has_child(container_key)
-        {
+        let mut facts = HostFacts {
+            fulfilled: adhoc.completion_condition_fulfilled,
+            live_child: self
+                .drain_watch
+                .children_of(instance_key, &instance.scopes)
+                .has_child(container_key),
+            ..HostFacts::default()
+        };
+        for job in self.state.jobs_on(container_key) {
+            if job.state.is_live() {
+                match job.kind {
+                    state::JobKind::BpmnElement => facts.live_agent_job = true,
+                    _ => facts.live_listener_job = true,
+                }
+            }
+        }
+        // The other facts cost scans and can only hold the container open too.
+        if !event_host_drained(facts) {
             return false;
         }
-        !self.state.jobs_on(container_key).any(|j| {
-            j.state.is_live() && !(fulfilled && matches!(j.kind, state::JobKind::BpmnElement))
-        }) && !self.adhoc_container_blocked_by_incident(instance_key, container_key)
-            && !self.adhoc_waits_for_paths(instance_key, container_key)
-            && !self.in_deferred_boundary_scope(instance_key, container_key)
-            && !self.scope_teardown_halts(instance_key, container_key)
+        facts.incident = self.adhoc_container_blocked_by_incident(instance_key, container_key);
+        facts.open_path = self.adhoc_waits_for_paths(instance_key, container_key);
+        facts.halted = self.in_deferred_boundary_scope(instance_key, container_key)
+            || self.scope_teardown_halts(instance_key, container_key);
+        event_host_drained(facts)
     }
 
     /// What an interrupting event sub-process ends in its ad-hoc container
@@ -4237,12 +4247,13 @@ impl Engine {
         // A tool activated while the listeners ran keeps the container open; the
         // last path to finish completes it again (#633).
         // So does a running event sub-process (#4717).
-        if !cancelled
-            && (self.adhoc_waits_for_paths(instance_key, container_key)
-                || !self
-                    .adhoc_live_event_subprocesses(instance_key, container_key)
-                    .is_empty())
-        {
+        // Neither is looked up for a cancelled one, which never waits.
+        let open_path = !cancelled && self.adhoc_waits_for_paths(instance_key, container_key);
+        let live_event_subprocess = !cancelled
+            && !self
+                .adhoc_live_event_subprocesses(instance_key, container_key)
+                .is_empty();
+        if !closes_after_listeners(cancelled, open_path, live_event_subprocess) {
             return (Vec::new(), Vec::new());
         }
         let scope = self.scope_of(instance_key, container_key);
