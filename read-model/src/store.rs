@@ -59,7 +59,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 58;
+const SCHEMA_VERSION: i64 = 59;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -292,7 +292,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 5866051499271678441;
+const SCHEMA_FINGERPRINT: i64 = 3139063779792359267;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -490,8 +490,6 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
--- Backs the processDefinitionKey search pushdown (#1890).
-CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
 -- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
 -- live rows instead of scanning every historical instance.
 CREATE INDEX idx_process_instances_state ON process_instances(state);
@@ -767,7 +765,8 @@ CREATE TABLE element_instances (
     has_incident           INTEGER NOT NULL DEFAULT 0,
     tenant_id              TEXT NOT NULL DEFAULT '<default>'
 );
-CREATE INDEX idx_element_instances_instance ON element_instances(instance_key);
+-- One instance's elements, alone or in one `state` in page order (#4182).
+CREATE INDEX idx_element_instances_instance ON element_instances(instance_key, state, (element_instance_key < 0), element_instance_key);
 CREATE TABLE message_subscriptions (
     business_id            TEXT,
     subscription_key       INTEGER PRIMARY KEY,
@@ -784,7 +783,8 @@ CREATE TABLE message_subscriptions (
     -- overlapping or out-of-order replay never regresses the element.
     last_event_position    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key);
+-- One instance's subscriptions, alone or to one message in page order (#4182).
+CREATE INDEX idx_message_subscriptions_instance ON message_subscriptions(instance_key, message_name, (subscription_key < 0), subscription_key);
 CREATE TABLE message_start_subscriptions (
     message_name           TEXT PRIMARY KEY,
     process_definition_key INTEGER NOT NULL,
@@ -1059,9 +1059,9 @@ CREATE TABLE agent_history (
 );
 CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 -- Instance-keyed indexes backing history deletion (#1948): without them each
--- deleted instance full-scans these tables. Pinned by
+-- deleted instance full-scans these tables (`jobs` / `jobs_cold` use the query
+-- layer's `qx_jobs_instance` twins, #4182). Pinned by
 -- `history_deletion_covers_every_instance_scoped_table`.
-CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- Open-row partial indexes backing the wait-states search (#3634): a JOB /
@@ -1070,8 +1070,6 @@ CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 -- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
 -- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
 -- these indexes (a renumbered code would turn them back into table scans).
-CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
-CREATE INDEX idx_jobs_cold_instance ON jobs_cold(instance_key);
 -- The archival candidates (#3979): COMPLETED / CANCELED (codes 4, 5) by end
 -- time, so `COLD_JOB_CANDIDATES_SQL` seeks the cutoff instead of scanning
 -- every retained terminal job. The expression must match that query's.
@@ -3691,7 +3689,7 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 /// (bound as `?1`), or nothing for an unscoped read.
 /// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
 /// instance (`?1`). The state predicate is spelled exactly as the
-/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+/// `qx_jobs_open_*` partial index's `WHERE`, so SQLite can use the index.
 fn open_jobs_sql(scoped: bool) -> String {
     let (c, a) = (
         job_state_code(JobState::Created),
@@ -6345,7 +6343,7 @@ fn drain_terminal_captures_with(
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
 
-const fn instance_state_code(s: ProcessInstanceState) -> i64 {
+pub(crate) const fn instance_state_code(s: ProcessInstanceState) -> i64 {
     match s {
         ProcessInstanceState::Active => 0,
         ProcessInstanceState::Completed => 1,
@@ -9456,8 +9454,37 @@ impl ReadStore {
     pub fn sync_exported_position(&self) -> std::io::Result<usize> {
         // The position first: the sync covers every commit before it.
         let position = self.exported_position();
+        self.sync_commits()?;
+        Ok(position)
+    }
+
+    /// How far the journal may be compacted for this store's sake:
+    /// [`Self::sync_exported_position`], capped by the exporting-pause hold
+    /// (#3276). A power loss can take back neither the position nor the resume
+    /// that lifted a hold (#4694).
+    #[cfg(feature = "native")]
+    pub fn sync_compaction_watermark(&self) -> std::io::Result<u64> {
+        // Both from one moment: a pause after it holds at this position or a
+        // later one, and a resume before it is covered by the sync.
+        let (position, record) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                Self::exported_position_on(&conn),
+                Self::read_exporting_record(&conn).map_err(std::io::Error::other)?,
+            )
+        };
+        self.sync_commits()?;
+        Ok(nanobpmn_engine_core::exporting_compaction_watermark(
+            position as u64,
+            record.hold,
+        ))
+    }
+
+    /// Makes every commit so far survive a power loss.
+    #[cfg(feature = "native")]
+    fn sync_commits(&self) -> std::io::Result<()> {
         let Some(wal) = &self.wal_file else {
-            return Ok(position);
+            return Ok(());
         };
         // A commit is in the WAL until a checkpoint, which syncs both files,
         // has copied it. Only the WAL is opened here: closing a descriptor of
@@ -9477,7 +9504,7 @@ impl ReadStore {
             };
             std::fs::File::open(dir)?.sync_all()?;
         }
-        Ok(position)
+        Ok(())
     }
 
     /// The recorded export batches ending after journal position `after`, in
@@ -12757,7 +12784,7 @@ impl ReadStore {
     }
 
     /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
-    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// instance's — read through a `qx_jobs_open_*` partial index, so the
     /// wait-states search never loads the retained terminal history (#3634).
     pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
         // Unscoped, it reads every open row: a scan connection, so it never
@@ -13850,7 +13877,7 @@ impl ReadStore {
 
     /// The process-instance rows admitted by the indexed predicates of
     /// `pushdown` (#1890): `keys` → primary key, `definition_keys` →
-    /// `idx_process_instances_definition`. A superset-safe candidate set — the
+    /// an index leading with it. A superset-safe candidate set — the
     /// caller still applies the full filter. Unconstrained = every row.
     pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
         self.rows_matching(PushdownTable::ProcessInstances, pushdown, map_instance)
@@ -13877,7 +13904,7 @@ impl ReadStore {
     }
 
     /// The job rows admitted by `pushdown` (#1890): `keys` → primary key,
-    /// `instance_keys` → `idx_jobs_instance`. Superset-safe.
+    /// `instance_keys` → `qx_jobs_instance`. Superset-safe.
     pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
         self.rows_matching(PushdownTable::Jobs, pushdown, map_job)
     }
@@ -14071,10 +14098,14 @@ pub struct RowPushdown {
     /// the table indexes it.
     pub definition_keys: Option<Vec<String>>,
     /// Process-instance states (#3103). Only pushed for
-    /// [`PushdownTable::ProcessInstances`] (its `state` column); `Suspended`
-    /// maps to its stored `Active` base code, so the candidate set is a
+    /// [`PushdownTable::ProcessInstances`] (its `state` column). `Active`
+    /// and `Suspended` share a stored code: alone, either also pushes the
+    /// suspension flag (#4182); among several states the candidate set is a
     /// superset the matcher still narrows.
     pub states: Option<Vec<ProcessInstanceState>>,
+    /// Element ids within `instance_keys` (#4182). Only pushed for
+    /// [`PushdownTable::ElementInstances`].
+    pub element_ids: Option<Vec<String>>,
     /// Element-instance states (#4485). Only pushed for
     /// [`PushdownTable::ElementInstances`].
     pub element_states: Option<Vec<ElementInstanceState>>,
@@ -14101,6 +14132,7 @@ impl RowPushdown {
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
             || self.states.as_ref().is_some_and(Vec::is_empty)
+            || self.element_ids.as_ref().is_some_and(Vec::is_empty)
             || self.element_states.as_ref().is_some_and(Vec::is_empty)
     }
 
@@ -14128,8 +14160,28 @@ impl RowPushdown {
                 codes
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
+            // The literal term that makes the partial indexes usable (#4182).
+            let codes: Vec<crate::query::Value> = codes
+                .into_iter()
+                .flatten()
+                .map(|c| crate::query::Value::Int(c as i64))
+                .collect();
+            for guard in crate::query::resources::process::PROCESS_INSTANCES.guards {
+                if guard.field == "state" && guard.implied_by(&codes) {
+                    clauses.push(guard.sql("state"));
+                }
+            }
+            // `ACTIVE` and `SUSPENDED` share a stored code; the flag is the
+            // third column of the live index.
+            use nanobpmn_engine_core::ProcessInstanceState as S;
+            match self.states.as_deref() {
+                Some([S::Active]) => clauses.push("(suspended_date_ms IS NOT NULL) = 0".into()),
+                Some([S::Suspended]) => clauses.push("(suspended_date_ms IS NOT NULL) = 1".into()),
+                _ => {}
+            }
         }
         if table == PushdownTable::ElementInstances {
+            push_text_predicate(&mut clauses, &mut args, "element_id", &self.element_ids);
             let codes: Option<Vec<Key>> = self.element_states.as_ref().map(|states| {
                 states
                     .iter()
@@ -14138,7 +14190,14 @@ impl RowPushdown {
             });
             push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
-        finish_pushdown_sql(&mut sql, &clauses, key_col);
+        // Every admitted row is read, so take the most selective index and
+        // sort: a plain `ORDER BY key` makes the planner prefer the state
+        // index, whose entries are in key order, over definition and state.
+        let order_by = match (&self.definition_keys, &self.states) {
+            (Some(_), Some(_)) => format!("+{key_col}"),
+            _ => key_col.to_string(),
+        };
+        finish_pushdown_sql(&mut sql, &clauses, &order_by);
         (sql, args)
     }
 }
@@ -22304,7 +22363,7 @@ pub(crate) mod writability_tests {
             conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
                 .unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_process_instances_definition;
+                "DROP INDEX idx_process_instances_parent;
                  DELETE FROM meta WHERE k = 'schema_version';",
             )
             .unwrap();
@@ -42725,6 +42784,56 @@ mod row_pushdown_tests {
         }
     }
 
+    /// #4182: one version's instances in one state read that state's partial
+    /// index, and one instance's elements their `elementId` or `state` index.
+    #[test]
+    fn two_field_searches_seek_both_fields() {
+        use nanobpmn_engine_core::ProcessInstanceState as S;
+        let store = fixture();
+        for (states, index) in [
+            (vec![S::Active], "qx_process_instances_definition_key_live"),
+            (
+                vec![S::Suspended],
+                "qx_process_instances_definition_key_live",
+            ),
+            (
+                vec![S::Completed],
+                "qx_process_instances_definition_key_completed",
+            ),
+            (
+                vec![S::Terminated, S::Terminating],
+                "qx_process_instances_definition_key_terminated",
+            ),
+        ] {
+            let p = RowPushdown {
+                definition_keys: Some(vec!["103".to_string()]),
+                states: Some(states.clone()),
+                ..Default::default()
+            };
+            let plan = plan(&store, PushdownTable::ProcessInstances, &p);
+            assert!(plan.contains(index), "{states:?}: {plan}");
+        }
+        let instance = RowPushdown {
+            instance_keys: Some(vec![7]),
+            ..Default::default()
+        };
+        let by_id = RowPushdown {
+            element_ids: Some(vec!["e".to_string()]),
+            ..instance.clone()
+        };
+        let by_state = RowPushdown {
+            element_states: Some(vec![super::ElementInstanceState::Active]),
+            ..instance
+        };
+        for (p, seek) in [
+            (by_id, "(instance_key=? AND element_id=?"),
+            (by_state, "(instance_key=? AND state=?"),
+        ] {
+            let plan = plan(&store, PushdownTable::ElementInstances, &p);
+            assert!(plan.contains(seek), "{plan}");
+        }
+    }
+
     #[test]
     fn pushdown_returns_exactly_the_admitted_rows() {
         let store = fixture();
@@ -42965,7 +43074,7 @@ mod history_deletion_tests {
 
     use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
 
-    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore, SCHEMA};
+    use super::{PROCESS_INSTANCE_HISTORY_TABLES, ReadStore};
 
     fn rows(store: &ReadStore, table: &str, column: &str, key: u64) -> i64 {
         let conn = store.conn.lock().unwrap();
@@ -43459,8 +43568,9 @@ mod history_deletion_tests {
     /// [`PROCESS_INSTANCE_HISTORY_TABLES`] fails here instead of leaking rows.
     #[test]
     fn history_deletion_covers_every_instance_scoped_table() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        // An opened store: `jobs` seeks a query-layer index (#4182).
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap();
@@ -45845,8 +45955,17 @@ mod instance_state_pushdown_tests {
         let store = store();
         assert_eq!(keys(&store, Some(vec![S::Completed])), vec![2, 5]);
         assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 3, 4, 6]);
-        // Suspended shares the Active base code: a superset the matcher narrows.
-        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![1, 3, 4, 6]);
+        // Suspended shares the Active base code; alone, the flag tells them
+        // apart (#4182), together the matcher does.
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), Vec::<Key>::new());
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 3,
+                at: 1,
+            }])
+            .unwrap();
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![3]);
+        assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 4, 6]);
         assert_eq!(
             keys(&store, Some(vec![S::Completed, S::Active])),
             vec![1, 2, 3, 4, 5, 6]
@@ -46958,12 +47077,9 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            // Any open-rows partial index serves it (`idx_jobs_open`, or a
-            // query-layer `qx_jobs_open_*` one, all `WHERE state IN (0, 1)`).
-            assert!(
-                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_"),
-                "jobs plan: {jobs}"
-            );
+            // Any open-rows partial index serves it (the query
+            // layer's `qx_jobs_open_*`, all `WHERE state IN (0, 1)`).
+            assert!(jobs.contains("qx_jobs_open_"), "jobs plan: {jobs}");
             // A scan of the (open-rows-only) partial index is fine; a bare
             // table scan is the #3634 defect.
             assert!(
@@ -47300,6 +47416,7 @@ mod exporting_state_tests {
             wal.push("-wal");
             std::fs::remove_file(wal).unwrap();
             assert!(s.sync_exported_position().is_err(), "uri: {uri}");
+            assert!(s.sync_compaction_watermark().is_err(), "uri: {uri}");
         }
         let wal_file = |path: &str, resolved| super::wal_file_for(Some(path.as_ref()), resolved);
         assert_eq!(wal_file("file::memory:", Some("")).unwrap(), None);
@@ -47333,11 +47450,15 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
+            #[cfg(feature = "native")]
+            assert_eq!(s.sync_compaction_watermark().unwrap(), 5);
             s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        #[cfg(feature = "native")]
+        assert_eq!(s.sync_compaction_watermark().unwrap(), 8);
     }
 
     /// Upgrading a store written before #3971 (no `exporting_revision` row):

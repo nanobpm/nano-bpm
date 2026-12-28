@@ -357,6 +357,10 @@ jobs:
               - 'server/tests/cluster_tls_interop_e2e.rs'
               # Downgrade refusal with the previous release's binary (#4005).
               - 'server/tests/downgrade_refusal_e2e.rs'
+              # Upgrade through a standby from the previous release (#4335).
+              - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/src/standby.rs'
+              - 'server/src/standby/**'
               - 'server/tests/support/tls_cluster.rs'
               - 'server/crates/nano-server-net/src/cluster_tls*.rs'
               - 'server/crates/nano-server-net/src/cluster_ca.rs'
