@@ -29,10 +29,11 @@
 #                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
 #   scripts/upgrade-harness.sh downgrade-ref [VARIANT] # newest v* tag whose Event lacks VARIANT
 #   scripts/upgrade-harness.sh adoption-ref           # newest v* tag without staged bases (#4563)
-#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF [ADOPTION_REF]]
-#                                                     # build both + downgrade refusal
+#   scripts/upgrade-harness.sh adhoc-ref              # newest v* tag without the ad-hoc compensation fence (#4730)
+#   scripts/upgrade-harness.sh downgrade-run OUTDIR [REF [ADOPTION_REF [ADHOC_REF]]]
+#                                                     # build them + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs,
-#                                                     # #4005, #4563)
+#                                                     # #4005, #4563, #4730)
 #   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
@@ -406,39 +407,53 @@ cmd_downgrade_ref() {
 # of a Raft snapshot adoption, so only the rebase floor can stop it.
 STAGED_BASE_SRC=server/crates/nano-server-storage/src/seglog.rs
 STAGED_BASE_MARK='const STAGED_BASE_PREFIX'
-cmd_adoption_ref() {
-  local tag tags src
+cmd_adoption_ref() { newest_release_without "$STAGED_BASE_SRC" "$STAGED_BASE_MARK"; }
+
+# The previous release for the ad-hoc compensation scenario (#4730): the newest
+# v* release tag in HEAD's history that does not know the `impl_type` fence.
+ADHOC_FENCE_SRC=engine-core/src/model.rs
+ADHOC_FENCE_MARK='Compensating('
+cmd_adhoc_ref() { newest_release_without "$ADHOC_FENCE_SRC" "$ADHOC_FENCE_MARK"; }
+
+# Prints the newest v* release tag in HEAD's history whose file SRC does not
+# contain MARK. A file that cannot be read is an error, never proof of absence.
+newest_release_without() {
+  local source="$1" mark="$2" tag tags src
   tags=$(release_tags) || return 1
   # The mark must exist at HEAD, else its absence in a release proves nothing.
-  src=$(git -C "$ROOT" show "HEAD:$STAGED_BASE_SRC") || return 1
-  if ! grep -qF "$STAGED_BASE_MARK" <<<"$src"; then
-    echo "::error::no '$STAGED_BASE_MARK' in $STAGED_BASE_SRC at HEAD" >&2
+  src=$(git -C "$ROOT" show "HEAD:$source") || return 1
+  if ! grep -qF "$mark" <<<"$src"; then
+    echo "::error::no '$mark' in $source at HEAD" >&2
     return 1
   fi
   for tag in $tags; do
-    if ! src=$(git -C "$ROOT" show "$tag:$STAGED_BASE_SRC" 2>/dev/null); then
-      echo "::error::cannot read $STAGED_BASE_SRC at $tag" >&2
+    if ! src=$(git -C "$ROOT" show "$tag:$source" 2>/dev/null); then
+      echo "::error::cannot read $source at $tag" >&2
       return 1
     fi
-    if ! grep -qF "$STAGED_BASE_MARK" <<<"$src"; then
+    if ! grep -qF "$mark" <<<"$src"; then
       echo "$tag"
       return 0
     fi
   done
-  echo "::error::no release in HEAD's history predates the staged base" >&2
+  echo "::error::no release in HEAD's history lacks '$mark' in $source" >&2
   return 1
 }
 
 cmd_downgrade_run() {
-  local out="$1" tag="${2:-}" adoption_tag="${3:-}"
+  local out="$1" tag="${2:-}" adoption_tag="${3:-}" adhoc_tag="${4:-}"
   [ -n "$tag" ] || tag=$(cmd_downgrade_ref "$DOWNGRADE_VARIANT")
   echo "previous release for downgrade refusal ($DOWNGRADE_VARIANT): $tag" >&2
   [ -n "$adoption_tag" ] || adoption_tag=$(cmd_adoption_ref)
   echo "previous release for the interrupted adoption: $adoption_tag" >&2
+  [ -n "$adhoc_tag" ] || adhoc_tag=$(cmd_adhoc_ref)
+  echo "previous release for ad-hoc compensation: $adhoc_tag" >&2
   local old; old=$(build_ref "$out" "$tag")
   local adoption_old; adoption_old=$(build_ref "$out" "$adoption_tag")
+  local adhoc_old; adhoc_old=$(build_ref "$out" "$adhoc_tag")
   (cd "$ROOT/server" && NANO_DOWNGRADE_OLD_BIN="$old" NANO_DOWNGRADE_OLD_TAG="$tag" \
     NANO_ADOPTION_OLD_BIN="$adoption_old" NANO_ADOPTION_OLD_TAG="$adoption_tag" \
+    NANO_ADHOC_OLD_BIN="$adhoc_old" NANO_ADHOC_OLD_TAG="$adhoc_tag" \
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
@@ -485,11 +500,12 @@ case "${1:-}" in
   standby-run) shift; cmd_standby_run "$@" ;;
   downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
   adoption-ref) cmd_adoption_ref ;;
+  adhoc-ref) cmd_adhoc_ref ;;
   downgrade-run) shift; cmd_downgrade_run "$@" ;;
   tls-ref) cmd_tls_ref ;;
   tls-run) shift; cmd_tls_run "$@" ;;
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,55p' "$0"; exit 2 ;;
+  *) sed -n '2,56p' "$0"; exit 2 ;;
 esac
