@@ -28,6 +28,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use nano_server_storage::handover::crash_point;
+
 /// File name of the committed promotion marker under `<data_dir>/raft`.
 const MARKER_FILE: &str = "observer-promotion.json";
 /// File name of the staging record under `<data_dir>/raft`.
@@ -135,7 +137,50 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    #[cfg(test)]
+    faults::check(path, faults::Op::SyncAfterRename)?;
     sync_dir(dir)
+}
+
+/// Injected I/O faults, keyed by path so parallel tests never affect each
+/// other. They stand in for a disk that accepts a rename and then fails the
+/// directory sync or the unlink, which file permissions cannot reproduce.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Op {
+        /// [`super::write_atomic`]: the rename lands, the directory sync fails.
+        SyncAfterRename,
+        /// [`super::remove_file_if_present`]: the file cannot be removed.
+        Remove,
+    }
+
+    static ARMED: std::sync::Mutex<Vec<(PathBuf, Op)>> = std::sync::Mutex::new(Vec::new());
+
+    fn armed() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Op)>> {
+        ARMED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fails `op` on `path` until [`clear`].
+    pub(crate) fn arm(path: &Path, op: Op) {
+        armed().push((path.to_path_buf(), op));
+    }
+
+    pub(crate) fn clear(path: &Path) {
+        armed().retain(|(p, _)| p != path);
+    }
+
+    pub(super) fn check(path: &Path, op: Op) -> std::io::Result<()> {
+        if armed().iter().any(|(p, o)| p == path && *o == op) {
+            return Err(std::io::Error::other(format!(
+                "injected {op:?} fault on {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Syncs `dir` when it exists; a never-created directory has nothing to
@@ -153,6 +198,8 @@ pub(crate) fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    faults::check(path, faults::Op::Remove)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -327,12 +374,17 @@ pub(crate) fn retire_partition_locked(
         return sync_dir_if_present(&dir);
     }
     marker.partitions.retain(|e| e.partition != p);
+    // Reached only by a real retirement: the two sides of its durable write.
+    crash_point("promotion-marker-retiring");
     if marker.partitions.is_empty() {
         remove_file_if_present(&marker_path(root))?;
-        return sync_dir(&raft_dir(root));
+        sync_dir(&raft_dir(root))?;
+    } else {
+        let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
+        write_atomic(&marker_path(root), &bytes)?;
     }
-    let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
-    write_atomic(&marker_path(root), &bytes)
+    crash_point("promotion-marker-retired");
+    Ok(())
 }
 
 /// Reads the committed marker, `None` when there is none.
@@ -417,6 +469,41 @@ pub(crate) fn recover_at_boot_locked(
         }
     }
     Ok(marker)
+}
+
+/// Per partition, the formed-epoch watermark `(in memory, on disk)` captured
+/// before a manual observer promotion raised it (#4231).
+pub(crate) type FormedPriors = std::collections::BTreeMap<u64, (Option<u64>, Option<u64>)>;
+
+/// What one manual observer promotion needs to undo itself. Owned by that
+/// invocation and passed down its rollback path, never kept on the server, so
+/// no other promotion can replace it (#4231 review).
+pub(crate) struct PromotionRollback {
+    /// The epoch requested for each partition, indexed by partition.
+    pub(crate) epochs: Vec<u64>,
+    /// `(partition, epoch, previous register)` of each reservation made.
+    pub(crate) reserved: Vec<(u64, u64, (u64, u64))>,
+    /// The formed-epoch watermarks before the promotion raised them.
+    pub(crate) priors: FormedPriors,
+}
+
+/// Whether a rolled-back manual observer promotion must restore the
+/// formed-epoch watermark of a partition to `prior` (#4231). The staged
+/// lineage at `staged` was never published, so its epoch need not be kept;
+/// keeping it would leave the watermark above the marker of a later, lower
+/// generation, and the next boot would refuse to resume that lineage. Only a
+/// watermark this promotion raised (`staged` above `prior`) and nothing raised
+/// further since (`current` is still `staged`) is restored.
+pub(crate) fn restores_formed_watermark(
+    prior: Option<u64>,
+    staged: u64,
+    current: Option<u64>,
+) -> bool {
+    let raised = match prior {
+        Some(p) => staged > p,
+        None => true,
+    };
+    raised && current == Some(staged)
 }
 
 /// Checks the lineage recovered for partition `p` against the marker:
@@ -675,6 +762,27 @@ mod tests {
         assert!(staging_path(root.path()).exists(), "left for the rollback");
         assert!(commit_marker_if(root.path(), &marker(3), |_| true).expect("commit"));
         assert_eq!(read_marker(root.path()), Ok(Some(marker(3))));
+    }
+
+    /// #4231: only a watermark the rolled-back promotion raised, and nothing
+    /// raised further since, is restored.
+    #[test]
+    fn a_rollback_restores_only_the_watermark_it_raised() {
+        assert!(restores_formed_watermark(None, 5, Some(5)));
+        assert!(restores_formed_watermark(Some(3), 5, Some(5)));
+        assert!(
+            !restores_formed_watermark(Some(5), 5, Some(5)),
+            "not raised"
+        );
+        assert!(
+            !restores_formed_watermark(Some(7), 5, Some(7)),
+            "not raised"
+        );
+        assert!(
+            !restores_formed_watermark(Some(3), 5, Some(6)),
+            "raised since"
+        );
+        assert!(!restores_formed_watermark(None, 5, None), "never raised");
     }
 
     /// #3703: staging over a committed marker is refused before anything
