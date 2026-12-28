@@ -7,6 +7,12 @@
     }
   },
   {
+    "AdHocCompletionDeferred": {
+      "container_key": 127,
+      "instance_key": 126
+    }
+  },
+  {
     "EventSubProcessPayloadHeld": {
       "instance_key": 30,
       "scope_key": 31,

@@ -284,8 +284,8 @@
       "file": "engine-core/src/engine/adhoc_completion.rs",
       "pred": "kani",
       "count": 1,
-      "reason": "gates the ad-hoc completion decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
-      "trackedIn": 4717
+      "reason": "gates the ad-hoc container completion decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4779
     },
     {
       "file": "engine-core/src/engine/adhoc_tool_boundary.rs",

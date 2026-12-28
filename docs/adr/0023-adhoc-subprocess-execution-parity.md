@@ -182,7 +182,9 @@ Ship in this order; state each boundary in `PERFORMANCE.md`/feature matrix:
   disarms it. An interrupting one empties the `active` set, cancels the container's
   job and sets a durable marker (`AdHocInterrupted`): the container takes no more
   tools until it closes. Gated by the `adhoc-event-subprocess-v1` model
-  capability; its log entries carry cluster version 26.
+  capability. An older binary refuses storage that holds such a definition: its
+  log entries carry cluster version 26 and its stored form an `impl_type` that
+  binary does not know, as it does not know the marker.
 
 ## Phased plan
 

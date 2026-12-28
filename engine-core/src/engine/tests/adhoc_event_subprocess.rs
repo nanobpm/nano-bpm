@@ -308,6 +308,38 @@ fn an_agent_loop_runs_next_to_it() {
     run.finish();
 }
 
+/// The agent ended its loop, but a running event sub-process and then a tool
+/// activated from outside keep the container open (#4779). Whichever ends last
+/// completes it, without another agent turn. This holds without the
+/// completion-wait latch: no release that runs the definition lacks the wait.
+#[test]
+fn a_late_tool_beside_it_waits_and_does_not_restart_the_agent_loop() {
+    let inner = job_task("A") + &handler_esp(false, NON_INTERRUPTING_SIGNAL);
+    for latched in [true, false] {
+        for order in [["H", "A"], ["A", "H"]] {
+            let mut run = Run::start(parse(&adhoc(AGENT, &inner)));
+            run.engine.set_adhoc_completion_waits(latched);
+            run.signal();
+            run.turn(&[]);
+            assert!(run.open("next").is_empty(), "H still runs");
+            run.apply(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key: run.container(),
+                activate_elements: vec![crate::model::AdHocActivateElement {
+                    element_id: "A".into(),
+                    variables: BTreeMap::new(),
+                }],
+                cancel_remaining: false,
+            });
+            run.complete(order[0]);
+            assert!(run.open("next").is_empty(), "{} still runs", order[1]);
+            assert!(run.open("agent").is_empty(), "{latched} {order:?}");
+            run.complete(order[1]);
+            assert!(run.open("agent").is_empty(), "{latched} {order:?}");
+            run.finish();
+        }
+    }
+}
+
 #[test]
 fn a_tool_error_is_caught_by_the_containers_event_sub_process() {
     let inner = job_task("A")
@@ -639,6 +671,98 @@ fn only_a_container_with_one_requires_the_capability() {
         let def = parse(&adhoc(&declarative(r#"["A"]"#), &inner));
         assert_eq!(def.required_model_capabilities().contains(&cap), required);
     }
+}
+
+/// `host` with the tool `A`, an event sub-process and `rest`.
+#[cfg(feature = "serde")]
+pub(super) fn hosting(rest: &str) -> ProcessDefinition {
+    let inner = job_task("A") + &handler_esp(true, NON_INTERRUPTING_SIGNAL) + rest;
+    parse(&adhoc(&declarative(r#"["A"]"#), &inner))
+}
+
+/// The stored form carries an `impl_type` variant no release before this shape
+/// knows, on exactly the container that directly holds the event sub-process,
+/// inside the other fences. A container without one keeps the plain form, also
+/// next to an event sub-process at the process level or in a tool's body, which
+/// every release runs.
+#[cfg(feature = "serde")]
+#[test]
+fn only_a_container_with_one_is_stored_fenced() {
+    use serde_json::json;
+
+    use super::{adhoc_compensation::record_of, adhoc_nested_subprocess::stored_impl_types};
+    let stored = |def| stored_impl_types(&record_of(def));
+    let plain = json!("BpmnTask");
+    let fenced = json!({"EventSubProcessHost": "BpmnTask"});
+    let nested = |inner: &str| {
+        format!(
+            r#"<bpmn:adHocSubProcess id="N">{}{}{inner}</bpmn:adHocSubProcess>"#,
+            declarative(r#"["B"]"#),
+            job_task("B")
+        )
+    };
+    let own = declarative("[]");
+    let signal_esp = handler_esp(true, NON_INTERRUPTING_SIGNAL);
+    let body = |content: &str| {
+        format!(
+            r#"<bpmn:subProcess id="sub"><bpmn:startEvent id="ss" />{}<bpmn:sequenceFlow id="sf" sourceRef="ss" targetRef="T" />{content}</bpmn:subProcess>"#,
+            job_task("T")
+        )
+    };
+
+    assert_eq!(
+        stored(hosting(&nested(""))),
+        BTreeMap::from([("host".into(), fenced.clone()), ("N".into(), plain.clone())])
+    );
+    let only_nested = adhoc(&own, &nested(&signal_esp));
+    assert_eq!(
+        stored(parse(&only_nested)),
+        BTreeMap::from([("host".into(), plain.clone()), ("N".into(), fenced.clone())])
+    );
+    // Every fence at once: the outermost names the error.
+    let all = nested(&(signal_esp.clone() + &body("") + &compensable("C")));
+    assert_eq!(
+        stored(parse(&adhoc(&own, &all)))["N"],
+        json!({"Compensating": {"NestedSubProcessTool": fenced}})
+    );
+    // An agent container keeps its own implementation type inside.
+    let agent = parse(&adhoc(AGENT, &(job_task("A") + &signal_esp)));
+    assert_eq!(
+        stored(agent)["host"],
+        json!({"EventSubProcessHost": "JobWorker"})
+    );
+
+    let outside = parse(&(adhoc(&own, &job_task("A")) + &signal_esp));
+    let in_body = parse(&adhoc(&own, &(job_task("A") + &body(&signal_esp))));
+    for released in [outside, in_body] {
+        assert!(released.required_model_capabilities().is_empty());
+        assert_eq!(
+            stored(released),
+            BTreeMap::from([("host".into(), plain.clone())])
+        );
+    }
+}
+
+/// The fenced form reads back as the same definition from the journal and from
+/// engine state (the snapshot payload), also once an interruption is recorded.
+#[cfg(feature = "serde")]
+#[test]
+fn the_fence_round_trips() {
+    let mut run = Run::start(hosting(""));
+    run.signal();
+    assert!(run
+        .log
+        .iter()
+        .any(|e| matches!(e, Event::AdHocInterrupted { .. })));
+    for event in &run.log {
+        let line = serde_json::to_string(event).unwrap();
+        assert_eq!(crate::decode_event_json(&line).as_ref(), Ok(event));
+    }
+    let json = serde_json::to_string(run.engine.state()).unwrap();
+    assert!(json.contains(r#"{"EventSubProcessHost":"BpmnTask"}"#));
+    let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), json);
+    assert_eq!(restored.processes, run.engine.state().processes);
 }
 
 /// Migration keeps the trigger of a container that stays, moves a changed one

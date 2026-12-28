@@ -7,15 +7,22 @@ Only definitions with such an event sub-process are affected.
 
 - **While any member runs the previous release**, such a deployment is refused
   with a retryable `503`. Nothing is written, so a downgrade remains possible.
-- **Do not downgrade once such a definition is deployed.** The previous release
-  never arms the event sub-process and completes the container around it.
+- **Downgrade stops being possible once such a definition is deployed.** The
+  previous release would never arm the event sub-process and would complete the
+  container around it, so it refuses the storage instead:
   - A Raft log entry carrying the definition is stamped with cluster version
     26, which the previous release refuses when it reloads its log.
-  - **The journal and snapshots are not protected by the definition itself.**
-    They carry no cluster version, so a downgraded single node, or a member
-    whose log entry was already compacted into a snapshot, reads it instead of
-    refusing it. [Cluster version 25](cluster-version-25.md) has the same gap
-    (https://github.com/nanobpm/nano-bpm/issues/4814).
+  - The container is stored with an `impl_type` value (`EventSubProcessHost`)
+    that the previous release does not know. The journal, snapshots and staged
+    installs all carry it, so replay or a snapshot load fails with
+    ``unknown variant `EventSubProcessHost` ``. If the definition also needs
+    [cluster version 24](cluster-version-24.md) or
+    [25](cluster-version-25.md), the error may name `Compensating` or
+    `NestedSubProcessTool` instead.
+  - The record of an interruption (`AdHocInterrupted`) is refused in the same
+    way, never skipped.
 - **Every other definition is unaffected**: it is stored and stamped as before.
+- **Deleting the definition does not restore the downgrade**: the journal
+  still holds its deployment.
 
 Roll the whole cluster forward.

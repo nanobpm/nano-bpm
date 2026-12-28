@@ -20864,6 +20864,7 @@ fn project_event(
         | Event::AdHocCompleted { .. }
         | Event::AdHocCompletionConditionFulfilled { .. }
         | Event::AdHocInterrupted { .. }
+        | Event::AdHocCompletionDeferred { .. }
         | Event::AdHocIterated { .. }
         | Event::AdHocToolActivated { .. }
         | Event::AdHocToolCompleted { .. }

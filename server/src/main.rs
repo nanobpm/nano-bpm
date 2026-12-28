@@ -2324,6 +2324,10 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// A closure a test seam runs once.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -2622,6 +2626,10 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#4706 review): runs once, on the engine thread, inside the next
+    /// feature probe an engine starts ([`Self::required_cluster_features`]).
+    #[cfg(test)]
+    feature_probe_hook: Arc<std::sync::Mutex<Option<TestHook>>>,
     /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
     /// never completes, modelling a stalled owner, so the statistics deadline
     /// over the clustered fact-collection wait is pinned.
@@ -3707,6 +3715,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            feature_probe_hook: Arc::default(),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -4999,18 +5009,27 @@ impl ServerImpl {
         // #1933: inflate + parse runs on the blocking pool for large payloads so
         // the codec CPU never stalls the async workers other partitions'
         // replication needs; the stage timings attribute deadline misses.
-        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let req = decode_timer.finish(
-            crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
-                .await
-                .map_err(|e| (400u16, format!("malformed raft rpc: {e}"))),
-        )?;
+        // #4706 review: a large payload takes its slot before it queues there,
+        // and keeps it until the core has answered.
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
                 format!("no raft group for partition {partition} on this node"),
             )
         })?;
+        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
+        let (req, _large_slot) =
+            decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
+                crate::raft_net::DecodeError::Refused => (
+                    503u16,
+                    "too many large inbound raft rpcs are outstanding".to_string(),
+                ),
+                crate::raft_net::DecodeError::Malformed(e) => {
+                    (400u16, format!("malformed raft rpc: {e}"))
+                }
+            }))?;
+        // #4706 review: before anything queues on the core, and until it answers.
+        let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
         // leadership change could ship it onward (AppendEntries or, once the
         // enabling entry is compacted, InstallSnapshot) before the periodic
@@ -11882,9 +11901,8 @@ impl ServerImpl {
         if result.is_none()
             && let Some(node) = self.read_route(key)
         {
-            let (status, body) = self
-                .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
-                .await;
+            // The owner, or a survivor while it is unreachable (#4165, #4616).
+            let (status, body) = self.forward_instance_get(node, key).await;
             return Ok(match (status, body) {
                 (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
                     Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
@@ -11899,36 +11917,15 @@ impl ServerImpl {
                         format!("No process instance with key {key}."),
                     ))
                 }
-                (s, _) => match self.process_instance_from_replica(key).await {
-                    // #2704: the replica row is authorized like a local one.
-                    Some(chain) if !visible.admits(&chain[0].process_definition_id) => forbidden(),
-                    // The projecting owner is unreachable (a failover, #4165):
-                    // serve the instance from this node's Raft replica engine.
-                    // Ancestors come from the same replica engine (the read
-                    // model has none of the partition's rows), falling back to
-                    // the local store for a cross-partition parent.
-                    Some(chain) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                        process_instance_result(
-                            &chain[0],
-                            &readstore::RootResolver::new(|k| {
-                                chain
-                                    .iter()
-                                    .find(|r| r.key == k)
-                                    .cloned()
-                                    .or_else(|| self.store.process_instance(k))
-                            }),
-                        ),
-                    ),
-                    // No replica copy to answer from: the instance may exist on
-                    // the unreachable owner, so the answer is a retryable 503
-                    // (lifted from the 500 variant by `engine_forbidden::guard`).
-                    None => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                            ProblemKind::Unavailable,
-                            format!("peer node {node} returned status {s}"),
-                        ))
-                    }
-                },
+                // No member could answer: the instance may exist on the
+                // unreachable owner, so the answer is a retryable 503
+                // (lifted from the 500 variant by `engine_forbidden::guard`).
+                (s, _) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Unavailable,
+                        format!("peer node {node} returned status {s}"),
+                    ))
+                }
             });
         }
         // #3732: a local miss on a promoted partition asks its engine.
@@ -12362,7 +12359,7 @@ impl ServerImpl {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            tokio::time::timeout(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -15693,6 +15690,8 @@ impl ServerImpl {
     /// re-elected (#2130). A follower owner keeps projecting the committed
     /// entries it applies, so its read model stays current; while the owner
     /// is down the forward fails rather than claiming the instance is absent.
+    /// A process-instance read then falls back to the surviving members
+    /// ([`Self::forward_instance_get`]).
     /// The one exception is a manually promoted observer (#3732), which
     /// projects every partition it leads into its own shard
     /// ([`Self::projects_promoted_partition`]).
@@ -20869,11 +20868,8 @@ impl ServerImpl {
                 return !self.deploys_through_raft();
             };
             matches!(
-                tokio::time::timeout(
-                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
-                )
-                .await,
+                tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                    .await,
                 Ok(Ok(_))
             )
         };
@@ -20970,8 +20966,8 @@ impl ServerImpl {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
-                "the read model cannot confirm its projection (exporter stopped or partition \
-                 engine unavailable); retry later"
+                "the read model cannot confirm its projection (exporter stopped or \
+                 hard-paused, or partition engine unavailable); retry later"
                     .to_string(),
             )),
             Err(_) => Err((
@@ -21123,7 +21119,7 @@ impl ServerImpl {
         if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
+        match tokio::time::timeout(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -29413,8 +29409,9 @@ impl ServerImpl {
     /// recorded the v2 latch (its log then carries v2 ack output).
     ///
     /// `None` = UNKNOWN: some partition's engine actor is dead or did not answer
-    /// within [`ENGINE_HEALTH_PROBE_BOUND`]. The probe is bounded and uses
-    /// `try_with` (never the panicking `with`), because it runs on the
+    /// within [`ENGINE_HEALTH_PROBE_BOUND`], or too many abandoned probes are
+    /// still queued on it (#4706 review). The probe is bounded and uses
+    /// `try_probe_within` (never the panicking `with`), because it runs on the
     /// partition-recovery path (`raft_transport_for_start`) BEFORE a failed
     /// actor is replaced — a panic there would unwind the recovery supervisor,
     /// a wedged actor would block it. Callers that admit peers must fail closed
@@ -29507,9 +29504,17 @@ impl ServerImpl {
                 unknown = true;
                 continue;
             }
-            match tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
+            #[cfg(test)]
+            let hook = Arc::clone(&self.feature_probe_hook);
+            match handle
+                .try_probe_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                    #[cfg(test)]
+                    {
+                        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let engine = journal.engine();
                     let flags = [
                         engine.replicated_lenient_completion(),
@@ -29651,11 +29656,10 @@ impl ServerImpl {
                         activated,
                         unknown_activated,
                     )
-                }),
-            )
-            .await
+                })
+                .await
             {
-                Ok(Some((flags, caps, latched, unknown_activated))) => {
+                Some((flags, caps, latched, unknown_activated)) => {
                     if unknown_activated {
                         unknown = true;
                     }
@@ -29681,7 +29685,7 @@ impl ServerImpl {
                         }
                     }
                 }
-                Ok(None) | Err(_) => unknown = true,
+                None => unknown = true,
             }
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
@@ -31089,11 +31093,7 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(
-                DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                part.raft.ensure_linearizable()
-            )
-            .await,
+            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -35442,7 +35442,9 @@ impl ServerImpl {
         // Each hop resolves through its key's owner (#3206 review): a call
         // activity's parent can live on another partition, so a local-only
         // walk would 404 or truncate the chain on a cluster.
-        let first = match self.call_hierarchy_node(key).await {
+        // #4706 review: an owner that failed one hop is not waited on again.
+        let mut owners_down = std::collections::BTreeSet::new();
+        let first = match self.call_hierarchy_node(key, &mut owners_down).await {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
@@ -35466,7 +35468,7 @@ impl ServerImpl {
             if chain.iter().any(|n| n.key == parent_key) {
                 break;
             }
-            match self.call_hierarchy_node(parent_key).await {
+            match self.call_hierarchy_node(parent_key, &mut owners_down).await {
                 Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
                 Ok(Some(parent)) => chain.push(parent),
                 // A parent whose history is gone ends the chain at the
@@ -35500,11 +35502,17 @@ impl ServerImpl {
 
     /// One call-hierarchy hop (#3206 review): `key`'s instance from this
     /// node's read model, or from its owner's ([`Self::read_route`]) over the
-    /// existing `GetByKey { ProcessInstance }` read. `Ok(None)` = unknown
+    /// existing `GetByKey { ProcessInstance }` read, or a survivor's fenced
+    /// answer: a lagging row could name the process the instance migrated
+    /// away from, and so expose the chain (#4706 review). `Ok(None)` = unknown
     /// instance; `Err` = the owner could not answer (never shown as absent).
     /// Definitions are replicated to every node, so the gateway resolves the
     /// definition name itself.
-    async fn call_hierarchy_node(&self, key: u64) -> Result<Option<CallHierarchyNode>, String> {
+    async fn call_hierarchy_node(
+        &self,
+        key: u64,
+        owners_down: &mut std::collections::BTreeSet<u32>,
+    ) -> Result<Option<CallHierarchyNode>, String> {
         let Some(owner) = self.read_route(key) else {
             return Ok(self
                 .store
@@ -35517,7 +35525,7 @@ impl ServerImpl {
                 }));
         };
         let (status, body) = self
-            .forward_get(owner, crate::falcon::ReadKind::ProcessInstance, key)
+            .forward_instance_get_with(owner, key, owners_down, replica_read::LegacyLeader::Refused)
             .await;
         call_hierarchy_node_from_owner(owner, status, body)
     }

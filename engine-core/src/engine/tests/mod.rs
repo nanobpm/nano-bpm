@@ -10,6 +10,7 @@ use crate::ActivateElementInstruction;
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
 mod adhoc_compensation;
+mod adhoc_completion_wait;
 mod adhoc_container_outputs;
 mod adhoc_drain_scaling;
 mod adhoc_event_subprocess;

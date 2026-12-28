@@ -350,7 +350,7 @@ fn gated(compensating: bool) -> ProcessDefinition {
 
 /// Each container's stored `impl_type`, by container id.
 #[cfg(feature = "serde")]
-fn stored_impl_types(record: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+pub(super) fn stored_impl_types(record: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
     record["ProcessDeployed"]["process"]["adhoc"]
         .as_array()
         .unwrap()
@@ -426,7 +426,7 @@ fn the_fence_round_trips_and_reads_the_unreleased_form() {
     }
 }
 
-/// The defect class of #4730 and #4814: each model capability has a variant in
+/// The defect class of #4730, #4814 and #4717: each model capability has a variant in
 /// the stored form that a release without the capability cannot decode. The
 /// journal and snapshots have no other protection.
 #[cfg(feature = "serde")]
@@ -452,6 +452,10 @@ fn every_model_capability_is_fenced_in_the_stored_form() {
                     "Compensating",
                 )
             }
+            ADHOC_EVENT_SUBPROCESS_CAPABILITY => (
+                super::adhoc_event_subprocess::hosting(""),
+                "EventSubProcessHost",
+            ),
             NESTED_ADHOC_SUBPROCESS_CAPABILITY => (nested("p"), "NestedSubProcessTool"),
             other => panic!("`{other}` needs a fence in the stored form (#4814)"),
         };

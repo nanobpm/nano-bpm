@@ -808,6 +808,20 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             }
         }
 
+        // The container completes once the tools that hold it open drain.
+        Event::AdHocCompletionDeferred {
+            instance_key,
+            container_key,
+        } => {
+            if let Some(adhoc) = state
+                .instances
+                .get_mut(instance_key)
+                .and_then(|i| i.adhoc_instances.get_mut(container_key))
+            {
+                adhoc.completing = true;
+            }
+        }
+
         // The ad-hoc container's agent job re-emitted for the next turn: bump the
         // iteration counter.
         Event::AdHocIterated {

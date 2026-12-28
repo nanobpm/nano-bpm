@@ -1835,11 +1835,11 @@ pub struct AdHocSubProcessDef {
     /// definition instead (#4730, `adhoc_wire`).
     ///
     /// The container is serialized only as part of its [`ProcessDefinition`]:
-    /// whether it needs the second fence depends on the element graph (#4814).
+    /// whether it needs the other fences depends on the element graph (#4814).
     pub compensation: bool,
 }
 
-/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814).
+/// The persisted form of [`AdHocSubProcessDef`] (#4730, #4814, #4717).
 ///
 /// A release that predates in-container compensation ignores an unknown
 /// field, so a plain `compensation: true` would let a downgraded binary reload
@@ -1854,10 +1854,14 @@ pub struct AdHocSubProcessDef {
 /// same way: such a binary decodes the shape but takes the tool's flow scope
 /// to be the outer container. That shape has no flag. Its fence is derived
 /// while writing from the predicate behind the `adhoc-nested-subprocess-v1`
-/// capability, and only unwrapped while reading. A container that needs
-/// neither fence keeps the previous form byte for byte.
+/// capability, and only unwrapped while reading. A container with an event
+/// sub-process directly inside it (#4717), which such a binary would never arm,
+/// is fenced in the same way. A container that needs no fence keeps the
+/// previous form byte for byte.
 #[cfg(feature = "serde")]
 mod adhoc_wire {
+    use std::collections::BTreeSet;
+
     use super::{
         AdHocImplementationType, AdHocInnerFlow, AdHocSubProcessDef, AdHocTool, ElementId,
         ProcessDefinition,
@@ -1872,6 +1876,9 @@ mod adhoc_wire {
         /// The container is nested and has an embedded sub-process tool
         /// (#4814). Inside `Compensating` when both apply.
         NestedSubProcessTool(Box<ImplType>),
+        /// An event sub-process sits directly in the container (#4717).
+        /// Innermost when another fence applies too.
+        EventSubProcessHost(Box<ImplType>),
     }
 
     impl Default for ImplType {
@@ -1895,7 +1902,9 @@ mod adhoc_wire {
                 Self::JobWorker => (AdHocImplementationType::JobWorker, false),
                 Self::BpmnTask => (AdHocImplementationType::BpmnTask, false),
                 Self::Compensating(inner) => (inner.unfence().0, true),
-                Self::NestedSubProcessTool(inner) => inner.unfence(),
+                Self::NestedSubProcessTool(inner) | Self::EventSubProcessHost(inner) => {
+                    inner.unfence()
+                }
             }
         }
     }
@@ -1927,15 +1936,30 @@ mod adhoc_wire {
 
     /// The persisted form of `process`'s containers.
     pub fn containers(process: &ProcessDefinition) -> Vec<Def> {
+        if process.adhoc.is_empty() {
+            return Vec::new();
+        }
+        // Collected once: every write of the definition passes here.
+        let hosts: BTreeSet<&str> = process.event_subprocess_hosts().collect();
         process
             .adhoc
             .iter()
-            .map(|c| Def::new(c.clone(), process.has_nested_subprocess_tool(c)))
+            .map(|c| {
+                Def::new(
+                    c.clone(),
+                    process.has_nested_subprocess_tool(c),
+                    hosts.contains(c.container_id.as_str()),
+                )
+            })
             .collect()
     }
 
     impl Def {
-        fn new(def: AdHocSubProcessDef, nested_subprocess_tool: bool) -> Self {
+        fn new(
+            def: AdHocSubProcessDef,
+            nested_subprocess_tool: bool,
+            hosts_event_subprocess: bool,
+        ) -> Self {
             let AdHocSubProcessDef {
                 container_id,
                 impl_type,
@@ -1949,6 +1973,9 @@ mod adhoc_wire {
                 compensation,
             } = def;
             let mut impl_type = ImplType::plain(impl_type);
+            if hosts_event_subprocess {
+                impl_type = ImplType::EventSubProcessHost(Box::new(impl_type));
+            }
             if nested_subprocess_tool {
                 impl_type = ImplType::NestedSubProcessTool(Box::new(impl_type));
             }
@@ -2363,12 +2390,20 @@ impl ProcessDefinition {
         matched.into_iter()
     }
 
-    /// Whether an event sub-process sits directly in `scope`.
+    /// The scope each event sub-process sits directly in; none for one at the
+    /// process level.
+    fn event_subprocess_hosts(&self) -> impl Iterator<Item = &str> {
+        self.elements
+            .values()
+            .filter(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }))
+            .filter_map(|e| e.parent.as_deref())
+    }
+
+    /// Whether an event sub-process sits directly in `scope`. For an ad-hoc
+    /// container this is what needs the `adhoc-event-subprocess-v1` capability
+    /// and the fence in the stored form (#4717).
     pub fn hosts_event_subprocess(&self, scope: &str) -> bool {
-        self.elements.values().any(|e| {
-            e.parent.as_deref() == Some(scope)
-                && matches!(e.kind, ElementKind::EventSubProcess { .. })
-        })
+        self.event_subprocess_hosts().any(|host| host == scope)
     }
 
     /// Upgrades the historical agent-only model shape without changing event

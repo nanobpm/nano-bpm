@@ -144,6 +144,13 @@ every member advertises `adhoc-compensation-v1`, and a downgraded binary refuses
 storage that holds one ([cluster version 24](upgrading/cluster-version-24.md)). Pinned by
 `engine/tests/adhoc_compensation.rs`.
 
+**Deviation:** Camunda rejects an activation (`INVALID_STATE`) once the ad-hoc
+sub-process is no longer active, for example while its `end` listeners run. Nano
+accepts it: the container waits for the new tool, then runs its `end` listeners
+again before it completes (#4779). In a replicated group this holds once
+every member advertises `adhoc-completion-wait-v1`. Pinned by
+`engine/tests/adhoc_completion_wait.rs`.
+
 An event sub-process directly inside an ad-hoc sub-process is **executed**
 (https://github.com/nanobpm/nano-bpm/issues/4717). As in Camunda it is not a tool:
 neither it nor its body can be activated by id. Its trigger is armed while the
@@ -158,8 +165,9 @@ running one too. Compensation and escalation throws are allowed inside it.
 `activityRef` does not reach the activities completed in the enclosing scope, here
 the finished tools (https://github.com/nanobpm/nano-bpm/issues/4798). During a
 rolling upgrade, such a definition needs every member to advertise
-`adhoc-event-subprocess-v1`; do not downgrade once one is deployed
-([cluster version 26](upgrading/cluster-version-26.md)). Pinned by `engine/tests/adhoc_event_subprocess.rs`.
+`adhoc-event-subprocess-v1`, and a downgraded binary refuses storage that holds
+one ([cluster version 26](upgrading/cluster-version-26.md)). Pinned by
+`engine/tests/adhoc_event_subprocess.rs`.
 
 | Element | Status | Evidence |
 |---|---|---|

@@ -23,7 +23,8 @@
 //! unknown field, so also persist it where they fail to decode, as
 //! `AdHocSubProcessDef::compensation` is (#4730). The same holds for a gated
 //! SHAPE made of released variants, as [`NESTED_ADHOC_SUBPROCESS_CAPABILITY`]
-//! is (#4814). The journal and snapshots carry no cluster version.
+//! (#4814) and [`ADHOC_EVENT_SUBPROCESS_CAPABILITY`] (#4717) are. The journal
+//! and snapshots carry no cluster version.
 //!
 //! **Audit of the pre-registry additions (#3014).** Error end events
 //! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in

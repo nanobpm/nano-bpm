@@ -465,6 +465,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::AdHocToolCompleted { .. }
         | Event::AdHocCompletionConditionFulfilled { .. }
         | Event::AdHocInterrupted { .. }
+        | Event::AdHocCompletionDeferred { .. }
         | Event::AdHocIterated { .. }
         | Event::AdHocCompleted { .. } => element::apply_element(state, event),
         Event::JobCreated { .. }
