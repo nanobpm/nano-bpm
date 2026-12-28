@@ -49,7 +49,16 @@ pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::ProcessInstanceRow)> =
         matched.into_iter().map(|inst| (inst.key, inst)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    // Cursors pin a mutable sort field's value (#4638), so a boundary row
+    // whose `state` or `hasIncident` changes between pages does not move the
+    // walk.
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "processInstanceKey",
+        |inst, field| process_instance_sort_val(inst, field),
+    )?;
     // Build result models only for the returned page, never the whole
     // (potentially very large) matched set. One memoised root resolver spans
     // the page so instances sharing a parent chain walk it once.

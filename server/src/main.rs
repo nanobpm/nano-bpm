@@ -26,6 +26,7 @@ macro_rules! page_or_400 {
 }
 
 mod archive_target;
+mod backlog_shed;
 mod base_copy_trigger;
 mod capability_latches;
 mod config_file;
@@ -43,6 +44,10 @@ mod instance_collection;
 mod instance_collection_tests;
 mod instance_statistics;
 mod keep_alive;
+#[cfg(any(test, feature = "console"))]
+mod owner_incident_lookup;
+#[cfg(test)]
+mod owner_incident_lookup_tests;
 mod read_authz;
 mod standby;
 #[cfg(test)]
@@ -168,7 +173,7 @@ use http::StatusCode;
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{fence, peer, raft, raft_logstore, raft_net};
 pub(crate) use nano_server_runtime::{
-    backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
+    backlog_cap, backpressure, cluster, cmd_profile, deepthi, drain_guard, partition, placement,
     recovery_throttle, runtime_config,
 };
 // The storage layer was extracted into the `nano-server-storage` library crate
@@ -2501,22 +2506,8 @@ pub struct ServerImpl {
     /// servo bands against it (pacing submission credits to hold the backlog here in
     /// both SLA modes) and the post-credit backlog shed fires only above it — the
     /// single throttle both the client and server converge on. See
-    /// [`Self::backlog_shed_level`].
+    /// [`Self::backlog_shed_cap`].
     effective_backlog_cap: Arc<AtomicUsize>,
-    /// The live **memory-only** backlog backstop: the count of active instances the
-    /// remaining resident-memory headroom can hold before the watermark
-    /// (`active_backlog + (mem_watermark − resident)/NOMINAL_ACTIVE_BYTES`), clamped
-    /// to `[backlog_cap_floor, backlog_cap_ceiling]`. This is what the post-credit
-    /// active-backlog shed fires against — deliberately **not** the latency-clamped
-    /// `effective_backlog_cap`. The completion-paced credit servo owns the latency
-    /// operating band (it holds the backlog at `effective_backlog_cap` + its burst
-    /// envelope); the shed must sit *above* that envelope so it never collides with
-    /// the servo — it only bites when the servo has failed to hold and memory is
-    /// genuinely filling (or a create burst bypassed the credit window). When memory
-    /// is abundant this sits at the ceiling (shed effectively off, servo in charge);
-    /// as RAM fills it shrinks toward the current backlog (memory protection kicks
-    /// in). `0` when the backlog cap is disabled. Recomputed each ~1 Hz monitor tick.
-    backlog_shed_cap: Arc<AtomicUsize>,
     /// Lower bound for the unified setpoint (`effective_backlog_cap`): the memory
     /// clamp can pull the setpoint down, but never below this (the governor knee
     /// floor, or the fixed cap's floor). `0` when the backlog cap is disabled.
@@ -3493,10 +3484,6 @@ impl ServerImpl {
         // The unified setpoint, recomputed each monitor tick. Seed at 0 (no clamp)
         // until the first tick folds in the live latency + memory signals.
         let effective_backlog_cap = Arc::new(AtomicUsize::new(0));
-        // The memory-only shed backstop, recomputed each tick. Seed at the ceiling
-        // (shed effectively off) so the servo owns admission until the first memory
-        // sample lands — never shed before we know the live headroom.
-        let backlog_shed_cap = Arc::new(AtomicUsize::new(backlog_cap_ceiling));
         // The recovery admission cap, published by the adaptive recovery throttle
         // each monitor tick. Seed at 0 (no clamp) — only engages inside a recovery
         // window with a saturating Raft-log disk.
@@ -3701,7 +3688,6 @@ impl ServerImpl {
             backlog_cap_ceiling,
             recovery_backlog_cap,
             effective_backlog_cap,
-            backlog_shed_cap,
             runnable_backlog,
             active_worker_cap,
             admission_max_create_queue,
@@ -11587,12 +11573,13 @@ impl ServerImpl {
         // JobNoRetries incident whose parked job is out of retries (Operate's incident "Retry"):
         // grant that job a single retry, then resolve again. The read model is consulted ONLY to
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
-        let job_key = self
-            .store
-            .incident(incident_key)
-            .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
-            .and_then(|i| i.job_key);
-        let Some(job_key) = job_key else {
+        let parked = match self.parked_job_of_incident(incident_key).await {
+            Ok(parked) => parked,
+            // The owner lookup itself failed (e.g. the owner is down): surface that,
+            // not the engine's refusal, so a retryable 503 stays retryable.
+            Err(outcome) => return outcome,
+        };
+        let Some(job_key) = parked else {
             // Not a job-exhaustion incident (or its job isn't in the read model): the engine's
             // refusal stands, verbatim.
             return Out::NotResolvable(refusal);
@@ -34067,129 +34054,6 @@ impl ServerImpl {
         self.inflight.load(Ordering::Relaxed) as i64
     }
 
-    /// Recomputes the unified admission caps from the live latency + memory signals
-    /// and stores them. Called each ~1 Hz monitor tick. Returns the servo setpoint
-    /// ([`Self::effective_backlog_cap`]). This is the single throttle the whole
-    /// system converges on:
-    ///
-    /// * `latency_cap` = the backlog governor's live output (the latency knee). Only
-    ///   participates in `SlaMode::Latency`; admission mode prefers admitting over
-    ///   bounding latency, so there the servo paces on memory alone.
-    /// * `memory_cap` = the current backlog plus the number of additional nominal
-    ///   active instances that fit in the remaining memory headroom before the
-    ///   resident watermark. As RAM fills this shrinks toward the current backlog.
-    ///
-    /// Two caps come out of it, and keeping them separate is what stops the servo
-    /// and the shed from colliding (the collision that caused the goodput collapse):
-    /// * **servo setpoint** = `min(latency_cap, memory_cap)` clamped to
-    ///   `[floor, ceiling]` — the completion-paced credit servo bands against this,
-    ///   so it owns the latency operating band.
-    /// * **shed backstop** = `memory_cap` alone, clamped — the post-credit shed fires
-    ///   against this. Because it excludes the (low, latency-pinned) latency term it
-    ///   sits *above* the servo's burst envelope, so the shed only bites when memory
-    ///   is genuinely filling or a burst bypassed the credit window — never inside
-    ///   the servo's normal operating range.
-    ///
-    /// Both are `0` (disabled) when the backlog cap is off, leaving the servo on its
-    /// absolute band and the shed following the raw governor cap.
-    fn refresh_effective_backlog_cap(&self, active_backlog: i64) -> usize {
-        // The recovery throttle's cap (0 = no clamp) is honoured in *both* SLA modes
-        // and even when the general backlog cap is off — it is a recovery liveness
-        // rail, not a latency policy.
-        let recovery_cap = self.recovery_backlog_cap.load(Ordering::Relaxed);
-        let ceiling = self.backlog_cap_ceiling;
-        if ceiling == 0 {
-            // General backlog cap disabled (Off): no latency/memory setpoint. Still
-            // honour a live recovery clamp so intake is paced while the failover disk
-            // saturates; the drain servo bands against the published setpoint.
-            self.effective_backlog_cap
-                .store(recovery_cap, Ordering::Relaxed);
-            self.backlog_shed_cap.store(0, Ordering::Relaxed);
-            return recovery_cap;
-        }
-        let latency_cap = self.backlog_cap.load(Ordering::Relaxed);
-        let latency_component = if self.sla_mode.get().sheds_for_latency() && latency_cap > 0 {
-            latency_cap
-        } else {
-            usize::MAX
-        };
-        let memory_cap = if self.mem_watermark_bytes > 0 {
-            let used = self.mem_pressure_bytes.load(Ordering::Relaxed);
-            let headroom_bytes = self.mem_watermark_bytes.saturating_sub(used);
-            let headroom_insts = (headroom_bytes / NOMINAL_ACTIVE_BYTES) as usize;
-            (active_backlog.max(0) as usize).saturating_add(headroom_insts)
-        } else {
-            usize::MAX
-        };
-        // Recovery clamp joins the setpoint min (below `ceiling`, above `floor`). A
-        // `0` recovery cap means no clamp (treated as unbounded here).
-        let recovery_component = if recovery_cap > 0 {
-            recovery_cap
-        } else {
-            usize::MAX
-        };
-        // Servo setpoint: latency ∧ memory ∧ recovery. Shed backstop: memory only
-        // (sits above the servo's operating band so it cannot collide with the
-        // credit servo).
-        let eff = latency_component
-            .min(memory_cap)
-            .min(recovery_component)
-            .clamp(self.backlog_cap_floor, ceiling);
-        let shed = memory_cap.clamp(self.backlog_cap_floor, ceiling);
-        self.effective_backlog_cap.store(eff, Ordering::Relaxed);
-        self.backlog_shed_cap.store(shed, Ordering::Relaxed);
-        eff
-    }
-
-    /// The active-backlog / create-backlog shed threshold: the live memory-only
-    /// backstop ([`Self::backlog_shed_cap`]), which sits above the completion-paced
-    /// credit servo's operating band so the shed is a memory/burst backstop, not a
-    /// latency rail that collides with the servo. Falls back to the raw governor cap
-    /// when there is no active backstop (backlog cap disabled, or the first monitor
-    /// tick has not run yet).
-    fn backlog_shed_level(&self) -> usize {
-        let shed = self.backlog_shed_cap.load(Ordering::Relaxed);
-        if shed > 0 {
-            shed
-        } else {
-            self.backlog_cap.load(Ordering::Relaxed)
-        }
-    }
-
-    /// Trailing sentence for an active-backlog / create-backlog shed message that
-    /// explains *why* the cap is what it is — so an operator isn't left staring at
-    /// a shed threshold they never configured. In `Auto` mode the cap is the live
-    /// output of the actor-saturation **compressor**, so we name it as auto-tuned,
-    /// give its floor/ceiling bounds, and report the current engine-actor saturation
-    /// ρ vs its target plus the backlog trend that drove the last adjustment. In
-    /// `Fixed`/`Off` mode the cap is a plain operator setting, so we just point at
-    /// the tuning lever.
-    fn backlog_cap_explainer(&self) -> String {
-        let Some(gov) = &self.backlog_gov else {
-            return " This is a fixed cap (NANOBPMN_ADMISSION_MAX_BACKLOG); \
-                    raise it, or set NANOBPMN_SLA_MODE=admission to accept latency \
-                    instead of shedding. Retry after a backoff."
-                .to_string();
-        };
-        let rho = gov.obs().rho_permille.load(Ordering::Relaxed);
-        let target = gov.obs().rho_target_permille.load(Ordering::Relaxed);
-        let growth = gov.obs().growth_per_s.load(Ordering::Relaxed);
-        let bounds = format!(
-            " This cap is auto-tuned by the actor-saturation compressor (floor {}, \
-             ceiling {} runnable jobs); it clamps intake when the engine actor is \
-             saturated (ρ {:.2} vs target {:.2}) AND the backlog is rising ({growth:+}/s)",
-            gov.floor(),
-            gov.ceiling(),
-            rho as f64 / 1000.0,
-            target as f64 / 1000.0,
-        );
-        format!(
-            "{bounds}. Retry after a backoff, set NANOBPMN_ADMISSION_MAX_BACKLOG \
-             for a fixed cap, or NANOBPMN_SLA_MODE=admission to accept latency instead \
-             of shedding."
-        )
-    }
-
     /// The shared create admission policy (#932): the backpressure
     /// concurrency gate followed by the active-backlog [`Self::admission_shed`]
     /// rails. Every endpoint that creates process instances must consult this
@@ -34255,19 +34119,18 @@ impl ServerImpl {
             return Some(reason);
         }
         let cq_limit = self.admission_max_create_queue;
-        // Post-credit backlog shed threshold: a burst backstop a margin *above* the
-        // unified admission setpoint (the servo's operating band), not the raw
-        // governor cap — so the completion-paced credit servo holds the backlog and
-        // this shed only catches an overshoot the credit throttle could not.
-        let backlog_limit = self.backlog_shed_level();
-        let latency_mode = self.sla_mode.get().sheds_for_latency();
+        // Post-credit backlog shed: a burst backstop *above* the unified admission
+        // setpoint (the servo's operating band), not the raw governor cap — so the
+        // completion-paced credit servo holds the backlog and this shed only catches
+        // an overshoot the credit throttle could not. See `backlog_shed_cap`.
+        let backlog_rail = self.backlog_rail_armed();
         // The standing create-queue depth (submitted-but-not-yet-applied creates)
         // is the backlog that actually grows under overload — completion-priority
         // makes creates yield, so this queue is where excess arrival piles up and
         // holds resident memory. Both the memory rail and the latency rail key off
         // it. Computed at most once, and only when a rail that needs it is armed,
         // so the fully-unconfigured hot path stays a few relaxed atomic loads.
-        let need_create_queue = cq_limit > 0 || (latency_mode && backlog_limit > 0);
+        let need_create_queue = cq_limit > 0 || backlog_rail;
         let create_queue = if need_create_queue {
             self.engine.pending_create_queue()
         } else {
@@ -34296,25 +34159,29 @@ impl ServerImpl {
         // bites for fast create->complete workloads: their runnable backlog drains
         // as fast as it's created, so bounding the create queue bounds
         // create->apply latency, the dominant queue an overloaded producer waits
-        // behind. In `AdmissionBacklog::Auto` mode `backlog_limit` is retuned live
-        // by the backlog governor to sit just left of the throughput knee.
-        if latency_mode && backlog_limit > 0 {
-            let backlog = self.runnable_backlog.load(Ordering::Relaxed);
-            if backlog >= backlog_limit {
-                probe.record("active_backlog");
-                return Some(format!(
-                    "Admission control: {backlog} runnable jobs at or above the \
-                     active-backlog cap of {backlog_limit}.{}",
-                    self.backlog_cap_explainer()
-                ));
-            }
-            if create_queue >= backlog_limit {
-                probe.record("create_backlog");
-                return Some(format!(
-                    "Admission control: create backlog {create_queue} at or above the \
-                     active-backlog cap of {backlog_limit}.{}",
-                    self.backlog_cap_explainer()
-                ));
+        // behind.
+        if backlog_rail {
+            let resident = self.mem_pressure_bytes.load(Ordering::Relaxed);
+            let runnable = self.runnable_backlog.load(Ordering::Relaxed);
+            let shed = self
+                .backlog_shed(
+                    probe,
+                    "active_backlog",
+                    || format!("{runnable} runnable jobs"),
+                    runnable,
+                    resident,
+                )
+                .or_else(|| {
+                    self.backlog_shed(
+                        probe,
+                        "create_backlog",
+                        || format!("create backlog {create_queue}"),
+                        create_queue,
+                        resident,
+                    )
+                });
+            if shed.is_some() {
+                return shed;
             }
         }
         // Exporter-queue backpressure is now a graded Tier-1 input (the export
@@ -41229,6 +41096,14 @@ impl ShedProbe {
             ShedProbe::Observe => crate::metrics::record_admission_shed_probe(reason),
         }
     }
+
+    /// The `evaluation` label of `nanobpm_admission_backlog_shed_total`.
+    fn label(self) -> &'static str {
+        match self {
+            ShedProbe::Enforce => "enforce",
+            ShedProbe::Observe => "observe",
+        }
+    }
 }
 
 /// The create-admission rejection message while the node is in disk-pressure
@@ -42738,6 +42613,12 @@ async fn main() {
     // Validated under the lock, so a concurrent `standby attach` cannot
     // start a pull here between the check and the lock (#4455 review).
     base_copy_trigger::check_restored_copies(journal_path.as_deref(), db_path.as_deref());
+    // Not before those checks: they refuse a node whose documents are gone.
+    if let Err(e) = documents::store().create_dir() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // A standby source (#4330) opens the internal listener on a single node.
     let standby_source =
         standby::source_plan_or_exit(partition_count_from_env(), journal_path.as_deref());
@@ -44968,8 +44849,34 @@ async fn main() {
                     // recovery) from the live signals, publish it, and band the servo
                     // against it so intake is paced to the *current* cap in both SLA
                     // modes.
-                    let effective_cap = monitor_server.refresh_effective_backlog_cap(backlog);
+                    let setpoint = monitor_server.refresh_effective_backlog_cap(backlog);
+                    let effective_cap = setpoint.map_or(0, |c| c.cap);
                     crate::metrics::set_admission_limit("backlog_effective", effective_cap as i64);
+                    // The shed caps for the runnable backlog and the create
+                    // queue, each from its own count, and which term binds each
+                    // cap (#4353).
+                    let shed_caps = monitor_server.published_backlog_shed_caps(
+                        monitor_server.runnable_backlog.load(Ordering::Relaxed),
+                        monitor_server.engine.pending_create_queue(),
+                        monitor_server.mem_pressure_bytes.load(Ordering::Relaxed),
+                    );
+                    for (_, limit, resolved) in shed_caps {
+                        crate::metrics::set_admission_limit(
+                            limit,
+                            resolved.map_or(0, |c| c.cap as i64),
+                        );
+                    }
+                    let caps = std::iter::once(("setpoint", setpoint))
+                        .chain(shed_caps.iter().map(|&(cap, _, resolved)| (cap, resolved)));
+                    for (cap, resolved) in caps {
+                        for term in backlog_cap::BacklogCapTerm::ALL {
+                            crate::metrics::set_backlog_cap_term(
+                                cap,
+                                term.label(),
+                                resolved.is_some_and(|c| c.term == term),
+                            );
+                        }
+                    }
 
                     let decision = drain_sm.observe(crate::drain_guard::DrainSample {
                         completes_per_sec,
