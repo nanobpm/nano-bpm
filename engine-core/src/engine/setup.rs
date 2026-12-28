@@ -128,6 +128,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
             scope_teardown_stage_cleanup: true,
+            adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
@@ -418,6 +419,15 @@ impl Engine {
     /// host turns it off, so every replica switches on the activation latch.
     pub fn set_scope_teardown_stage_cleanup(&mut self, enabled: bool) {
         self.scope_teardown_stage_cleanup = enabled;
+    }
+
+    /// Sets whether every ad-hoc container waits for its running tools
+    /// (#4779) without the partition having activated
+    /// [`super::ADHOC_COMPLETION_WAIT_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_completion_waits(&mut self, enabled: bool) {
+        self.adhoc_completion_waits = enabled;
     }
 
     /// Sets whether a modification releases the ad-hoc tools it terminates
@@ -1409,6 +1419,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
             scope_teardown_stage_cleanup: true,
+            adhoc_completion_waits: true,
             adhoc_terminated_tool_release: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
