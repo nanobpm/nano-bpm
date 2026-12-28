@@ -1548,10 +1548,13 @@ impl ProcessAcc {
             // leaf activities.
             if !pruned.is_empty() {
                 // A nested ad-hoc container is itself pruned, so a compensation
-                // handler inside it is contained in the nearest ancestor that
-                // stays in the graph (#633).
-                let handler_parents: BTreeMap<String, Option<String>> = wired_handler_ids
+                // handler (#633) or an embedded sub-process tool (#4729) inside
+                // it is contained in the nearest ancestor that stays in the
+                // graph. The tool's real flow scope is its catalog container:
+                // read it through `ProcessDefinition::flow_scope_of`.
+                let retained_parents: BTreeMap<String, Option<String>> = wired_handler_ids
                     .iter()
+                    .chain(&subprocess_tool_ids)
                     .filter(|h| {
                         parent_of
                             .get(h.as_str())
@@ -1566,7 +1569,7 @@ impl ProcessAcc {
                     })
                     .collect();
                 for n in &mut self.nodes {
-                    if let Some(parent) = handler_parents.get(&n.id) {
+                    if let Some(parent) = retained_parents.get(&n.id) {
                         n.parent = parent.clone();
                     }
                 }

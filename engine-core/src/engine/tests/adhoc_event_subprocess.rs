@@ -704,6 +704,32 @@ fn a_modification_that_ends_the_last_tool_leaves_it_running() {
     run.finish();
 }
 
+/// A modification cannot start a tool directly in such a container: it would
+/// run without the container's bookkeeping (#4729).
+#[test]
+fn a_modification_cannot_activate_a_tool_directly_in_its_container() {
+    let sub = format!(
+        r#"<bpmn:subProcess id="sub">{}</bpmn:subProcess>"#,
+        job_task("S")
+    );
+    let inner = job_task("A") + &sub + &handler_esp(false, NON_INTERRUPTING_SIGNAL);
+    let mut run = Run::start(parse(&adhoc(&declarative(r#"["A"]"#), &inner)));
+    let result = run.engine.apply_command(Command::ModifyInstance {
+        instance_key: run.inst,
+        activate_instructions: vec![crate::command::ActivateElementInstruction {
+            element_id: "sub".to_string(),
+            ..Default::default()
+        }],
+        terminate_instructions: vec![],
+        terminate_element_ids: vec![],
+        move_instructions: vec![],
+    });
+    let reason = format!("{:?}", result.unwrap_err());
+    assert!(reason.contains("directly inside the ad-hoc"), "{reason}");
+    run.complete("A");
+    run.finish();
+}
+
 fn conditional(expr: &str) -> String {
     format!(
         "<bpmn:conditionalEventDefinition><bpmn:condition>={expr}</bpmn:condition></bpmn:conditionalEventDefinition>"
