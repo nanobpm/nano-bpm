@@ -535,7 +535,8 @@ test("a failed scenario aborts the in-flight awaitCompletion create (no hang unt
     };
     await assert.rejects(() => runScenario(backend, scenario));
     const started = Date.now();
-    await backend.close();
+    // The instance never yielded a job, so cleanup cannot confirm it is gone.
+    await assert.rejects(() => backend.close(), BackendCleanupError);
     // The create must have been aborted client-side: the server sees the socket close.
     if (!createReq.destroyed) await once(createReq, "close");
     assert.ok(Date.now() - started < 2000, "create was not aborted by cleanup");
@@ -1661,3 +1662,115 @@ test("the CLI exits non-zero and lists a scenario that failed to deploy (#4815)"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * A fake Camunda for a run of scenario `bad` followed by `next`. `bad` creates
+ * (or message-starts) an instance and then fails in its only step; `routes`
+ * overrides the answers of single endpoints while `bad` is played. An answer is
+ * `[status, body]`, or null for a request that never gets one.
+ */
+async function runPastFailure(routes, bad = {}) {
+  const deployed = [];
+  const cancelled = [];
+  const paths = [];
+  const server = createServer((req, res) => {
+    const path = req.url.replace(/^\/v2/, "");
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      paths.push(path);
+      if (path === "/deployments") deployed.push(/<(bad|next)\/>/.exec(body)[1]);
+      const cancel = /^\/process-instances\/(\d+)\/cancellation$/.exec(path);
+      if (cancel) cancelled.push(cancel[1]);
+      const route = cancel ? "cancel" : path;
+      const answer =
+        deployed.at(-1) !== "next" && Object.hasOwn(routes, route)
+          ? routes[route]
+          : [200, { variables: {} }];
+      if (answer == null) return;
+      res.writeHead(answer[0], { "content-type": "application/json" });
+      res.end(JSON.stringify(answer[1]));
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  try {
+    const camunda = new CamundaBackend({ address: `http://127.0.0.1:${server.address().port}` });
+    const steps = [{ op: "activateAndComplete", jobType: "shared" }];
+    const scenarios = [
+      { name: "bad", xml: "<bad/>", processId: "bad-process", steps, ...bad },
+      { name: "next", xml: "<next/>", processId: "next-process", steps: [] },
+    ];
+    const result = await runScenarios(scenarios, { camunda }, quiet);
+    return { ...result, deployed, cancelled, paths };
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+}
+
+const job = (jobKey, processInstanceKey) => ({ jobKey, processInstanceKey });
+const messageStart = { start: { op: "publishMessage", name: "M", correlationKey: "k" } };
+
+// A failed scenario whose instance may still be running: `next` must not play,
+// because it could activate that instance's jobs.
+for (const [what, routes, bad] of [
+  [
+    "the first activation failed, so no instance key was learned",
+    { "/process-instances": null, "/jobs/activation": [500, {}] },
+  ],
+  [
+    "the create failed without saying whether the instance exists",
+    { "/process-instances": [503, {}], "/jobs/activation": [500, {}] },
+  ],
+  [
+    "the only known instance is a finished child of the unfinished one",
+    {
+      "/process-instances": null,
+      "/jobs/activation": [200, { jobs: [job("1", "11")] }],
+      "/jobs/1/completion": [500, {}],
+      cancel: [404, {}],
+    },
+  ],
+  [
+    "a message start may have started further instances",
+    { "/jobs/activation": [200, { jobs: [job("1", "11")] }], "/jobs/1/completion": [500, {}] },
+    messageStart,
+  ],
+]) {
+  test(`the run stops when ${what} (#4815)`, async () => {
+    const { failures, deployed, paths } = await runPastFailure(routes, bad);
+    assert.deepEqual(deployed, ["bad"], "the next scenario must not be played");
+    assert.equal(failures.length, 2);
+    assert.match(failures[1].summary, /'bad-process' may still be running/);
+    // The clock is cluster-global: it is released even when the cancel is not confirmed.
+    assert.equal(paths.at(-1), "/clock/reset");
+  });
+}
+
+// A failed scenario that leaves no instance behind does not end the run.
+for (const [what, routes, bad, keys = []] of [
+  ["the deploy was refused", { "/deployments": [400, {}] }],
+  ["the create was refused", { "/process-instances": [400, {}], "/jobs/activation": [500, {}] }],
+  ["the start publication was refused", { "/messages/publication": [400, {}] }, messageStart],
+  ["the instance completed", { "/jobs/activation": [500, {}] }],
+  [
+    "every instance was cancelled, also those whose jobs were not completed yet",
+    {
+      "/process-instances": null,
+      "/jobs/activation": [200, { jobs: [job("1", "11"), job("2", "22")] }],
+      "/jobs/1/completion": [500, {}],
+    },
+    {},
+    ["11", "22"],
+  ],
+]) {
+  test(`the run continues when ${what} (#4815)`, async () => {
+    const { failures, deployed, cancelled } = await runPastFailure(routes, bad);
+    assert.deepEqual(deployed, ["bad", "next"]);
+    assert.deepEqual(failures.map((f) => f.scenario), ["bad"]);
+    assert.deepEqual(cancelled, keys);
+  });
+}

@@ -90,6 +90,10 @@ const REQUEST_TIMEOUT_MARGIN_MS = 15_000;
 // broker-side outcome is already decided by the time the steps have run.
 const QUERY_SETTLE_TIMEOUT_MS = 30_000;
 const QUERY_SETTLE_POLL_MS = 100;
+// How long `reset()` waits for the create response of a failed scenario when no
+// cancellation proved its instance gone. If the instance finished, or the create
+// was refused, that response is already on its way.
+const CREATE_SETTLE_TIMEOUT_MS = 1_000;
 
 /** A non-2xx Camunda REST response, carrying its status and parsed body. */
 export class CamundaHttpError extends Error {
@@ -121,6 +125,16 @@ export function isAwaitCompletionTimeout(err) {
     err instanceof CamundaHttpError &&
     err.status === 504 &&
     err.body?.title === "DEADLINE_EXCEEDED"
+  );
+}
+
+/**
+ * Whether the broker refused the request, so it had no effect. A 408, a 5xx or a
+ * transport failure does not say whether the request was carried out.
+ */
+function isRefused(err) {
+  return (
+    err instanceof CamundaHttpError && err.status >= 400 && err.status < 500 && err.status !== 408
   );
 }
 
@@ -197,11 +211,9 @@ export class CamundaBackend {
   // until `reset()` confirms the cancellation: dropping it on rejection would
   // orphan a still-running instance whose leftover jobs (generated graphs reuse
   // job types like `T1`) a later scenario could activate, contaminating results
-  // (#1246 review). An instance that never yielded a job has no known key (the
-  // bare gateway exposes no instance search); it is parked before its first
-  // job, which the next run's first activation of that type would complete
-  // along with its own (the activation cap leaves room), so the residue is
-  // bounded and never silent.
+  // (#1246 review). `reset()` fails when it cannot confirm that a failed
+  // scenario left nothing running, e.g. because no job was activated and so no
+  // key is known (the bare gateway exposes no instance search) (#4815).
   #inflight = new Set();
 
   async #json(method, path, body, what, { timeoutMs, signal } = {}) {
@@ -343,13 +355,16 @@ export class CamundaBackend {
         signal: handle.abort.signal,
       },
     );
-    // A create that SETTLED (completed instance) leaves nothing to cancel —
-    // drop it. A REJECTED create (awaitCompletion timeout on a stuck scenario,
-    // a transport failure) may still have a running instance: keep the handle
-    // in #inflight so `reset()` cancels every key it learned (#1246 review).
+    // A create that SETTLED (completed instance) or was REFUSED (no instance)
+    // leaves nothing to cancel — drop it. Any other REJECTED create
+    // (awaitCompletion timeout on a stuck scenario, a transport failure) may
+    // still have a running instance: keep the handle in #inflight so `reset()`
+    // cancels every key it learned (#1246 review).
     pending.then(
       () => this.#inflight.delete(handle),
-      () => {},
+      (err) => {
+        if (isRefused(err)) this.#inflight.delete(handle);
+      },
     );
     // Surface a create-time rejection eagerly rather than as an unhandled
     // rejection; the stored promise is still awaited in `observe`.
@@ -391,7 +406,12 @@ export class CamundaBackend {
       variables: start.variables ?? {},
     };
     if (start.messageId != null) body.messageId = start.messageId;
-    await this.#json("POST", "/messages/publication", body, "publish start message");
+    try {
+      await this.#json("POST", "/messages/publication", body, "publish start message");
+    } catch (err) {
+      if (isRefused(err)) this.#inflight.delete(handle);
+      throw err;
+    }
     return handle;
   }
 
@@ -579,8 +599,12 @@ export class CamundaBackend {
           `serialisation defect, not a transient (do not retry)`,
       );
     }
+    // Learn every key first: a failing completion must not hide the instances of
+    // the remaining jobs from `reset()`.
     for (const job of jobs) {
       if (job.processInstanceKey != null) handle.instanceKeys.add(String(job.processInstanceKey));
+    }
+    for (const job of jobs) {
       const jobKey = job.jobKey ?? job.key;
       await this.#json(
         "POST",
@@ -831,7 +855,15 @@ export class CamundaBackend {
   }
 
   async observe(handle) {
-    if (handle.byMessage) return this.#observeByQuery(handle);
+    const obs = await (handle.byMessage
+      ? this.#observeByQuery(handle)
+      : this.#observeByCreate(handle));
+    // The instance states were read, so the learned keys are all `reset()` needs.
+    handle.observed = true;
+    return obs;
+  }
+
+  async #observeByCreate(handle) {
     const obs = emptyObservation();
     let result;
     try {
@@ -903,35 +935,70 @@ export class CamundaBackend {
     return obs;
   }
 
-  async reset() {
-    // Abort any create still in flight (a scenario that failed before
-    // `observe()`); otherwise it holds the process open until its deadline.
-    const unfinished = [...this.#inflight];
-    this.#inflight.clear();
-    for (const handle of unfinished) {
-      handle.abort.abort();
-      for (const key of handle.instanceKeys) {
-        try {
-          await this.#json(
-            "POST",
-            `/process-instances/${key}/cancellation`,
-            {},
-            "cancel process instance",
-          );
-        } catch (err) {
-          // 404: the instance finished in the meantime — nothing left to cancel.
-          // Any other failure means the instance may STILL be live: its reused
-          // job types stay activatable and would corrupt later scenarios, so
-          // surface it as a cleanup failure the runner aborts on (#1246 review).
-          if (!/HTTP 404/.test(String(err?.message))) {
-            throw new BackendCleanupError(
-              `cancel process instance ${key} failed: ${err?.message ?? err}`,
-              { cause: err },
-            );
-          }
-        }
+  /**
+   * Cancel every instance `handle` may have left running and abort its create.
+   * Whatever could not be confirmed is added to `problems`.
+   */
+  async #stopInstances(handle, problems) {
+    let cancelled = false;
+    let failed = false;
+    for (const key of handle.instanceKeys) {
+      try {
+        await this.#json(
+          "POST",
+          `/process-instances/${key}/cancellation`,
+          {},
+          "cancel process instance",
+        );
+        cancelled = true;
+      } catch (err) {
+        // 404: the instance finished in the meantime — nothing left to cancel.
+        // Any other failure means the instance may STILL be live: its reused
+        // job types stay activatable and would corrupt later scenarios, so
+        // surface it as a cleanup failure the runner aborts on (#1246 review).
+        if (err instanceof CamundaHttpError && err.status === 404) continue;
+        failed = true;
+        problems.push(
+          new BackendCleanupError(`cancel process instance ${key} failed: ${err?.message ?? err}`, {
+            cause: err,
+          }),
+        );
       }
     }
+    // Are the learned keys enough? A create starts one root instance, and only a
+    // root can be cancelled, so one cancellation proves it gone. A 404 does not:
+    // the key may belong to a finished called child. A message start proves
+    // nothing, since each publication can start another instance, and a buffered
+    // one can do so when we cancel the first.
+    let confirmed = handle.observed || (cancelled && !handle.byMessage);
+    if (!confirmed && !failed) {
+      let timer;
+      await Promise.race([
+        Promise.resolve(handle.pending).catch(() => {}),
+        new Promise((r) => (timer = setTimeout(r, CREATE_SETTLE_TIMEOUT_MS))),
+      ]);
+      clearTimeout(timer);
+      // Dropped once its create completed or was refused.
+      confirmed = !this.#inflight.has(handle);
+    }
+    // Abort a create still in flight (a scenario that failed before `observe()`);
+    // otherwise it holds the process open until its deadline.
+    handle.abort.abort();
+    if (!confirmed && !failed) {
+      problems.push(
+        new BackendCleanupError(
+          `an instance of '${handle.processId}' may still be running after its scenario failed, ` +
+            "and it cannot be cancelled because its key is not known for certain",
+        ),
+      );
+    }
+  }
+
+  async reset() {
+    const unfinished = [...this.#inflight];
+    const problems = [];
+    for (const handle of unfinished) await this.#stopInstances(handle, problems);
+    this.#inflight.clear();
     // A clock reset is the correct — and sufficient — per-scenario reset for this
     // backend's execution model, NOT a papered-over engine wipe:
     //   * Scenarios are SERIALISED and run to completion-or-throw: `start` fires
@@ -945,7 +1012,8 @@ export class CamundaBackend {
     //   * An INCOMPLETE scenario cannot silently contaminate the next: a create
     //     that can't complete (e.g. more same-type jobs than the activation cap,
     //     or a stuck token) times out and THROWS, which fails the run. The runner
-    //     still plays the later scenarios (#4815), after the cancellation above.
+    //     plays the later scenarios (#4815) only if the cancellation above is
+    //     confirmed; otherwise this reset fails.
     //     Isolation failures are loud here, never silent.
     // The only sticky global mutation a completed scenario leaves is the PINNED
     // clock — which is exactly what we rewind. That failure must be loud too: a
@@ -957,9 +1025,15 @@ export class CamundaBackend {
     try {
       await this.#json("POST", "/clock/reset", undefined, "reset clock");
     } catch (err) {
-      throw new BackendCleanupError(`reset clock failed: ${err?.message ?? err}`, {
-        cause: err,
-      });
+      problems.push(
+        new BackendCleanupError(`reset clock failed: ${err?.message ?? err}`, { cause: err }),
+      );
+    }
+    // Only now: a failed cancellation must not leave the clock pinned.
+    if (problems.length > 0) {
+      throw problems.length === 1
+        ? problems[0]
+        : new BackendCleanupError(problems.map((p) => p.message).join("; "), { cause: problems[0] });
     }
     this.pinnedClockMs = null;
   }

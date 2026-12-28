@@ -110,7 +110,8 @@ export function backendEligible(scenario, backend) {
  * refuses to deploy must not hide the result of every later scenario. The next
  * scenario's `reset()` cancels whatever a failed one left running.
  *
- * The exception is a `BackendCleanupError`: isolation is gone, so any later
+ * The exception is a `BackendCleanupError`: isolation is gone, e.g. because that
+ * `reset()` could not confirm the instance was cancelled, so any later
  * observation could be wrong. The run stops there and the scenarios it did not
  * reach are returned in `notRun`.
  *

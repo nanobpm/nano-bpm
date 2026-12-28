@@ -158,7 +158,9 @@ node --test formal/parity/runtime/*.test.mjs
 A failing scenario, including one an engine refuses to deploy, does not stop the
 run. The remaining scenarios still run, all failures are listed at the end, and
 the exit code is non-zero. Only a failed backend cleanup stops the run, because
-later scenarios would no longer be isolated.
+later scenarios would no longer be isolated. On Camunda that includes a scenario
+that failed after its start when the runner cannot confirm that its instance is
+gone, for example because no job was activated and the instance key is unknown.
 
 Env for the Camunda backend: `CAMUNDA_REST_ADDRESS` (required to run it — unset
 ⇒ skip-tolerant skip), optional `CAMUNDA_AUTH_TOKEN` (Bearer) or
