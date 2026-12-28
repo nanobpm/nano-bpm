@@ -1549,6 +1549,46 @@ fn a_removal_cut_off_anywhere_leaves_a_removable_copy() {
     assert!(steps > 5, "the removal has {steps} steps");
 }
 
+/// A removal never writes or deletes through a link: a linked directory (its
+/// path with or without a trailing slash) loses its link only, and a file
+/// that shares its inode with the marker keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_removal_never_reaches_through_a_link() {
+    let root = temp_dir("remove-link");
+    for (name, files) in [
+        ("empty", &[][..]),
+        ("stale", &[MANIFEST_NAME, "journal.jsonl"]),
+        ("cut-off", &[IN_PROGRESS_NAME, "journal.jsonl"]),
+    ] {
+        let target = root.join(name);
+        fs::create_dir_all(&target).unwrap();
+        for file in files {
+            fs::write(target.join(file), b"kept").unwrap();
+        }
+        let link = root.join(format!("{name}-link"));
+        for path in [link.clone(), link.join("")] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove_base_copy(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(fs::symlink_metadata(&link).is_err(), "{name}: still linked");
+            assert_eq!(fs::read_dir(&target).unwrap().count(), files.len());
+            for file in files {
+                assert_eq!(fs::read(target.join(file)).unwrap(), b"kept", "{name}");
+            }
+        }
+    }
+
+    let foreign = root.join("foreign");
+    fs::write(&foreign, b"kept").unwrap();
+    let dir = root.join("copy");
+    fs::create_dir(&dir).unwrap();
+    fs::hard_link(&foreign, dir.join(IN_PROGRESS_NAME)).unwrap();
+    remove_base_copy(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"kept");
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// #4424: the persisted steps of a pull ([`crate::basecopy_transfer`]'s
 /// `start` and `finish`) and of the attach's recovery
 /// ([`crate::basecopy_transfer::recover_pulled_copy`], then

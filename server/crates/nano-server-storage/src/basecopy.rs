@@ -1304,9 +1304,23 @@ fn claim_dest(dest: &Path) -> io::Result<()> {
 /// marker is durable before the first entry goes and is the last to go. A
 /// removal cut off anywhere (process kill or power loss) then leaves a
 /// cut-off copy that can be removed again, never files nobody may delete.
+///
+/// Nothing is written or deleted through a link: if `dir` is one, only the
+/// link goes, and a marker that is already there is not truncated.
 pub fn remove_base_copy(dir: &Path) -> io::Result<()> {
+    // Without a trailing slash, which would follow a link.
+    let dir = dir.components().as_path();
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        fs::remove_dir_all(dir)?;
+        return strict_sync_dir(parent_dir_of(dir));
+    }
     let marker = dir.join(IN_PROGRESS_NAME);
-    File::create(&marker)?.sync_all()?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker)?
+        .sync_all()?;
     strict_sync_dir(dir)?;
     persisted("stale copy marked")?;
     for entry in fs::read_dir(dir)? {
