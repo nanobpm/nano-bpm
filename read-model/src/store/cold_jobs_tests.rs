@@ -214,7 +214,7 @@ fn a_pre_cold_store_upgrades_and_archives() {
                 .iter()
                 .any(|n| n == "qx_jobs_cold_open_key_order")
         );
-        assert!(cold_indexes.iter().any(|n| n == "idx_jobs_cold_instance"));
+        assert!(cold_indexes.iter().any(|n| n == "qx_jobs_cold_instance"));
         conn.execute_batch(
             "DROP TABLE jobs_cold; DROP INDEX idx_jobs_archivable; \
              UPDATE meta SET v = 49 WHERE k = 'schema_version';",
