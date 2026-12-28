@@ -290,7 +290,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 8462426168604660486;
+const SCHEMA_FINGERPRINT: i64 = -8787337502540007373;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -910,8 +910,9 @@ CREATE TABLE join_last_take (
 -- a migration). A firing consumes one token per slot, the longest parked
 -- (smallest `token_seq`) first. `taken_flow_id` is the flow the token took.
 -- `process_definition_key` (the definition the ids are in) and
--- `join_instance_key` (the open join the token waits on, 0 = unknown) match
--- the row against an engine state.
+-- `join_instance_key` (the open join, 0 = unknown) match the join's rows
+-- against an engine state. Only the join's newest row names the open join, so
+-- reopening a join does not rewrite every token still queued at it.
 CREATE TABLE join_waiting_flows (
     token_seq                INTEGER PRIMARY KEY,
     instance_key             INTEGER NOT NULL,
@@ -923,9 +924,13 @@ CREATE TABLE join_waiting_flows (
     process_definition_key   TEXT NOT NULL,
     join_instance_key        INTEGER NOT NULL DEFAULT 0
 );
--- Seeks one join in one scope, and with its last column the open join instance.
+-- Seeks the newest token of one join in one scope.
 CREATE INDEX idx_join_waiting_flows_slot
-    ON join_waiting_flows(instance_key, join_element_id, scope_key, join_instance_key);
+    ON join_waiting_flows(instance_key, join_element_id, scope_key, token_seq);
+-- Seeks the longest parked token of each incoming flow of that join.
+CREATE INDEX idx_join_waiting_flows_flow
+    ON join_waiting_flows(instance_key, join_element_id, scope_key, source_element_id,
+                          flow_ordinal, token_seq);
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
     form_id       TEXT NOT NULL,
@@ -3704,7 +3709,7 @@ struct JoinWaitingRow {
     taken_flow_id: String,
     /// The instance's definition key the slot's ids are in.
     definition_key: String,
-    /// The open join the token waits on, 0 when unknown.
+    /// The open join, 0 when unknown. Current on the join's newest row only.
     join_instance: i64,
 }
 
@@ -3852,22 +3857,45 @@ fn project_taken_flow_into(
 
 /// Every statement that reads or writes the parked tokens of one join in one
 /// scope (#4207). An instance may hold tokens in many scopes (one per
-/// multi-instance child), so each must seek all three columns of
-/// `idx_join_waiting_flows_slot`: one that seeks only the instance costs
-/// O(N²) over N waiting scopes. `every_join_slot_statement_seeks_its_scope`
-/// checks each query plan.
+/// multi-instance child), and a join many tokens queued on one flow while it
+/// fires once per token. So each must seek the scope, and, except for `DROP`
+/// (which deletes every row it visits), visit a number of rows that does not
+/// depend on the queue: otherwise N tokens cost O(N²) to export.
+/// `every_join_slot_statement_seeks_its_scope` and
+/// `firing_a_join_costs_the_same_however_long_its_queue` check this.
 mod join_slot_sql {
     pub const DROP: &str = "DELETE FROM join_waiting_flows \
          WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+    /// Records the open join on the newest token.
     pub const OPEN: &str = "UPDATE join_waiting_flows SET join_instance_key = ?4 \
-         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+         WHERE token_seq = (SELECT MAX(token_seq) FROM join_waiting_flows \
+         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3)";
+    /// Deletes the longest parked token of each incoming flow, stepping from
+    /// one flow to the next (the source's next parallel edge, else the next
+    /// source) rather than over the tokens queued on it. One row-value
+    /// comparison would not do: SQLite seeks only its first column.
     pub const CONSUME: &str = "DELETE FROM join_waiting_flows WHERE token_seq IN ( \
-         SELECT MIN(token_seq) FROM join_waiting_flows \
+         WITH RECURSIVE oldest(source, ordinal, seq) AS ( \
+           SELECT * FROM (SELECT source_element_id, flow_ordinal, token_seq \
+             FROM join_waiting_flows \
+             WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+             ORDER BY source_element_id, flow_ordinal, token_seq LIMIT 1) \
+           UNION ALL \
+           SELECT w.source_element_id, w.flow_ordinal, w.token_seq \
+           FROM oldest CROSS JOIN join_waiting_flows w ON w.token_seq = COALESCE( \
+             (SELECT token_seq FROM join_waiting_flows \
+              WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+              AND source_element_id = oldest.source AND flow_ordinal > oldest.ordinal \
+              ORDER BY flow_ordinal, token_seq LIMIT 1), \
+             (SELECT token_seq FROM join_waiting_flows \
+              WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
+              AND source_element_id > oldest.source \
+              ORDER BY source_element_id, flow_ordinal, token_seq LIMIT 1))) \
+         SELECT seq FROM oldest)";
+    /// The open join, read from the newest token.
+    pub const OPEN_INSTANCE: &str = "SELECT join_instance_key FROM join_waiting_flows \
          WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3 \
-         GROUP BY source_element_id, flow_ordinal)";
-    pub const OPEN_INSTANCE: &str = "SELECT COALESCE(MIN(join_instance_key), 0) \
-         FROM join_waiting_flows \
-         WHERE instance_key = ?1 AND join_element_id = ?2 AND scope_key = ?3";
+         ORDER BY token_seq DESC LIMIT 1";
     #[cfg(test)]
     pub const ALL: &[&str] = &[DROP, OPEN, CONSUME, OPEN_INSTANCE];
 }
@@ -4022,11 +4050,14 @@ fn park_join_token(
         .optional()?
         .unwrap_or_default();
     // A join already open stays open: the token waits on it too.
-    let join_instance: i64 = conn.cquery_row(
-        join_slot_sql::OPEN_INSTANCE,
-        params![ik, join, scope],
-        |r| r.get(0),
-    )?;
+    let join_instance: i64 = conn
+        .cquery_row(
+            join_slot_sql::OPEN_INSTANCE,
+            params![ik, join, scope],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
     JoinWaitingRow {
         // The arrival's journal position: a deterministic key, in arrival
         // order, that no eviction or reseed timing can change.
@@ -4075,45 +4106,41 @@ fn migrate_join_waiting_flows(
     if rows.is_empty() {
         return Ok(());
     }
-    let map = |id: String| -> String {
-        element_mappings
-            .iter()
-            .find(|(source, _)| *source == id)
-            .map_or(id, |(_, target)| target.clone())
-    };
-    // Joins merged in one scope keep their smallest open instance, as in the
-    // engine; an unknown one (0) leaves the merged join's unknown. One pass
-    // over the rows computes every merged join's minimum, so each row is then
-    // updated once by its primary key.
-    let mapped: Vec<(JoinWaitingRow, String, String)> = rows
-        .into_iter()
-        .map(|row| {
-            let join = map(row.join.clone());
-            let source = map(row.source.clone());
-            (row, join, source)
-        })
-        .collect();
-    let mut join_instance: BTreeMap<(i64, &str), i64> = BTreeMap::new();
-    for (row, join, _) in &mapped {
-        join_instance
-            .entry((row.scope, join.as_str()))
-            .and_modify(|min| *min = (*min).min(row.join_instance))
-            .or_insert(row.join_instance);
+    // Indexed once, so a token's lookup does not scan every mapping. The first
+    // mapping of a source applies.
+    let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
+    for (source, target) in element_mappings {
+        targets.entry(source).or_insert(target);
     }
-    for (row, join, source) in &mapped {
+    let map = |id: &str| -> String { targets.get(id).copied().unwrap_or(id).to_string() };
+    // Each join's open instance, from its newest row (`rows` is in arrival
+    // order).
+    let mut open: BTreeMap<(i64, &str), i64> = BTreeMap::new();
+    for row in &rows {
+        open.insert((row.scope, row.join.as_str()), row.join_instance);
+    }
+    // Joins merged in one scope keep their smallest open instance, as in the
+    // engine; an unknown one (0) leaves the merged join's unknown.
+    let mut merged_open: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    for ((scope, join), instance) in open {
+        merged_open
+            .entry((scope, map(join)))
+            .and_modify(|min| *min = (*min).min(instance))
+            .or_insert(instance);
+    }
+    for row in rows {
+        let source = map(&row.source);
+        let slot = (row.scope, map(&row.join));
         conn.cexecute(
             "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3 \
              WHERE instance_key = ?1 AND flow_id = ?2",
             params![ik, row.taken_flow_id, target_process_id],
         )?;
-        let merged = join_instance
-            .get(&(row.scope, join.as_str()))
-            .copied()
-            .unwrap_or(row.join_instance);
+        let merged = merged_open.get(&slot).copied().unwrap_or(0);
         conn.cexecute(
             "UPDATE join_waiting_flows SET join_element_id = ?2, source_element_id = ?3, \
              process_definition_key = ?4, join_instance_key = ?5 WHERE token_seq = ?1",
-            params![row.token_seq, join, source, target_definition_key, merged],
+            params![row.token_seq, slot.1, source, target_definition_key, merged],
         )?;
     }
     Ok(())
@@ -4147,9 +4174,10 @@ fn reconcile_join_waiting_flows(
 
 /// Whether `rows`, one join's parked tokens, are exactly the flow tokens
 /// `state` holds there (#4207): the instance runs the definition the rows' ids
-/// are in, the join instance they all wait on is still open (a firing or reset
-/// ends it, and a later one has a fresh key, so none was consumed), and every
-/// incoming flow has as many tokens (so none arrived unseen).
+/// are in, the join instance the newest row names is still open (a firing or
+/// reset ends it, and a later one has a fresh key, so none was consumed), and
+/// every incoming flow has as many tokens (so none arrived unseen). `rows` is
+/// in arrival order.
 fn join_rows_match_state(
     state: &nanobpmn_engine_core::State,
     instance_key: i64,
@@ -4167,10 +4195,16 @@ fn join_rows_match_state(
     ) else {
         return false;
     };
+    if rows
+        .last()
+        .is_none_or(|row| row.join_instance != *open as i64)
+    {
+        return false;
+    }
     let definition_key = inst.process_definition_key.to_string();
     let mut parked: BTreeMap<(&str, i64), usize> = BTreeMap::new();
     for row in rows {
-        if row.join_instance != *open as i64 || row.definition_key != definition_key {
+        if row.definition_key != definition_key {
             return false;
         }
         *parked.entry((&row.source, row.ordinal)).or_default() += 1;
@@ -34902,12 +34936,123 @@ mod element_instance_tests {
                 "{sql}: {plan:?}"
             );
             assert!(
-                !plan
-                    .iter()
-                    .any(|l| l.contains("SCAN") || l.contains("(instance_key=?)")),
+                !plan.iter().any(|l| l.contains("SCAN join_waiting_flows")
+                    || l.contains("SCAN w")
+                    || l.contains("(instance_key=?)")
+                    || l.contains("TEMP B-TREE")),
                 "{sql}: {plan:?}"
             );
         }
+    }
+
+    /// #4207 review: draining a join with a long queue on one incoming flow
+    /// fires and reopens it once per queued token, so neither step may cost
+    /// more the longer the queue is. Counts SQLite's own steps, not time.
+    #[test]
+    fn firing_a_join_costs_the_same_however_long_its_queue() {
+        use crate::store::join_slot_sql::{CONSUME, OPEN, OPEN_INSTANCE};
+        let steps = |queued: usize| -> Vec<i32> {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export(&[&deploy(), &join_target(), &created()])
+                .unwrap();
+            for _ in 0..queued {
+                store
+                    .export(&[
+                        &join_take(INST, "a", "join", "f_a"),
+                        &join_arrival("a", "join", 0),
+                    ])
+                    .unwrap();
+            }
+            store
+                .export(&[
+                    &join_opened("join", 9001),
+                    &join_take(INST, "a", "join", "f_a1"),
+                    &join_arrival("a", "join", 1),
+                    &join_take(INST, "b", "join", "f_b"),
+                    &join_arrival("b", "join", 0),
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            let steps = [OPEN_INSTANCE, CONSUME, OPEN]
+                .iter()
+                .map(|sql| {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let slot = rusqlite::params![INST as i64, "join", 0i64, 9002i64];
+                    let slot = &slot[..stmt.parameter_count()];
+                    let mut rows = stmt.query(slot).unwrap();
+                    while rows.next().unwrap().is_some() {}
+                    drop(rows);
+                    stmt.get_status(rusqlite::StatementStatus::VmStep)
+                })
+                .collect();
+            drop(conn);
+            assert_eq!(parked_tokens(&store).len(), queued - 1, "one per flow");
+            steps
+        };
+        assert_eq!(steps(10), steps(200));
+    }
+
+    /// #4207 review: the open join is recorded on the newest token only, so a
+    /// token that outlives a firing, or a merge of two joins, still matches the
+    /// engine's open join, and one of a join that fired unseen does not.
+    #[test]
+    fn the_newest_token_names_the_open_join() {
+        let open = |store: &ReadStore, join: &str| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                crate::store::join_slot_sql::OPEN_INSTANCE,
+                rusqlite::params![INST as i64, join, 0i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &join_target(),
+                &created(),
+                &join_take(INST, "a", "join", "f_1"),
+                &join_arrival("a", "join", 0),
+                &join_opened("join", 9001),
+                &join_take(INST, "a", "join", "f_2"),
+                &join_arrival("a", "join", 0),
+                &join_take(INST, "b", "join", "f_3"),
+                &join_arrival("b", "join", 0),
+            ])
+            .unwrap();
+        assert_eq!(open(&store, "join"), 9001, "later arrivals wait on it too");
+        // Consumes the oldest `a` token and the newest token of all.
+        store.export(&[&join_fired("join")]).unwrap();
+        assert_eq!(open(&store, "join"), 0);
+        store
+            .export(&[
+                &join_opened("join", 9005),
+                &join_take(INST, "c", "other", "f_o"),
+                &join_arrival("c", "other", 0),
+                &join_opened("other", 9003),
+                &join_take(INST, "c", "other", "f_o"),
+                &join_arrival("c", "other", 0),
+                &join_migrated(INST, "B", &[("join", "join2"), ("other", "join2")]),
+            ])
+            .unwrap();
+        assert_eq!(open(&store, "join2"), 9003, "the smallest merged join");
+    }
+
+    /// #4207 review: when a migration names a source element twice, its first
+    /// mapping applies to the waiting tokens.
+    #[test]
+    fn the_first_mapping_of_a_source_remaps_a_waiting_token() {
+        let store = store_with_parked_tokens();
+        store
+            .export(&[&join_migrated(
+                INST,
+                "B",
+                &[("other", "join2"), ("other", "x"), ("join2", "x")],
+            )])
+            .unwrap();
+        assert!(parked_tokens(&store).contains(&(0, "join2".to_string(), "f_o".to_string())));
     }
 
     /// #4207 review: a parked token is keyed by its arrival's journal
