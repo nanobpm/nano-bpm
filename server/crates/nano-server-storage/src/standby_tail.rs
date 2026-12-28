@@ -37,12 +37,13 @@
 use std::fs;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{EventDecodeError, Record, decode_record_json, encode_record_json};
 use serde::{Deserialize, Serialize};
 
 use crate::handover::hooked;
-use crate::seglog::{ActiveSegment, SegShared};
+use crate::seglog::{self, ActiveSegment, SegShared};
 
 /// The default byte budget of the segment hold: four default segments.
 pub const DEFAULT_HOLD_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -52,6 +53,13 @@ pub const HOLD_BUDGET_ENV: &str = "NANOBPMN_STANDBY_HOLD_BYTES";
 /// a new base copy: its position is behind the budget, below the retained
 /// log, or before the source recorded projection times.
 pub const RECOPY_REQUIRED: &str = "standby must take a new base copy";
+
+/// The standby source's durable journal identity and segment hold, in its
+/// data directory (#4543). Never part of a base copy: a copy is a new
+/// journal with its own identity.
+pub const SOURCE_STATE_NAME: &str = "standby-source.json";
+/// Where [`SOURCE_STATE_NAME`] is staged before its atomic rename.
+pub const SOURCE_STATE_STAGING_NAME: &str = "standby-source.json.tmp";
 
 /// The hold budget configured on the source.
 pub fn hold_budget_from_env() -> u64 {
@@ -315,6 +323,40 @@ pub fn decide_hold_now(
     let (ends, bytes, active) = hold_inputs(shared);
     let unsegmented = active.saturating_add(document_bytes);
     decide_hold(acked, &ends, &bytes, unsegmented, budget)
+}
+
+/// How long a tail read waits for a seal in progress before the standby is
+/// told to ask again (#4489).
+pub const SEAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Reads the source's journal records at positions `[after, end)`, all of
+/// them projected and so already appended, waiting up to `wait` for a seal
+/// in progress. The error kinds decide what becomes of the hold (#4489):
+/// `NotFound` means the prefix is compacted and cannot come back, so the
+/// standby needs a new base copy; `Interrupted` means the seal is still
+/// running, so nothing is lost and the hold stays.
+pub fn read_tail_records(
+    shared: &SegShared,
+    after: u64,
+    end: u64,
+    wait: Duration,
+) -> io::Result<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut from = after;
+    let deadline = Instant::now() + wait;
+    while from < end {
+        match seglog::read_records_chunk(shared, from, end) {
+            Ok(chunk) => {
+                from += chunk.len() as u64;
+                records.extend(chunk);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(records)
 }
 
 /// Opens the active segment of the standby's recovered journal and makes what
