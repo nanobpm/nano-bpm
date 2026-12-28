@@ -817,8 +817,146 @@ fn a_tool_activated_while_end_listeners_run_is_compensated() {
     run.complete("A");
     activate_tool(&mut run, "host", "B");
     run.complete("B");
-    let audits = run.engine.activate_jobs("audit", "w", 5, 60_000, 0);
-    run.apply(Command::complete_job(audits[0].key));
+    // The listeners run again for the late tool: one open job, none orphaned.
+    run.complete("audit");
+    assert!(run.open("audit").is_empty());
+    run.complete("next");
+    run.complete("undo-B");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// A tool still running when a parked completion is retried: the container
+/// waits for it instead of completing around it.
+#[test]
+fn a_container_never_completes_around_a_running_path() {
+    // The container's own completion is parked on a failing output mapping.
+    let mapping = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' /><zeebe:ioMapping><zeebe:output source="=assert(ok, ok != null)" target="x" /></zeebe:ioMapping></bpmn:extensionElements>"#;
+    let inner = compensable_task("A") + &compensable_task("B");
+    let mut run = Run::start(model("p", mapping, &inner, ""));
+    run.complete("A");
+    activate_tool(&mut run, "host", "B");
+    run.apply(Command::SetVariables {
+        scope_key: run.inst,
+        variables: vars(&[("ok", Value::Int(1))]),
+        local: false,
+    });
+    let incident_key = *run
+        .engine
+        .instance(run.inst)
+        .unwrap()
+        .incidents
+        .first()
+        .unwrap();
+    run.apply(Command::ResolveIncident { incident_key });
+    finish_late_b(run, "parked output mapping");
+}
+
+#[test]
+fn a_container_waits_for_a_tool_running_when_its_end_listeners_finish() {
+    let host = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' /><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    let inner = compensable_task("A") + &compensable_task("B");
+    let mut run = Run::start(model("p", host, &inner, ""));
+    run.complete("A");
+    activate_tool(&mut run, "host", "B");
+    run.complete("audit");
+    assert!(run.open("next").is_empty(), "B still runs");
+    run.complete("B");
+    run.complete("audit");
+    run.complete("next");
+    run.complete("undo-B");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+fn finish_late_b(mut run: Run, case: &str) {
+    assert!(run.open("next").is_empty(), "{case}: B still runs");
+    run.complete("B");
+    run.complete("next");
+    run.complete("undo-B");
+    run.complete("undo-A");
+    assert!(run.done(), "{case}");
+}
+
+/// A pass-through tool draining in the same command as another path's hand-off.
+#[test]
+fn a_handoff_queued_behind_a_draining_tool_keeps_the_container_running() {
+    let inner = compensable_task("A").replace(&task("A", ""), r#"<bpmn:task id="A" />"#)
+        + &task("C", "")
+        + r#"<bpmn:task id="P" /><bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />"#;
+    let mut run = Run::start(model("p", &activating(r#"["A","P"]"#), &inner, ""));
+    assert!(run.open("next").is_empty(), "C still runs");
+    run.complete("C");
+    run.complete("next");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// Tools running when a migration adds compensation to their container.
+#[test]
+fn a_tool_running_across_a_migration_that_adds_compensation_is_compensated() {
+    let plain = task("A", "")
+        + &task("C", "")
+        + r#"<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />"#;
+    let comp = compensable_task("A")
+        + &task("C", "")
+        + r#"<bpmn:sequenceFlow id="i1" sourceRef="A" targetRef="C" />"#;
+    let mut run = Run::start(model("p", &activating(r#"["A"]"#), &plain, ""));
+    let target = run
+        .apply(Command::DeployProcess(model(
+            "p2",
+            &activating(r#"["A"]"#),
+            &comp,
+            "",
+        )))
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    run.apply(Command::migrate_instance(
+        run.inst,
+        target,
+        vec![("host".into(), "host".into()), ("A".into(), "A".into())],
+    ));
+    run.complete("A");
+    run.complete("C");
+    run.complete("next");
+    run.complete("undo-A");
+    assert!(run.done());
+}
+
+/// The late tool can also be parked on its own failed activation, with only an
+/// incident on the container to show for it.
+#[test]
+fn a_container_waits_for_a_failed_activation_when_its_end_listeners_finish() {
+    let host = r#"<bpmn:extensionElements><zeebe:adHoc activeElementsCollection='=["A"]' /><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>"#;
+    let inner = compensable_task("A")
+        + &compensable_task("B").replace(r#"Definition type="B""#, r#"Definition type="=bType""#);
+    let mut run = Run::start(model("p", host, &inner, ""));
+    run.complete("A");
+    activate_tool(&mut run, "host", "B");
+    let incident_key = *run
+        .engine
+        .instance(run.inst)
+        .unwrap()
+        .incidents
+        .first()
+        .unwrap();
+    run.complete("audit");
+    assert!(run.open("next").is_empty(), "B is still outstanding");
+    run.apply(Command::SetVariables {
+        scope_key: run.inst,
+        variables: vars(&[("bType", Value::Str("B".into()))]),
+        local: false,
+    });
+    run.apply(Command::ResolveIncident { incident_key });
+    run.complete("B");
+    run.complete("audit");
     run.complete("next");
     run.complete("undo-B");
     run.complete("undo-A");

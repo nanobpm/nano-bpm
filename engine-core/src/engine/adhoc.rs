@@ -3287,6 +3287,10 @@ impl Engine {
         if !cancel && self.adhoc_container_blocked_by_incident(instance_key, container_key) {
             return (Vec::new(), Vec::new());
         }
+        // Nor around a running execution path (#633).
+        if !cancel && self.adhoc_waits_for_paths(instance_key, container_key) {
+            return (Vec::new(), Vec::new());
+        }
 
         // A MISSING `outputCollection` binding (a migration renamed the
         // collection while the accumulated list stays under its source name,
@@ -3643,6 +3647,11 @@ impl Engine {
                 // COMPLETING window the end chain opens (defensive/symmetric with
                 // the sub-process path; a no-op when the container carries none).
                 events.extend(self.disarm_boundaries_on(container_key));
+                events.extend(self.cancel_superseded_end_listeners(
+                    instance_key,
+                    container_key,
+                    &element_id,
+                ));
                 events.push(job);
                 return (events, Vec::new());
             }
@@ -3721,6 +3730,68 @@ impl Engine {
             .path_roots
             .get(&inner_key)
             .copied()
+    }
+
+    /// Cancels the `end` listener job a compensating container already has open
+    /// (#633): a tool that ran while it was open completes the container again,
+    /// with a fresh chain that sees the tool's result. Left open, the first
+    /// chain to drain would complete the container and orphan the other's job.
+    fn cancel_superseded_end_listeners(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: &str,
+    ) -> Vec<Event> {
+        if !self
+            .adhoc_def_ref(instance_key, element_id)
+            .is_some_and(|d| d.compensation)
+        {
+            return Vec::new();
+        }
+        self.state
+            .jobs_on(container_key)
+            .filter(|j| {
+                j.state.is_live()
+                    && matches!(
+                        j.kind,
+                        state::JobKind::ExecutionListener {
+                            event_type: crate::model::ListenerEventType::End,
+                            ..
+                        }
+                    )
+            })
+            .map(|j| Event::JobCanceled {
+                job_key: j.key,
+                instance_key,
+                canceled_at: self.now,
+                deadline: None, // stamped centrally in `emit` (#1440)
+            })
+            .collect()
+    }
+
+    /// Whether a container that takes part in compensation still has an
+    /// unfinished execution path (#633), by the same per-path record its
+    /// compensation is sealed from. Every natural completion checks this, however
+    /// it was reached (a drained turn, a resolved incident, finished `end`
+    /// listeners): completing around such a path would orphan its tool and skip
+    /// its compensation. The path re-drives the completion when it finishes.
+    /// Always `false` for other containers, which keep no path record.
+    fn adhoc_waits_for_paths(&self, instance_key: Key, container_key: Key) -> bool {
+        let Some(adhoc) = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        else {
+            return false;
+        };
+        // A path whose FIRST tool failed to activate has no record yet, only
+        // the container's incident.
+        !adhoc.path_roots.is_empty()
+            || (self
+                .adhoc_def_ref(instance_key, &adhoc.element_id)
+                .is_some_and(|d| d.compensation)
+                && self.adhoc_container_blocked_by_incident(instance_key, container_key))
     }
 
     /// The compensation subscriptions a completing tool records (#633), in the
@@ -3915,6 +3986,11 @@ impl Engine {
             Some(a) => a.element_id.clone(),
             None => return (Vec::new(), Vec::new()),
         };
+        // A tool activated while the listeners ran keeps the container open; the
+        // last path to finish completes it again (#633).
+        if !cancelled && self.adhoc_waits_for_paths(instance_key, container_key) {
+            return (Vec::new(), Vec::new());
+        }
         let scope = self.scope_of(instance_key, container_key);
         let mut events = self.adhoc_path_seal_events(instance_key, container_key);
         events.extend([

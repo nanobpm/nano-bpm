@@ -1837,30 +1837,22 @@ impl Engine {
             {
                 // A nested container re-driven from a deferred completion. One
                 // that takes part in compensation completes as a container, so
-                // its paths are sealed (#633). A tool activated meanwhile keeps
-                // it running: the last one to drain completes it. Other
-                // containers keep the previous release's events.
+                // its paths are sealed (#633), or waits for a tool activated
+                // meanwhile. Other containers keep the previous release's events.
                 if self
                     .adhoc_def_ref(instance_key, &element_id)
                     .is_some_and(|d| d.compensation)
-                {
-                    let running = self
+                    && self
                         .state
                         .instances
                         .get(&instance_key)
-                        .and_then(|i| i.adhoc_instances.get(&element_instance_key))
-                        .map(|a| !a.active.is_empty());
-                    match running {
-                        Some(true) => return (Vec::new(), Vec::new()),
-                        Some(false) => {
-                            return self.complete_adhoc_container(
-                                instance_key,
-                                element_instance_key,
-                                false,
-                            );
-                        }
-                        None => {}
-                    }
+                        .is_some_and(|i| i.adhoc_instances.contains_key(&element_instance_key))
+                {
+                    return self.complete_adhoc_container(
+                        instance_key,
+                        element_instance_key,
+                        false,
+                    );
                 }
                 return self.complete_adhoc_tool(
                     instance_key,
