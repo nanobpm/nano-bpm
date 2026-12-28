@@ -1013,6 +1013,15 @@ fn report_leading(ticket: &Ticket) {
 /// The most events the new leader replays after this go-live's checkpoint.
 const CHECKPOINT_TAIL_EVENTS: u64 = 10_000;
 
+/// Whether the standby is close enough to the source to drain it: with writes
+/// paused, the drain waits for all that `round` still lacks. The read model
+/// must cover the whole journal: a checkpoint keeps the segments it has not
+/// projected, and the new leader would replay them inside the pause (#4537).
+fn caught_up(round: &Round<'_>, max_lag_events: u64) -> bool {
+    round.lag_events.saturating_add(round.lag_documents) <= max_lag_events
+        && round.store.exported_position() as u64 >= round.position
+}
+
 /// Whether to write a checkpoint at `position`, the last one being at `last`.
 fn checkpoint_due(last: Option<u64>, position: u64) -> bool {
     last.is_none_or(|at| position.saturating_sub(at) > CHECKPOINT_TAIL_EVENTS)
@@ -1079,8 +1088,7 @@ fn apply_through_fence(
             locks_at,
         }) = &drained
         else {
-            // The drain waits for both, with writes paused.
-            if round.lag_events.saturating_add(round.lag_documents) > go.max_lag_events {
+            if !caught_up(round, go.max_lag_events) {
                 ready_since = None;
                 return Ok(Next::Follow);
             }
@@ -1399,6 +1407,31 @@ mod tests {
         assert!(checkpoint_due(Some(5), 6 + CHECKPOINT_TAIL_EVENTS));
         // A position behind the checkpoint never triggers one.
         assert!(!checkpoint_due(Some(5), 0));
+    }
+
+    /// A checkpoint taken while the read model trails the journal keeps the
+    /// segments it has not projected, and a quiet source never makes another
+    /// one due, so the new leader would replay them inside the pause (#4537).
+    #[test]
+    fn a_read_model_behind_the_journal_is_not_caught_up() {
+        let engine = nanobpmn_engine_core::Engine::default();
+        let store = nanobpmn_read_model::ReadStore::open(None).unwrap();
+        let round = |lag_events, lag_documents| Round {
+            position: 10,
+            lag_events,
+            lag_documents,
+            documents: None,
+            idle: true,
+            engine: &engine,
+            store: &store,
+        };
+        store.advance_exported(9).unwrap();
+        assert!(!caught_up(&round(0, 0), 5), "one event is not projected");
+        store.advance_exported(1).unwrap();
+        assert!(caught_up(&round(0, 0), 0));
+        assert!(caught_up(&round(2, 3), 5));
+        assert!(!caught_up(&round(3, 3), 5), "events and documents add up");
+        assert!(!caught_up(&round(u64::MAX, 1), 5));
     }
 
     fn args(s: &str) -> Vec<String> {
