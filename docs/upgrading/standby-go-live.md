@@ -69,7 +69,8 @@ takes a new base copy.
 Audit log entries of commands the source rejected after the base copy stay on the source.
 
 Writes paused on the source for up to `NANOBPMN_STANDBY_DRAIN_TIMEOUT_MS` (30 s) resume if the
-go-live does not finish.
+go-live does not finish. To allow a longer pause, set it on the source and also for the `go-live`
+command, which waits that long for the source to stop writes.
 
 A job locked before the switch stays locked, and its worker can complete it on the new node. A worker
 that did its work but could not report it sees the job again after the lock expires, as after any
