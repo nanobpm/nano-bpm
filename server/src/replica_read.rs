@@ -238,6 +238,7 @@ impl ServerImpl {
                     ReadKind::ProcessInstance,
                     key,
                     crate::peer::fast_forward_timeout(),
+                    None,
                 )
                 .await;
             if owner_down_after(reached) {
@@ -263,9 +264,11 @@ impl ServerImpl {
         // the instance answers; every probe is bounded, so the fallback
         // costs one timeout, not one each. A member proves its row fresh
         // before it answers, so it is given its whole read budget rather
-        // than the shorter fast-forward timeout. A release before #4616 answers
-        // 404 for a partition it does not project, so only a 200 counts.
+        // than the shorter fast-forward timeout. Only a 200 counts. A
+        // member of an older release is not asked: a promoted observer there
+        // answers from a projection that may lag a committed resume.
         use futures_util::future::Either;
+        use nano_falcon_protocol::cluster_join::FEATURE_FENCED_INSTANCE_READ;
         let mut probes: futures_util::stream::FuturesUnordered<_> = std::iter::once(Either::Left(
             within_replica_read_bound(self.replica_instance_body(key)),
         ))
@@ -277,6 +280,7 @@ impl ServerImpl {
                         ReadKind::ProcessInstance,
                         key,
                         survivor_probe_timeout(),
+                        Some(FEATURE_FENCED_INSTANCE_READ),
                     )
                     .await
                 {
@@ -296,15 +300,18 @@ impl ServerImpl {
 
     /// [`forward_get`](Self::forward_get), waiting at most `timeout` for the
     /// answer, that also tells whether `node` was reached (it answered a
-    /// status) or the transport failed.
+    /// status) or the transport failed. A node that does not advertise
+    /// `requires` is not asked; that counts as a `503` it answered.
     async fn forward_get_reached(
         &self,
         node: u32,
         kind: crate::falcon::ReadKind,
         key: u64,
         timeout: std::time::Duration,
+        requires: Option<&str>,
     ) -> (u16, Option<serde_json::Value>, bool) {
         match self.peer_link(node).await {
+            Ok(link) if requires.is_some_and(|f| !link.supports(f)) => (503, None, true),
             Ok(link) => match link.get_by_key_within(kind, key, timeout).await {
                 Ok(r) => (r.status, r.body, true),
                 Err(e) => (e.http_status(), None, false),

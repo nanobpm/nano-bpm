@@ -5355,6 +5355,22 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     // the fast-forward timeout but within the answering member's budget.
     let survivor = &nodes[1];
     survivor.peers.heal_node(OBSERVER).await;
+
+    // An observer of an older release answers without proving its row fresh,
+    // so it is never asked in the lost owner's place. A forward to the owner
+    // itself keeps working across releases.
+    let withhold = async |features: &[&'static str]| {
+        *observer
+            .withheld_cluster_features
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = features.to_vec();
+        survivor.peers.drop_link(OBSERVER).await;
+    };
+    withhold(&[nano_falcon_protocol::cluster_join::FEATURE_FENCED_INSTANCE_READ]).await;
+    assert_eq!(survivor.forward_instance_get(0, ended).await.0, 503);
+    assert_eq!(survivor.forward_instance_get(OBSERVER, ended).await.0, 200);
+    withhold(&[]).await;
+
     let delay = crate::peer::fast_forward_timeout() + std::time::Duration::from_millis(500);
     assert!(delay < crate::replica_read::REPLICA_READ_BOUND);
     let (tx, rx) = std::sync::mpsc::channel();
