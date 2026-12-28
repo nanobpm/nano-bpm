@@ -4,7 +4,7 @@
 use nanobpmn_engine_core::{Key, LOCAL_BITS, MAX_PARTITION_ID};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::sqlite::{answers, expired_row, purge_row, segment_row, split_keys};
+use super::sqlite::{answers, expired_row, purge_row, segment_row, split_keys, unsent};
 use super::{Expired, HistoryError, Ownership, PurgeReason, Segment, UnitId};
 
 const DDL: &str = "
@@ -49,10 +49,12 @@ CREATE TABLE IF NOT EXISTS split_changes (
     event TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_split_changes ON split_changes(key);
--- Consumption-time definitions the message's partition has not stored yet.
+-- Consumption-time definitions the message's partition has not stored yet. The
+-- log has the consumption at `position`, or if not `exact`, there or before.
 CREATE TABLE IF NOT EXISTS split_answers_out (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
+    position INTEGER NOT NULL, exact INTEGER NOT NULL,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_answers_out ON split_answers_out(instance_key);
@@ -73,7 +75,7 @@ CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version I
 ";
 
 /// What lives on read-model tables, which every rebuild drops.
-fn triggers(partition: u64) -> String {
+fn triggers() -> String {
     let terminal = crate::store::terminal_state_predicate("NEW.state");
     let evictable = crate::store::evictable_terminal_predicate("state");
     format!(
@@ -96,17 +98,6 @@ BEGIN
         UNION SELECT NEW.key, ancestor FROM split_ancestors
               WHERE key = NEW.parent_process_instance_key;
 END;
-DROP TRIGGER IF EXISTS split_answer;
-CREATE TRIGGER split_answer AFTER INSERT ON message_correlation_definitions
-WHEN ((NEW.message_key >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}
-  AND NOT EXISTS (SELECT 1 FROM split_control WHERE k = 'recalling' AND v = 1)
-BEGIN
-    INSERT OR IGNORE INTO split_answers_out
-        SELECT NEW.message_key, NEW.subscription_key, NEW.instance_key,
-               NEW.process_definition_key,
-               COALESCE((SELECT group_concat(ancestor) FROM split_ancestors
-                         WHERE key = NEW.instance_key), '');
-END;
 -- Keys are minted as MAX + 1, and the largest may have moved to the history.
 DROP TRIGGER IF EXISTS split_decision_key;
 CREATE TRIGGER split_decision_key AFTER INSERT ON decision_instances
@@ -128,9 +119,9 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
 }
 
 /// Creates what is missing. Idempotent.
-pub(super) fn ensure(conn: &Connection, partition: u64) -> rusqlite::Result<()> {
+pub(super) fn ensure(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(DDL)?;
-    conn.execute_batch(&triggers(partition))
+    conn.execute_batch(&triggers())
 }
 
 /// Records what no event brought: the instances and remote correlations from
@@ -153,6 +144,49 @@ pub(in crate::store) fn adopt_rows(conn: &Connection) -> rusqlite::Result<()> {
             foreign("instance_key", control(conn, "partition")? as u64)
         ),
         [],
+    )?;
+    Ok(())
+}
+
+/// `INSERT` of the definitions still to be sent for the consumptions among
+/// `message_correlation_definitions d` that `filter` selects. `?1` and `?2` are
+/// `position` and `exact` of `split_answers_out`.
+fn queue_answers_sql(filter: &str) -> String {
+    format!(
+        "INSERT OR IGNORE INTO split_answers_out \
+         SELECT d.message_key, d.subscription_key, d.instance_key, d.process_definition_key, \
+         COALESCE((SELECT group_concat(ancestor) FROM split_ancestors a \
+                   WHERE a.key = d.instance_key), ''), ?1, ?2 \
+         FROM message_correlation_definitions d WHERE {filter}"
+    )
+}
+
+/// Queues the definition of the consumption the log has at `position`, for the
+/// partition of its message.
+pub(super) fn queue_answer(
+    conn: &Connection,
+    message_key: Key,
+    subscription_key: Key,
+    position: u64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&queue_answers_sql(
+        "d.message_key = ?3 AND d.subscription_key = ?4",
+    ))?
+    .execute(params![
+        position as i64,
+        true,
+        message_key as i64,
+        subscription_key as i64
+    ])?;
+    Ok(())
+}
+
+/// Queues the definitions of every consumption from before the split. The log
+/// has them somewhere up to the cursor.
+pub(super) fn queue_existing_answers(conn: &Connection, partition: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        &queue_answers_sql(&foreign("d.message_key", partition)),
+        params![exported(conn)? as i64, false],
     )?;
     Ok(())
 }
@@ -186,7 +220,7 @@ pub(in crate::store) fn after_wipe(conn: &Connection) -> rusqlite::Result<()> {
         "DELETE FROM split_instances; DELETE FROM split_ancestors; DELETE FROM split_changes; \
          DELETE FROM split_correlation_pins;",
     )?;
-    ensure(conn, control(conn, "partition")? as u64)?;
+    ensure(conn)?;
     // Readers must not take the empty store for a complete one.
     set(conn, "rebuilding", 1)?;
     conn.execute(
@@ -370,7 +404,7 @@ pub(super) fn ownership_in_batch(
             None => Vec::new(),
         },
         answers: answers(conn, "split_answers_in")?,
-        unsent: answers(conn, "split_answers_out")?,
+        unsent: unsent(conn, "split_answers_out")?,
     })
 }
 

@@ -20,7 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
     Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
-    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, codec,
+    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, UnsentAnswer,
+    codec,
 };
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
 
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS answers (
 CREATE TABLE IF NOT EXISTS answers_out (
     message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL,
     instance_key INTEGER NOT NULL, definition TEXT, ancestors TEXT NOT NULL,
+    position INTEGER NOT NULL, exact INTEGER NOT NULL,
     PRIMARY KEY (message_key, subscription_key)
 );
 ";
@@ -585,11 +587,13 @@ impl HistoryStore for SqliteHistory {
         for e in &own.expired {
             super::hot::put_expired(&tx, "expired", e)?;
         }
-        for (table, answers) in [("answers", &own.answers), ("answers_out", &own.unsent)] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
-            for a in answers {
-                put_answer(&tx, table, a)?;
-            }
+        tx.execute("DELETE FROM answers", [])?;
+        for a in &own.answers {
+            put_answer(&tx, "answers", a)?;
+        }
+        tx.execute("DELETE FROM answers_out", [])?;
+        for a in &own.unsent {
+            put_unsent(&tx, "answers_out", a)?;
         }
         tx.commit()?;
         Ok(())
@@ -643,7 +647,7 @@ impl HistoryStore for SqliteHistory {
                 .query_map([], expired_row)?
                 .collect::<rusqlite::Result<_>>()?,
             answers: answers(&conn, "answers")?,
-            unsent: answers(&conn, "answers_out")?,
+            unsent: unsent(&conn, "answers_out")?,
         }))
     }
 
@@ -835,6 +839,36 @@ pub(super) fn put_answer(
         a.instance_key as i64,
         a.definition,
         join_keys(&a.ancestors)
+    ])?;
+    Ok(())
+}
+
+/// All of `table`, which has the columns of `answers_out`.
+pub(super) fn unsent(conn: &Connection, table: &str) -> rusqlite::Result<Vec<UnsentAnswer>> {
+    conn.prepare_cached(&format!("SELECT * FROM {table}"))?
+        .query_map([], |r| {
+            Ok(UnsentAnswer {
+                answer: answer_row(r)?,
+                position: r.get::<_, i64>(5)? as u64,
+                exact: r.get(6)?,
+            })
+        })?
+        .collect()
+}
+
+/// Writes one row [`unsent`] reads.
+pub(super) fn put_unsent(conn: &Connection, table: &str, u: &UnsentAnswer) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {table} VALUES (?1,?2,?3,?4,?5,?6,?7)"
+    ))?
+    .execute(params![
+        u.answer.message_key as i64,
+        u.answer.subscription_key as i64,
+        u.answer.instance_key as i64,
+        u.answer.definition,
+        join_keys(&u.answer.ancestors),
+        u.position as i64,
+        u.exact
     ])?;
     Ok(())
 }

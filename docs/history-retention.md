@@ -167,6 +167,11 @@ leaves the search results once it has moved.
   the split move once that partition sent their definition. Until then only the
   read model has them: if its file is lost and the journal was compacted, the
   node refuses to start.
+- If the journal loses events, the definitions they would have sent to another
+  partition are withdrawn. For a message consumed before the split, the node
+  only knows that this was before the takeover: if the journal lost events from
+  before it and was also compacted, the node refuses to start. Accept the loss
+  to withdraw those definitions.
 - If an upgrade cannot migrate the read model's schema, the node refuses to
   start when the journal cannot rebuild completed instances that did not move
   yet. Start the previous version until they moved, or accept the loss.

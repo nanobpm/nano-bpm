@@ -2361,6 +2361,168 @@ fn a_hot_store_from_before_an_unsent_answer_is_refused() {
     assert_eq!(update.answers.len(), 1);
 }
 
+/// The definitions `rig` still has to send to partition 0.
+fn unsent(rig: &Rig) -> Vec<Option<String>> {
+    rig.store()
+        .split_update_for(0, 10, 1 << 20)
+        .unwrap()
+        .map_or_else(Vec::new, |u| {
+            u.answers.into_iter().map(|a| a.definition).collect()
+        })
+}
+
+fn created_from(key: Key, definition: Key) -> Event {
+    let mut event = created(key, None);
+    if let Event::ProcessInstanceCreated {
+        process_definition_key,
+        ..
+    } = &mut event
+    {
+        *process_definition_key = definition;
+    }
+    event
+}
+
+/// Both ways an instance consumes a message of partition 0.
+fn consumptions(key: Key) -> [Event; 2] {
+    let message = compose_key(0, 500);
+    [
+        remote(key, message).1,
+        Event::MessageStartEventCorrelated {
+            message_key: message,
+            subscription_key: 42,
+            process_definition_key: 42,
+            process_id: "p".to_string(),
+            instance_key: key,
+            element_id: "s".into(),
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            lock_partition: None,
+        },
+    ]
+}
+
+/// The log lost a consumption that was not sent yet: its definition must not
+/// be sent, nor stand in for the one of a consumption that reuses the keys.
+#[test]
+fn an_unsent_answer_goes_with_its_lost_consumption() {
+    let key = compose_key(1, 10);
+    for (kind, consumed) in consumptions(key).into_iter().enumerate() {
+        for lose_hot in [false, true] {
+            let context = format!("kind {kind}, hot store lost: {lose_hot}");
+            let mut rig = Rig::with(SplitConfig {
+                partition: 1,
+                ..SplitConfig::default()
+            });
+            rig.push([
+                created(compose_key(1, 5), None),
+                created(key, None),
+                consumed.clone(),
+            ]);
+            assert_eq!(unsent(&rig), [Some("42".to_string())], "{context}");
+            rig.store().refresh_split_log_bound().unwrap();
+            rig.log.truncate(1);
+            if lose_hot {
+                rig.lose_hot();
+                rig.open().unwrap();
+            } else {
+                rig.rebuild().unwrap();
+            }
+            assert!(unsent(&rig).is_empty(), "{context}");
+            let mut again = consumed.clone();
+            if let Event::MessageStartEventCorrelated {
+                process_definition_key,
+                ..
+            } = &mut again
+            {
+                // The start subscription's key is derived from the definition.
+                *process_definition_key = 43;
+            }
+            rig.push([created_from(key, 43), again]);
+            assert_eq!(unsent(&rig), [Some("43".to_string())], "{context}");
+        }
+    }
+}
+
+/// The log lost only later events, and no longer has the consumption itself:
+/// nothing but the record can repeat the answer.
+#[test]
+fn an_unsent_answer_outlives_the_loss_of_later_events() {
+    let key = compose_key(1, 10);
+    for consumed in consumptions(key) {
+        for lose_hot in [false, true] {
+            let mut rig = Rig::with(SplitConfig {
+                partition: 1,
+                ..SplitConfig::default()
+            });
+            rig.push([created(key, None), consumed.clone()]);
+            rig.store().refresh_split_log_bound().unwrap();
+            rig.floor = 2;
+            rig.push([updated(key, 7)]);
+            rig.store().refresh_split_log_bound().unwrap();
+            rig.log.truncate(2);
+            if lose_hot {
+                rig.lose_hot();
+                rig.open().unwrap();
+            } else {
+                rig.rebuild().unwrap();
+            }
+            assert_eq!(unsent(&rig), [Some("42".to_string())], "{lose_hot}");
+        }
+    }
+}
+
+/// Nothing says where the log has a consumption from before the split, only
+/// that it is not after the takeover.
+#[test]
+fn a_taken_over_unsent_answer_is_withdrawn_kept_or_refused() {
+    let key = compose_key(1, 10);
+    // The log's floor and end afterwards, the operator's choice, and what is
+    // left to send; `None`: refused.
+    for (floor, end, accept_loss, left) in [
+        // The log has everything that survived.
+        (0, 1, false, Some(0)),
+        (0, 2, false, Some(1)),
+        // It lost only what came after the takeover.
+        (3, 3, false, Some(1)),
+        // The consumption is lost, or it is below the floor.
+        (1, 2, false, None),
+        (1, 2, true, Some(0)),
+        (2, 2, false, None),
+        (2, 2, true, Some(0)),
+    ] {
+        let context = format!("floor {floor}, end {end}, accept loss: {accept_loss}");
+        let mut rig = Rig::with(SplitConfig {
+            partition: 1,
+            accept_loss,
+            ..SplitConfig::default()
+        });
+        rig.lose_hot();
+        for f in rig.files("ledger") {
+            std::fs::remove_file(f).unwrap();
+        }
+        rig.log = vec![
+            created(key, None),
+            remote(key, compose_key(0, 500)).1,
+            updated(key, 7),
+        ];
+        let plain = ReadStore::open(Some(&rig.path())).unwrap();
+        let all: Vec<&Event> = rig.log.iter().collect();
+        plain.export_at_time(None, &all, 1_000).unwrap();
+        drop(plain);
+        rig.open().unwrap();
+        rig.push([updated(key, 8)]);
+        assert_eq!(unsent(&rig).len(), 1, "{context}");
+        rig.log.truncate(end);
+        rig.floor = floor;
+        match (rig.rebuild(), left) {
+            (Ok(()), Some(n)) => assert_eq!(unsent(&rig).len(), n, "{context}"),
+            (Err(HistoryError::OwnershipUnproven(_)), None) => {}
+            (got, _) => panic!("{context}: {got:?}"),
+        }
+    }
+}
+
 /// A crash at any step of a rebuild leaves a hot store that is not older than
 /// the mirror.
 #[test]

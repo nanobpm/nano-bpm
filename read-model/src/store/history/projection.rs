@@ -12,7 +12,7 @@ use super::{
     HeldUnit, HistoryError, HistoryView, Ownership, PurgeReason, Scope, TableRows, UnitId, codec,
     hot,
 };
-use crate::store::{CORRELATION_PENDING_DDL, partition_of};
+use crate::store::{CORRELATION_PENDING_DDL, message_start_subscription_key, partition_of};
 
 /// What to do with an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,12 +231,18 @@ impl<'a> SplitBatch<'a> {
         Ok(())
     }
 
-    /// Follows the projection of `event`.
+    /// Follows the projection of `event` at `position`.
     pub(in crate::store) fn projected(
         &mut self,
         conn: &Connection,
         event: &Event,
+        position: u64,
     ) -> rusqlite::Result<()> {
+        if let Some((message, subscription)) = consumption(event)
+            && partition_of(message) != self.split.config.partition
+        {
+            hot::queue_answer(conn, message, subscription, position)?;
+        }
         if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
             conn.execute(
                 "DELETE FROM split_changes WHERE key = ?1 OR key IN \
@@ -328,6 +334,28 @@ fn take_replayed_audit(conn: &Connection, rows: &[TableRows]) -> rusqlite::Resul
         out.extend(remaining.map(|r| (key, r)));
     }
     Ok(out)
+}
+
+/// The message and subscription of a consumption by an instance: the events
+/// whose projection writes `message_correlation_definitions`.
+fn consumption(event: &Event) -> Option<(Key, Key)> {
+    match event {
+        Event::MessageCorrelated {
+            message_key,
+            subscription_key,
+            ..
+        } => Some((*message_key, *subscription_key)),
+        Event::MessageStartEventCorrelated {
+            message_key,
+            process_definition_key,
+            message_name,
+            ..
+        } => Some((
+            *message_key,
+            message_start_subscription_key(*process_definition_key, message_name),
+        )),
+        _ => None,
+    }
 }
 
 /// Keeps the lineage of an instance whose creation may not be projected again.

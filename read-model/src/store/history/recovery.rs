@@ -145,7 +145,7 @@ impl ReadStore {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
-                hot::ensure(tx, split.config.partition)?;
+                hot::ensure(tx)?;
                 if known == 0 {
                     install(tx, split, recovered.as_ref())?;
                     hot::adopt_rows(tx)?;
@@ -325,6 +325,7 @@ impl ReadStore {
                     hot::set(tx, "epoch", hot::control(tx, "epoch")? + 1)?;
                     hot::set(tx, "high_position", log.end as i64)?;
                     retract_lost(tx, split, log)?;
+                    retract_lost_answers(tx, split, log)?;
                     hot::revoke_lost_expiries(tx, log.end)?;
                 }
                 Ok(())
@@ -477,7 +478,7 @@ impl ReadStore {
             if batch.route(&tx, &event, position as u64, at as u64)? == Route::Project {
                 // Not the audit trail: that took the record when it was queued.
                 crate::store::project_state(&tx, &event, position as u64, at as u64)?;
-                batch.projected(&tx, &event)?;
+                batch.projected(&tx, &event, position as u64)?;
             }
             let end = hot::exported(&tx)?;
             batch.finish(&tx, end)?;
@@ -588,7 +589,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         sqlite::put_answer(tx, "split_answers_in", a)?;
     }
     for a in &own.unsent {
-        sqlite::put_answer(tx, "split_answers_out", a)?;
+        sqlite::put_unsent(tx, "split_answers_out", a)?;
     }
     // A recalled instance was only in the lost store: its old copy counts
     // again, and the log brings the change once more. Not when a newer copy
@@ -666,17 +667,7 @@ fn adopt_existing(tx: &Connection, split: &Split) -> Result<(), HistoryError> {
         |r| r.get(0),
     )?;
     hot::set(tx, "version", version)?;
-    tx.execute(
-        &format!(
-            "INSERT OR IGNORE INTO split_answers_out \
-             SELECT d.message_key, d.subscription_key, d.instance_key, d.process_definition_key, \
-             COALESCE((SELECT group_concat(ancestor) FROM split_ancestors a \
-                       WHERE a.key = d.instance_key), '') \
-             FROM message_correlation_definitions d WHERE {}",
-            hot::foreign("d.message_key", split.config.partition)
-        ),
-        [],
-    )?;
+    hot::queue_existing_answers(tx, split.config.partition)?;
     Ok(())
 }
 
@@ -770,6 +761,34 @@ fn retract_lost(tx: &Connection, split: &Split, log: LogRange) -> Result<(), His
                 sqlite::put_answer(tx, "split_answers_in", &answer)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Withdraws the definitions not sent yet whose consumption the log lost: its
+/// keys may name another one now.
+fn retract_lost_answers(tx: &Connection, split: &Split, log: LogRange) -> Result<(), HistoryError> {
+    for u in sqlite::unsent(tx, "split_answers_out")? {
+        if u.position <= log.end {
+            continue;
+        }
+        // Where the consumption is not known, a replay of the whole log queues
+        // it again if it is still there.
+        if !u.exact && log.floor > 0 && !split.config.accept_loss {
+            return Err(unproven(format!(
+                "the log lost events, and it is not known whether process instance {} still \
+                 consumed a message of another partition: that was before the split, and the \
+                 log no longer reaches back to its start",
+                u.answer.instance_key
+            )));
+        }
+        tx.execute(
+            "DELETE FROM split_answers_out WHERE message_key = ?1 AND subscription_key = ?2",
+            [
+                u.answer.message_key as i64,
+                u.answer.subscription_key as i64,
+            ],
+        )?;
     }
     Ok(())
 }

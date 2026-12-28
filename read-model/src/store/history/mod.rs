@@ -246,7 +246,20 @@ pub struct Ownership {
     pub answers: Vec<CorrelationAnswer>,
     /// Definitions for other partitions they have not acknowledged. An active
     /// instance does not hold the log, so this is all that repeats them.
-    pub unsent: Vec<CorrelationAnswer>,
+    pub unsent: Vec<UnsentAnswer>,
+}
+
+/// A definition another partition has not acknowledged, and where the log has
+/// the consumption it is from: it goes when the log loses that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentAnswer {
+    /// What to send.
+    pub answer: CorrelationAnswer,
+    /// The log position of the consumption.
+    pub position: u64,
+    /// `false` for a consumption from before the split: it is at `position` or
+    /// before.
+    pub exact: bool,
 }
 
 /// What the instance's partition tells the message's partition about a
