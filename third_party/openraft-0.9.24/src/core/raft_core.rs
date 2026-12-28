@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -150,6 +151,65 @@ impl<C: RaftTypeConfig> LeaderData<C> {
         Self {
             next_heartbeat: C::now(),
         }
+    }
+}
+
+/// How long a leader keeps sending heartbeats while it waits for one log I/O, in units of
+/// `election_timeout_max`. A leader whose disk hangs must lose its leadership in the end.
+const MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS: u64 = 20;
+
+/// See [`MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS`].
+pub(crate) fn io_heartbeat_limit(config: &Config) -> Duration {
+    Duration::from_millis(config.election_timeout_max.saturating_mul(MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS))
+}
+
+/// nanobpmn patch (#4711): await a log I/O of `RaftCore`, and send the heartbeats that fall due
+/// meanwhile if this node is the leader (`leader_data` is `Some`).
+///
+/// `RaftCore` handles no `Notify::Tick` until the I/O finishes, so without this a large append makes
+/// the followers of a healthy leader elect another one. Only heartbeats are sent: they carry no log
+/// entry and no newly committed log id, and every other command still waits for the I/O. The order
+/// of writes and what is acknowledged after them do not change.
+async fn heartbeat_during_io<C, T>(
+    io: impl Future<Output = T> + OptionalSend,
+    leader_data: Option<&mut LeaderData<C>>,
+    replications: &BTreeMap<C::NodeId, ReplicationHandle<C>>,
+    config: &Config,
+    runtime_config: &RuntimeConfig,
+) -> T
+where
+    C: RaftTypeConfig,
+{
+    let mut io = std::pin::pin!(io);
+
+    let Some(leader_data) = leader_data else {
+        return io.await;
+    };
+
+    let interval = Duration::from_millis(config.heartbeat_interval);
+    let limit = io_heartbeat_limit(config);
+    let give_up_at = C::now() + limit;
+
+    loop {
+        select! {
+            biased;
+
+            res = &mut io => return res,
+            _ = C::sleep_until(leader_data.next_heartbeat) => {}
+        }
+
+        let now = C::now();
+        if now >= give_up_at {
+            tracing::error!("log I/O has not finished in {:?}, stop sending heartbeats", limit);
+            return io.await;
+        }
+
+        if runtime_config.enable_heartbeat.load(Ordering::Relaxed) {
+            for node in replications.values() {
+                let _ = node.tx_repl.send(Replicate::Heartbeat);
+            }
+        }
+        leader_data.next_heartbeat = now + interval;
     }
 }
 
@@ -733,11 +793,28 @@ where
 
         let callback = LogFlushed::new(log_io_id, tx);
 
-        self.log_store.append(entries, callback).await?;
-        rx.await
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
-        Ok(())
+        let started = C::now();
+        let is_leader = self.engine.leader.is_some();
+
+        let log_store = &mut self.log_store;
+        let io = async move {
+            log_store.append(entries, callback).await?;
+            rx.await
+                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
+                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
+            Ok(())
+        };
+        let leader_data = self.leader_data.as_mut().filter(|_| is_leader);
+        let res = heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await;
+
+        // nanobpmn patch (#4711): this task handled no message during the write, so the last
+        // contact with the leader looks as old as the write took. The ticks queued meanwhile must
+        // not start an election before the leader's queued messages are handled.
+        if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
+            self.output_unblocked_at = Some(C::now());
+        }
+
+        res
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -774,7 +851,16 @@ where
             return Ok(());
         }
 
-        let entries = self.log_store.get_log_entries(since..end).await?;
+        // nanobpmn patch (#4711): reading a large entry back is as slow as writing it.
+        let is_leader = self.engine.leader.is_some();
+        let entries = heartbeat_during_io(
+            self.log_store.get_log_entries(since..end),
+            self.leader_data.as_mut().filter(|_| is_leader),
+            &self.replications,
+            &self.config,
+            &self.runtime_config,
+        )
+        .await?;
         tracing::debug!(
             entries = display(DisplaySlice::<_>(entries.as_slice())),
             "about to apply"
@@ -846,10 +932,11 @@ where
 
         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
 
-        ReplicationCore::<C, N, LS>::spawn(
+        ReplicationCore::<C, N>::spawn(
             target.clone(),
             session_id,
             self.config.clone(),
+            self.runtime_config.clone(),
             self.engine.state.committed().cloned(),
             progress_entry.matching,
             network,
