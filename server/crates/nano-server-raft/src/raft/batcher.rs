@@ -463,7 +463,7 @@ const CALLER_GATE_APPLY_WAIT: std::time::Duration = std::time::Duration::from_se
 /// (`ensure_linearizable`), so a committed but unapplied policy entry is
 /// seen. `None` when that cannot be established (#3519 review).
 pub(super) async fn applied_policy_in_force(
-    raft: &openraft::Raft<RaftConfig>,
+    read_index: &super::read_index::ReadIndexGate,
     engine: &DeepthiHandle,
 ) -> Option<bool> {
     // The whole read is bounded, barrier AND mailbox read, and uses the
@@ -471,7 +471,7 @@ pub(super) async fn applied_policy_in_force(
     // `None`, so the batcher refuses the attributed commands instead of
     // waiting forever or panicking (#3519 review).
     tokio::time::timeout(CALLER_GATE_APPLY_WAIT, async {
-        raft.ensure_linearizable().await.ok()?;
+        read_index.ensure_linearizable().await.ok()?;
         engine
             .try_with(|journal| !journal.engine().state().identity.enforcement.is_off())
             .await
@@ -589,6 +589,8 @@ impl Batcher {
         // #3597 review: the policy stamp is derived from the replicated fence
         // state, read from this replica's engine.
         let fence_engine = engine.clone();
+        // Its own cap, so a burst of reads never refuses a command (#4706).
+        let read_index = super::read_index::ReadIndexGate::new(raft.clone());
         tokio::spawn(async move {
             // Whether this batcher has committed a digest cutover (#1692)
             // since the rolling-upgrade gate last opened — and, if so, the
@@ -987,7 +989,7 @@ impl Batcher {
                     && !latchable
                         .open(nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
                 {
-                    let policy = applied_policy_in_force(&raft, &fence_engine).await;
+                    let policy = applied_policy_in_force(&read_index, &fence_engine).await;
                     match super::caller_gate::caller_decision(true, false, policy) {
                         super::caller_gate::CallerDecision::Strip => {
                             stamp_commands(&subs, ReplicatedCommand::strip_caller);
